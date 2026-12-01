@@ -36,7 +36,8 @@ def reading(mr_id, intervals=None, *, blocks=None, link_reading_type=True,
 
 def usage_point(up_id, readings, kind=0, entry_id=None):
     """A UsagePoint; kind is ServiceCategory (0 electricity, 1 gas), None to omit it.
-    `entry_id` is its atom id (an mRID in a real export); by default derived from href."""
+    `entry_id` is its atom id (an mRID in a real export); by default derived from href,
+    False to omit it."""
     return {"up": up_id, "kind": kind, "readings": readings, "entry_id": entry_id}
 
 
@@ -45,8 +46,10 @@ def _entry(self_href, up_href, body, related=(), title="", atom_id=None):
     if up_href:
         links.append(f'<link href="{up_href}" rel="up"/>')
     links += [f'<link href="{h}" rel="related"/>' for h in related]
-    atom_id = atom_id or f"urn:uuid:{zlib.crc32((self_href or body).encode()):012d}"
-    return (f"<entry><id>{atom_id}</id>"
+    if atom_id is None:
+        atom_id = f"urn:uuid:{zlib.crc32((self_href or body).encode()):012d}"
+    id_el = f"<id>{atom_id}</id>" if atom_id is not False else ""     # False: no atom id
+    return (f"<entry>{id_el}"
             f"{''.join(links)}<title>{title}</title><content>{body}</content>"
             f"<published>2027-01-02T08:00:00Z</published></entry>")
 

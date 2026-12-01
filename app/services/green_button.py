@@ -28,6 +28,7 @@ EVERY RULE BELOW IS A WAY TO GET A WRONG NUMBER
 
 A rejected hour is ABSENT and reported. It is never stored as zero.
 """
+import json
 import re
 from bisect import bisect_left
 from collections import Counter, defaultdict
@@ -96,11 +97,38 @@ def _norm(href: Optional[str]) -> str:
     return urlparse((href or "").strip()).path.rstrip("/")
 
 
-def _identity(href: str) -> str:
-    """Host and path of a self href: `UsagePoint/1` alone names a different meter at
-    every utility that numbers from 1, so the host is kept wherever the file gives it."""
+def source_identity(href: str, atom_id: Optional[str]) -> tuple:
+    """(host, path, atom id) for a UsagePoint, normalised so one meter has one identity.
+
+    The host is kept because `UsagePoint/1` alone names a different meter at every
+    utility that numbers from 1. It is lower-cased and a default port dropped, and the
+    scheme is ignored: `Utility.Example`, `utility.example:443` and `http://utility.example`
+    are one data custodian, and reading them as three stored one meter three times. A
+    urn:uuid atom id is lower-cased (RFC 4122 hex is case-insensitive). "" = absent.
+    """
     url = urlparse(href.strip())
-    return (url.netloc + url.path).rstrip("/").lstrip("/")
+    try:
+        port = url.port
+    except ValueError:
+        port = None
+    host = (url.hostname or "") + (f":{port}" if port and port not in (80, 443) else "")
+    atom = (atom_id or "").strip()
+    if re.fullmatch(r"urn:uuid:[0-9a-f-]+", atom, re.I):
+        atom = atom.lower()
+    return host, url.path.rstrip("/"), atom
+
+
+def derived_name(source: tuple) -> str:
+    """The metering point a source is stored under when the caller does not name one."""
+    host, path, _ = source
+    return (host + path).lstrip("/")
+
+
+def has_identity(source: tuple) -> bool:
+    """A host-relative href with no atom id names nothing that survives the file: two
+    utilities' `/UsagePoint/1` would be the same meter to us."""
+    host, _, atom = source
+    return bool(host or atom)
 
 
 def _repeated(el) -> list:
@@ -292,8 +320,8 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
     """Hour rows plus every reason anything in the file was not turned into one.
 
     Pure: touches no database. `rows` carry exact sums (Decimal) converted to float, the
-    metering point, and `source_ref` — the UsagePoint's host-qualified href and atom id,
-    which the importer uses to tell a re-import from a different meter.
+    metering point, and `source_ref` — JSON [host, path, atom id] of the UsagePoint, which
+    the importer uses to tell a re-import from a different meter.
     """
     try:
         root = _parse_xml(raw)
@@ -324,6 +352,12 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
     if twice:
         raise GreenButtonError(f"{twice[0]} is defined by {seen[twice[0]]} entries; which "
                                "one describes the data is unknowable, so none is read")
+    atoms = Counter(source_identity(u.self_raw, u.atom_id)[2] for u in ups.values())
+    shared = sorted(a for a, n in atoms.items() if a and n > 1)
+    if shared:
+        raise GreenButtonError(f"{atoms[shared[0]]} UsagePoints share the atom id "
+                               f"{shared[0]}: one meter under two hrefs would be stored, "
+                               "and counted, twice")
 
     readings = {}
     for mr_self, mr in sorted(mrs.items()):
@@ -331,11 +365,11 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
         up_hits = _parents(mr, ups, "MeterReading")
         up_self = up_hits[0] if len(up_hits) == 1 else None
         up = ups.get(up_self)
+        source = source_identity(up.self_raw, up.atom_id) if up else None
         info = {"meter_reading": mr_self, "title": mr.title, "usage_point": up_self,
                 "reading_type": rt_hits[0] if len(rt_hits) == 1 else None,
                 "metering_point": None, "intervals": 0,
-                "source_ref": "|".join(filter(None, (_identity(up.self_raw), up.atom_id)))
-                if up else None}
+                "source_ref": json.dumps(list(source)) if source else None}
         readings[mr_self] = info
         kind, kind_refusal = _service_kind(up_res.get(up_self))
         if len(rt_hits) != 1 or kind_refusal:
@@ -348,7 +382,13 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
                     default_quality=default)
         if status != "imported":
             continue
-        info["metering_point"] = metering_point or (_identity(up.self_raw) if up else None)
+        if not metering_point and source and not has_identity(source):
+            info.update(status="refused", reason="the UsagePoint's href is host-relative and "
+                        "it carries no atom id, so nothing identifies its meter across "
+                        "files — another utility's meter would look identical. Name it "
+                        "with metering_point")
+            continue
+        info["metering_point"] = metering_point or (derived_name(source) if source else None)
         if not info["metering_point"]:
             info.update(status="refused", reason=f"tied to {len(up_hits)} UsagePoints, so "
                         "the meter is unknown; pass metering_point to name it")

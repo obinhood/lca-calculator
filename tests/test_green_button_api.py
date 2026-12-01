@@ -142,12 +142,13 @@ def test_uploading_the_same_file_twice_does_not_double_count(env):
 
 def test_an_hour_already_stored_under_another_spelling_is_not_stored_twice(env):
     """A CSV row "2027-01-01T00:00:00Z" and the canonical "2027-01-01T00:00:00" are two
-    rows to the upsert and ONE hour to the matcher, which would sum them."""
+    rows to the upsert and ONE hour to the matcher, which would sum them. The meter is
+    named, so the CSV row may be replaced — but not by a second spelling of its hour."""
     client, hdr, _, rows = env
     client.post("/hourly/loads", headers=hdr, files={"file": (
         "l.csv", "hour_start,kwh,grid_region,metering_point\n"
                  f"2027-01-01T00:00:00Z,9.0,CAISO,{RESIDENTIAL_METER}\n", "text/csv")})
-    body = _post(client, hdr, _read(RESIDENTIAL)).json()
+    body = _post(client, hdr, _read(RESIDENTIAL), metering_point=RESIDENTIAL_METER).json()
     assert body["accepted"] == 3
     assert "double count" in body["rejections"][0]["reason"]
     hour00 = [r for (_, h), r in rows().items() if h.startswith("2027-01-01T00:00:00")]

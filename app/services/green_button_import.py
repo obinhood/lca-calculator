@@ -1,29 +1,106 @@
 """Store what a Green Button file yields, through the ONE shared load-row rule.
 
 WHICH METER AN HOUR BELONGS TO IS THE DANGEROUS PART
-The parser names each meter after its UsagePoint's href, host included. That is unique
-for absolute hrefs, but not for host-relative ones: two utilities that both number from
-1 produce the same `espi/1_1/resource/RetailCustomer/1/UsagePoint/1`, and an upsert keyed
-on that name would let the second file silently replace the first meter's load with
-the second's — a total of 6 kWh reported where 10 were used.
+An import must never leave one meter's hours under another meter's name, and following
+one of its own refusals must never count a meter twice. So the decision is made per
+SOURCE (one UsagePoint in the file), before anything is stored — never per hour. Per
+hour, site B could be refused where it collided with site A and accepted where it did
+not, leaving one name holding A's 00:00-01:00 and B's 02:00: a single meter, full
+coverage, 7 kWh where 10 were used.
 
-So every stored hour carries `source_ref`: the UsagePoint's host-qualified href and its
-atom id (an mRID, stable across downloads and unique across utilities). An import may
-replace an hour only when that hour came from the same source — which keeps a re-import
-of the same data idempotent — or when the CALLER named the meter with `metering_point`,
-saying in so many words that these are the same meter. Anything else is refused and
-reported. Every replaced hour is counted in the response.
+A source's identity is (host, path, atom id) from `green_button.source_identity`,
+stored as `source_ref`. Against a meter already stored, a source is
+  * the SAME usage point — same atom id; or, with no atom id on either side, the same
+    host and path;
+  * AMBIGUOUS — same host and path, different or missing atom id: a utility that
+    re-issued its mRID, or a different meter;
+  * DIFFERENT — anything else, including CSV rows, which carry no identity.
 
-The converse is refused too: an hour this usage point already supplied under ANOTHER
-metering-point name would be stored twice, and the matcher would sum both.
+Rules, each refusing the WHOLE source and naming the statement that resolves it:
+  1. The source is already stored (same or ambiguous) under ANOTHER metering point:
+     storing it here too counts it twice. Resolution: metering_point=<that name>.
+  2. No metering_point given, and the derived name holds hours from anything but the
+     same usage point: they would be replaced or interleaved. Resolution:
+     metering_point=<that name> if it is the same meter, a new name if it is not.
+A caller who passes metering_point has said which meter this is, so hours already
+under that name are replaced — rule 1 still applies, which is what stops a NEW name
+from being a second copy of a meter already stored under its old one.
 """
+import json
 from decimal import Decimal
 from typing import Optional
 
+from ..models import HourlyLoad
 from .green_button import SOURCE_FORMAT, parse_green_button
-from .hourly_load_store import (
-    differently_spelled_hours, hours_stored_under_other_points, store_load_row,
-)
+from .hourly_load_store import differently_spelled_hours, store_load_row
+
+SAME, AMBIGUOUS, DIFFERENT = "same", "ambiguous", "different"
+
+
+def _source(ref: Optional[str]) -> Optional[tuple]:
+    """(host, path, atom id) from a stored source_ref, or None if it has no identity."""
+    try:
+        host, path, atom = json.loads(ref)
+        return host, path, atom
+    except (TypeError, ValueError):
+        return None
+
+
+def relation(incoming: tuple, stored: Optional[tuple]) -> str:
+    """How a stored source relates to an incoming one: SAME, AMBIGUOUS or DIFFERENT."""
+    if stored is None:
+        return DIFFERENT
+    if incoming[2] and incoming[2] == stored[2]:
+        return SAME
+    if incoming[0] and incoming[:2] == stored[:2]:
+        return SAME if incoming[2] == stored[2] else AMBIGUOUS
+    return DIFFERENT
+
+
+def _stored_sources(db, organisation_id: int) -> dict:
+    """{metering_point: [(source_format, source tuple or None, source_file)]}"""
+    out = {}
+    for point, fmt, ref, name in db.query(
+            HourlyLoad.metering_point, HourlyLoad.source_format, HourlyLoad.source_ref,
+            HourlyLoad.source_file).filter(
+            HourlyLoad.organisation_id == organisation_id,
+            HourlyLoad.entity_id.is_(None)).distinct().all():
+        out.setdefault(point, set()).add(
+            (fmt, _source(ref) if fmt == SOURCE_FORMAT else None, name))
+    return out
+
+
+def source_refusal(stored: dict, source: Optional[tuple], point: str,
+                   named: bool) -> Optional[str]:
+    """Why this whole source may not be stored under `point`, or None."""
+    if source is not None:
+        for other, held in sorted(stored.items()):
+            rel = {relation(source, s) for f, s, _ in held if f == SOURCE_FORMAT}
+            if other != point and rel & {SAME, AMBIGUOUS}:
+                how = ("is already stored" if SAME in rel else
+                       "has its href already stored, under a different atom id,")
+                return (f"this usage point {how} as metering point '{other}'. Storing it "
+                        f"as '{point}' as well would count it twice. If it is the same "
+                        f"meter, import with metering_point='{other}' to replace those "
+                        f"hours.")
+    if named:
+        return None
+    blockers = sorted(
+        (f or "provenance not recorded", n or "no file name",
+         relation(source, s) if source is not None and f == SOURCE_FORMAT else DIFFERENT)
+        for f, s, n in stored.get(point, ()))
+    blockers = [b for b in blockers if b[2] != SAME]
+    if not blockers:
+        return None
+    fmt, name, rel = blockers[0]
+    what = ("hours from this href under a different atom id — a re-issued mRID, or "
+            "a different meter" if rel == AMBIGUOUS else
+            f"hours from a different source ({fmt}, {name})")
+    return (f"metering point '{point}' already holds {what}. None of this usage point's "
+            f"hours are stored under it: replacing or interleaving them would leave one "
+            f"meter's load under another's name. If it is the same meter, import with "
+            f"metering_point='{point}' to replace them; if it is a different meter, "
+            f"import with a new metering_point.")
 
 
 def nothing_imported_reason(parsed: dict) -> str:
@@ -36,9 +113,8 @@ def nothing_imported_reason(parsed: dict) -> str:
             return ("the file carries only reverse-flow (19) readings — energy exported to "
                     "the grid. Export is not consumption and is never netted against it, "
                     "so there is nothing to import as Scope 2 load.")
-        return ("no reading in the file is forward electricity energy that can be "
-                "interpreted: " + "; ".join(sorted({r["reason"] for r in parsed["readings"]
-                                                    if r["reason"]})))
+        return ("no reading in the file can be imported: " + "; ".join(
+            sorted({r["reason"] for r in parsed["readings"] if r["reason"]})))
     if not parsed["intervals_read"]:
         if parsed["unlinked_interval_blocks"]:
             return (f"{parsed['unlinked_interval_blocks']} IntervalBlock(s) could not be "
@@ -51,44 +127,60 @@ def nothing_imported_reason(parsed: dict) -> str:
 
 def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optional[str],
                         grid_region: str, metering_point: Optional[str] = None) -> dict:
-    """Parse, then store every complete hour. Does not commit: the caller commits only
-    when something was accepted, so a file that imports nothing leaves nothing behind."""
+    """Parse, decide per source, then store every complete hour. Does not commit: the
+    caller commits only when something was accepted, so a refused file leaves nothing."""
     parsed = parse_green_button(raw, metering_point)
     named = metering_point is not None
+    stored_sources = _stored_sources(db, organisation_id)
     rejected = list(parsed["rejected_hours"])
-    stored, replaced, changed, spellings, elsewhere = [], 0, 0, {}, {}
+    stored, refused_sources, decided = [], [], {}
+    replaced = changed = 0
+    spellings = {}
     for row in parsed["rows"]:
-        point, hour, source = row["metering_point"], row["hour_start"], row["source_ref"]
+        point, hour, ref = row["metering_point"], row["hour_start"], row["source_ref"]
+        if (point, ref) not in decided:
+            why = source_refusal(stored_sources, _source(ref), point, named)
+            decided[(point, ref)] = why
+            if why:
+                refused_sources.append({"metering_point": point, "source_ref": ref,
+                                        "reason": why})
         if point not in spellings:
             spellings[point] = differently_spelled_hours(db, organisation_id, point)
-            elsewhere[point] = hours_stored_under_other_points(
-                db, organisation_id, SOURCE_FORMAT, source, point)
-        clash, other = spellings[point].get(hour), elsewhere[point].get(hour)
-        if clash:
+        clash = spellings[point].get(hour)
+        if decided[(point, ref)]:
+            rejection = {"reason": decided[(point, ref)]}
+        elif clash:
             rejection = {"reason": f"this hour is already stored for this metering point "
                                    f"as {sorted(clash)}; storing it again under another "
                                    f"spelling would double count it"}
-        elif other:
-            rejection = {"reason": f"this usage point's hour is already stored under "
-                                   f"metering point {sorted(other)}; storing it under "
-                                   f"'{point}' as well would double count it"}
         else:
-            rejection, outcome = store_load_row(
+            rejection, previous = store_load_row(
                 db, organisation_id, hour_start=hour, kwh=row["kwh"],
                 grid_region=grid_region, metering_point=point, source_file=filename,
                 source_format=SOURCE_FORMAT, estimated_kwh=row["estimated_kwh"],
-                source_ref=source, replace_other_sources=named)
+                source_ref=ref)
         if rejection is None:
             stored.append(row)
-            if outcome is not None:
+            if previous is not None:
                 replaced += 1
-                changed += outcome != row["kwh"]
+                changed += previous != row["kwh"]
         else:
             rejected.append({"metering_point": point, "hour_start": hour,
                              "intervals": row["intervals"], **rejection})
 
+    for r in refused_sources:
+        r["hours"] = sum(1 for x in rejected if x["metering_point"] == r["metering_point"]
+                         and x["reason"] == r["reason"])
     rejected.sort(key=lambda r: (r["metering_point"] or "", r["hour_start"]))
     hours = sorted(r["hour_start"] for r in stored)
+    if stored:
+        reason = None
+    elif refused_sources:
+        reason = " | ".join(r["reason"] for r in refused_sources)
+    elif parsed["rows"]:
+        reason = "every complete hour in the file was refused at storage; see rejections"
+    else:
+        reason = nothing_imported_reason(parsed)
     return {
         "format": SOURCE_FORMAT,
         "accepted": len(stored),
@@ -96,6 +188,7 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
         "replaced_with_a_different_kwh": changed,
         "rejected": len(rejected),
         "rejections": rejected[:50],
+        "refused_sources": refused_sources,
         "grid_region": grid_region,
         "metering_points": sorted({r["metering_point"] for r in stored}),
         "metering_point_named_by_caller": named,
@@ -110,12 +203,11 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
         "refused_intervals": parsed["refused_intervals"][:50],
         "unlinked_interval_blocks": parsed["unlinked_interval_blocks"],
         "quality": parsed["quality"],
-        "nothing_imported_reason": None if stored else (
-            nothing_imported_reason(parsed) if not parsed["rows"] else
-            "every complete hour in the file was refused at storage; see rejections"),
+        "nothing_imported_reason": reason,
         "note": "Only forward (delivered) electricity is imported; export is never netted "
                 "against it. A rejected hour is NOT stored as zero load: it is absent, and "
-                "the matching report counts the gap and the estimated share. An hour "
-                "stored from a different source is replaced only when metering_point "
-                "names the meter; `replaced` counts every hour that overwrote one.",
+                "the matching report counts the gap and the estimated share. Whether a "
+                "usage point may be stored under a metering point is decided for the "
+                "whole usage point, never hour by hour; `replaced` counts every hour that "
+                "overwrote one.",
     }
