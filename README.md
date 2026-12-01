@@ -176,8 +176,12 @@ Stated plainly because a reader deciding whether to use this deserves them:
 - **Ingestion is CSV only.** No ERP, utility, expense or travel connectors.
 - **No supplier portal**, and PACT conformance is untested. The API is served but
   has not been run against the official conformance tool, which needs a hosted
-  endpoint and a registered test account. Outbound event delivery with retry is
-  not built.
+  endpoint and a registered test account. Outbound delivery covers the request
+  flow only: the answer to a RequestCreatedEvent is queued with the decision and
+  delivered, with retry and a dead-letter queue, by a cron worker
+  (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin configured for
+  that partner. No PublishedEvent is sent, because nothing records which partner
+  holds which footprint.
 - **Nothing on the reduction side** — no abatement levers, no MACC, no scenario
   modelling.
 - **No AI-assisted mapping.** The resolver is rule-based plus fuzzy matching.
