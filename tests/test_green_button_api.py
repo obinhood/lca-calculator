@@ -8,59 +8,15 @@ import re
 
 import pytest
 
-from app.models import HourlyLoad
-from tests.green_button_util import feed, hourly, reading, usage_point
-
-URL = "/hourly/loads/green_button"
-RESIDENTIAL = "tests/fixtures/green_button/hourly_residential_solar.xml"
-COMMERCIAL = "tests/fixtures/green_button/fifteen_minute_commercial.xml"
+from tests.green_button_util import (
+    COMMERCIAL, COMMERCIAL_METER, RESIDENTIAL, RESIDENTIAL_METER, URL, api_env, feed,
+    hourly, post as _post, read_fixture as _read, reading, usage_point,
+)
 
 
 @pytest.fixture
-def env(monkeypatch):
-    from fastapi.testclient import TestClient
-    from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-    from sqlalchemy.pool import StaticPool
-
-    from app import main as main_mod
-    from app.database import Base
-
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
-                           poolclass=StaticPool)
-    Base.metadata.create_all(engine)
-    Session = sessionmaker(bind=engine)
-
-    def override_get_db():
-        s = Session()
-        try:
-            yield s
-        finally:
-            s.close()
-
-    main_mod.app.dependency_overrides[main_mod.get_db] = override_get_db
-    client = TestClient(main_mod.app)
-    hdr = {"X-API-Key": client.post("/organisations", params={"name": "GB"}).json()["api_key"]}
-    period = client.post("/reporting_periods", headers=hdr, params={
-        "label": "D1", "start_date": "2027-01-01", "end_date": "2027-01-01"}).json()["id"]
-
-    def rows():
-        with Session() as s:
-            return {(r.metering_point, r.hour_start): r for r in s.query(HourlyLoad).all()}
-
-    yield client, hdr, period, rows
-    main_mod.app.dependency_overrides.clear()
-
-
-def _post(client, hdr, raw, name="usage.xml", **params):
-    params.setdefault("grid_region", "CAISO")
-    return client.post(URL, headers=hdr, params=params,
-                       files={"file": (name, raw, "application/atom+xml")})
-
-
-def _read(path):
-    with open(path, "rb") as fh:
-        return fh.read()
+def env():
+    yield from api_env()
 
 
 def test_hourly_solar_export_stores_consumption_and_never_nets_the_export(env):
@@ -74,7 +30,7 @@ def test_hourly_solar_export_stores_consumption_and_never_nets_the_export(env):
     assert {h: row.kwh for (_, h), row in stored.items()} == {
         "2027-01-01T00:00:00": 1.25, "2027-01-01T01:00:00": 0.98,
         "2027-01-01T02:00:00": 1.012, "2027-01-01T03:00:00": 1.475}
-    assert {p for p, _ in stored} == {"5446AF3F"}
+    assert {p for p, _ in stored} == {RESIDENTIAL_METER}
     assert {row.grid_region for row in stored.values()} == {"CAISO"}
     assert {row.source_format for row in stored.values()} == {"green_button_espi"}
     assert {row.source_file for row in stored.values()} == {"pge_2027-01-01.xml"}
@@ -100,20 +56,26 @@ def test_fifteen_minute_export_stores_complete_hours_and_leaves_the_partial_one_
     assert {h: (row.kwh, row.estimated_kwh) for (_, h), row in stored.items()} == {
         "2027-01-01T10:00:00": (1.200001, 0.0),
         "2027-01-01T11:00:00": (1.6175, 0.4055)}
-    assert ("7C2E91D4", "2027-01-01T12:00:00") not in stored       # absent, not zero
+    assert {p for p, _ in stored} == {COMMERCIAL_METER}
+    assert (COMMERCIAL_METER, "2027-01-01T12:00:00") not in stored  # absent, not zero
     [rej] = r.json()["rejections"]
     assert (rej["hour_start"], rej["seconds_covered"]) == ("2027-01-01T12:00:00", 2700)
 
 
 def test_the_matching_report_states_the_estimated_and_unknown_share_of_load(env):
+    """Green Button 4.717 kWh, of which 0.98 flagged estimated; CSV 2.5 kWh that cannot
+    say. 4.717 + 2.5 = 7.217 = the load. flag_capable separates "none flagged" (here
+    3.737 kWh) from "nobody could have flagged it"."""
     client, hdr, period, _ = env
     _post(client, hdr, _read(RESIDENTIAL))
     client.post("/hourly/loads", headers=hdr, files={"file": (
         "l.csv", "hour_start,kwh,grid_region\n2027-01-01T05:00:00,2.5,CAISO\n", "text/csv")})
-    cov = client.get("/reports/hourly_scope2", headers=hdr,
-                     params={"reporting_period_id": period}).json()["hour_coverage"]
-    assert cov["load_quality"]["estimated_kwh"] == 0.98
-    assert cov["load_quality"]["estimation_unknown_kwh"] == 2.5     # the CSV hour
+    body = client.get("/reports/hourly_scope2", headers=hdr,
+                      params={"reporting_period_id": period}).json()
+    lq = body["hour_coverage"]["load_quality"]
+    assert (lq["estimated_kwh"], lq["flag_capable_kwh"], lq["estimation_unknown_kwh"]) == (
+        0.98, 4.717, 2.5)
+    assert body["cfe"]["total_load_kwh"] == 7.217
 
 
 def test_a_reverse_only_file_is_refused_and_stores_nothing(env):
@@ -184,7 +146,7 @@ def test_an_hour_already_stored_under_another_spelling_is_not_stored_twice(env):
     client, hdr, _, rows = env
     client.post("/hourly/loads", headers=hdr, files={"file": (
         "l.csv", "hour_start,kwh,grid_region,metering_point\n"
-                 "2027-01-01T00:00:00Z,9.0,CAISO,5446AF3F\n", "text/csv")})
+                 f"2027-01-01T00:00:00Z,9.0,CAISO,{RESIDENTIAL_METER}\n", "text/csv")})
     body = _post(client, hdr, _read(RESIDENTIAL)).json()
     assert body["accepted"] == 3
     assert "double count" in body["rejections"][0]["reason"]
@@ -192,30 +154,32 @@ def test_an_hour_already_stored_under_another_spelling_is_not_stored_twice(env):
     assert [r.kwh for r in hour00] == [9.0]
 
 
-def test_a_value_beyond_float_range_is_rejected_by_the_shared_row_rule(env):
-    """10^300 kWh x 10^9 overflows a float to inf. The CSV path's finite check is the one
-    that refuses it here: there is one row rule, not a copy per format."""
-    client, hdr, _, rows = env
-    raw = feed(usage_point("UP1", [reading("01", hourly(["1" + "0" * 300]),
-                                           powerOfTenMultiplier=12)]))
-    r = _post(client, hdr, raw)
-    assert r.status_code == 422
-    assert r.json()["error"]["context"]["rejections"][0]["reason"] == \
-        "kwh must be finite and >= 0"
-    assert rows() == {}
+def test_the_import_stores_through_the_shared_row_rule(db):
+    """The endpoint refuses a blank grid_region before parsing, so the service is
+    called directly: the CSV path's own "missing grid_region" check is the one that
+    rejects every hour here. One row rule, not a copy per format."""
+    from app.models import HourlyLoad, Organisation
+    from app.services.green_button_import import import_green_button
+    org = Organisation(name="shared-rule")
+    db.add(org); db.commit()
+    report = import_green_button(db, org.id, _read(RESIDENTIAL), filename="u.xml",
+                                 grid_region="")
+    assert report["accepted"] == 0
+    assert {r["reason"] for r in report["rejections"]} == {"missing grid_region"}
+    assert db.query(HourlyLoad).count() == 0
 
 
 def test_a_csv_overwrite_of_an_imported_hour_rewrites_its_provenance(env):
     """Otherwise the hour would keep claiming the utility estimated a figure it no
-    longer holds, from a file it no longer came from."""
+    longer holds, from a file and a usage point it no longer came from."""
     client, hdr, _, rows = env
     _post(client, hdr, _read(RESIDENTIAL))
     client.post("/hourly/loads", headers=hdr, files={"file": (
         "fix.csv", "hour_start,kwh,grid_region,metering_point\n"
-                   "2027-01-01T01:00:00,1.1,CAISO,5446AF3F\n", "text/csv")})
-    row = rows()[("5446AF3F", "2027-01-01T01:00:00")]
-    assert (row.kwh, row.source_format, row.estimated_kwh, row.source_file) == (
-        1.1, "csv", None, "fix.csv")
+                   f"2027-01-01T01:00:00,1.1,CAISO,{RESIDENTIAL_METER}\n", "text/csv")})
+    row = rows()[(RESIDENTIAL_METER, "2027-01-01T01:00:00")]
+    assert (row.kwh, row.source_format, row.estimated_kwh, row.source_file,
+            row.source_ref) == (1.1, "csv", None, "fix.csv", None)
 
 
 def test_no_ingestion_path_constructs_a_load_row_outside_the_shared_rule():

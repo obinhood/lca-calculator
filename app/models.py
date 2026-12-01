@@ -1529,6 +1529,10 @@ class HourlyLoad(Base):
     # How the figure arrived: 'csv' | 'green_button_espi'. NULL = written before
     # provenance was recorded, which is a different answer from either.
     source_format = Column(String, nullable=True)
+    # Which source supplied the figure, within its format: for Green Button the
+    # UsagePoint's host-qualified href and atom id. A derived metering-point name may
+    # only be overwritten by the same source; NULL = the source has no identity (CSV).
+    source_ref = Column(String, nullable=True)
     # kWh of this hour the SOURCE flagged as estimated (Green Button ReadingQuality 8/9).
     # NULL = the source cannot flag estimation (CSV), so nothing is known either way;
     # 0.0 = the source could flag it and flagged none. Never read one as the other.

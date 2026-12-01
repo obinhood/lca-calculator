@@ -1,46 +1,43 @@
-"""Green Button "Download My Data" interval import for hourly Scope 2.
+"""Green Button "Download My Data" interval parsing for hourly Scope 2.
 
 Green Button is the NAESB REQ.21 Energy Services Provider Interface (ESPI) Atom feed
 that US and Canadian utilities let a customer download from their own account. It is a
 FILE the customer already holds, so importing it involves no third-party credential.
 "Connect My Data" — the automated feed — needs an OAuth registration with each utility
-and is not built.
+and is not built. This module is pure; green_button_import.py stores what it yields.
 
 EVERY RULE BELOW IS A WAY TO GET A WRONG NUMBER
-* Units. Only `uom` 72 (Wh) is energy here; `powerOfTenMultiplier` scales it (-3 is
-  mWh, 3 is kWh). Demand in W, reactive VArh, gas therms: refused, never read as kWh.
-  A ReadingType with no multiplier is refused — the guess is a factor of 1,000.
-* Accumulation. Only deltaData (4) — the energy WITHIN each interval — is summed.
-  Cumulative register reads summed as deltas would count the same energy at every read.
-* Direction. Only forward (1) delivered energy is consumption. Reverse (19) is export
-  and is NEVER netted against it; net (4) already has exports subtracted. Both
-  understate Scope 2, so neither is imported, and a file with only reverse data
-  imports nothing and says so.
-* Hours. Timestamps are UTC epoch seconds. Sub-hourly intervals are summed into an hour
-  ONLY when they cover it exactly once. A partly covered hour is rejected, not stored
-  short — an understated hour makes matching look better than it is. An interval
-  longer than an hour, or straddling a boundary, cannot be split without inventing a
-  load shape: refused. Overlapping or duplicate intervals: the hour is refused rather
-  than double counted.
-* Quality. Estimated readings (8, 9) are imported — the utility bills on them — but the
-  estimated kWh is stored beside the hour and the matching report states its share.
-  Projected (12) and weather-normalised (15) values are not energy that was delivered:
-  refused.
-* Hostile XML. Any DTD is refused at its first byte (see `parse_xml`).
+* Units. Only `uom` 72 (Wh) of kind energy is read; `powerOfTenMultiplier` scales it.
+  Demand, reactive energy, gas units: refused. No multiplier: refused, not guessed.
+* Accumulation. Only deltaData (4) is summed; cumulative register reads are refused.
+* Direction. Only forward (1) is consumption. Reverse (19) is never netted against it;
+  net (4) is refused. A file with only reverse data imports nothing and says so.
+* Subsets. A TOU bucket, consumption tier or critical-peak period is part of a meter's
+  energy, not all of it; read as the whole meter its off-bucket zeros become hours that
+  score as perfectly matched. Refused.
+* Hours. UTC epoch seconds. Intervals are summed into an hour ONLY when they cover it
+  exactly once; partial hours are rejected, not stored short; intervals longer than an
+  hour or straddling one are refused, not split; overlaps refuse the hour.
+* Quality. Estimated (8, 9) is imported and its kWh carried; projected (12) and weather-
+  normalised (15) are refused. ReadingType.defaultQuality applies to every reading
+  that carries no ReadingQuality of its own.
+* Ambiguity. A resource defined twice, or a field given twice, is refused — never
+  resolved by whichever copy happened to be read first or last.
+* Hostile XML. Any DTD is refused at its first byte; size and shape are capped
+  (safe_xml.py).
 
 A rejected hour is ABSENT and reported. It is never stored as zero.
 """
 import re
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Optional
 from urllib.parse import urlparse
-from xml.etree.ElementTree import TreeBuilder
-from xml.parsers import expat
 
 from .hourly_scope2 import _hour_key
+from .safe_xml import XMLRefused, parse as _parse_xml
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 ESPI = "{http://naesb.org/espi}"
@@ -60,7 +57,9 @@ FLOW_FORWARD, FLOW_NET, FLOW_REVERSE = 1, 4, 19
 ACCUMULATION_DELTA = 4
 _CUMULATIVE = {1: "bulkQuantity", 3: "cumulative", 9: "summation"}
 _PLAIN_QUALIFIERS = {0, 12, 26}                      # none, normal, sum
+_ENERGY_KINDS = {0, 12}                              # none, energy
 _MULTIPLIERS = {-12, -9, -6, -3, -2, -1, 0, 1, 2, 3, 6, 9, 12}
+_SUBSET_FIELDS = ("tou", "cpp", "consumptionTier")   # 0 or absent = not a subset
 SERVICE_ELECTRICITY = 0
 _ELECTRIC_COMMODITIES = {1, 2}                       # secondary / primary metered
 
@@ -79,53 +78,6 @@ class GreenButtonError(ValueError):
     """The file as a whole cannot be read or attributed. Nothing from it is stored."""
 
 
-class _Refused(Exception):
-    pass
-
-
-def parse_xml(raw: bytes):
-    """Element tree from untrusted bytes, refusing any DTD or entity declaration.
-
-    ESPI is defined by an XML Schema, so a Green Button file has no reason to carry a
-    DTD — and a DTD is how entity expansion ("billion laughs") and external entities
-    (XXE) arrive. It is refused when expat reaches `<!DOCTYPE`, BEFORE the internal
-    subset is read, so no entity is ever declared. That is defusedxml's strictest mode
-    (forbid_dtd) on the stdlib parser, with no new dependency.
-    """
-    parser = expat.ParserCreate(namespace_separator="}")
-    builder = TreeBuilder()
-
-    def refuse(what):
-        def handler(*_args):
-            raise _Refused(what)
-        return handler
-
-    parser.StartDoctypeDeclHandler = refuse("a DTD (<!DOCTYPE>)")
-    parser.EntityDeclHandler = refuse("an entity declaration")
-    parser.UnparsedEntityDeclHandler = refuse("an unparsed entity declaration")
-    parser.ExternalEntityRefHandler = refuse("an external entity reference")
-    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
-
-    def qname(name):
-        return "{" + name if "}" in name else name
-
-    parser.StartElementHandler = lambda name, attrs: builder.start(
-        qname(name), {qname(k): v for k, v in attrs.items()})
-    parser.EndElementHandler = lambda name: builder.end(qname(name))
-    parser.CharacterDataHandler = builder.data
-    parser.buffer_text = True
-    try:
-        parser.Parse(raw, True)
-    except _Refused as exc:
-        raise GreenButtonError(
-            f"the file declares {exc}. A Green Button file needs none, and a DTD is how "
-            f"entity-expansion and external-entity attacks are delivered, so the file is "
-            f"refused unread.")
-    except expat.ExpatError as exc:
-        raise GreenButtonError(f"the file is not well-formed XML: {exc}")
-    return builder.close()
-
-
 def _int(el) -> Optional[int]:
     # Bounded: no ESPI integer needs 19 digits, and int() of a 5,000-digit string raises.
     text = (el.text or "").strip() if el is not None else ""
@@ -133,13 +85,10 @@ def _int(el) -> Optional[int]:
 
 
 def _decimal(el) -> Optional[Decimal]:
-    if el is None or el.text is None:
-        return None
-    try:
-        d = Decimal(el.text.strip())
-    except InvalidOperation:
-        return None
-    return d if d.is_finite() else None
+    """ESPI values are integers (Int48). A plain bounded decimal is accepted; an exponent
+    is not — `1E999999999` is finite to Decimal and overflows the first arithmetic."""
+    text = (el.text or "").strip() if el is not None else ""
+    return Decimal(text) if re.fullmatch(r"-?[0-9]{1,18}(\.[0-9]{1,18})?", text) else None
 
 
 def _norm(href: Optional[str]) -> str:
@@ -147,17 +96,31 @@ def _norm(href: Optional[str]) -> str:
     return urlparse((href or "").strip()).path.rstrip("/")
 
 
+def _identity(href: str) -> str:
+    """Host and path of a self href: `UsagePoint/1` alone names a different meter at
+    every utility that numbers from 1, so the host is kept wherever the file gives it."""
+    url = urlparse(href.strip())
+    return (url.netloc + url.path).rstrip("/").lstrip("/")
+
+
+def _repeated(el) -> list:
+    """ESPI child elements that occur more than once under `el` (ReadingQuality may)."""
+    return sorted(t[len(ESPI):] for t, n in Counter(c.tag for c in el).items()
+                  if n > 1 and t.startswith(ESPI) and t != ESPI + "ReadingQuality")
+
+
 class _Entry:
     def __init__(self, el):
-        self.self_href, self.up_href, self.related = "", "", set()
+        self.self_href, self.self_raw, self.up_href, self.related = "", "", "", set()
         for link in el.findall(ATOM + "link"):
             rel, href = link.get("rel"), _norm(link.get("href"))
             if rel == "self":
-                self.self_href = href
+                self.self_href, self.self_raw = href, link.get("href") or ""
             elif rel == "up":
                 self.up_href = href
             elif rel == "related" and href:
                 self.related.add(href)
+        self.atom_id = (el.findtext(ATOM + "id") or "").strip() or None
         self.title = (el.findtext(ATOM + "title") or "").strip() or None
         content = el.find(ATOM + "content")
         self.resources = ([c for c in content if c.tag.startswith(ESPI)]
@@ -180,49 +143,73 @@ def _parents(child: _Entry, parents: dict, collection: str) -> list:
     return hits
 
 
+def _service_kind(up) -> tuple:
+    """(ServiceCategory kind or None, refusal reason or None) for a UsagePoint."""
+    if up is None:
+        return None, None
+    category = up.findall(ESPI + "ServiceCategory")
+    if _repeated(up) or len(category) == 1 and _repeated(category[0]):
+        return None, "the UsagePoint repeats a field, so which service it is is unknown"
+    return (_int(category[0].find(ESPI + "kind")) if category else None), None
+
+
 def _interpret(rt, service_kind: Optional[int]) -> tuple:
-    """(status, reason, powerOfTenMultiplier) for one ReadingType.
+    """(status, reason, powerOfTenMultiplier, defaultQuality) for one ReadingType.
 
     status: 'imported' | 'not_consumption' (reverse flow) | 'refused'. Absence of a
     field that decides the number is a refusal — unknown is never read as a default.
+    defaultQuality is returned as (present, code): present-but-unreadable is not absent.
     """
     def field(name):
         return _int(rt.find(ESPI + name))
 
+    if _repeated(rt):
+        return ("refused", f"the ReadingType gives {', '.join(_repeated(rt))} more than "
+                "once; which copy describes the values is unknowable", None, None)
     flow = field("flowDirection")
     if flow == FLOW_REVERSE:
         return ("not_consumption", "reverse flow (19): energy exported to the grid. It is "
                 "not consumption and is never netted against it — that understates Scope 2.",
-                None)
+                None, None)
     if flow == FLOW_NET:
         return ("refused",
                 "net flow (4): delivered minus received. Exports are already subtracted, "
-                "which understates consumption; only forward (1) energy is imported.", None)
+                "which understates consumption; only forward (1) energy is imported.",
+                None, None)
     if flow != FLOW_FORWARD:
         return ("refused", f"flowDirection {flow if flow is not None else 'absent'}: only "
-                "forward (1) delivered energy is consumption", None)
-    uom = field("uom")
+                "forward (1) delivered energy is consumption", None, None)
+    uom, kind = field("uom"), rt.find(ESPI + "kind")
     if uom != UOM_WH:
         return ("refused", f"uom {uom if uom is not None else 'absent'} "
                 f"({_UOM_NAMES.get(uom, 'not Wh')}) is not real energy in Wh (72), and is "
-                "not read as energy", None)
+                "not read as energy", None, None)
+    if kind is not None and _int(kind) not in _ENERGY_KINDS:
+        return ("refused", f"ReadingType kind {(kind.text or '').strip()} is not energy "
+                "(12); a demand or power reading in Wh is not consumption", None, None)
     acc = field("accumulationBehaviour")
     if acc in _CUMULATIVE:
         return ("refused", f"accumulationBehaviour {acc} ({_CUMULATIVE[acc]}): register "
                 "reads, not per-interval energy. Summed as deltas they would count the "
                 "same energy at every read; differencing them needs read instants and "
-                "rollover rules the file does not pin down.", None)
+                "rollover rules the file does not pin down.", None, None)
     if acc != ACCUMULATION_DELTA:
         return ("refused", f"accumulationBehaviour {acc if acc is not None else 'absent'}: "
-                "only deltaData (4), the energy within each interval, is read", None)
+                "only deltaData (4), the energy within each interval, is read", None, None)
     qualifier = field("dataQualifier")
     if qualifier is not None and qualifier not in _PLAIN_QUALIFIERS:
         return ("refused", f"dataQualifier {qualifier}: the values are a statistic of the "
-                "energy (average, maximum, ...), not the energy itself", None)
+                "energy (average, maximum, ...), not the energy itself", None, None)
+    subset = [f for f in _SUBSET_FIELDS
+              if rt.find(ESPI + f) is not None and field(f) != 0]
+    if subset:
+        return ("refused", f"the ReadingType is one {'/'.join(subset)} bucket of the "
+                "meter's energy, not all of it; read as the whole meter its off-bucket "
+                "zeros would score as perfectly matched", None, None)
     mult = field("powerOfTenMultiplier")
     if mult not in _MULTIPLIERS:
         return ("refused", f"powerOfTenMultiplier {mult if mult is not None else 'absent'}"
-                ": the scale of every value is unknown, so none is read", None)
+                ": the scale of every value is unknown, so none is read", None, None)
     commodity = field("commodity")
     signals = []
     if service_kind is not None:
@@ -231,11 +218,13 @@ def _interpret(rt, service_kind: Optional[int]) -> tuple:
         signals.append(commodity in _ELECTRIC_COMMODITIES)
     if not signals:
         return ("refused", "neither the UsagePoint's ServiceCategory nor the "
-                "ReadingType's commodity identifies this as electricity", None)
+                "ReadingType's commodity identifies this as electricity", None, None)
     if not all(signals):
         return ("refused", f"not electricity (ServiceCategory kind {service_kind}, "
-                f"commodity {commodity}); hourly Scope 2 is purchased electricity", None)
-    return "imported", None, mult
+                f"commodity {commodity}); hourly Scope 2 is purchased electricity",
+                None, None)
+    default = rt.find(ESPI + "defaultQuality")
+    return "imported", None, mult, (default is not None, _int(default))
 
 
 def _merge(spans: list) -> tuple:
@@ -264,50 +253,102 @@ def _iso(epoch: int) -> str:
     return (_EPOCH + timedelta(seconds=epoch)).strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def _interval_refusal(ir, start, duration, value, codes) -> Optional[str]:
+    """Why one IntervalReading cannot be read, or None. Order decides the reported reason."""
+    tp = ir.find(ESPI + "timePeriod")
+    if _repeated(ir) or (tp is not None and _repeated(tp)):
+        return ("the IntervalReading gives "
+                + ", ".join(_repeated(ir) + (_repeated(tp) if tp is not None else []))
+                + " more than once; which copy is the reading is unknowable")
+    if start is None or duration is None:
+        return "timePeriod start or duration missing or not an integer"
+    if duration <= 0:
+        return f"non-positive duration {duration}"
+    if not 0 <= start <= _LATEST or start + duration > _LATEST:
+        return "start is not a UTC epoch-seconds instant between 1970 and 2100"
+    if duration > HOUR:
+        return (f"interval of {duration} s is longer than an hour; splitting it across "
+                "hours would assume a load shape nobody measured")
+    if start % HOUR + duration > HOUR:
+        return ("interval straddles an hour boundary; splitting it would assume a load "
+                "shape nobody measured")
+    if value is None:
+        return "value missing or not a plain decimal number"
+    if value < 0:
+        return "negative value for forward delta energy"
+    subset = [f for f in _SUBSET_FIELDS
+              if ir.find(ESPI + f) is not None and _int(ir.find(ESPI + f)) != 0]
+    if subset:
+        return (f"the reading is marked {'/'.join(subset)}: whether its value is the whole "
+                "interval or one bucket's share is not determinable")
+    if any(c is None or c not in QUALITY_NAMES for c in codes):
+        return "ReadingQuality is not a defined QualityOfReading code"
+    if codes & REFUSED_QUALITIES.keys():
+        return REFUSED_QUALITIES[min(codes & REFUSED_QUALITIES.keys())]
+    return None
+
+
 def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict:
     """Hour rows plus every reason anything in the file was not turned into one.
 
-    Pure: touches no database. `rows` carry exact sums (Decimal) converted to float.
+    Pure: touches no database. `rows` carry exact sums (Decimal) converted to float, the
+    metering point, and `source_ref` — the UsagePoint's host-qualified href and atom id,
+    which the importer uses to tell a re-import from a different meter.
     """
-    root = parse_xml(raw)
+    try:
+        root = _parse_xml(raw)
+    except XMLRefused as exc:
+        raise GreenButtonError(str(exc))
     if root.tag != ATOM + "feed":
         raise GreenButtonError("the document is not an Atom <feed>, which is what a "
                                "Green Button Download My Data file is")
-    ups, up_res, mrs, rts, blocks = {}, {}, {}, {}, []
+    ups, up_res, mrs, rts, blocks, seen = {}, {}, {}, {}, [], Counter()
     for el in root.findall(ATOM + "entry"):
         entry = _Entry(el)
         for res in entry.resources:
             kind = res.tag[len(ESPI):]
             if kind == "IntervalBlock":
                 blocks.append((entry, res))
-            elif entry.self_href and kind == "UsagePoint":
+                continue
+            if not entry.self_href or kind not in ("UsagePoint", "MeterReading",
+                                                   "ReadingType"):
+                continue
+            seen[entry.self_href] += 1
+            if kind == "UsagePoint":
                 ups[entry.self_href], up_res[entry.self_href] = entry, res
-            elif entry.self_href and kind == "MeterReading":
+            elif kind == "MeterReading":
                 mrs[entry.self_href] = entry
-            elif entry.self_href and kind == "ReadingType":
+            else:
                 rts[entry.self_href] = res
+    twice = sorted(h for h, n in seen.items() if n > 1)
+    if twice:
+        raise GreenButtonError(f"{twice[0]} is defined by {seen[twice[0]]} entries; which "
+                               "one describes the data is unknowable, so none is read")
 
     readings = {}
     for mr_self, mr in sorted(mrs.items()):
         rt_hits = sorted(h for h in mr.related if h in rts)
         up_hits = _parents(mr, ups, "MeterReading")
         up_self = up_hits[0] if len(up_hits) == 1 else None
+        up = ups.get(up_self)
         info = {"meter_reading": mr_self, "title": mr.title, "usage_point": up_self,
                 "reading_type": rt_hits[0] if len(rt_hits) == 1 else None,
-                "metering_point": None, "intervals": 0}
+                "metering_point": None, "intervals": 0,
+                "source_ref": "|".join(filter(None, (_identity(up.self_raw), up.atom_id)))
+                if up else None}
         readings[mr_self] = info
-        if len(rt_hits) != 1:
-            info.update(status="refused", reason=f"linked to {len(rt_hits)} ReadingTypes; "
-                        "without exactly one, the unit and direction are unknown")
+        kind, kind_refusal = _service_kind(up_res.get(up_self))
+        if len(rt_hits) != 1 or kind_refusal:
+            info.update(status="refused", reason=kind_refusal or f"linked to {len(rt_hits)}"
+                        " ReadingTypes; without exactly one, the unit and direction are "
+                        "unknown")
             continue
-        kind = (_int(up_res[up_self].find(f"{ESPI}ServiceCategory/{ESPI}kind"))
-                if up_self else None)
-        status, reason, mult = _interpret(rts[rt_hits[0]], kind)
-        info.update(status=status, reason=reason, power_of_ten_multiplier=mult)
+        status, reason, mult, default = _interpret(rts[rt_hits[0]], kind)
+        info.update(status=status, reason=reason, power_of_ten_multiplier=mult,
+                    default_quality=default)
         if status != "imported":
             continue
-        info["metering_point"] = metering_point or (
-            up_self.rsplit("/", 1)[-1] if up_self else None)
+        info["metering_point"] = metering_point or (_identity(up.self_raw) if up else None)
         if not info["metering_point"]:
             info.update(status="refused", reason=f"tied to {len(up_hits)} UsagePoints, so "
                         "the meter is unknown; pass metering_point to name it")
@@ -347,32 +388,17 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
             value = _decimal(ir.find(ESPI + "value"))
             flags = ir.findall(f"{ESPI}ReadingQuality/{ESPI}quality")
             codes = {_int(q) for q in flags}
-            if not flags:
+            has_default, default_code = info["default_quality"]
+            if not flags and has_default:
+                # usage.xsd: defaultQuality is the quality of every reading in the
+                # series that does not state its own.
+                codes = {default_code}
+            if not codes:
                 quality["not_reported"] += 1
             for c in codes:
                 quality[QUALITY_NAMES.get(c, "unrecognised")] += 1
             placeable = start is not None and 0 <= start <= _LATEST
-            reason = None
-            if start is None or duration is None:
-                reason = "timePeriod start or duration missing or not an integer"
-            elif duration <= 0:
-                reason = f"non-positive duration {duration}"
-            elif not placeable or start + duration > _LATEST:
-                reason = "start is not a UTC epoch-seconds instant between 1970 and 2100"
-            elif duration > HOUR:
-                reason = (f"interval of {duration} s is longer than an hour; splitting it "
-                          "across hours would assume a load shape nobody measured")
-            elif start % HOUR + duration > HOUR:
-                reason = ("interval straddles an hour boundary; splitting it would "
-                          "assume a load shape nobody measured")
-            elif value is None:
-                reason = "value missing or not a number"
-            elif value < 0:
-                reason = "negative value for forward delta energy"
-            elif any(c is None or c not in QUALITY_NAMES for c in codes):
-                reason = "ReadingQuality is not a defined QualityOfReading code"
-            elif codes & REFUSED_QUALITIES.keys():
-                reason = REFUSED_QUALITIES[min(codes & REFUSED_QUALITIES.keys())]
+            reason = _interval_refusal(ir, start, duration, value, codes)
             if reason:
                 refused.append({"meter_reading": info["meter_reading"],
                                 "metering_point": info["metering_point"],
@@ -391,6 +417,7 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
                  info["meter_reading"]))
 
     merged = {mr: _merge(spans) for mr, spans in refused_spans.items()}
+    source_of = {r["meter_reading"]: r["source_ref"] for r in readings.values()}
 
     rows, rejected = [], []
     for (point, hour), ivs in sorted(buckets.items()):
@@ -414,86 +441,14 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
                 _EPOCH + timedelta(seconds=hour)),
                 "kwh": float(sum(iv[2] for iv in ivs)),
                 "estimated_kwh": float(sum((iv[2] for iv in ivs if iv[3]), Decimal(0))),
-                "intervals": len(ivs)})
+                "intervals": len(ivs), "source_ref": source_of[ivs[0][4]]})
             continue
         rejected.append({"metering_point": point, "hour_start": _iso(hour),
                          "intervals": len(ivs), "seconds_covered": covered,
                          "reason": reason})
 
+    for r in readings.values():
+        r.pop("default_quality", None)
     return {"rows": rows, "rejected_hours": rejected, "refused_intervals": refused,
             "readings": list(readings.values()), "unlinked_interval_blocks": unlinked_blocks,
             "intervals_read": intervals_read, "quality": dict(sorted(quality.items()))}
-
-
-def nothing_imported_reason(parsed: dict) -> str:
-    """Why a file produced no storable hour — always something specific, never silence."""
-    statuses = [r["status"] for r in parsed["readings"]]
-    if not statuses:
-        return "the file contains no MeterReading, so there is no interval data to import"
-    if "imported" not in statuses:
-        if all(s == "not_consumption" for s in statuses):
-            return ("the file carries only reverse-flow (19) readings — energy exported to "
-                    "the grid. Export is not consumption and is never netted against it, "
-                    "so there is nothing to import as Scope 2 load.")
-        return ("no reading in the file is forward electricity energy that can be "
-                "interpreted: " + "; ".join(sorted({r["reason"] for r in parsed["readings"]
-                                                    if r["reason"]})))
-    return ("no hour was covered completely and unambiguously by forward energy "
-            "intervals; see rejections and refused_intervals")
-
-
-def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optional[str],
-                        grid_region: str, metering_point: Optional[str] = None) -> dict:
-    """Parse, then store every complete hour through the ONE shared load-row rule.
-
-    Does not commit: the caller commits only when something was accepted, so a file
-    that imports nothing leaves nothing behind.
-    """
-    from .hourly_load_store import differently_spelled_hours, store_load_row
-    parsed = parse_green_button(raw, metering_point)
-    rejected = list(parsed["rejected_hours"])
-    stored, spellings = [], {}
-    for row in parsed["rows"]:
-        point = row["metering_point"]
-        if point not in spellings:
-            spellings[point] = differently_spelled_hours(db, organisation_id, point)
-        clash = spellings[point].get(row["hour_start"])
-        rejection = {"reason": f"this hour is already stored for this metering point as "
-                               f"{sorted(clash)}; storing it again under another spelling "
-                               f"would double count it"} if clash else store_load_row(
-            db, organisation_id, hour_start=row["hour_start"], kwh=row["kwh"],
-            grid_region=grid_region, metering_point=point, source_file=filename,
-            source_format=SOURCE_FORMAT, estimated_kwh=row["estimated_kwh"])
-        if rejection is None:
-            stored.append(row)
-        else:
-            rejected.append({"metering_point": point, "hour_start": row["hour_start"],
-                             "intervals": row["intervals"], **rejection})
-
-    rejected.sort(key=lambda r: (r["metering_point"] or "", r["hour_start"]))
-    hours = sorted(r["hour_start"] for r in stored)
-    return {
-        "format": SOURCE_FORMAT,
-        "accepted": len(stored),
-        "rejected": len(rejected),
-        "rejections": rejected[:50],
-        "grid_region": grid_region,
-        "metering_points": sorted({r["metering_point"] for r in stored}),
-        "first_hour": hours[0] if hours else None,
-        "last_hour": hours[-1] if hours else None,
-        "kwh_imported": float(sum(Decimal(repr(r["kwh"])) for r in stored)),
-        "estimated_kwh_imported": float(sum(Decimal(repr(r["estimated_kwh"]))
-                                            for r in stored)),
-        "readings": parsed["readings"],
-        "intervals_read": parsed["intervals_read"],
-        "intervals_refused": len(parsed["refused_intervals"]),
-        "refused_intervals": parsed["refused_intervals"][:50],
-        "unlinked_interval_blocks": parsed["unlinked_interval_blocks"],
-        "quality": parsed["quality"],
-        "nothing_imported_reason": None if stored else (
-            nothing_imported_reason(parsed) if not parsed["rows"] else
-            "every complete hour in the file was refused at storage; see rejections"),
-        "note": "Only forward (delivered) electricity is imported; export is never netted "
-                "against it. A rejected hour is NOT stored as zero load: it is absent, and "
-                "the matching report counts the gap and the estimated share.",
-    }

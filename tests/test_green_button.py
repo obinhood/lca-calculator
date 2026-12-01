@@ -9,10 +9,9 @@ import time
 
 import pytest
 
-from app.services.green_button import (
-    GreenButtonError, nothing_imported_reason, parse_green_button,
-)
-from tests.green_button_util import T0, feed, hourly, reading, usage_point
+from app.services.green_button import GreenButtonError, parse_green_button
+from app.services.green_button_import import nothing_imported_reason
+from tests.green_button_util import CUSTOMER, T0, feed, hourly, reading, usage_point
 
 H00, H01, H02 = "2027-01-01T00:00:00", "2027-01-01T01:00:00", "2027-01-01T02:00:00"
 
@@ -267,8 +266,9 @@ def test_a_meter_reading_without_a_reading_type_is_refused():
 def test_each_usage_point_is_its_own_metering_point():
     parsed = parse_green_button(feed(usage_point("UPA", [reading("01", hourly([1000]))]),
                                      usage_point("UPB", [reading("01", hourly([3000]))])))
+    host_path = CUSTOMER.split("://", 1)[1]           # the href, host kept, scheme dropped
     assert sorted((r["metering_point"], r["kwh"]) for r in parsed["rows"]) == [
-        ("UPA", 1.0), ("UPB", 3.0)]
+        (f"{host_path}/UsagePoint/UPA", 1.0), (f"{host_path}/UsagePoint/UPB", 3.0)]
 
 
 def test_one_metering_point_name_for_two_usage_points_is_refused():

@@ -113,7 +113,7 @@ def _load_by_hour(db: Session, organisation_id: int,
     rows = db.query(HourlyLoad).filter(
         HourlyLoad.organisation_id == organisation_id).all()
     by_hour, points, bad = defaultdict(float), set(), 0
-    quality = {"estimated_kwh": 0.0, "estimation_unknown_kwh": 0.0}
+    quality = {"estimated_kwh": 0.0, "flag_capable_kwh": 0.0, "estimation_unknown_kwh": 0.0}
     for r in rows:
         dt = _parse_hour(r.hour_start)
         if dt is None:
@@ -127,6 +127,7 @@ def _load_by_hour(db: Session, organisation_id: int,
             quality["estimation_unknown_kwh"] += r.kwh or 0.0
         else:
             quality["estimated_kwh"] += r.estimated_kwh
+            quality["flag_capable_kwh"] += r.kwh or 0.0
     return dict(by_hour), points, bad, quality
 
 
@@ -419,11 +420,14 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "metering_points": sorted(points),
             "load_quality": {
                 "estimated_kwh": round(load_quality["estimated_kwh"], 6),
+                "flag_capable_kwh": round(load_quality["flag_capable_kwh"], 6),
                 "estimation_unknown_kwh": round(load_quality["estimation_unknown_kwh"], 6),
-                "note": "estimated_kwh is load the utility flagged as ESTIMATED (Green "
-                        "Button ReadingQuality 8/9): used as billed, but not a meter "
+                "note": "flag_capable_kwh is load from a source that CAN flag estimation "
+                        "(Green Button); estimated_kwh is the part of it the utility did "
+                        "flag (ReadingQuality 8/9): used as billed, but not a meter "
                         "reading. estimation_unknown_kwh came from a source that cannot "
-                        "flag estimation (CSV) — unknown, not actual.",
+                        "flag estimation (CSV) — unknown, not actual. The first and last "
+                        "sum to the load.",
             },
             "warning": None if complete else (
                 f"Load data covers {hours_with_load} of {expected_hours} hours. An "

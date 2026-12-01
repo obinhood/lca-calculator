@@ -3919,7 +3919,7 @@ def upload_hourly_load(file: UploadFile = File(...),
         # yields the string "nan", which passes an emptiness check and would store a
         # load row against a region called "nan" that can never match a certificate.
         # This is the same trap services/ingestion.py documents.
-        rejection = store_load_row(
+        rejection, _replaced = store_load_row(
             db, org.id, hour_start=_csv_str(row.get("hour_start")), kwh=row.get("kwh"),
             grid_region=_csv_str(row.get("grid_region")),
             metering_point=_csv_str(row.get("metering_point")) or "default",
@@ -3943,14 +3943,18 @@ def upload_green_button_load(file: UploadFile = File(...),
     """Import a utility's Green Button "Download My Data" file (NAESB ESPI Atom XML).
 
     `grid_region` is REQUIRED: ESPI carries no grid region, and a load row without one
-    can never be matched. `metering_point` defaults to the file's UsagePoint id.
+    can never be matched. `metering_point` defaults to the UsagePoint's host-qualified
+    href; an hour stored from a DIFFERENT source under that name is refused, not
+    replaced, unless `metering_point` is given — naming the meter is how a caller says
+    two sources are the same meter. `replaced` counts every hour that overwrote one.
 
     Only forward electricity energy in complete UTC hours is stored, through the same
     row rule as the CSV upload. Everything else — export, net, demand, cumulative
     registers, partial or overlapping hours — is reported, never stored as zero. A file
     that yields no storable hour is refused (422) with the reasons, and stores nothing.
     """
-    from .services.green_button import MAX_BYTES, GreenButtonError, import_green_button
+    from .services.green_button import MAX_BYTES, GreenButtonError
+    from .services.green_button_import import import_green_button
     region = (grid_region or "").strip()
     if not region:
         raise HTTPException(
