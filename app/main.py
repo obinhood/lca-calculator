@@ -2078,15 +2078,19 @@ def get_removals_report(run_id: Optional[int] = None,
 def set_consolidation_approach(request: Request,
                                body: Optional[ConsolidationBody] = None,
                                approach: str = Query(...),
-                               org: Organisation = Depends(current_org),
+                               principal: "Principal" = Depends(current_principal),
                                db: Session = Depends(get_db)):
     """Set the org's GHGP Ch.3 consolidation approach and the reason for the choice.
 
     The approach decides what share of each entity's emissions is consolidated, so it
-    is a determinant of every reported figure — recompute after changing it.
+    is a determinant of every reported figure — recompute after changing it. It is a
+    judgement, so it records who stated it and when.
     """
+    from .services.attribution import actor_fields
     from .services.boundary import APPROACHES
+    from .services.calc import _utcnow_iso
     from .services.ghgp import is_boilerplate, MIN_JUSTIFICATION_CHARS
+    org = principal.org
     _reject_narrative_query_params(request, "reason")
     reason = _require_body(body, "reason").reason
     if approach not in APPROACHES:
@@ -2099,8 +2103,12 @@ def set_consolidation_approach(request: Request,
                    f"its chosen consolidation approach")
     org.consolidation_approach = approach
     org.consolidation_approach_reason = reason
+    (org.consolidation_approach_actor,
+     org.consolidation_approach_actor_user_id) = actor_fields(principal)
+    org.consolidation_approach_decided_at = _utcnow_iso()
     db.commit()
     return {"consolidation_approach": approach,
+            "decided_by": org.consolidation_approach_actor,
             "note": "Recompute the run — the approach changes the reported figures, and a "
                     "change of boundary triggers a GHG Protocol Ch.5 base-year recalculation "
                     "assessment."}
@@ -2117,16 +2125,20 @@ def create_entity(request: Request, name: str = Query(...),
                   entity_ref: Optional[str] = None,
                   effective_from: Optional[str] = None, effective_to: Optional[str] = None,
                   body: Optional[EntityBody] = None,
-                  org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                  principal: "Principal" = Depends(current_principal),
+                  db: Session = Depends(get_db)):
     """Declare an operation inside the organisational boundary (GHGP Ch.3).
 
     The control facts are ASSERTED judgements, independent of ownership %: the same 20%
     associate is consolidated at 100% or 0% purely on whether operational control is
-    asserted. NULL means "not asserted" (which blocks disclosure), never "no".
+    asserted. NULL means "not asserted" (which blocks disclosure), never "no". Being
+    judgements, they record the principal that asserted them (`declared_actor`).
     """
     from .models import ReportingEntity
+    from .services.attribution import actor_fields
     from .services.boundary import ACCOUNTING_CATEGORIES
     from .services.calc import _utcnow_iso
+    org = principal.org
     _reject_narrative_query_params(request, "equity_share_basis", "control_rationale")
     equity_share_basis = body.equity_share_basis if body else None
     control_rationale = body.control_rationale if body else None
@@ -2155,6 +2167,7 @@ def create_entity(request: Request, name: str = Query(...),
                         in_consolidated_accounting_group=in_consolidated_accounting_group,
                         effective_from=effective_from, effective_to=effective_to,
                         created_at=_utcnow_iso())
+    e.declared_actor, e.declared_actor_user_id = actor_fields(principal)
     db.add(e); db.commit(); db.refresh(e)
     return {"id": e.id, "name": e.name, "accounting_category": e.accounting_category,
             "note": "Attribute activities to it via POST /activities/entity, then recompute."}
@@ -2334,8 +2347,14 @@ def upsert_scope3_declaration(
         basis_units_sold: Optional[float] = None,
         basis_lifetime_years: Optional[float] = None,
         basis_per_unit_annual_co2e_kg: Optional[float] = None,
-        org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+        principal: "Principal" = Depends(current_principal),
+        db: Session = Depends(get_db)):
     """Declare one Scope 3 category for a reporting period.
+
+    Excluding a category is a completeness judgement, so the declaration records the
+    authenticated principal that made it (`declared_actor`). `declared_by` in the body is
+    still accepted and stored, but it is SELF-ASSERTED — any credential can type any name
+    — and nothing counts it as evidence of who decided.
 
     The evidence a status requires is enforced HERE, at the boundary — an
     unjustified exclusion is rejected rather than surfacing later as a blocker.
@@ -2358,6 +2377,8 @@ def upsert_scope3_declaration(
         MIN_JUSTIFICATION_CHARS, MATERIALITY_DENOMINATOR_NOTE,
     )
     from .services.calc import _utcnow_iso
+    from .services.attribution import actor_fields
+    org = principal.org
     _reject_narrative_query_params(request, "justification", "method_description",
                                    "declared_by")
     justification = body.justification if body else None
@@ -2489,6 +2510,7 @@ def upsert_scope3_declaration(
     d.gross_exposure_currency = gross_exposure_currency
     d.screened_at = screened_at or now[:10]
     d.declared_by = declared_by
+    d.declared_actor, d.declared_actor_user_id = actor_fields(principal)
     d.standard_version = GHGP_STANDARD_VERSION
     d.updated_at = now
     db.commit(); db.refresh(d)
@@ -2766,8 +2788,14 @@ def add_finding(engagement_id: int, request: Request,
 @app.post("/assurance/findings/{finding_id}/resolve")
 def resolve_finding(finding_id: int, request: Request,
                     body: Optional[ResolveFindingBody] = None,
-                    org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                    principal: "Principal" = Depends(current_principal),
+                    db: Session = Depends(get_db)):
+    """Answer an assuror's finding. A judgement the assuror relies on, so it names its
+    principal and its time — a resolution carried neither."""
     from .models import AssuranceFinding, AssuranceEngagement
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    org = principal.org
     _reject_narrative_query_params(request, "resolution_note")
     resolution_note = _require_body(body, "resolution_note").resolution_note
     row = db.query(AssuranceFinding, AssuranceEngagement).join(
@@ -2782,16 +2810,29 @@ def resolve_finding(finding_id: int, request: Request,
     if eng.status == "concluded":
         raise HTTPException(status_code=409, detail="engagement is concluded; findings are frozen")
     f.status = "resolved"; f.resolution_note = resolution_note
+    f.resolved_actor, f.resolved_actor_user_id = actor_fields(principal)
+    f.resolved_at = _utcnow_iso()
     db.commit()
-    return {"id": f.id, "status": f.status}
+    return {"id": f.id, "status": f.status, "resolved_by": f.resolved_actor,
+            "resolved_at": f.resolved_at}
 
 
 @app.post("/assurance/engagements/{engagement_id}/conclude")
 def conclude_engagement(engagement_id: int, request: Request,
                         opinion: str = Query(...),
                         body: Optional[ConcludeBody] = None,
-                        org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                        principal: "Principal" = Depends(current_principal),
+                        db: Session = Depends(get_db)):
+    """Enter the assurance opinion.
+
+    The assuror holds only a read-only engagement token, so the opinion is always entered
+    by a TENANT credential. That is the reason it must name which one: `assuror_name` is
+    free text, and the authenticated principal is the only verifiable record of who put
+    an opinion on the file.
+    """
     from .models import CalculationRun, AssuranceFinding
+    from .services.attribution import actor_fields
+    org = principal.org
     _reject_narrative_query_params(request, "opinion_note")
     opinion_note = body.opinion_note if body else None
     from .services.assurance import readiness_assessment
@@ -2817,9 +2858,11 @@ def conclude_engagement(engagement_id: int, request: Request,
                                        "qualified/adverse/disclaimer")
     eng.status = "concluded"; eng.opinion = opinion; eng.opinion_note = opinion_note
     eng.concluded_at = _utcnow_iso()
+    eng.concluded_actor, eng.concluded_actor_user_id = actor_fields(principal)
     eng.readiness_snapshot = _json.dumps(readiness)   # freeze the checklist as-issued
     db.commit()
-    return {"id": eng.id, "opinion": opinion, "status": eng.status}
+    return {"id": eng.id, "opinion": opinion, "status": eng.status,
+            "concluded_by": eng.concluded_actor}
 
 
 @app.post("/assurance/engagements/{engagement_id}/grant_access")
@@ -3612,7 +3655,7 @@ def list_findings(request: Request, status: Optional[str] = None,
 def dispose_finding(finding_id: int, request: Request,
                     body: Optional[DisposeFindingBody] = None,
                     status: str = Query(...), reason_code: str = Query(...),
-                    org: Organisation = Depends(current_org),
+                    principal: "Principal" = Depends(current_principal),
                     db: Session = Depends(get_db)):
     """Record a disposition: corrected, or accepted with a reason.
 
@@ -3621,12 +3664,20 @@ def dispose_finding(finding_id: int, request: Request,
     itself about the control's effectiveness." A disposition needs a reason code
     from the closed vocabulary AND a substantive note saying what was investigated
     and concluded.
+
+    Depends on `current_principal`, not `current_org`, because accepting a misstatement
+    uncorrected is a judgement ISSA 5000 para 161 has the file record — and "who decided"
+    is half of it. Same authorisation as before: `current_org` is a wrapper over this.
     """
+    from .services.attribution import actor_fields
     from .services.screening import dispose
+    org = principal.org
     _reject_narrative_query_params(request, "note")
     note = _require_body(body, "note").note
+    actor, actor_user_id = actor_fields(principal)
     result = dispose(db, org.id, finding_id, status=status,
-                     reason_code=reason_code, note=note)
+                     reason_code=reason_code, note=note,
+                     actor=actor, actor_user_id=actor_user_id)
     if result["disposed"]:
         return JSONResponse(result)
     if "not found" in result["reason"]:

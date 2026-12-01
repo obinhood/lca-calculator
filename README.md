@@ -184,9 +184,15 @@ Stated plainly because a reader deciding whether to use this deserves them:
 - **Period-over-period screening covers declared series only.** `series_key` is
   preparer-supplied and never written by the engine; a row without one is not
   screened for year-on-year change, and the unenrolled share is reported by name.
-- **Reviewer identity is still unavailable.** The mapping audit trail records
-  what changed and when, but authentication is an organisation-scoped API key
-  with no concept of a person, so *who* decided cannot be recorded.
+- **Reviewer identity is recorded going forward, not for history, and not for
+  every judgement.** Mapping approvals and overrides, misstatement dispositions,
+  Scope 3 screens, the consolidation approach, entity control assertions,
+  assurance finding resolutions and assurance opinions record the authenticated
+  principal that made them, and the evidence pack measures how many name a
+  person. Records made before that carry no actor and are not back-filled; the
+  shared organisation key and tokens issued to no individual are recorded but
+  never counted as a person. An activity's declared scope, GHGP category and
+  entity still record no actor, so the pack keeps the gap open while any exist.
 - **Hourly Scope 2 has no data feed.** The matching engine, certificates and
   deliverability model exist, but nothing ingests interval meter data
   automatically — hourly load arrives by CSV like everything else.
@@ -194,9 +200,12 @@ Stated plainly because a reader deciding whether to use this deserves them:
   reconciliation, MPAN check, read quality, supersession — is built; character
   recognition sits behind a pluggable protocol and the library is the operator's
   choice (pdfplumber is MIT; PyMuPDF is AGPL; OCRmyPDF needs AGPL Ghostscript).
-- Crosswalk versioning (chart-of-accounts → UNSPSC → NAICS/NACE) is documented in
-  the registry but not implemented, so spend-mapping error is not yet carried
-  into the uncertainty band.
+- **Crosswalks cover published concordances only.** Versioned tables, a
+  declared chain per activity frozen onto each line, and its measured variance in
+  the Monte Carlo band are built — but the variance enters the band only when
+  `include_crosswalk=true` is requested (the evidence pack's band does not ask),
+  and a tenant cannot register its own chart-of-accounts → UNSPSC table:
+  concordances are platform-admin reference data with no tenant column.
 
 ## Conventions
 

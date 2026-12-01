@@ -16,9 +16,10 @@ the hash would make the pack unverifiable by construction.
 WHAT IT DOES NOT CONTAIN is as important as what it does, and is stated in
 `evidence_gaps` rather than left for the assuror to discover. The platform's
 auth model is an organisation-scoped API key with no concept of a person, so
-"reviewer identity" was once unproducible — it is now recorded on binding
-decisions made under a named user credential, and MEASURED per journal rather than
-asserted (see `_identity_gap`); the mapping override endpoint
+"reviewer identity" was once unproducible — every human judgement record now names
+the authenticated principal that made it, and the gap is MEASURED across all of them
+rather than asserted (see `_identity_gap` and services/attribution.py); the mapping
+override endpoint
 overwrites `factor_id` without journalling the prior value, so there is no
 before/after override log; and no field on ActivityRecord carries a GL account or
 cost centre, so no reconciliation to a trial balance is possible. Each is named
@@ -43,7 +44,10 @@ from ..models import (
 # evp-v6: section 10 gained the Scope 2 over-declaration check, which alters the
 # content_hash of an unchanged run. Old packs keep evp-v5 and stay verifiable against
 # the assembler that produced them.
-PACK_VERSION = "evp-v6"
+# evp-v7: the reviewer-identity gap (inside the hash) is measured across EVERY judgement
+# record, not only the mapping journal, and carries a per-record breakdown — so the gap
+# list of an unchanged run reads differently. Old packs keep evp-v6.
+PACK_VERSION = "evp-v7"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
@@ -446,68 +450,129 @@ def _journal_gap(coverage: Optional[dict], item: str, expected_by: str,
                                    "decisions, so every bound activity is journalled."}
 
 
+# The keys `_identity_gap` cannot do without. Read by name, never defaulted: a dict
+# that lacks one is NOT MEASURED, because `.get(k) or 0` would turn an absent count into
+# a zero and a zero into NOT APPLICABLE — a gate passing over a figure nobody supplied.
+# (The journal-only dict #114 passed here has `human_decisions`, not `judgements`, and is
+# refused for exactly that reason rather than read as "no judgements".)
+_ATTRIBUTION_COUNTS = ("judgements", "by_a_named_person", "by_an_impersonal_credential",
+                       "no_actor_recorded")
+
+
+def _attribution_unusable(attribution) -> Optional[str]:
+    """Why these counts cannot be read, or None. Fails CLOSED on anything odd."""
+    if not isinstance(attribution, dict):
+        return "the judgement attribution counts were not supplied"
+    for k in _ATTRIBUTION_COUNTS:
+        v = attribution.get(k)
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            return f"the attribution count {k!r} is missing or not a count"
+    nc = attribution.get("not_captured")
+    if not isinstance(nc, dict) or not isinstance(nc.get("activities"), int) \
+            or isinstance(nc.get("activities"), bool) or nc["activities"] < 0:
+        return "the count of uncaptured activity declarations is missing"
+    parts = (attribution["by_a_named_person"] + attribution["by_an_impersonal_credential"]
+             + attribution["no_actor_recorded"])
+    if parts != attribution["judgements"]:
+        # Shown counts must reconcile: three kinds that do not sum to the total mean one
+        # of the four figures is wrong, and nothing here can tell which.
+        return (f"the attribution counts do not reconcile ({parts} by kind against "
+                f"{attribution['judgements']} judgements)")
+    return None
+
+
 def _identity_gap(attribution: Optional[dict]) -> dict:
-    """Reviewer identity, MEASURED on this organisation's journal.
+    """Reviewer identity, MEASURED across every judgement record this organisation holds.
 
-    This entry used to be hard-coded OPEN, with `what_would_close_it` reading "per-user
-    authentication with an actor id written onto every mutation" — which now exists. But
-    it is not therefore closed outright, and the distinction is the point: every event
-    journalled before `users` existed carries `actor IS NULL` and was deliberately not
-    back-filled, so a journal with history in it is PARTLY attributed.
+    History, because each step corrected the one before. This entry was hard-coded OPEN
+    while authentication had no concept of a person. #114 measured it on the mapping
+    journal; #115 made "attributed" mean a named person, not any credential. But the
+    journal is one of several records of a human judgement — a misstatement accepted
+    uncorrected, a Scope 3 category excluded, the consolidation approach and entity
+    control assertions, the answer to an assuror's finding, the opinion itself — and
+    none of the others named anybody. A CLOSED read off the journal alone closed a
+    control over records it never looked at.
 
-    So this measures, exactly as `_journal_gap` does for the override log, and for the
-    same stated reason: "a control is CLOSED only if this run's own journal shows it
-    operating". Reading the counts from `mapping_audit.summary()` rather than
-    recomputing them keeps one definition of who-decided — the alternative is this file
-    and that one disagreeing about the same journal.
+    So the counts now come from `services/attribution.judgement_attribution`, which
+    holds the one definition of a named person (`actor_kind`, also used by the journal's
+    own summary). "a control is CLOSED only if this run's own journal shows it operating"
+    — the doctrine `_journal_gap` states — applies to every judgement record, and to the
+    activity-level declarations whose decider the platform does not capture at all:
+    those are counted against the claim, not left outside it.
     """
     item = "Reviewer identity"
     expected_by = "ISSA 5000 / ISAE 3410 — who made each judgement"
-    if not attribution:
+    why_not = _attribution_unusable(attribution)
+    if why_not:
         return {"item": item, "expected_by": expected_by,
-                "why_absent": "NOT MEASURED for this run: the mapping journal's "
-                              "attribution counts were not supplied.",
-                "what_would_close_it": "Render the pack with the journal summary."}
-    human = attribution.get("human_decisions") or 0
-    attributed = attribution.get("attributed") or 0
-    unattributed = attribution.get("unattributed") or 0
-    if human == 0:
+                "why_absent": f"NOT MEASURED for this run: {why_not}.",
+                "what_would_close_it": "Render the pack with the judgement attribution "
+                                       "counts (services/attribution.py)."}
+    total = attribution["judgements"]
+    named = attribution["by_a_named_person"]
+    impersonal = attribution["by_an_impersonal_credential"]
+    unknown = attribution["no_actor_recorded"]
+    nc = attribution["not_captured"]
+    uncaptured = nc["activities"]
+    by_record = [{k: r.get(k) for k in ("record", "label", "judgements",
+                                        "by_a_named_person", "by_an_impersonal_credential",
+                                        "no_actor_recorded")}
+                 for r in (attribution.get("by_record") or []) if r.get("judgements")]
+
+    if total == 0 and uncaptured == 0:
         return {"item": item, "expected_by": expected_by,
-                "why_absent": "NOT APPLICABLE to this run: no human binding decision "
-                              "has been journalled, so there is no judgement to "
-                              "attribute. mapping_status would prove a human decided; "
-                              "here none has.",
+                "why_absent": "NOT APPLICABLE to this run: this organisation's records hold "
+                              "no human judgement — no binding decision, misstatement "
+                              "disposition, Scope 3 screen, boundary declaration or "
+                              "assurance outcome — so there is no judgement to attribute.",
+                "judgements_by_record": by_record,
                 "what_would_close_it": "Not applicable."}
-    impersonal = attribution.get("by_an_impersonal_credential") or 0
-    unknown = attribution.get("no_actor_recorded") or 0
-    if unattributed:
-        why = (f"OPEN on this journal, and measured: {attributed} of {human} human "
-               f"decisions name an individual.")
+
+    if impersonal or unknown or uncaptured:
+        why = (f"OPEN, and measured across every judgement record this organisation "
+               f"holds: {named} of {total} judgements name the individual who made them.")
         if unknown:
-            why += (f" {unknown} were journalled before authentication had any concept "
-                    f"of a person and name no actor at all.")
+            why += (f" {unknown} name no actor at all — made before the platform captured "
+                    f"who made them, and not back-filled: inventing a decider for a "
+                    f"filed run is the answer this gap exists to refuse.")
         if impersonal:
             why += (f" {impersonal} were made with a credential that names no person — "
                     f"the tenant's shared organisation key, or a token issued to a firm "
                     f"rather than an individual. Reporting those as a reviewer would "
                     f"record an ORGANISATION as though it were a person, which is the "
                     f"misleading answer this gap was kept open to avoid.")
-        why += " Neither kind was back-filled."
+        if uncaptured:
+            why += (f" {uncaptured} activities carry a preparer-declared scope, GHGP "
+                    f"category or entity attribution, and the platform does not record "
+                    f"who declares those at all.")
+        remedy = []
+        if unknown:
+            remedy.append("Nothing, for judgements already recorded without an actor: "
+                          "the information was never captured.")
+        if impersonal:
+            remedy.append("For future judgements, have people act under their own user "
+                          "credential rather than the shared organisation key.")
+        if uncaptured:
+            remedy.append("An append-only declaration journal recording who declares an "
+                          "activity's scope, GHGP category and entity — not built.")
         return {"item": item, "expected_by": expected_by, "why_absent": why,
                 "closed_from": attribution.get("earliest_attributed_at"),
-                "decisions_naming_a_person": attributed,
-                "decisions_naming_no_person": unattributed,
-                "what_would_close_it": (
-                    "Nothing, for events already journalled: the information was never "
-                    "captured. For future decisions, have reviewers act under their own "
-                    "user credential rather than the shared organisation key.")}
+                "decisions_naming_a_person": named,
+                "decisions_naming_no_person": impersonal + unknown,
+                "judgements_by_record": by_record,
+                "activity_declarations_not_captured": uncaptured,
+                "what_would_close_it": " ".join(remedy)}
+
+    kinds = ", ".join(f"{r['judgements']} {r['label']}" for r in by_record)
     return {"item": item, "expected_by": expected_by,
-            "why_absent": f"CLOSED, and measured on this journal: all {human} human "
-                          f"decisions name the INDIVIDUAL who made them. An actor is "
-                          f"recorded on every binding decision, and none of them is the "
-                          f"tenant's shared key or an impersonal token.",
+            "why_absent": f"CLOSED, and measured across every judgement record this "
+                          f"organisation holds: all {total} judgements ({kinds}) name "
+                          f"the INDIVIDUAL who made them, none of them is the tenant's "
+                          f"shared key or an impersonal token, and no activity carries a "
+                          f"declaration whose decider goes unrecorded.",
             "closed_from": attribution.get("earliest_attributed_at"),
-            "decisions_naming_a_person": attributed,
+            "decisions_naming_a_person": named,
+            "judgements_by_record": by_record,
             "what_would_close_it": "Already closed."}
 
 
@@ -658,10 +723,11 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                 "closed if it can be shown to have operated, not because the code that "
                 "implements it exists.",
     }
-    # The journal's own attribution counts, from the one function that computes them.
-    from .mapping_audit import summary as _audit_summary
-    gaps = _evidence_gaps(journal_coverage,
-                          _audit_summary(db, run.organisation_id).get("attribution"))
+    # Who made each judgement — across EVERY record of one, not only the journal — from
+    # the one function that computes it.
+    from .attribution import judgement_attribution
+    attribution = judgement_attribution(db, run.organisation_id)
+    gaps = _evidence_gaps(journal_coverage, attribution)
 
     return {
         "pack": {
@@ -690,6 +756,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
         "sections": sections,
         "evidence_gaps": gaps,
         "journal_coverage": journal_coverage,
+        # The measurement behind the reviewer-identity gap, in full: per record, per kind.
+        # Live and org-wide like journal_coverage, and outside both stamps for the same
+        # reason — the gap entry that quotes it is inside content_hash.
+        "judgement_attribution": attribution,
         "note": "Assembled from the run's frozen state plus, where an assuror needs to "
                 "see it, the CURRENT catalog and mapping state (sections 4, 5, 6, 12). "
                 "This is the evidence an assuror "

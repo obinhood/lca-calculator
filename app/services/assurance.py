@@ -140,6 +140,10 @@ def engagement_view(db: Session, eng: AssuranceEngagement,
             "materiality_pct": eng.materiality_pct, "status": eng.status,
             "opinion": eng.opinion, "opinion_note": eng.opinion_note,
             "created_at": eng.created_at, "concluded_at": eng.concluded_at,
+            # The authenticated principal that ENTERED the opinion — shown to the assuror
+            # too, who is the reader most entitled to know which tenant credential put an
+            # opinion on the file in their name. NULL = concluded before attribution.
+            "concluded_by": eng.concluded_actor,
         },
         "run": {"id": run.id, "gwp_set": run.gwp_set,
                 "total_co2e_tco2e": round((run.total_co2e or 0.0) / 1000.0, 6),
@@ -163,6 +167,7 @@ def engagement_view(db: Session, eng: AssuranceEngagement,
             "id": f.id, "severity": f.severity, "status": f.status,
             "description": f.description, "line_item_id": f.line_item_id,
             "resolution_note": f.resolution_note, "created_at": f.created_at,
+            "resolved_by": f.resolved_actor, "resolved_at": f.resolved_at,
         } for f in findings],
         "open_material_findings": len(open_material),
         "conclusion_gate": {
