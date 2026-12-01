@@ -31,6 +31,22 @@ are refused with 400 and NOTHING enqueued:
 non-conformant (`pfs` has minItems 1), so an unmatched request is accepted and answered
 with a RequestRejectedEvent, which is what the conformance runner waits for.
 
+A RESEND IS ANSWERED BY THE SAME ROW, AND RE-ARMS IT IF IT WAS GIVEN UP ON
+-------------------------------------------------------------------------
+The same request (same client, same `id`) is never answered twice. If its answer is
+pending or delivered, a resend changes nothing. If its answer is a dead letter — the
+partner's endpoint was down for two days, say, and it now asks again — the resend re-arms
+delivery of that SAME answer (same CloudEvents id, same bytes) with a fresh retry budget
+and a fresh 72-hour window. So a 200 always means an answer is queued or was delivered:
+never "acknowledged, and nothing will ever be sent".
+
+ABANDONED AFTER 72 HOURS
+------------------------
+Section 5.8 says a data owner SHOULD abandon an event 72 hours after it was triggered.
+Every row carries `abandon_after` (acceptance + 72 h, or requeue/re-arm + 72 h); the
+worker dead-letters a row it finds past that instant instead of sending it, so a worker
+that was down for days does not answer a request its partner has long given up on.
+
 WHY THERE IS NO OUTBOUND PublishedEvent
 ---------------------------------------
 The spec sends a PublishedEvent "to relevant data recipients" once a footprint they hold
@@ -42,7 +58,7 @@ pulled synchronously, a partial notification presented as a complete one. It is 
 until there is a real notion of who should receive it.
 """
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import func
@@ -55,6 +71,8 @@ from .outbound_http import check_url_shape
 from .secret_box import SecretKeyUnavailable, encrypt, key_configured
 
 STATUSES = ("pending", "delivered", "failed", "dead", "undeliverable")
+ABANDON_AFTER_SECONDS = 72 * 3600
+ABANDONED_ERROR_CLASS = "abandoned_after_72h"
 # The dead-letter queue: every state the worker will not leave on its own.
 DEAD_LETTER_STATUSES = ("failed", "dead", "undeliverable")
 # The most footprints one RequestFulfilledEvent carries. Same as the ListFootprints page
@@ -72,6 +90,11 @@ def iso(dt: datetime) -> str:
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def abandon_after(start: datetime) -> str:
+    """The instant after which an event armed at `start` is abandoned rather than sent."""
+    return iso(start + timedelta(seconds=ABANDON_AFTER_SECONDS))
 
 
 # --- recipient configuration (tenant administration) ---------------------------------
@@ -133,12 +156,6 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
             return {"ok": False, "status": 400, "reason": f"{name} {why}"}
     if not (recipient_client_id or "").strip():
         return {"ok": False, "status": 400, "reason": "recipient_client_id is required"}
-    if ":" in recipient_client_id:
-        # HTTP Basic joins id and secret with the FIRST colon (RFC 7617), so an id that
-        # contains one would be split in the wrong place at the partner's token endpoint.
-        return {"ok": False, "status": 400,
-                "reason": "recipient_client_id must not contain ':' (HTTP Basic cannot "
-                          "carry it)"}
     if not client_secret:
         return {"ok": False, "status": 400, "reason": "recipient_client_secret is required"}
     try:
@@ -207,9 +224,11 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
     prior = _existing()
     if prior is not None:
         # Exactly one answer per request. A resend of the same request is acknowledged
-        # again, and answered by the row already queued — never by a second one.
+        # again, and answered by the row already queued — never by a second one. If that
+        # row was given up on, the resend re-arms it: see the module docstring.
         return {"accepted": True, "duplicate": True, "outbound_id": prior.id,
-                "answer": prior.event_type}
+                "answer": prior.event_type,
+                "rearmed": _rearm(db, prior, now or utcnow())}
 
     page = list_footprints(db, organisation_id, limit=MAX_CALLBACK_FOOTPRINTS, offset=0,
                            **request_filters(event.get("data") or {}))
@@ -232,7 +251,8 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
         organisation_id=organisation_id, pact_client_id=client.id,
         event_id=evt["id"], event_type=evt["type"], request_event_id=rid,
         payload=json.dumps(evt, sort_keys=True, separators=(",", ":")),
-        status="pending", attempt_count=0, next_attempt_at=now_iso, created_at=now_iso)
+        status="pending", attempt_count=0, next_attempt_at=now_iso, created_at=now_iso,
+        abandon_after=abandon_after(now or utcnow()))
     db.add(row)
     try:
         db.commit()
@@ -243,7 +263,8 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
         if prior is None:
             raise
         return {"accepted": True, "duplicate": True, "outbound_id": prior.id,
-                "answer": prior.event_type}
+                "answer": prior.event_type,
+                "rearmed": _rearm(db, prior, now or utcnow())}
     return {"accepted": True, "duplicate": False, "outbound_id": row.id,
             "answer": row.event_type}
 
@@ -268,6 +289,8 @@ def outbound_view(row: PactOutboundEvent, client: Optional[PactClient],
                       "revoked": bool(client.revoked) if client else None},
         "status": row.status,
         "dead_letter": row.status in DEAD_LETTER_STATUSES,
+        "abandoned": row.last_error_class == ABANDONED_ERROR_CLASS,
+        "abandon_after": row.abandon_after,
         "attempt_count": row.attempt_count,
         "next_attempt_at": row.next_attempt_at,
         "created_at": row.created_at, "delivered_at": row.delivered_at,
@@ -335,11 +358,61 @@ def requeue(db: Session, organisation_id: int, outbound_id: int,
     if row.status not in DEAD_LETTER_STATUSES:
         return {"ok": False, "status": 409,
                 "reason": f"only a dead letter can be requeued; this event is {row.status}"}
-    now_iso = iso(now or utcnow())
-    row.status = "pending"
-    row.attempt_count = 0
-    row.next_attempt_at = now_iso
-    row.closed_at = None
-    db.commit()
+    if not _rearm(db, row, now or utcnow()):
+        return {"ok": False, "status": 409,
+                "reason": "the event changed state while being requeued; read it again"}
+    db.refresh(row)
     return {"ok": True, "id": row.id, "status": row.status,
-            "next_attempt_at": row.next_attempt_at}
+            "next_attempt_at": row.next_attempt_at, "abandon_after": row.abandon_after}
+
+
+def _rearm(db: Session, row: PactOutboundEvent, now: datetime) -> bool:
+    """Dead letter -> pending, due now, fresh retry budget and 72-hour window. Its attempt
+    history is kept. A no-op (False) for a row that is not a dead letter.
+
+    Compare-and-set on the status it was read with, so a re-arm racing the worker (or a
+    second re-arm) cannot resurrect a row that has meanwhile moved on.
+    """
+    if row.status not in DEAD_LETTER_STATUSES:
+        return False
+    now_iso = iso(now)
+    n = db.query(PactOutboundEvent).filter(
+        PactOutboundEvent.id == row.id,
+        PactOutboundEvent.status == row.status,
+    ).update({PactOutboundEvent.status: "pending",
+              PactOutboundEvent.attempt_count: 0,
+              PactOutboundEvent.next_attempt_at: now_iso,
+              PactOutboundEvent.closed_at: None,
+              PactOutboundEvent.abandon_after: abandon_after(now)},
+             synchronize_session=False)
+    db.commit()
+    return n == 1
+
+
+def reencrypt_secrets(db: Session, environ: Optional[dict] = None) -> dict:
+    """Re-encrypt every stored partner secret under the PRIMARY key — step 2 of retiring a
+    key (see secret_box). Each write is a compare-and-set on the ciphertext it read, so an
+    admin replacing the secret meanwhile is never overwritten with the old one.
+
+    Returns counts, and the ids of rows that do not decrypt under any configured key: those
+    need their secret re-entered, and their old key must not be retired until they have.
+    """
+    from .secret_box import SecretUndecryptable, decrypt_with_rotation
+    out = {"rotated": 0, "already_current": 0, "undecryptable_ids": [], "changed_meanwhile": 0}
+    for ep in db.query(PactRecipientEndpoint).order_by(PactRecipientEndpoint.id).all():
+        try:
+            _, rotated = decrypt_with_rotation(ep.client_secret_ciphertext, environ)
+        except SecretUndecryptable:
+            out["undecryptable_ids"].append(ep.id)
+            continue
+        if rotated is None:
+            out["already_current"] += 1
+            continue
+        n = db.query(PactRecipientEndpoint).filter(
+            PactRecipientEndpoint.id == ep.id,
+            PactRecipientEndpoint.client_secret_ciphertext == ep.client_secret_ciphertext,
+        ).update({PactRecipientEndpoint.client_secret_ciphertext: rotated},
+                 synchronize_session=False)
+        out["rotated" if n == 1 else "changed_meanwhile"] += 1
+    db.commit()
+    return out

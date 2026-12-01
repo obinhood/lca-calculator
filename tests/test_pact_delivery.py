@@ -80,8 +80,10 @@ def test_retryable_statuses_are_retried_after_one_minute(env, code):
     assert (a.outcome, a.status_code, a.stage) == ("retry", code, "event")
 
 
-@pytest.mark.parametrize("code", [400, 401, 403, 404, 405, 409, 410, 413, 422])
+@pytest.mark.parametrize("code", [400, 403, 404, 405, 409, 410, 413, 422])
 def test_other_4xx_is_a_permanent_failure(env, code):
+    """401 is not here: it is what a PACT host answers to an expired token, and is pinned
+    in test_pact_delivery_guards.py."""
     _queued(env)
     _deliver(env, FakeTransport(events=(code,)))
     (row,) = _rows(env)
@@ -186,8 +188,9 @@ def test_a_claimed_row_is_not_claimed_twice(env):
     row = _queued(env)
     db = env["Session"]()
     try:
-        assert D._claim(db, row.id, row.next_attempt_at, NOW) is True
-        assert D._claim(db, row.id, row.next_attempt_at, NOW) is False
+        lease = "2027-03-01T12:05:00Z"
+        assert D._claim(db, row.id, row.next_attempt_at, lease) is True
+        assert D._claim(db, row.id, row.next_attempt_at, lease) is False
     finally:
         db.close()
 
@@ -247,6 +250,7 @@ def test_a_revoked_partner_does_not_receive_its_answer(env):
     "100.64.0.1", "0.0.0.0", "224.0.0.1", "240.0.0.1", "::1", "fe80::1", "fc00::1",
     "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::",
     "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe",          # NAT64 of 127.0.0.1, 169.254.169.254
+    "fec0::1",                                        # deprecated site-local
 ])
 def test_a_destination_resolving_to_a_non_global_address_is_refused(env, addr):
     _queued(env)
@@ -312,15 +316,19 @@ def test_the_response_body_is_capped_and_deadlined():
 
 # --- the token stage ----------------------------------------------------------------------
 
-def test_a_rejected_token_request_ends_delivery_before_any_event_is_sent(env):
+@pytest.mark.parametrize("code", [400, 401])
+def test_a_rejected_token_request_ends_delivery_before_any_event_is_sent(env, code):
+    """The recipient refuses the credentials it issued: configuration, not a retry and not
+    a permanent verdict on the event — fix the credentials and requeue."""
     _queued(env)
-    t = FakeTransport(token_status=401)
+    t = FakeTransport(token_status=code)
     _deliver(env, t)
     assert t.event_calls() == []
     (row,) = _rows(env)
-    assert row.status == "failed"
+    assert row.status == "undeliverable"
+    assert row.last_error_class == "credentials_rejected"
     (a,) = _attempts(env, row.id)
-    assert (a.stage, a.status_code) == ("token", 401)
+    assert (a.stage, a.status_code) == ("token", code)
 
 
 def test_an_unavailable_token_endpoint_is_retried(env):
@@ -382,7 +390,8 @@ def test_the_cron_script_delivers_and_reports(env, capsys):
     from scripts.deliver_pact_events import main
     _queued(env)
     t = FakeTransport()
-    assert main([], session_factory=env["Session"], transport=t, resolver=_public) == 0
+    assert main([], session_factory=env["Session"], transport=t, resolver=_public,
+                now=NOW) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["delivered"] == 1
     assert _rows(env)[0].status == "delivered"
@@ -394,5 +403,5 @@ def test_the_cron_script_exits_nonzero_when_something_is_dead_lettered(
     _queued(env)
     monkeypatch.delenv(KEY_ENV_VAR)
     assert main([], session_factory=env["Session"], transport=FakeTransport(),
-                resolver=_public) == 1
+                resolver=_public, now=NOW) == 1
     assert json.loads(capsys.readouterr().out)["undeliverable"] == 1

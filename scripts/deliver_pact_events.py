@@ -20,7 +20,8 @@ import sys
 from datetime import datetime, timezone
 
 
-def main(argv=None, *, session_factory=None, transport=None, resolver=None) -> int:
+def main(argv=None, *, session_factory=None, transport=None, resolver=None,
+         now=None) -> int:
     from app.services.outbound_http import HttpsTransport
     from app.services.pact_delivery import deliver_due
 
@@ -35,7 +36,7 @@ def main(argv=None, *, session_factory=None, transport=None, resolver=None) -> i
         from app.database import SessionLocal as session_factory
     db = session_factory()
     try:
-        summary = deliver_due(db, datetime.now(timezone.utc),
+        summary = deliver_due(db, now or datetime.now(timezone.utc),
                               transport or HttpsTransport(), resolver=resolver,
                               limit=args.limit)
     finally:

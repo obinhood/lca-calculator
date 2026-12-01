@@ -182,6 +182,12 @@ def test_without_a_usable_key_the_secret_is_refused_and_nothing_is_stored(
     ("events_url", "https://user:pw@partner.example/3/events"),
     ("events_url", "https://partner.example/3/events?key=abc"),
     ("token_url", "ftp://partner.example/token"),
+    # http.client cannot put these on the wire: refused when saved, not retried for two
+    # days and dead-lettered.
+    ("events_url", "https://partner.example/\u00e9vents"),
+    ("events_url", "https://partner.example/a b"),
+    ("token_url", "https://partner.example/auth/to\tken"),
+    ("events_url", "https://p\u00e4rtner.example/3/events"),
 ])
 def test_configured_urls_must_be_plain_https(env, field, url):
     r = _configure(env, **{field: url})
@@ -189,10 +195,10 @@ def test_configured_urls_must_be_plain_https(env, field, url):
     assert env["db"].query(PactRecipientEndpoint).count() == 0
 
 
-def test_a_client_id_basic_auth_cannot_carry_is_refused(env):
-    r = _configure(env, recipient_client_id="us:partner")
-    assert r.status_code == 400
-    assert env["db"].query(PactRecipientEndpoint).count() == 0
+def test_a_client_id_holding_a_colon_is_accepted_because_basic_auth_encodes_it(env):
+    """RFC 6749 section 2.3.1 form-urlencodes each half before joining them with ':', so a
+    ':' in the id no longer splits it in the wrong place. The worker test pins the bytes."""
+    assert _configure(env, recipient_client_id="us:partner").status_code == 200
 
 
 def test_a_refused_body_never_echoes_the_secret(env):
@@ -239,3 +245,47 @@ def test_tenant_deletion_removes_the_outbox_and_its_attempts(env):
     env["db"].expire_all()
     for model in (PactDeliveryAttempt, PactOutboundEvent, PactRecipientEndpoint):
         assert env["db"].query(model).count() == 0, model.__tablename__
+
+
+# --- one tenant cannot see or touch another's delivery ---------------------------------
+
+def _other_tenant(env):
+    key = env["client"].post("/organisations", params={"name": "Other"}).json()["api_key"]
+    return {"X-API-Key": key}
+
+
+def test_another_tenant_sees_none_of_the_outbox(env):
+    _queued(env)
+    body = env["client"].get("/pact/outbox", headers=_other_tenant(env)).json()
+    assert body["items"] == [] and body["total_matched"] == 0
+    assert body["dead_letter_count"] == 0 and sum(body["counts"].values()) == 0
+
+
+def test_another_tenant_cannot_read_a_recipient(env):
+    assert _configure(env).status_code == 200
+    cid = env["creds"]["client_id"]
+    r = env["client"].get(f"/pact/clients/{cid}/recipient", headers=_other_tenant(env))
+    assert r.status_code == 404
+    assert EVENTS_URL not in r.text
+
+
+def test_another_tenant_cannot_redirect_a_recipient(env):
+    assert _configure(env).status_code == 200
+    cid = env["creds"]["client_id"]
+    r = env["client"].put(f"/pact/clients/{cid}/recipient", headers=_other_tenant(env),
+                          json={"events_url": "https://evil.example/3/events",
+                                "token_url": TOKEN_URL, "recipient_client_id": "x",
+                                "recipient_client_secret": "y"})
+    assert r.status_code == 404
+    env["db"].expire_all()
+    (ep,) = env["db"].query(PactRecipientEndpoint).all()
+    assert ep.events_url == EVENTS_URL
+
+
+def test_another_tenant_cannot_requeue_a_dead_letter(env):
+    _queued(env)
+    _deliver(env, FakeTransport(events=(410,)))
+    (row,) = _rows(env)
+    r = env["client"].post(f"/pact/outbox/{row.id}/requeue", headers=_other_tenant(env))
+    assert r.status_code == 404
+    assert _rows(env)[0].status == "failed"

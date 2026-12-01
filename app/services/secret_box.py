@@ -20,8 +20,17 @@ plaintext. When the key is absent or malformed:
 
 Fernet (AES-128-CBC + HMAC-SHA256, from `cryptography`) rather than anything assembled
 here from `hashlib`: the standard library has no authenticated cipher, and a home-made one
-is the defect, not the fix. Several comma-separated keys may be configured; the FIRST
-encrypts and every one decrypts, so a key can be rotated without a flag day.
+is the defect, not the fix.
+
+ROTATION, END TO END
+--------------------
+Several comma-separated keys may be configured; the FIRST encrypts and every one decrypts.
+A key is retired in three steps: (1) put the new key first, keeping the old one after it;
+(2) re-encrypt every stored secret under the new key — `scripts/rotate_pact_secrets.py`
+does all of them, and the delivery worker also does it for each secret it successfully
+uses (`decrypt_with_rotation`); (3) once the script reports nothing left under an old key,
+remove the old key. Without step 2 an old key could never be removed, because nothing would
+ever stop needing it.
 
 No message raised from here contains the key, the plaintext or the ciphertext.
 """
@@ -75,13 +84,49 @@ def encrypt(plaintext: str, environ: Optional[dict] = None) -> str:
     return _cipher(environ).encrypt(plaintext.encode("utf-8")).decode("ascii")
 
 
+_UNDECRYPTABLE = ("the stored secret does not decrypt under any configured key — the key "
+                  "was rotated without keeping the old one, or the row was altered")
+
+
 def decrypt(ciphertext: str, environ: Optional[dict] = None) -> str:
     """The plaintext, or SecretKeyUnavailable / SecretUndecryptable."""
-    from cryptography.fernet import InvalidToken
+    return decrypt_with_rotation(ciphertext, environ)[0]
+
+
+def decrypt_with_rotation(ciphertext: str, environ: Optional[dict] = None) -> tuple:
+    """(plaintext, rotated) where `rotated` is the same secret re-encrypted under the
+    PRIMARY (first) key if it was stored under an older one, else None.
+
+    Raises SecretKeyUnavailable / SecretUndecryptable exactly as `decrypt` does.
+    """
+    from cryptography.fernet import Fernet, InvalidToken
     cipher = _cipher(environ)
+    token = (ciphertext or "").encode("ascii", "replace")
     try:
-        return cipher.decrypt((ciphertext or "").encode("ascii")).decode("utf-8")
+        plaintext = cipher.decrypt(token).decode("utf-8")
     except (InvalidToken, UnicodeError, ValueError, TypeError):
-        raise SecretUndecryptable(
-            "the stored secret does not decrypt under any configured key — the key was "
-            "rotated without keeping the old one, or the row was altered") from None
+        raise SecretUndecryptable(_UNDECRYPTABLE) from None
+    primary = Fernet(_primary_key(environ))          # _cipher has already validated it
+    try:
+        primary.decrypt(token)
+        return plaintext, None                      # already under the primary key
+    except InvalidToken:
+        return plaintext, cipher.rotate(token).decode("ascii")
+
+
+def _primary_key(environ: Optional[dict] = None) -> bytes:
+    env = os.environ if environ is None else environ
+    return [k.strip() for k in (env.get(KEY_ENV_VAR) or "").split(",")
+            if k.strip()][0].encode("ascii")
+
+
+def is_under_primary_key(ciphertext: str, environ: Optional[dict] = None) -> bool:
+    """True if `ciphertext` opens under the primary key alone. Raises
+    SecretKeyUnavailable if no usable key is configured."""
+    from cryptography.fernet import Fernet, InvalidToken
+    _cipher(environ)
+    try:
+        Fernet(_primary_key(environ)).decrypt((ciphertext or "").encode("ascii", "replace"))
+        return True
+    except (InvalidToken, ValueError, TypeError):
+        return False

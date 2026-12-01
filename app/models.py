@@ -1839,8 +1839,9 @@ class PactOutboundEvent(Base):
     is what makes that safe.
 
     `status`: pending (due at `next_attempt_at`) | delivered | failed (a permanent refusal)
-    | dead (retries exhausted) | undeliverable (blocked on configuration: no endpoint,
-    no usable key, an undecryptable secret, a refused destination). The last three are the
+    | dead (retries exhausted, or abandoned 72 hours after acceptance) | undeliverable
+    (blocked on configuration: no endpoint, no usable key, an undecryptable secret, a
+    refused destination, credentials the recipient rejects). The last three are the
     dead-letter queue. None is ever deleted by the worker.
     """
     __tablename__ = "pact_outbound_events"
@@ -1878,6 +1879,11 @@ class PactOutboundEvent(Base):
     created_at = Column(String, nullable=False)
     delivered_at = Column(String, nullable=True)
     closed_at = Column(String, nullable=True)          # when it entered a dead-letter state
+    # PACT v3 section 5.8: a data owner SHOULD abandon an event 72 hours after it was
+    # triggered. Acceptance + 72 h, re-armed to now + 72 h by a requeue or a resend. NULL
+    # only on rows written before the column existed, for which the worker falls back to
+    # created_at + 72 h — never to "no limit".
+    abandon_after = Column(String, nullable=True)
 
 
 class PactDeliveryAttempt(Base):

@@ -3287,9 +3287,11 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       matches, since a fulfilled event with zero footprints is non-conformant — a
       `RequestRejectedEvent` with error code `NotFound`. Its `data.requestEventId` echoes
       your event's `id` byte-for-byte. The answer is decided and queued in the same
-      transaction before the 200 is sent, so a 200 always means an answer is queued.
-      Resending the same request (same `id`, same client) is acknowledged again with 200
-      and is NOT answered a second time.
+      transaction before the 200 is sent, so a 200 always means an answer is queued or
+      was already delivered. Resending the same request (same `id`, same client) is
+      acknowledged again with 200 and is NOT answered a second time — except that if
+      delivery of its answer had been given up on, the resend re-arms delivery of that
+      same answer (same CloudEvents `id`, same bytes).
     * The answer is POSTed ASYNCHRONOUSLY, by a separate delivery worker, to the events
       URL the data owner configured for YOUR client (`PUT /pact/clients/{id}/recipient`)
       — never to the event's `source` or any other address taken from the event. The
@@ -3303,7 +3305,11 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       same bytes, so discard duplicates by `id`. Failures are retried on a fixed schedule
       (1 min, 5 min, 30 min, 2 h, 6 h, 12 h, 24 h — eight attempts, the last about 44.6
       hours after the first) when your endpoint answers 408, 429 or 5xx or cannot be
-      reached; any other 4xx, or a redirect, ends delivery. Redirects are not followed.
+      reached; a 401 is answered with one resend under a freshly issued token; any other
+      4xx, or a redirect, ends delivery. Redirects are not followed. An answer not
+      delivered within 72 hours of acceptance is abandoned (section 5.8), not sent late.
+    * The token request uses HTTP Basic with the client id and secret each
+      form-urlencoded first (RFC 6749 section 2.3.1).
     * Every OTHER valid event type — `PublishedEvent`, and a `RequestFulfilledEvent` or
       `RequestRejectedEvent` sent to us — is validated and acknowledged with 200 and an
       empty body, and nothing further is done with it: no footprint is fetched or
@@ -3401,9 +3407,10 @@ def list_pact_outbox(status: Optional[str] = None,
     """The outbound PACT events and every attempt to deliver each, newest first.
 
     `status=dead_letter` returns the dead-letter queue: `failed` (the recipient refused
-    permanently, or its credentials were revoked), `dead` (retries exhausted) and
-    `undeliverable` (blocked on configuration — no endpoint, no usable key, a secret that
-    will not decrypt, a refused destination). `counts` and `dead_letter_count` cover the
+    permanently, or its credentials were revoked), `dead` (retries exhausted, or —
+    `abandoned: true` — not delivered within 72 hours of acceptance) and `undeliverable`
+    (blocked on configuration — no endpoint, no usable key, a secret that will not
+    decrypt, a refused destination, credentials the recipient rejects). `counts` and `dead_letter_count` cover the
     whole outbox whatever the filter, so a dead letter is visible from any page. Nothing
     in a dead-letter state is deleted; requeue one with
     `POST /pact/outbox/{id}/requeue`. Admin only.
@@ -3421,7 +3428,8 @@ def list_pact_outbox(status: Optional[str] = None,
 def requeue_pact_outbound(outbound_id: int,
                           principal: Principal = Depends(require_tenant_admin),
                           db: Session = Depends(get_db)):
-    """Put one dead letter back in the queue, due now, with a fresh retry budget.
+    """Put one dead letter back in the queue, due now, with a fresh retry budget and a
+    fresh 72-hour window.
 
     For after the cause is fixed: an endpoint or credential corrected, the key set.
     409 for an event that is pending or delivered. Its attempt history is kept. Admin only.

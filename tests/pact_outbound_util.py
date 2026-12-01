@@ -20,6 +20,7 @@ from app.database import Base
 from app.models import (ApiToken, PactClient, PactDeliveryAttempt, PactOutboundEvent,
                         User)
 from app.services import pact_delivery as D
+from app.services import pact_outbound as O
 from app.services.outbound_http import TransportResponse
 from app.services.pact_host import CLOUDEVENTS_MEDIA_TYPE, EVENT_TYPES
 from app.services.secret_box import KEY_ENV_VAR
@@ -32,6 +33,10 @@ EVENTS_URL = "https://partner.example/3/events"
 TOKEN_URL = "https://partner.example/auth/token"
 ISSUED_TOKEN = "bearer-from-partner-55e1"
 NOW = datetime(2027, 3, 1, 12, 0, 0, tzinfo=timezone.utc)
+# Rows are accepted (and requeued) one minute before NOW, by the clock pact_outbound reads,
+# so a test's NOW is "shortly after acceptance" — inside the 72-hour window — rather than
+# months after whenever the suite happens to run.
+ACCEPTED_AT = NOW - timedelta(minutes=1)
 
 
 def _public(host, port):
@@ -69,6 +74,7 @@ class FakeTransport:
 @pytest.fixture
 def env(monkeypatch):
     monkeypatch.setenv(KEY_ENV_VAR, KEY)
+    monkeypatch.setattr(O, "utcnow", lambda: ACCEPTED_AT)
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
                            poolclass=StaticPool)
     Base.metadata.create_all(engine)
@@ -148,6 +154,9 @@ def _queued(env):
 
 
 def _deliver(env, transport, now=NOW, resolver=_public, **kw):
+    """One worker run. Its clock stands still at `now` unless a test passes `clock=`, so
+    every timestamp it writes is exact."""
+    kw.setdefault("clock", lambda: now)
     db = env["Session"]()
     try:
         return D.deliver_due(db, now, transport, resolver=resolver, **kw)
