@@ -103,10 +103,17 @@ def deliverable_regions(db: Session, organisation_id: int) -> dict:
 
 def _load_by_hour(db: Session, organisation_id: int,
                   start: datetime, end: datetime) -> tuple:
-    """{(hour, region): kwh} plus the set of metering points and unparseable rows."""
+    """{(hour, region): kwh}, the metering points, unparseable rows, and load quality.
+
+    Load quality splits the in-period kWh by what its source could say about estimation:
+    the part a utility FLAGGED as estimated, and the part from a source that cannot flag
+    it at all (CSV, rows written before provenance existed). The second is unknown — it
+    is never counted as actual.
+    """
     rows = db.query(HourlyLoad).filter(
         HourlyLoad.organisation_id == organisation_id).all()
     by_hour, points, bad = defaultdict(float), set(), 0
+    quality = {"estimated_kwh": 0.0, "flag_capable_kwh": 0.0, "estimation_unknown_kwh": 0.0}
     for r in rows:
         dt = _parse_hour(r.hour_start)
         if dt is None:
@@ -116,7 +123,12 @@ def _load_by_hour(db: Session, organisation_id: int,
             continue
         by_hour[(_hour_key(dt), _region(r.grid_region))] += r.kwh or 0.0
         points.add(r.metering_point or "default")
-    return dict(by_hour), points, bad
+        if r.estimated_kwh is None:
+            quality["estimation_unknown_kwh"] += r.kwh or 0.0
+        else:
+            quality["estimated_kwh"] += r.estimated_kwh
+            quality["flag_capable_kwh"] += r.kwh or 0.0
+    return dict(by_hour), points, bad, quality
 
 
 def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional[int],
@@ -206,7 +218,8 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # of that day.
     end = end_day + timedelta(days=1)
 
-    loads, points, bad_load_rows = _load_by_hour(db, organisation_id, start, end)
+    loads, points, bad_load_rows, load_quality = _load_by_hour(
+        db, organisation_id, start, end)
     if not loads:
         return {"available": False, "period_id": period_id,
                 "reason": "no hourly load data for this period; an hourly Scope 2 "
@@ -405,6 +418,17 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "complete": complete,
             "malformed_load_rows": bad_load_rows,
             "metering_points": sorted(points),
+            "load_quality": {
+                "estimated_kwh": round(load_quality["estimated_kwh"], 6),
+                "flag_capable_kwh": round(load_quality["flag_capable_kwh"], 6),
+                "estimation_unknown_kwh": round(load_quality["estimation_unknown_kwh"], 6),
+                "note": "flag_capable_kwh is load from a source that CAN flag estimation "
+                        "(Green Button); estimated_kwh is the part of it the utility did "
+                        "flag (ReadingQuality 8/9): used as billed, but not a meter "
+                        "reading. estimation_unknown_kwh came from a source that cannot "
+                        "flag estimation (CSV) — unknown, not actual. The first and last "
+                        "sum to the load.",
+            },
             "warning": None if complete else (
                 f"Load data covers {hours_with_load} of {expected_hours} hours. An "
                 f"unmetered hour is MISSING, not a zero-load hour — scoring it as "

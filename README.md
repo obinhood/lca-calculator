@@ -196,9 +196,10 @@ Stated plainly because a reader deciding whether to use this deserves them:
   a person's judgement is disclosed when the shared key minted their token. An
   activity's declared scope, GHGP category and entity still record no actor, so
   a run that carries one keeps the gap open.
-- **Hourly Scope 2 has no data feed.** The matching engine, certificates and
-  deliverability model exist, but nothing ingests interval meter data
-  automatically — hourly load arrives by CSV like everything else.
+- **Hourly Scope 2 has no automatic data feed.** Interval load can be uploaded
+  as CSV or as a utility's Green Button "Download My Data" file
+  (`POST /hourly/loads/green_button`, NAESB ESPI XML), but nothing fetches it:
+  Green Button "Connect My Data" needs an OAuth registration with each utility.
 - **Bill extraction has no OCR.** The validation layer — triage, arithmetic
   reconciliation, MPAN check, read quality, supersession — is built; character
   recognition sits behind a pluggable protocol and the library is the operator's
