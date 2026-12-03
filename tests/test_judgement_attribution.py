@@ -612,6 +612,9 @@ def test_nothing_done_after_the_run_moves_its_content_hash(env):
     # The boundary edit is still reported — as current state, not inside section 9.
     drift = last["current_state"]["boundary_drift"]
     assert drift and "EDITED since this run" in drift
+    # ...and in the pack header, where a reader looks first; empty before the edit.
+    assert last["pack"]["changed_since_this_run"] == [drift]
+    assert first["changed_since_this_run"] == []
     assert drift not in (last["sections"]["9_methodology"]["consolidation"]["blockers"] or [])
     live = last["current_state"]["judgement_attribution"]
     assert _rec(live, "assurance_conclusion")["by_a_named_person"] == 1
@@ -642,52 +645,105 @@ def test_a_re_map_after_the_run_leaves_its_measured_gaps_alone(env):
 
 
 # --- who vouched for the identity: disclosed, never a verdict on its own --------------------
+#
+# Followed TRANSITIVELY. The first version checked only who minted the judging person's own
+# token, so the shared key could create an owner, mint the owner's token, use THAT to mint
+# a second user's token, and act as the second user with nothing disclosed (probe_mint3).
 
-def test_a_token_the_shared_key_minted_is_disclosed_without_flipping_the_verdict(env):
-    """probe_mint. The org key creates cfo@ and mints their token; the CFO disposes. The
-    run still CLOSES — the org key bootstrapping a user is the designed path — but the pack
-    says the person's token was minted by a credential naming no person."""
-    uid = env.c.post("/users", headers=env.admin,
-                     json={"email": "cfo@a.test", "role": "owner"}).json()["id"]
-    cfo, tid = env.token("minted by org key", "write", uid)
+def _minted(env, minter, email, role="owner", scopes="admin"):
+    """A user created and given a token BY `minter`, through the real endpoints."""
+    uid = env.c.post("/users", headers=minter,
+                     json={"email": email, "role": role}).json()["id"]
+    tok, tid = env.token(email, scopes, uid, headers=minter)
+    return tok, uid, tid
+
+
+def _issuance_of_a_disposition_by(env, who):
+    _dispose(env, who)
+    gap = _gap(_pack(env, _run(env)))
+    assert gap["why_absent"].startswith("CLOSED"), gap["why_absent"]   # never flips it
+    return gap
+
+
+def test_the_shared_key_minting_a_persons_own_token_is_one_hop(env):
+    cfo, uid, tid = _minted(env, env.admin, "cfo@a.test")
     assert _row(env, User, uid).created_by == "org_key"
     assert _row(env, ApiToken, tid).issued_by == "org_key"
-    _dispose(env, cfo)
-    gap = _gap(_pack(env, _run(env)))
-    assert gap["why_absent"].startswith("CLOSED"), gap["why_absent"]
+    gap = _issuance_of_a_disposition_by(env, cfo)
     iss = gap["credential_issuance"]
-    assert iss["by_a_holder_of_a_token_minted_by_a_credential_naming_no_person"] == 1, iss
-    assert "DISCLOSED" in gap["why_absent"]
+    assert iss["by_hops_to_a_credential_naming_no_person"] == {"1": 1}, iss
+    assert iss["passing_through_an_unrecorded_minter"] == 0, iss
+    assert "DISCLOSED" in gap["why_absent"] and "at 1 hop" in gap["why_absent"]
 
 
-def test_a_token_a_named_admin_minted_is_not_disclosed(env):
-    """The control: an admin (whose own token the org key minted) mints the member's
-    token. The member holds only a token a NAMED person minted — nothing to disclose."""
-    admin_uid = env.c.post("/users", headers=env.admin,
-                           json={"email": "admin@a.test", "role": "admin"}).json()["id"]
-    as_admin, _ = env.token("admin", "admin", admin_uid)
-    m_uid = env.c.post("/users", headers=as_admin,
-                       json={"email": "m@a.test", "role": "member"}).json()["id"]
-    assert _row(env, User, m_uid).created_by == "user:admin@a.test"
-    member, mtid = env.token("member", "write", m_uid, headers=as_admin)
-    assert _row(env, ApiToken, mtid).issued_by == "user:admin@a.test"
-    _dispose(env, member)
-    gap = _gap(_pack(env, _run(env)))
-    assert gap["why_absent"].startswith("CLOSED"), gap["why_absent"]
+def test_a_one_hop_launder_through_an_owner_is_disclosed_at_two_hops(env):
+    """probe_mint3 (c): org key -> owner (+ token) -> owner mints a member's token -> act
+    as the member. Disclosed — as the bootstrap it is, two hops from the shared key."""
+    owner, _, _ = _minted(env, env.admin, "owner@a.test")
+    member, m_uid, m_tid = _minted(env, owner, "m@a.test", role="member", scopes="write")
+    assert _row(env, ApiToken, m_tid).issued_by == "user:owner@a.test"
+    assert _row(env, User, m_uid).created_by == "user:owner@a.test"
+    gap = _issuance_of_a_disposition_by(env, member)
     iss = gap["credential_issuance"]
-    assert iss["by_a_holder_of_a_token_minted_by_a_credential_naming_no_person"] == 0, iss
-    assert iss["by_a_holder_of_a_token_whose_minter_is_unrecorded"] == 0, iss
-    assert "DISCLOSED" not in gap["why_absent"]
+    assert iss["by_hops_to_a_credential_naming_no_person"] == {"2": 1}, iss
+    assert "at 2 hops" in gap["why_absent"] and "at 1 hop" not in gap["why_absent"]
+
+
+def test_two_people_between_the_shared_key_and_the_judge_is_three_hops(env):
+    owner, _, _ = _minted(env, env.admin, "owner@a.test")
+    admin, _, _ = _minted(env, owner, "admin@a.test", role="admin", scopes="admin")
+    member, _, _ = _minted(env, admin, "m@a.test", role="member", scopes="write")
+    iss = _issuance_of_a_disposition_by(env, member)["credential_issuance"]
+    assert iss["by_hops_to_a_credential_naming_no_person"] == {"3": 1}, iss
+
+
+def test_an_unrecorded_minter_at_hop_two_is_unknown_not_clean(env):
+    """The member's own credentials are recorded; their minter's are not. Unknown at ANY
+    hop is disclosed — and with the creator also unrecorded, there is no root at all."""
+    from app.services.attribution import trace_to_root
+    owner, o_uid, o_tid = _minted(env, env.admin, "owner@a.test")
+    member, m_uid, _ = _minted(env, owner, "m@a.test", role="member", scopes="write")
+    s = env.Session()
+    s.get(ApiToken, o_tid).issued_by = None              # a pre-migration token
+    s.commit()
+    t = trace_to_root(s, env.org_id, m_uid)
+    assert (t["hops_to_no_person"], t["unrecorded_at_hop"]) == (2, 2), t
+    s.get(User, o_uid).created_by = None                 # ...and a pre-migration user
+    s.commit()
+    t = trace_to_root(s, env.org_id, m_uid)
+    assert (t["hops_to_no_person"], t["unrecorded_at_hop"]) == (None, 2), t
+    s.close()
+    iss = _issuance_of_a_disposition_by(env, member)["credential_issuance"]
+    assert iss["passing_through_an_unrecorded_minter"] == 1, iss
+    assert iss["traced_to_a_credential_naming_no_person"] == 0, iss
+
+
+def test_people_vouching_only_for_each_other_end_unknown_not_in_a_loop(env):
+    """A cycle — A's credentials minted by C, C's by A — terminates, and with no root
+    anyone can name it is disclosed as unknown rather than read as clean."""
+    from app.services.attribution import trace_to_root
+    a_tok, a_uid, a_tid = _minted(env, env.admin, "a@a.test")
+    c_tok, c_uid, _ = _minted(env, a_tok, "c@a.test", role="admin", scopes="admin")
+    s = env.Session()
+    s.get(ApiToken, a_tid).issued_by, s.get(ApiToken, a_tid).issued_by_user_id = \
+        "user:c@a.test", c_uid
+    s.get(User, a_uid).created_by, s.get(User, a_uid).created_by_user_id = \
+        "user:c@a.test", c_uid
+    s.commit()
+    t = trace_to_root(s, env.org_id, c_uid)
+    s.close()
+    assert t["hops_to_no_person"] is None and t["unrecorded_at_hop"] is not None, t
+    iss = _issuance_of_a_disposition_by(env, c_tok)["credential_issuance"]
+    assert iss["passing_through_an_unrecorded_minter"] == 1, iss
 
 
 def test_a_token_minted_before_issuance_was_recorded_is_unknown_not_clean(env):
-    """Unknown is never a no: a token with no recorded minter is disclosed as such."""
+    """Unknown is never a no: the fixture person's token loses its recorded minter."""
     s = env.Session()
-    s.get(ApiToken, env.person_tid).issued_by = None           # a pre-migration token
+    s.get(ApiToken, env.person_tid).issued_by = None
     s.commit(); s.close()
-    _dispose(env, env.person)
-    iss = _gap(_pack(env, _run(env)))["credential_issuance"]
-    assert iss["by_a_holder_of_a_token_whose_minter_is_unrecorded"] == 1, iss
+    iss = _issuance_of_a_disposition_by(env, env.person)["credential_issuance"]
+    assert iss["passing_through_an_unrecorded_minter"] == 1, iss
 
 
 # --- what the engagement and the register show --------------------------------------------

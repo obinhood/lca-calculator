@@ -355,7 +355,8 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
         "scope2_residual_mix_version": run.scope2_residual_mix_version,
         "consolidation": consolidation,
         "consolidation_note": "Frozen verdicts only. Whether the boundary has been edited "
-                              "since this run froze it is a live question, answered under "
+                              "since this run froze it is a live question, answered in the "
+                              "pack header (pack.changed_since_this_run) and under "
                               "current_state.boundary_drift.",
         "scope2": summary_payload.get("scope2"),
         "residual_mix": summary_payload.get("residual_mix"),
@@ -519,20 +520,28 @@ def _attribution_unusable(attribution) -> Optional[str]:
 
 
 def _issuance_sentence(attribution: dict) -> str:
-    """DISCLOSED, never a verdict: named-person judgements whose holder had a token minted
-    by a credential naming no person, or by nobody recorded."""
+    """DISCLOSED, never a verdict: how far each named person's credentials are from a
+    credential naming no person, followed transitively, and any unrecorded link."""
     iss = attribution.get("credential_issuance") or {}
-    minted = iss.get("by_a_holder_of_a_token_minted_by_a_credential_naming_no_person") or 0
-    unrecorded = iss.get("by_a_holder_of_a_token_whose_minter_is_unrecorded") or 0
+    traced = iss.get("traced_to_a_credential_naming_no_person") or 0
+    hops = iss.get("by_hops_to_a_credential_naming_no_person") or {}
+    unrecorded = iss.get("passing_through_an_unrecorded_minter") or 0
     out = ""
-    if minted:
-        out += (f" DISCLOSED: {minted} of the judgements naming a person were made by "
-                f"someone holding a token that the shared organisation key (or another "
-                f"credential naming no person) minted — whoever holds that key can act as "
-                f"them, so those name the person the key vouched for.")
+    if traced:
+        parts = []
+        for k, n in hops.items():
+            parts.append(f"{n} at 1 hop — the shared organisation key (or another "
+                         f"credential naming no person) minted that person's own token or "
+                         f"account" if k == "1" else
+                         f"{n} at {k} hops — through {int(k) - 1} person(s) it vouched for")
+        out += (f" DISCLOSED, as how this tenant's identities were bootstrapped rather than "
+                f"as an accusation: {traced} of the judgements naming a person trace back "
+                f"to a credential naming no person ({'; '.join(parts)}). Whoever holds that "
+                f"credential can act as anyone it vouched for, so the fewer the hops, the "
+                f"less stands between the judgement and the shared key.")
     if unrecorded:
-        out += (f" DISCLOSED: {unrecorded} were made by someone holding a token whose "
-                f"minter was never recorded, so who vouched for it is unknown.")
+        out += (f" DISCLOSED: {unrecorded} pass through a minter or creator that was never "
+                f"recorded, so who vouched for them is unknown.")
     return out
 
 
@@ -848,6 +857,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             "hashed_sections": {"content_hash": list(_FROZEN_SECTIONS),
                                 "current_state_hash": list(_CURRENT_STATE_SECTIONS)},
             "section_order": list(_SECTION_ORDER),
+            # The FIRST thing a reader sees, so a live change does not hide in
+            # current_state. Plain statements, empty when nothing has changed; derived from
+            # current_state (stamped by current_state_hash), never part of content_hash.
+            "changed_since_this_run": [d for d in (boundary_drift,) if d],
         },
         "sections": sections,
         "evidence_gaps": gaps,
