@@ -90,7 +90,24 @@ def server(cert):
                         if not chunk:
                             break
                         data += chunk
-                    seen["heads"].append(data.split(b"\r\n\r\n")[0].decode())
+                    head, _, body = data.partition(b"\r\n\r\n")
+                    seen["heads"].append(head.decode())
+                    # READ THE WHOLE REQUEST BEFORE REPLYING. Closing a socket with
+                    # unread bytes in its receive buffer makes Linux send RST instead
+                    # of FIN, and the RST can overtake the response: the client then
+                    # sees RemoteDisconnected for a request the listener answered.
+                    # That was a harness defect, not a transport one — it failed CI
+                    # every time and macOS only intermittently.
+                    length = 0
+                    for line in head.split(b"\r\n")[1:]:
+                        k, _, v = line.partition(b":")
+                        if k.strip().lower() == b"content-length":
+                            length = int(v.strip())
+                    while len(body) < length:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        body += chunk
                     reply(s)
                     s.close()
                 except Exception:
