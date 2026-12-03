@@ -1,7 +1,7 @@
 """every human judgement: record WHO made it
 
 Revision ID: 8d706b812e28
-Revises: 4c86c4316605
+Revises: 8a76d4cc5efc
 Create Date: 2026-12-01 12:00:00.000000
 
 d3e4f5a6b7c8 recorded the authenticated principal on the mapping journal, and the
@@ -42,7 +42,7 @@ import sqlalchemy as sa
 
 
 revision: str = '8d706b812e28'
-down_revision: str = '4c86c4316605'
+down_revision: str = '8a76d4cc5efc'
 branch_labels = None
 depends_on = None
 

@@ -455,10 +455,16 @@ FRAMEWORKS = {
             "case-insensitive values and RFC 8288 next-link pagination; OAuth2 "
             "client-credentials at /auth/token (deliberately NOT under /3); and "
             "POST /3/events in CloudEvents structured content mode.",
-            "NOT BUILT: outbound event delivery with retry and 72-hour abandonment, "
-            "and a run against the official conformance tool — which since April 2025 "
-            "is the only route to conformant status, peer-to-peer testing having been "
-            "retired and V2 conformance expiring 2026-04-01.",
+            "BUILT — outbound, for the request flow: a RequestCreatedEvent is answered "
+            "200 with an empty body, and exactly one RequestFulfilledEvent or "
+            "RequestRejectedEvent is queued with the decision and delivered by a cron "
+            "worker to the endpoint a tenant admin configured for that partner — eight "
+            "attempts over about 44.6 hours, then a dead-letter queue; an answer not "
+            "delivered within 72 hours of acceptance is abandoned rather than sent late.",
+            "NOT BUILT: outbound PublishedEvent (nothing records which partner holds "
+            "which footprint), and a run against the official conformance tool — which "
+            "since April 2025 is the only route to conformant status, peer-to-peer "
+            "testing having been retired and V2 conformance expiring 2026-04-01.",
         ],
     },
 

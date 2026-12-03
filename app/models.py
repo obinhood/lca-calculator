@@ -1877,6 +1877,133 @@ class PactToken(Base):
     created_at = Column(String)
 
 
+# --- PACT outbound: where a partner receives events, and what was sent ------------
+
+class PactRecipientEndpoint(Base):
+    """Where, and as whom, this organisation delivers events TO one PACT partner.
+
+    The mirror image of `PactClient`. There, the PARTNER authenticates to US with a secret
+    we issued, so we keep only its hash. Here, WE authenticate to the partner's own host
+    with a secret IT issued — and to present a secret you must be able to read it back, so
+    a hash will not do. `client_secret_ciphertext` is encrypted under a key taken from the
+    environment (`services/secret_box.py`), never from this database, and its column name
+    is in `lifecycle.NEVER_SERIALISE` so no read path can serialise it by forgetting. The
+    whole table is also excluded from the tenant export.
+
+    Both URLs are CONFIGURED here by a tenant admin and never taken from an inbound event:
+    the `source` of a RequestCreatedEvent names the requester, but an address typed by
+    whoever holds a PACT token is an SSRF primitive, not a callback.
+    """
+    __tablename__ = "pact_recipient_endpoints"
+    __table_args__ = (
+        # One delivery address per partner credential: the callback for a request is
+        # addressed to the client that made it, so there must be no choosing between two.
+        UniqueConstraint("pact_client_id", name="uq_pact_recipient_client"),
+    )
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    pact_client_id = Column(Integer, ForeignKey("pact_clients.id"), nullable=False)
+    events_url = Column(String, nullable=False)      # the partner's {base}/3/events
+    token_url = Column(String, nullable=False)       # the partner's {auth-base}/auth/token
+    recipient_client_id = Column(String, nullable=False)   # the id THEY issued to us
+    client_secret_ciphertext = Column(Text, nullable=False)
+    created_at = Column(String, nullable=True)
+    updated_at = Column(String, nullable=True)
+
+
+class PactOutboundEvent(Base):
+    """The transactional OUTBOX: one row per event per recipient, written in the SAME
+    transaction as the decision that causes it.
+
+    That is the whole guarantee. A RequestCreatedEvent is answered 200 only once the row
+    holding its callback has committed, so an accepted request cannot lose its answer to a
+    crash between "decided" and "sent" — and nothing is ever sent from inside the request,
+    so a slow or hostile partner cannot hold an API worker open.
+
+    `payload` is the CloudEvent exactly as it will be POSTed, frozen at decision time, and
+    `event_id` is its CloudEvents `id`. Every redelivery sends the same bytes with the same
+    id, which is what lets the receiver discard a duplicate: delivery here is AT LEAST once
+    (a worker that dies after sending but before recording sends again), and the stable id
+    is what makes that safe.
+
+    `status`: pending (due at `next_attempt_at`) | delivered | failed (a permanent refusal)
+    | dead (retries exhausted, or abandoned 72 hours after acceptance) | undeliverable
+    (blocked on configuration: no endpoint, no usable key, an undecryptable secret, a
+    refused destination, credentials the recipient rejects). The last three are the
+    dead-letter queue. None is ever deleted by the worker.
+    """
+    __tablename__ = "pact_outbound_events"
+    __table_args__ = (
+        UniqueConstraint("event_id", "pact_client_id",
+                         name="uq_pact_outbound_event_recipient"),
+        # EXACTLY ONE answer per request: a requester that resends the same
+        # RequestCreatedEvent (same id) must not be answered twice. NULL for an event that
+        # answers nothing, which a unique constraint does not compare.
+        UniqueConstraint("pact_client_id", "request_event_id",
+                         name="uq_pact_outbound_request_answer"),
+        CheckConstraint(
+            "status IN ('pending','delivered','failed','dead','undeliverable')",
+            name="ck_pact_outbound_status"),
+        CheckConstraint("attempt_count >= 0", name="ck_pact_outbound_attempts_nonneg"),
+        Index("ix_pact_outbound_due", "status", "next_attempt_at"),
+    )
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    pact_client_id = Column(Integer, ForeignKey("pact_clients.id"), nullable=False)
+    event_id = Column(String, nullable=False)          # CloudEvents `id`, stable
+    event_type = Column(String, nullable=False)
+    request_event_id = Column(String, nullable=True)   # echoed byte-for-byte
+    payload = Column(Text, nullable=False)             # the exact bytes POSTed
+    status = Column(String, nullable=False, default="pending")
+    # Attempts in the CURRENT retry cycle; a requeue resets it. The full history, across
+    # requeues, is `pact_delivery_attempts`.
+    attempt_count = Column(Integer, nullable=False, default=0)
+    next_attempt_at = Column(String, nullable=True)    # fixed-width ISO-8601 UTC
+    last_attempt_at = Column(String, nullable=True)
+    last_status_code = Column(Integer, nullable=True)
+    last_error_class = Column(String, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(String, nullable=False)
+    delivered_at = Column(String, nullable=True)
+    closed_at = Column(String, nullable=True)          # when it entered a dead-letter state
+    # PACT v3 section 5.8: a data owner SHOULD abandon an event 72 hours after it was
+    # triggered. Acceptance + 72 h, re-armed to now + 72 h by a requeue or a resend. NULL
+    # only on rows written before the column existed, for which the worker falls back to
+    # created_at + 72 h — never to "no limit".
+    abandon_after = Column(String, nullable=True)
+
+
+class PactDeliveryAttempt(Base):
+    """Every delivery attempt, append-only: when, how far it got, and how it ended.
+
+    A dead letter that cannot say WHY it died is a dropped event with extra steps, so each
+    attempt records the stage reached (preflight checks, the token request, the event
+    POST), the HTTP status if there was one, and a one-word error class. `detail` is
+    composed by this platform only: no response body from the partner, no header, and no
+    credential is ever written here.
+    """
+    __tablename__ = "pact_delivery_attempts"
+    __table_args__ = (
+        CheckConstraint("stage IN ('preflight','token','event')",
+                        name="ck_pact_attempt_stage"),
+        CheckConstraint(
+            "outcome IN ('delivered','retry','permanent','configuration')",
+            name="ck_pact_attempt_outcome"),
+    )
+    id = Column(Integer, primary_key=True)
+    outbound_event_id = Column(Integer, ForeignKey("pact_outbound_events.id"),
+                               nullable=False, index=True)
+    attempt_no = Column(Integer, nullable=False)       # 1-based, across requeues
+    attempted_at = Column(String, nullable=False)
+    stage = Column(String, nullable=False)
+    outcome = Column(String, nullable=False)
+    status_code = Column(Integer, nullable=True)
+    error_class = Column(String, nullable=True)
+    detail = Column(Text, nullable=True)
+
+
 # --- Versioned classification crosswalks -------------------------------------
 
 class Crosswalk(Base):
