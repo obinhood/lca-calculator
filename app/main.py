@@ -4013,9 +4013,7 @@ def upload_hourly_load(file: UploadFile = File(...),
     A row that cannot be parsed is REJECTED and reported, never coerced to zero — an
     hour silently scored as zero load would count as perfectly matched.
     """
-    from .models import HourlyLoad
-    from .services.calc import _utcnow_iso
-    from .services.hourly_scope2 import _parse_hour
+    from .services.hourly_load_store import SOURCE_FORMAT_CSV, store_load_row
     raw = file.file.read()
     try:
         df = pd.read_csv(io_BytesIO(raw))
@@ -4029,41 +4027,69 @@ def upload_hourly_load(file: UploadFile = File(...),
                             detail=f"CSV is missing required column(s): {sorted(missing)}")
     accepted, rejected = 0, []
     for i, row in df.iterrows():
-        hour = _csv_str(row.get("hour_start"))
-        if _parse_hour(hour) is None:
-            rejected.append({"row": int(i), "reason": "unparseable hour_start", "value": hour})
-            continue
-        try:
-            kwh = float(row.get("kwh"))
-        except (TypeError, ValueError):
-            rejected.append({"row": int(i), "reason": "non-numeric kwh"})
-            continue
-        if not math.isfinite(kwh) or kwh < 0:
-            rejected.append({"row": int(i), "reason": "kwh must be finite and >= 0"})
-            continue
         # pandas reads an empty cell as NaN, and NaN is TRUTHY — so `x or ""`
         # yields the string "nan", which passes an emptiness check and would store a
         # load row against a region called "nan" that can never match a certificate.
         # This is the same trap services/ingestion.py documents.
-        region = _csv_str(row.get("grid_region"))
-        if not region:
-            rejected.append({"row": int(i), "reason": "missing grid_region"})
+        rejection, _replaced = store_load_row(
+            db, org.id, hour_start=_csv_str(row.get("hour_start")), kwh=row.get("kwh"),
+            grid_region=_csv_str(row.get("grid_region")),
+            metering_point=_csv_str(row.get("metering_point")) or "default",
+            source_file=file.filename, source_format=SOURCE_FORMAT_CSV)
+        if rejection is not None:
+            rejected.append({"row": int(i), **rejection})
             continue
-        point = _csv_str(row.get("metering_point")) or "default"
-        existing = db.query(HourlyLoad).filter(
-            HourlyLoad.organisation_id == org.id, HourlyLoad.metering_point == point,
-            HourlyLoad.hour_start == hour, HourlyLoad.entity_id.is_(None)).first()
-        if existing is not None:
-            existing.kwh, existing.grid_region = kwh, region
-        else:
-            db.add(HourlyLoad(organisation_id=org.id, metering_point=point,
-                              hour_start=hour, kwh=kwh, grid_region=region,
-                              source_file=file.filename, created_at=_utcnow_iso()))
         accepted += 1
     db.commit()
     return {"accepted": accepted, "rejected": len(rejected), "rejections": rejected[:50],
             "note": "Rejected rows are NOT stored as zero-load hours; they are absent, "
                     "and the matching report counts the resulting hour gap."}
+
+
+@app.post("/hourly/loads/green_button")
+def upload_green_button_load(file: UploadFile = File(...),
+                             grid_region: Optional[str] = Query(None),
+                             metering_point: Optional[str] = Query(None),
+                             org: Organisation = Depends(current_org),
+                             db: Session = Depends(get_db)):
+    """Import a utility's Green Button "Download My Data" file (NAESB ESPI Atom XML).
+
+    `grid_region` is REQUIRED: ESPI carries no grid region, and a load row without one
+    can never be matched. `metering_point` defaults to the UsagePoint's host-qualified
+    href; an hour stored from a DIFFERENT source under that name is refused, not
+    replaced, unless `metering_point` is given — naming the meter is how a caller says
+    two sources are the same meter. `replaced` counts every hour that overwrote one.
+
+    Only forward electricity energy in complete UTC hours is stored, through the same
+    row rule as the CSV upload. Everything else — export, net, demand, cumulative
+    registers, partial or overlapping hours — is reported, never stored as zero. A file
+    that yields no storable hour is refused (422) with the reasons, and stores nothing.
+    """
+    from .services.green_button import MAX_BYTES, GreenButtonError
+    from .services.green_button_import import import_green_button
+    region = (grid_region or "").strip()
+    if not region:
+        raise HTTPException(
+            status_code=400,
+            detail="grid_region is required: the Green Button (ESPI) format does not carry "
+                   "the grid region, and load without one can never be matched to a "
+                   "certificate")
+    raw = file.file.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_BYTES} bytes; "
+                            "download a shorter date range from the utility")
+    try:
+        report = import_green_button(db, org.id, raw, filename=file.filename,
+                                     grid_region=region,
+                                     metering_point=(metering_point or "").strip() or None)
+    except GreenButtonError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Green Button file refused: {exc}")
+    if not report["accepted"]:
+        db.rollback()
+        _refuse(422, "nothing imported: " + report["nothing_imported_reason"], **report)
+    db.commit()
+    return report
 
 
 @app.post("/reference/hourly_grid_intensity")

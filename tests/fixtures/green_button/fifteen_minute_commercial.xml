@@ -1,0 +1,191 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A commercial site's 15-minute Green Button export in the prefixed style many
+     utilities emit (espi: on every ESPI element, host-relative hrefs). Values are in
+     milliwatt-hours (powerOfTenMultiplier -3). It carries two complete hours, 10:00
+     and 11:00 UTC on 2027-01-01, and a third, 12:00, whose 12:45 quarter is missing.
+     1798797600 = 2027-01-01T10:00:00Z. -->
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom" xmlns:espi="http://naesb.org/espi">
+  <atom:id>urn:uuid:1C2D3E4F-5A6B-4C7D-8E9F-A0B1C2D3E4F5</atom:id>
+  <atom:title>Green Button Download My Data</atom:title>
+  <atom:updated>2027-01-01T18:00:00Z</atom:updated>
+  <atom:entry>
+    <atom:id>urn:uuid:2D3E4F5A-6B7C-4D8E-9FA0-B1C2D3E4F5A6</atom:id>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint/7C2E91D4" rel="self"/>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint" rel="up"/>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint/7C2E91D4/MeterReading" rel="related"/>
+    <atom:title>Warehouse 3 Main Service</atom:title>
+    <atom:content>
+      <espi:UsagePoint>
+        <espi:roleFlags>01</espi:roleFlags>
+        <espi:ServiceCategory>
+          <espi:kind>0</espi:kind>
+        </espi:ServiceCategory>
+        <espi:status>1</espi:status>
+      </espi:UsagePoint>
+    </atom:content>
+    <atom:published>2027-01-01T18:00:00Z</atom:published>
+    <atom:updated>2027-01-01T18:00:00Z</atom:updated>
+  </atom:entry>
+  <atom:entry>
+    <atom:id>urn:uuid:3E4F5A6B-7C8D-4E9F-A0B1-C2D3E4F5A6B7</atom:id>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint/7C2E91D4/MeterReading/0A" rel="self"/>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint/7C2E91D4/MeterReading" rel="up"/>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint/7C2E91D4/MeterReading/0A/IntervalBlock" rel="related"/>
+    <atom:link href="/espi/1_1/resource/ReadingType/3C" rel="related"/>
+    <atom:title>15 Minute Electricity Consumption</atom:title>
+    <atom:content>
+      <espi:MeterReading/>
+    </atom:content>
+    <atom:published>2027-01-01T18:00:00Z</atom:published>
+    <atom:updated>2027-01-01T18:00:00Z</atom:updated>
+  </atom:entry>
+  <atom:entry>
+    <atom:id>urn:uuid:4F5A6B7C-8D9E-4FA0-B1C2-D3E4F5A6B7C8</atom:id>
+    <atom:link href="/espi/1_1/resource/ReadingType/3C" rel="self"/>
+    <atom:link href="/espi/1_1/resource/ReadingType" rel="up"/>
+    <atom:title>Energy Delivered (mWh), 15 Minute</atom:title>
+    <atom:content>
+      <espi:ReadingType>
+        <espi:accumulationBehaviour>4</espi:accumulationBehaviour>
+        <espi:commodity>1</espi:commodity>
+        <espi:currency>840</espi:currency>
+        <espi:dataQualifier>12</espi:dataQualifier>
+        <espi:flowDirection>1</espi:flowDirection>
+        <espi:intervalLength>900</espi:intervalLength>
+        <espi:kind>12</espi:kind>
+        <espi:phase>769</espi:phase>
+        <espi:powerOfTenMultiplier>-3</espi:powerOfTenMultiplier>
+        <espi:timeAttribute>0</espi:timeAttribute>
+        <espi:uom>72</espi:uom>
+      </espi:ReadingType>
+    </atom:content>
+    <atom:published>2027-01-01T18:00:00Z</atom:published>
+    <atom:updated>2027-01-01T18:00:00Z</atom:updated>
+  </atom:entry>
+  <atom:entry>
+    <atom:id>urn:uuid:5A6B7C8D-9EAF-4B01-C2D3-E4F5A6B7C8D9</atom:id>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint/7C2E91D4/MeterReading/0A/IntervalBlock/2027-01-01" rel="self"/>
+    <atom:link href="/espi/1_1/resource/RetailCustomer/A41F0C2B/UsagePoint/7C2E91D4/MeterReading/0A/IntervalBlock" rel="up"/>
+    <atom:title/>
+    <atom:content>
+      <espi:IntervalBlock>
+        <espi:interval>
+          <espi:duration>9900</espi:duration>
+          <espi:start>1798797600</espi:start>
+        </espi:interval>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798797600</espi:start>
+            </espi:timePeriod>
+            <espi:value>312504</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798798500</espi:start>
+            </espi:timePeriod>
+            <espi:value>287496</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798799400</espi:start>
+            </espi:timePeriod>
+            <espi:value>301250</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798800300</espi:start>
+            </espi:timePeriod>
+            <espi:value>298751</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798801200</espi:start>
+            </espi:timePeriod>
+            <espi:value>410000</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>9</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798802100</espi:start>
+            </espi:timePeriod>
+            <espi:value>405500</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798803000</espi:start>
+            </espi:timePeriod>
+            <espi:value>399999</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798803900</espi:start>
+            </espi:timePeriod>
+            <espi:value>402001</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798804800</espi:start>
+            </espi:timePeriod>
+            <espi:value>380000</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798805700</espi:start>
+            </espi:timePeriod>
+            <espi:value>375000</espi:value>
+          </espi:IntervalReading>
+          <espi:IntervalReading>
+            <espi:ReadingQuality>
+              <espi:quality>17</espi:quality>
+            </espi:ReadingQuality>
+            <espi:timePeriod>
+              <espi:duration>900</espi:duration>
+              <espi:start>1798806600</espi:start>
+            </espi:timePeriod>
+            <espi:value>371000</espi:value>
+          </espi:IntervalReading>
+      </espi:IntervalBlock>
+    </atom:content>
+    <atom:published>2027-01-01T18:00:00Z</atom:published>
+    <atom:updated>2027-01-01T18:00:00Z</atom:updated>
+  </atom:entry>
+</atom:feed>

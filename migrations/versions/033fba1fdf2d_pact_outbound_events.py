@@ -1,7 +1,7 @@
 """PACT outbound: recipient endpoints, a transactional outbox, and its delivery log
 
 Revision ID: 033fba1fdf2d
-Revises: d3e4f5a6b7c8
+Revises: 4c86c4316605
 Create Date: 2026-12-01 10:00:00.000000
 
 `POST /3/events` answered a RequestCreatedEvent synchronously, with a body describing the
@@ -40,7 +40,7 @@ import sqlalchemy as sa
 
 
 revision: str = '033fba1fdf2d'
-down_revision: str = 'd3e4f5a6b7c8'
+down_revision: str = '4c86c4316605'
 branch_labels = None
 depends_on = None
 

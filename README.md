@@ -191,9 +191,10 @@ Stated plainly because a reader deciding whether to use this deserves them:
 - **Reviewer identity is still unavailable.** The mapping audit trail records
   what changed and when, but authentication is an organisation-scoped API key
   with no concept of a person, so *who* decided cannot be recorded.
-- **Hourly Scope 2 has no data feed.** The matching engine, certificates and
-  deliverability model exist, but nothing ingests interval meter data
-  automatically — hourly load arrives by CSV like everything else.
+- **Hourly Scope 2 has no automatic data feed.** Interval load can be uploaded
+  as CSV or as a utility's Green Button "Download My Data" file
+  (`POST /hourly/loads/green_button`, NAESB ESPI XML), but nothing fetches it:
+  Green Button "Connect My Data" needs an OAuth registration with each utility.
 - **Bill extraction has no OCR.** The validation layer — triage, arithmetic
   reconciliation, MPAN check, read quality, supersession — is built; character
   recognition sits behind a pluggable protocol and the library is the operator's
