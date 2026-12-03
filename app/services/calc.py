@@ -1085,6 +1085,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 scope2_consolidated_co2e=agg.get("scope2", 0.0),
                 line_count=agg.get("n", 0),
                 boundary_version=BOUNDARY_VERSION, frozen_at=frozen_at_b,
+                # WHO asserted these facts, frozen with them (services/attribution.py).
+                declared_actor=(e.declared_actor if e else None),
+                declared_actor_user_id=(e.declared_actor_user_id if e else None),
             ))
         # Activities pointing at an entity that does not exist for this org get their
         # own frozen row too — otherwise the run would carry emissions attributed to a
@@ -1205,6 +1208,10 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 screened_at=d.screened_at if d else None,
                 ghgp_standard_version=GHGP_STANDARD_VERSION,
                 frozen_at=frozen_at,
+                # WHO made the screen, frozen with it: the live row is upserted in place,
+                # so a later re-declaration must not rewrite who stood behind this one.
+                declared_actor=d.declared_actor if d else None,
+                declared_actor_user_id=d.declared_actor_user_id if d else None,
             ))
         run.ghgp_standard_version = GHGP_STANDARD_VERSION
         run.ghgp_map_version = CATEGORY_MAP_VERSION
@@ -1376,6 +1383,16 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         # screening.completeness(), where the reader sees the figure and the reason
         # to doubt it together.
         screening_freeze_onto_run(db, run, organisation_id, _utcnow_iso())
+
+        # --- Freeze WHO MADE EACH JUDGEMENT this run rests on ---
+        # After every other freeze, because it reads them: the Scope 3 and entity
+        # deciders come from the frozen rows written above, the uncaptured declarations
+        # from this run's own lines. Measured now and never again, so nothing done after
+        # the run can rewrite what its evidence pack says, or move its content_hash.
+        from .attribution import freeze_statement as _freeze_attribution
+        db.flush()
+        run.attribution_statement = json.dumps(
+            _freeze_attribution(db, run, _utcnow_iso()), sort_keys=True, default=str)
 
         # A run that EXCLUDED activities must not call itself "complete". Every
         # exclusion already lands in a visible bucket with a reason (the contract
