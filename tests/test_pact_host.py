@@ -463,8 +463,29 @@ def test_events_accept_the_media_type_with_a_charset(env):
     assert r.status_code == 200
 
 
-def test_a_request_created_event_is_answered_with_a_correlated_callback(env):
-    client, _, creds, docs = env
+def _configure_recipient(client, hdr, creds, monkeypatch):
+    """The answer to a request goes to the requester's CONFIGURED events endpoint, so
+    one must exist before a RequestCreatedEvent can be accepted."""
+    from cryptography.fernet import Fernet
+    from app.services.secret_box import KEY_ENV_VAR
+    monkeypatch.setenv(KEY_ENV_VAR, Fernet.generate_key().decode())
+    r = client.put(f"/pact/clients/{creds['client_id']}/recipient", headers=hdr,
+                   json={"events_url": "https://partner.test/3/events",
+                         "token_url": "https://partner.test/auth/token",
+                         "recipient_client_id": "us",
+                         "recipient_client_secret": "s3cret"})
+    assert r.status_code == 200, r.text
+
+
+def _queued_answers(client, hdr):
+    return client.get("/pact/outbox", headers=hdr).json()["items"]
+
+
+def test_a_request_created_event_is_answered_with_a_correlated_callback(env, monkeypatch):
+    """200 with an EMPTY body, and exactly one answer queued for delivery. The full
+    delivery contract is pinned in test_pact_outbound.py."""
+    client, hdr, creds, docs = env
+    _configure_recipient(client, hdr, creds, monkeypatch)
     t = _token(client, creds)
     ev = _event(EVENT_TYPES["request_created"],
                 {"productId": [docs[0]["productIds"][0]]})
@@ -473,23 +494,25 @@ def test_a_request_created_event_is_answered_with_a_correlated_callback(env):
                              "Content-Type": CLOUDEVENTS_MEDIA_TYPE},
                     content=json.dumps(ev))
     assert r.status_code == 200
-    cb = r.json()["callback"]
-    assert cb["would_send"] == "fulfilled"
-    assert cb["request_event_id"] == "run-1/13"     # byte-for-byte
-    assert cb["footprints_matched"] == 1
+    assert r.content == b""
+    (item,) = _queued_answers(client, hdr)
+    assert item["event_type"] == EVENT_TYPES["request_fulfilled"]
+    assert item["request_event_id"] == "run-1/13"     # byte-for-byte
+    assert item["status"] == "pending"
 
 
-def test_an_unmatched_request_sends_rejected_not_empty_fulfilled(env):
-    client, _, creds, _ = env
+def test_an_unmatched_request_sends_rejected_not_empty_fulfilled(env, monkeypatch):
+    client, hdr, creds, _ = env
+    _configure_recipient(client, hdr, creds, monkeypatch)
     t = _token(client, creds)
     ev = _event(EVENT_TYPES["request_created"], {"productId": ["urn:nope"]})
     r = client.post("/3/events",
                     headers={"Authorization": f"Bearer {t}",
                              "Content-Type": CLOUDEVENTS_MEDIA_TYPE},
                     content=json.dumps(ev))
-    cb = r.json()["callback"]
-    assert cb["would_send"] == "rejected"
-    assert "not conformant" in cb["note"]
+    assert r.status_code == 200 and r.content == b""
+    (item,) = _queued_answers(client, hdr)
+    assert item["event_type"] == EVENT_TYPES["request_rejected"]
 
 
 def test_events_require_a_bearer_token(env):

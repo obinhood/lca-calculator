@@ -154,6 +154,9 @@ NEVER_SERIALISE = frozenset((
     "client_secret_hash",      # pact_clients — a partner's secret
     "token_hash",              # pact_tokens — a bearer token
     "access_token_hash",       # assurance_engagements — the assuror's access grant
+    # pact_recipient_endpoints — a secret a PARTNER issued to this tenant. Encrypted, but
+    # ciphertext is still a secret's worth of exposure if the key ever leaks with it.
+    "client_secret_ciphertext",
 ))
 
 
@@ -574,7 +577,8 @@ TENANT_DIRECT = (
     "carbon_credits", "cbam_goods", "calculation_runs", "deliverability_links",
     "emissions_targets", "financed_positions", "granular_certificates", "hourly_loads",
     "lca_assessments", "mapping_audit_events", "market_instruments", "nature_sites",
-    "nature_targets", "pact_clients", "pact_tokens", "product_footprints",
+    "nature_targets", "pact_clients", "pact_outbound_events",
+    "pact_recipient_endpoints", "pact_tokens", "product_footprints",
     "removal_records", "reporting_entities", "reporting_periods",
     "scope3_category_declarations", "taxonomy_activities", "users",
 )
@@ -593,6 +597,7 @@ TENANT_VIA = {
     "factor_gas_masses": ("factor_id", "emission_factors", "id"),
     "lca_items": ("assessment_id", "lca_assessments", "id"),
     "nature_impacts_dependencies": ("site_id", "nature_sites", "id"),
+    "pact_delivery_attempts": ("outbound_event_id", "pact_outbound_events", "id"),
     "run_entity_boundary": ("run_id", "calculation_runs", "id"),
     "run_financed_lines": ("run_id", "calculation_runs", "id"),
     "run_removal_lines": ("run_id", "calculation_runs", "id"),
@@ -867,6 +872,10 @@ EXPORT_TABLES = (
     "financed_positions", "product_footprints", "nature_sites",
     "nature_impacts_dependencies", "nature_targets", "lca_assessments", "lca_items",
     "taxonomy_activities", "cbam_goods", "pact_clients",
+    # What was sent to which partner, and every attempt to send it. The tenant's own
+    # record of disclosure: the payloads are its published footprints, and the attempts
+    # carry no credential (see models.PactDeliveryAttempt).
+    "pact_outbound_events", "pact_delivery_attempts",
     # Per-gas masses of the factors this tenant CONTRIBUTED. Exported rather than
     # excluded: the rows under own_emission_factors are incomplete without them — an
     # F-gas or refrigerant factor has NO column-backed mass at all, so exporting the
@@ -893,6 +902,12 @@ EXPORT_EXCLUDED = {
     # while leaving that map intact. The row is excluded whole instead.
     "api_tokens": ("API tokens are credentials, not inventory data; see the users "
                    "export for who had access"),
+    # A secret a partner issued to this tenant, plus the URL and client id it unlocks.
+    # NEVER_SERIALISE would strip the ciphertext, but the rest is half a credential and the
+    # address it opens, so the row is excluded whole — the `api_tokens` reasoning.
+    "pact_recipient_endpoints": ("credentials a PACT partner issued to this tenant, and "
+                                 "where they are used; see pact_clients for who the "
+                                 "partners are"),
     "emission_factors": ("factors this tenant contributed are included under "
                          "own_emission_factors; the platform's global catalogue is "
                          "reference data, not tenant data"),

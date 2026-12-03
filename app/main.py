@@ -22,7 +22,7 @@ from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
-    ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
+    PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
 from .services import applicability
 from .services.ingestion import parse_csv
@@ -3272,24 +3272,55 @@ def pact_get_footprint(footprint_id: str, request: Request,
 
 @app.post("/3/events")
 async def pact_events(request: Request, db: Session = Depends(get_db)):
-    """Events endpoint, CloudEvents structured content mode.
+    """Events endpoint, CloudEvents structured content mode (PACT v3 section 5.8).
 
-    Anything invalid is a 4xx with an Error object.
+    WHAT A PARTNER CAN RELY ON — this description is what a partner integrates against.
 
-    NOT YET THE FULL v3 CONTRACT, and this description is what a partner integrates
-    against, so it says so. The spec has an accepted event return 200 with an EMPTY body
-    and then answers a RequestCreatedEvent asynchronously with exactly one fulfilled OR
-    rejected callback delivered to the requester. This handler answers synchronously with
-    a non-empty body describing what it found, and delivers no callback — there is no
-    outbound HTTP client on this path. `pact_host.build_response_event` constructs a
-    conformant callback and is deliberately retained for when delivery is wired; until
-    then a partner must not wait on one.
+    * Authentication is the PACT bearer token from `/auth/token`. Anything invalid —
+      credentials, media type, JSON, envelope, event data — is a 4xx with the spec's
+      Error object `{code, message}`.
+    * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
+      body is returned at all; a client that read the former `callback` description will
+      find nothing, and must wait for the event instead.
+    * A `RequestCreatedEvent` that is accepted gets EXACTLY ONE answer: a
+      `RequestFulfilledEvent` carrying every matching footprint, or — when nothing
+      matches, since a fulfilled event with zero footprints is non-conformant — a
+      `RequestRejectedEvent` with error code `NotFound`. Its `data.requestEventId` echoes
+      your event's `id` byte-for-byte. The answer is decided and queued in the same
+      transaction before the 200 is sent, so a 200 always means an answer is queued or
+      was already delivered. Resending the same request (same `id`, same client) is
+      acknowledged again with 200 and is NOT answered a second time — except that if
+      delivery of its answer had been given up on, the resend re-arms delivery of that
+      same answer (same CloudEvents `id`, same bytes).
+    * The answer is POSTed ASYNCHRONOUSLY, by a separate delivery worker, to the events
+      URL the data owner configured for YOUR client (`PUT /pact/clients/{id}/recipient`)
+      — never to the event's `source` or any other address taken from the event. The
+      worker first obtains a token from the token URL configured alongside it, using
+      the client id and secret you issued to the data owner (OAuth2 client credentials,
+      HTTP Basic). If no events URL is configured for your client, the request is refused
+      with `400` and nothing is queued, because there would be nowhere to answer.
+    * A request matching more than 1000 footprints is refused with `400` and nothing is
+      queued; narrow it. A partial answer would be indistinguishable from a complete one.
+    * Delivery is AT LEAST ONCE: a redelivery carries the same CloudEvents `id` and the
+      same bytes, so discard duplicates by `id`. Failures are retried on a fixed schedule
+      (1 min, 5 min, 30 min, 2 h, 6 h, 12 h, 24 h — eight attempts, the last about 44.6
+      hours after the first) when your endpoint answers 408, 429 or 5xx or cannot be
+      reached; a 401 is answered with one resend under a freshly issued token; any other
+      4xx, or a redirect, ends delivery. Redirects are not followed. An answer not
+      delivered within 72 hours of acceptance is abandoned (section 5.8), not sent late.
+    * The token request uses HTTP Basic with the client id and secret each
+      form-urlencoded first (RFC 6749 section 2.3.1).
+    * Every OTHER valid event type — `PublishedEvent`, and a `RequestFulfilledEvent` or
+      `RequestRejectedEvent` sent to us — is validated and acknowledged with 200 and an
+      empty body, and nothing further is done with it: no footprint is fetched or
+      imported as a result. This host does not send `PublishedEvent`s.
+
+    Not yet verified against the official conformance tool.
     """
     from .services.pact_host import (
-        EVENT_TYPES, error, is_cloudevents_media_type, list_footprints,
-        request_filters, resolve_token, validate_event,
+        EVENT_TYPES, error, is_cloudevents_media_type, resolve_token, validate_event,
     )
-    from .services.pact_store import footprint_view
+    from .services.pact_outbound import accept_request_created
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
         return JSONResponse(error(auth["code"], auth["message"]), status_code=401)
@@ -3310,23 +3341,104 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
         return JSONResponse(error(verdict["code"], verdict["message"]),
                             status_code=400)
 
-    result = {"accepted": True, "event_type": verdict["event_type"]}
     if verdict["event_type"] == EVENT_TYPES["request_created"]:
-        f = request_filters(verdict["data"])
-        page = list_footprints(db, auth["organisation_id"], limit=1000, offset=0, **f)
-        docs = [footprint_view(r, include_document=True)["document"]
-                for r in page["rows"]]
-        # The id is echoed BYTE-FOR-BYTE: the runner encodes routing data into it
-        # and recovers it by splitting on '/'.
-        result["callback"] = {
-            "would_send": "fulfilled" if docs else "rejected",
-            "request_event_id": body["id"],
-            "footprints_matched": len(docs),
-            "note": "A RequestFulfilledEvent needs at least one footprint (pfs has "
-                    "minItems 1), so an empty match sends RequestRejectedEvent "
-                    "instead — 'success with zero results' is not conformant.",
-        }
-    return JSONResponse(result)
+        out = accept_request_created(
+            db, organisation_id=auth["organisation_id"], client_id=auth["client_id"],
+            event=body, source=f"//{request.url.netloc}/3/events")
+        if not out["accepted"]:
+            return JSONResponse(error(out["code"], out["message"]),
+                                status_code=403 if out["code"] == "AccessDenied" else 400)
+    # 200 with an EMPTY body: the spec's "SHOULD return an empty response body". The
+    # answer to a request, if any, is already committed to the outbox.
+    return Response(status_code=200)
+
+
+# --- PACT v3 outbound: recipient endpoints and the delivery outbox -----------------
+# TENANT ADMINISTRATION, every one: configuring where a partner's events go — and with
+# which of its credentials — decides where this tenant's footprints are sent, and the
+# outbox names every partner and why delivery to it failed. A member's write token is a
+# credential for inventory, not for this (#115).
+
+@app.put("/pact/clients/{client_id}/recipient")
+def put_pact_recipient(client_id: str, body: PactRecipientBody,
+                       principal: Principal = Depends(require_tenant_admin),
+                       db: Session = Depends(get_db)):
+    """Configure where, and as whom, PACT events are delivered to this partner.
+
+    `client_id` in the path is the credential this tenant issued to the partner
+    (`POST /pact/clients`). In the body: `events_url` is the partner's `{base}/3/events`;
+    `token_url` its OAuth2 token endpoint (PACT puts it at `{auth-base}/auth/token`);
+    `recipient_client_id` and `recipient_client_secret` are the credentials THE PARTNER
+    issued to this tenant. Both URLs must be https with no credentials, query or
+    fragment; they are resolved and vetted again at every delivery.
+
+    The secret is stored ENCRYPTED with the key in `PACT_OUTBOUND_SECRET_KEY`. Without a
+    usable key this answers 503 and stores nothing. The secret is never returned — not
+    here, not by GET, not in the export, not in an error. Every field is replaced on each
+    call, the secret included. Requires an owner or admin credential.
+    """
+    from .services.pact_outbound import configure_recipient
+    out = configure_recipient(
+        db, principal.org.id, client_id, events_url=body.events_url,
+        token_url=body.token_url, recipient_client_id=body.recipient_client_id,
+        client_secret=body.recipient_client_secret.get_secret_value())
+    if not out["ok"]:
+        raise HTTPException(status_code=out["status"], detail=out["reason"])
+    return JSONResponse(out["recipient"])
+
+
+@app.get("/pact/clients/{client_id}/recipient")
+def get_pact_recipient(client_id: str,
+                       principal: Principal = Depends(require_tenant_admin),
+                       db: Session = Depends(get_db)):
+    """The delivery configuration for one partner, without its secret. Admin only."""
+    from .services.pact_outbound import get_recipient
+    out = get_recipient(db, principal.org.id, client_id)
+    if not out["ok"]:
+        raise HTTPException(status_code=out["status"], detail=out["reason"])
+    return JSONResponse(out["recipient"])
+
+
+@app.get("/pact/outbox")
+def list_pact_outbox(status: Optional[str] = None,
+                     limit: Optional[int] = None, offset: Optional[int] = None,
+                     principal: Principal = Depends(require_tenant_admin),
+                     db: Session = Depends(get_db)):
+    """The outbound PACT events and every attempt to deliver each, newest first.
+
+    `status=dead_letter` returns the dead-letter queue: `failed` (the recipient refused
+    permanently, or its credentials were revoked), `dead` (retries exhausted, or —
+    `abandoned: true` — not delivered within 72 hours of acceptance) and `undeliverable`
+    (blocked on configuration — no endpoint, no usable key, a secret that will not
+    decrypt, a refused destination, credentials the recipient rejects). `counts` and `dead_letter_count` cover the
+    whole outbox whatever the filter, so a dead letter is visible from any page. Nothing
+    in a dead-letter state is deleted; requeue one with
+    `POST /pact/outbox/{id}/requeue`. Admin only.
+    """
+    from .services.pact_outbound import outbox_page
+    limit, offset = _page_args(limit, offset)
+    try:
+        return JSONResponse(outbox_page(db, principal.org.id, status=status,
+                                        limit=limit, offset=offset))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/pact/outbox/{outbound_id}/requeue")
+def requeue_pact_outbound(outbound_id: int,
+                          principal: Principal = Depends(require_tenant_admin),
+                          db: Session = Depends(get_db)):
+    """Put one dead letter back in the queue, due now, with a fresh retry budget and a
+    fresh 72-hour window.
+
+    For after the cause is fixed: an endpoint or credential corrected, the key set.
+    409 for an event that is pending or delivered. Its attempt history is kept. Admin only.
+    """
+    from .services.pact_outbound import requeue
+    out = requeue(db, principal.org.id, outbound_id)
+    if not out["ok"]:
+        raise HTTPException(status_code=out["status"], detail=out["reason"])
+    return JSONResponse(out)
 
 
 # --- SBTi Corporate Net-Zero Standard V2.0 -----------------------------------
