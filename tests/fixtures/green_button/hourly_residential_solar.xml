@@ -1,0 +1,228 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A residential solar customer's Green Button "Download My Data" export, written in
+     the shape of the NAESB ESPI sample feeds: one UsagePoint, two MeterReadings (energy
+     delivered to the home, and energy the panels exported), hourly intervals in Wh with
+     powerOfTenMultiplier 0, UTC epoch-second timestamps, plus the LocalTimeParameters
+     and ElectricPowerUsageSummary entries a real export carries and the importer
+     ignores. 1798761600 = 2027-01-01T00:00:00Z. -->
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <id>urn:uuid:0A4D5E6F-1B2C-4D3E-8F90-112233445566</id>
+  <title>Green Button Usage Feed</title>
+  <updated>2027-01-02T08:00:00Z</updated>
+  <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint" rel="self"/>
+  <entry>
+    <id>urn:uuid:97EAEBAD-1214-4A31-8E1A-6EF1F5D3C5A6</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint" rel="up"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading" rel="related"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/ElectricPowerUsageSummary" rel="related"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/LocalTimeParameters/01" rel="related"/>
+    <title>Home Electric Meter</title>
+    <content>
+      <UsagePoint xmlns="http://naesb.org/espi">
+        <ServiceCategory>
+          <kind>0</kind>
+        </ServiceCategory>
+      </UsagePoint>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:3B3A4C5D-6E7F-4801-9A2B-3C4D5E6F7081</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/LocalTimeParameters/01" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/LocalTimeParameters" rel="up"/>
+    <title>DST For Pacific Timezone</title>
+    <content>
+      <LocalTimeParameters xmlns="http://naesb.org/espi">
+        <dstEndRule>B40E2000</dstEndRule>
+        <dstOffset>3600</dstOffset>
+        <dstStartRule>360E2000</dstStartRule>
+        <tzOffset>-28800</tzOffset>
+      </LocalTimeParameters>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:E8E75691-7F9D-49F3-8BE2-3A74EBF6BFC0</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/01" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading" rel="up"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/01/IntervalBlock" rel="related"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/ReadingType/07" rel="related"/>
+    <title>Hourly Electricity Consumption</title>
+    <content>
+      <MeterReading xmlns="http://naesb.org/espi"/>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:82B3E74B-DFC0-4DD4-8651-91A67B40374D</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/ReadingType/07" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/ReadingType" rel="up"/>
+    <title>Type of Meter Reading Data</title>
+    <content>
+      <ReadingType xmlns="http://naesb.org/espi">
+        <accumulationBehaviour>4</accumulationBehaviour>
+        <commodity>1</commodity>
+        <currency>840</currency>
+        <dataQualifier>12</dataQualifier>
+        <flowDirection>1</flowDirection>
+        <intervalLength>3600</intervalLength>
+        <kind>12</kind>
+        <phase>769</phase>
+        <powerOfTenMultiplier>0</powerOfTenMultiplier>
+        <timeAttribute>0</timeAttribute>
+        <uom>72</uom>
+      </ReadingType>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:FE9A61BB-6913-4D1A-8E3F-0A1B2C3D4E5F</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/01/IntervalBlock/173" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/01/IntervalBlock" rel="up"/>
+    <title/>
+    <content>
+      <IntervalBlock xmlns="http://naesb.org/espi">
+        <interval>
+          <duration>14400</duration>
+          <start>1798761600</start>
+        </interval>
+        <IntervalReading>
+          <cost>23700</cost>
+          <timePeriod>
+            <duration>3600</duration>
+            <start>1798761600</start>
+          </timePeriod>
+          <value>1250</value>
+        </IntervalReading>
+        <IntervalReading>
+          <cost>18570</cost>
+          <ReadingQuality>
+            <quality>8</quality>
+          </ReadingQuality>
+          <timePeriod>
+            <duration>3600</duration>
+            <start>1798765200</start>
+          </timePeriod>
+          <value>980</value>
+        </IntervalReading>
+        <IntervalReading>
+          <cost>19180</cost>
+          <ReadingQuality>
+            <quality>17</quality>
+          </ReadingQuality>
+          <timePeriod>
+            <duration>3600</duration>
+            <start>1798768800</start>
+          </timePeriod>
+          <value>1012</value>
+        </IntervalReading>
+        <IntervalReading>
+          <cost>27950</cost>
+          <timePeriod>
+            <duration>3600</duration>
+            <start>1798772400</start>
+          </timePeriod>
+          <value>1475</value>
+        </IntervalReading>
+      </IntervalBlock>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:5C6D7E8F-9012-4345-8678-9ABCDEF01234</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/02" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading" rel="up"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/02/IntervalBlock" rel="related"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/ReadingType/19" rel="related"/>
+    <title>Hourly Solar Export</title>
+    <content>
+      <MeterReading xmlns="http://naesb.org/espi"/>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:6D7E8F90-1234-4567-89AB-CDEF01234567</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/ReadingType/19" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/ReadingType" rel="up"/>
+    <title>Type of Meter Reading Data</title>
+    <content>
+      <ReadingType xmlns="http://naesb.org/espi">
+        <accumulationBehaviour>4</accumulationBehaviour>
+        <commodity>1</commodity>
+        <dataQualifier>12</dataQualifier>
+        <flowDirection>19</flowDirection>
+        <intervalLength>3600</intervalLength>
+        <kind>12</kind>
+        <phase>769</phase>
+        <powerOfTenMultiplier>0</powerOfTenMultiplier>
+        <timeAttribute>0</timeAttribute>
+        <uom>72</uom>
+      </ReadingType>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:7E8F9012-3456-4789-ABCD-EF0123456789</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/02/IntervalBlock/174" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/MeterReading/02/IntervalBlock" rel="up"/>
+    <title/>
+    <content>
+      <IntervalBlock xmlns="http://naesb.org/espi">
+        <interval>
+          <duration>14400</duration>
+          <start>1798761600</start>
+        </interval>
+        <IntervalReading>
+          <timePeriod><duration>3600</duration><start>1798761600</start></timePeriod>
+          <value>0</value>
+        </IntervalReading>
+        <IntervalReading>
+          <timePeriod><duration>3600</duration><start>1798765200</start></timePeriod>
+          <value>0</value>
+        </IntervalReading>
+        <IntervalReading>
+          <timePeriod><duration>3600</duration><start>1798768800</start></timePeriod>
+          <value>300</value>
+        </IntervalReading>
+        <IntervalReading>
+          <timePeriod><duration>3600</duration><start>1798772400</start></timePeriod>
+          <value>450</value>
+        </IntervalReading>
+      </IntervalBlock>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+  <entry>
+    <id>urn:uuid:8F901234-5678-489A-BCDE-F0123456789A</id>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/ElectricPowerUsageSummary/01" rel="self"/>
+    <link href="https://utility.example/DataCustodian/espi/1_1/resource/RetailCustomer/9B6C7066/UsagePoint/5446AF3F/ElectricPowerUsageSummary" rel="up"/>
+    <title>Usage Summary</title>
+    <content>
+      <ElectricPowerUsageSummary xmlns="http://naesb.org/espi">
+        <billingPeriod>
+          <duration>2592000</duration>
+          <start>1796083200</start>
+        </billingPeriod>
+        <billLastPeriod>4512000</billLastPeriod>
+        <currency>840</currency>
+        <overallConsumptionLastPeriod>
+          <powerOfTenMultiplier>3</powerOfTenMultiplier>
+          <uom>72</uom>
+          <value>612</value>
+        </overallConsumptionLastPeriod>
+        <statusTimeStamp>1798848000</statusTimeStamp>
+      </ElectricPowerUsageSummary>
+    </content>
+    <published>2027-01-02T08:00:00Z</published>
+    <updated>2027-01-02T08:00:00Z</updated>
+  </entry>
+</feed>
