@@ -813,8 +813,12 @@ def create_user(body: UserBody,
                               _User.email == email).first():
         raise HTTPException(status_code=409,
                             detail=f"{email} is already a user of this organisation")
+    from .services.attribution import actor_fields
     u = _User(organisation_id=principal.org.id, email=email, name=name, role=role,
               status="active", created_at=_utcnow_iso())
+    # WHO vouched for this identity. The shared key can create a person in one call, and
+    # every judgement later recorded as theirs rests on this row.
+    u.created_by, u.created_by_user_id = actor_fields(principal)
     db.add(u); db.commit(); db.refresh(u)
     return {"id": u.id, "email": u.email, "name": u.name, "role": u.role,
             "status": u.status, "created_at": u.created_at,
@@ -916,9 +920,13 @@ def issue_token(label: str = Query(..., max_length=200),
                         "would not work — issue scopes=read, or change the role"))
     secret = secrets.token_urlsafe(32)
     expires = (_dt.now(_tz.utc) + _td(days=expires_in_days)).isoformat()
+    from .services.attribution import actor_fields
     tok = ApiToken(organisation_id=principal.org.id, user_id=user.id if user else None,
                    label=label, token_hash=_hash_key(secret), scopes=scopes,
                    expires_at=expires, created_at=_utcnow_iso())
+    # WHO minted it. Whoever holds the shared key can mint a token for ANY user and act
+    # as them; recording the minter is what lets the evidence pack disclose that.
+    tok.issued_by, tok.issued_by_user_id = actor_fields(principal)
     db.add(tok); db.commit(); db.refresh(tok)
     return {"id": tok.id, "api_key": secret, "label": tok.label, "scopes": tok.scopes,
             "expires_at": tok.expires_at,
@@ -2762,8 +2770,17 @@ def _own_engagement(db: Session, org: Organisation, engagement_id: int):
 def add_finding(engagement_id: int, request: Request,
                 body: Optional[FindingBody] = None,
                 severity: str = Query(...), line_item_id: Optional[int] = None,
-                org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                principal: "Principal" = Depends(current_principal),
+                db: Session = Depends(get_db)):
+    """Record an assurance finding.
+
+    The assuror holds only a read-only engagement token, so a finding — and its SEVERITY,
+    which decides whether an unqualified opinion is permitted — is entered by a tenant
+    credential. It names which one, for the same reason the opinion does.
+    """
     from .models import AssuranceFinding, EmissionLineItem
+    from .services.attribution import actor_fields
+    org = principal.org
     _reject_narrative_query_params(request, "description")
     description = _require_body(body, "description").description
     from .services.calc import _utcnow_iso
@@ -2781,8 +2798,10 @@ def add_finding(engagement_id: int, request: Request,
         eng.status = "in_progress"
     f = AssuranceFinding(engagement_id=eng.id, line_item_id=line_item_id, severity=severity,
                          description=description, status="open", created_at=_utcnow_iso())
+    f.raised_actor, f.raised_actor_user_id = actor_fields(principal)
     db.add(f); db.commit(); db.refresh(f)
-    return {"id": f.id, "severity": f.severity, "status": f.status}
+    return {"id": f.id, "severity": f.severity, "status": f.status,
+            "raised_by": f.raised_actor}
 
 
 @app.post("/assurance/findings/{finding_id}/resolve")

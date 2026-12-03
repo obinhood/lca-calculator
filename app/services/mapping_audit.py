@@ -141,7 +141,7 @@ def summary(db: Session, organisation_id: int) -> dict:
     by_action = {}
     for e in rows:
         by_action[e.action] = by_action.get(e.action, 0) + 1
-    from .attribution import NAMED_PERSON, IMPERSONAL, NO_ACTOR, actor_kind
+    from .attribution import ENGINE, NAMED_PERSON, IMPERSONAL, NO_ACTOR, actor_kind
     human_rows = [e for e in rows if e.action in HUMAN_ACTIONS]
     human = len(human_rows)
     # ATTRIBUTION IS COUNTED, NOT ASSERTED. Every row written before `users` existed
@@ -165,7 +165,9 @@ def summary(db: Session, organisation_id: int) -> dict:
     # The rest are split out rather than lumped together, because "a credential acted and
     # we know which" is genuinely more than "we have no idea", and an assuror deciding
     # how much weight to give the journal needs to tell them apart.
-    impersonal = [e for e in human_rows if actor_kind(e.actor) == IMPERSONAL]
+    # The journal keeps three buckets, so a machine actor on a human action (which no
+    # writer produces) still lands in one rather than in none: it names no person.
+    impersonal = [e for e in human_rows if actor_kind(e.actor) in (IMPERSONAL, ENGINE)]
     unknown = [e for e in human_rows if actor_kind(e.actor) == NO_ACTOR]
     unattributed = len(impersonal) + len(unknown)
     named_person = len(attributed)

@@ -186,13 +186,16 @@ Stated plainly because a reader deciding whether to use this deserves them:
   screened for year-on-year change, and the unenrolled share is reported by name.
 - **Reviewer identity is recorded going forward, not for history, and not for
   every judgement.** Mapping approvals and overrides, misstatement dispositions,
-  Scope 3 screens, the consolidation approach, entity control assertions,
-  assurance finding resolutions and assurance opinions record the authenticated
-  principal that made them, and the evidence pack measures how many name a
-  person. Records made before that carry no actor and are not back-filled; the
-  shared organisation key and tokens issued to no individual are recorded but
-  never counted as a person. An activity's declared scope, GHGP category and
-  entity still record no actor, so the pack keeps the gap open while any exist.
+  Scope 3 screens, the consolidation approach, entity control assertions, and
+  assurance findings, their resolutions and the opinion record the authenticated
+  principal that made them. Each run freezes who made the judgements it rests
+  on, and its evidence pack reports that, not today's records. Records made
+  before this, including bindings approved before the journal existed, carry no
+  actor and are not back-filled. The shared organisation key, tokens issued to
+  no individual and the engine are recorded but never counted as a person, and
+  a person's judgement is disclosed when the shared key minted their token. An
+  activity's declared scope, GHGP category and entity still record no actor, so
+  a run that carries one keeps the gap open.
 - **Hourly Scope 2 has no data feed.** The matching engine, certificates and
   deliverability model exist, but nothing ingests interval meter data
   automatically — hourly load arrives by CSV like everything else.

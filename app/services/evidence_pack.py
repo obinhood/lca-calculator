@@ -17,9 +17,11 @@ WHAT IT DOES NOT CONTAIN is as important as what it does, and is stated in
 `evidence_gaps` rather than left for the assuror to discover. The platform's
 auth model is an organisation-scoped API key with no concept of a person, so
 "reviewer identity" was once unproducible — every human judgement record now names
-the authenticated principal that made it, and the gap is MEASURED across all of them
-rather than asserted (see `_identity_gap` and services/attribution.py); the mapping
-override endpoint
+the authenticated principal that made it, and the gap is MEASURED on the judgements
+the run rests on, frozen with the run, rather than asserted (see `_identity_gap` and
+services/attribution.py). Every gap that is measured reads what the run froze, so
+nothing done after the run moves content_hash; what has changed since is reported
+under `current_state`. Historically, the mapping override endpoint
 overwrites `factor_id` without journalling the prior value, so there is no
 before/after override log; and no field on ActivityRecord carries a GL account or
 cost centre, so no reconciliation to a trial balance is possible. Each is named
@@ -47,7 +49,11 @@ from ..models import (
 # evp-v7: the reviewer-identity gap (inside the hash) is measured across EVERY judgement
 # record, not only the mapping journal, and carries a per-record breakdown — so the gap
 # list of an unchanged run reads differently. Old packs keep evp-v6.
-PACK_VERSION = "evp-v7"
+# evp-v8: every MEASURED gap (reviewer identity, override log, reviewer timestamp) is read
+# from what the run FROZE, never measured live; the live B7 boundary-drift blocker leaves
+# section 9; and everything measured now moves under current_state / current_state_hash.
+# The content_hash of an unchanged run therefore changes once, here, and then stops moving.
+PACK_VERSION = "evp-v8"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
@@ -325,7 +331,21 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
     return block
 
 
-def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict) -> dict:
+def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
+                    boundary_drift: Optional[str] = None) -> dict:
+    """The methodology the run was computed under, as frozen.
+
+    The consolidation block comes from the summary every renderer reads, and that block
+    includes B7 — a LIVE comparison of today's boundary against the one the run froze. In
+    a disclosure that is the point. In this section it moved content_hash whenever an
+    entity was declared after the run, so an assuror holding the stamp read "not this
+    run" for a run that had not changed. B7 is lifted out here and reported under
+    current_state.boundary_drift, where moving is expected.
+    """
+    consolidation = summary_payload.get("consolidation")
+    if boundary_drift and isinstance(consolidation, dict):
+        consolidation = dict(consolidation, blockers=[
+            b for b in (consolidation.get("blockers") or []) if b != boundary_drift])
     return {
         "gwp_set": run.gwp_set,
         "ghgp_standard_version": run.ghgp_standard_version,
@@ -333,7 +353,10 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict) -> 
         "ghgp_boundary_policy_version": run.ghgp_boundary_policy_version,
         "scope3_temporal_basis_version": run.scope3_temporal_basis_version,
         "scope2_residual_mix_version": run.scope2_residual_mix_version,
-        "consolidation": summary_payload.get("consolidation"),
+        "consolidation": consolidation,
+        "consolidation_note": "Frozen verdicts only. Whether the boundary has been edited "
+                              "since this run froze it is a live question, answered under "
+                              "current_state.boundary_drift.",
         "scope2": summary_payload.get("scope2"),
         "residual_mix": summary_payload.get("residual_mix"),
         "scope_assumptions": summary_payload.get("scope_assumptions"),
@@ -426,11 +449,20 @@ _CURRENT_STATE_SECTIONS = (
 
 def _journal_gap(coverage: Optional[dict], item: str, expected_by: str,
                  closed_text: str) -> dict:
-    """A control is CLOSED only if this run's own journal shows it operating."""
+    """A control is CLOSED only if this run's own journal shows it operating.
+
+    `coverage` is the one FROZEN onto the run when it was computed. It used to be measured
+    live, inside content_hash, so a re-map after the run moved the stamp of a run that had
+    not changed. None means the run predates the freeze: NOT MEASURED, never a guess.
+    """
     if coverage is None:
         return {"item": item, "expected_by": expected_by,
-                "why_absent": f"NOT MEASURED for this run. {closed_text}",
-                "what_would_close_it": "Render the pack with journal coverage measured."}
+                "why_absent": f"NOT MEASURED for this run: it was computed before journal "
+                              f"coverage was frozen onto runs, and measuring the journal "
+                              f"today would describe today, not the run. "
+                              f"current_state.journal_coverage shows it as it stands now. "
+                              f"{closed_text}",
+                "what_would_close_it": "Recompute the run, which freezes its coverage."}
     bound, journalled = coverage["bound_activities"], coverage["journalled_activities"]
     if bound and journalled >= bound:
         return {"item": item, "expected_by": expected_by,
@@ -453,52 +485,71 @@ def _journal_gap(coverage: Optional[dict], item: str, expected_by: str,
 # The keys `_identity_gap` cannot do without. Read by name, never defaulted: a dict
 # that lacks one is NOT MEASURED, because `.get(k) or 0` would turn an absent count into
 # a zero and a zero into NOT APPLICABLE — a gate passing over a figure nobody supplied.
-# (The journal-only dict #114 passed here has `human_decisions`, not `judgements`, and is
-# refused for exactly that reason rather than read as "no judgements".)
-_ATTRIBUTION_COUNTS = ("judgements", "by_a_named_person", "by_an_impersonal_credential",
-                       "no_actor_recorded")
+def _attribution_counts():
+    from .attribution import KIND_KEYS
+    return ("judgements",) + tuple(k for k, _ in KIND_KEYS)
+
+
+def _is_count(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def _attribution_unusable(attribution) -> Optional[str]:
     """Why these counts cannot be read, or None. Fails CLOSED on anything odd."""
+    if attribution is None:
+        return ("this run was computed before the judgements it rests on were frozen onto "
+                "it, and measuring the records today would describe today, not the run. "
+                "current_state.judgement_attribution shows them as they stand now")
     if not isinstance(attribution, dict):
         return "the judgement attribution counts were not supplied"
-    for k in _ATTRIBUTION_COUNTS:
-        v = attribution.get(k)
-        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+    counts = _attribution_counts()
+    for k in counts:
+        if not _is_count(attribution.get(k)):
             return f"the attribution count {k!r} is missing or not a count"
     nc = attribution.get("not_captured")
-    if not isinstance(nc, dict) or not isinstance(nc.get("activities"), int) \
-            or isinstance(nc.get("activities"), bool) or nc["activities"] < 0:
+    if not isinstance(nc, dict) or not _is_count(nc.get("activities")):
         return "the count of uncaptured activity declarations is missing"
-    parts = (attribution["by_a_named_person"] + attribution["by_an_impersonal_credential"]
-             + attribution["no_actor_recorded"])
+    parts = sum(attribution[k] for k in counts[1:])
     if parts != attribution["judgements"]:
-        # Shown counts must reconcile: three kinds that do not sum to the total mean one
-        # of the four figures is wrong, and nothing here can tell which.
+        # Shown counts must reconcile: kinds that do not sum to the total mean one of the
+        # figures is wrong, and nothing here can tell which.
         return (f"the attribution counts do not reconcile ({parts} by kind against "
                 f"{attribution['judgements']} judgements)")
     return None
 
 
+def _issuance_sentence(attribution: dict) -> str:
+    """DISCLOSED, never a verdict: named-person judgements whose holder had a token minted
+    by a credential naming no person, or by nobody recorded."""
+    iss = attribution.get("credential_issuance") or {}
+    minted = iss.get("by_a_holder_of_a_token_minted_by_a_credential_naming_no_person") or 0
+    unrecorded = iss.get("by_a_holder_of_a_token_whose_minter_is_unrecorded") or 0
+    out = ""
+    if minted:
+        out += (f" DISCLOSED: {minted} of the judgements naming a person were made by "
+                f"someone holding a token that the shared organisation key (or another "
+                f"credential naming no person) minted — whoever holds that key can act as "
+                f"them, so those name the person the key vouched for.")
+    if unrecorded:
+        out += (f" DISCLOSED: {unrecorded} were made by someone holding a token whose "
+                f"minter was never recorded, so who vouched for it is unknown.")
+    return out
+
+
 def _identity_gap(attribution: Optional[dict]) -> dict:
-    """Reviewer identity, MEASURED across every judgement record this organisation holds.
+    """Reviewer identity, MEASURED on the judgements THIS RUN rests on, as frozen.
 
-    History, because each step corrected the one before. This entry was hard-coded OPEN
-    while authentication had no concept of a person. #114 measured it on the mapping
-    journal; #115 made "attributed" mean a named person, not any credential. But the
-    journal is one of several records of a human judgement — a misstatement accepted
-    uncorrected, a Scope 3 category excluded, the consolidation approach and entity
-    control assertions, the answer to an assuror's finding, the opinion itself — and
-    none of the others named anybody. A CLOSED read off the journal alone closed a
-    control over records it never looked at.
+    History, because each step corrected the one before. Hard-coded OPEN while there was
+    no concept of a person; measured on the mapping journal (#114); "attributed" made to
+    mean a named person (#115); widened to every judgement record (#117). A review of
+    that last step then showed a LIVE measurement misstates a filed run: a re-declaration
+    rewrote an older run's verdict, an `unset` removed a declaration the run had used, and
+    a disposition or opinion recorded later moved the run's content_hash. So the counts
+    now come from `CalculationRun.attribution_statement`, frozen at computation by
+    `services/attribution.freeze_statement`, and nothing measured live reaches this entry.
 
-    So the counts now come from `services/attribution.judgement_attribution`, which
-    holds the one definition of a named person (`actor_kind`, also used by the journal's
-    own summary). "a control is CLOSED only if this run's own journal shows it operating"
-    — the doctrine `_journal_gap` states — applies to every judgement record, and to the
-    activity-level declarations whose decider the platform does not capture at all:
-    those are counted against the claim, not left outside it.
+    A run computed before that freeze is NOT MEASURED. Measuring it today and calling the
+    answer the run's would be the live-for-frozen substitution this replaces.
     """
     item = "Reviewer identity"
     expected_by = "ISSA 5000 / ISAE 3410 — who made each judgement"
@@ -506,45 +557,61 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
     if why_not:
         return {"item": item, "expected_by": expected_by,
                 "why_absent": f"NOT MEASURED for this run: {why_not}.",
-                "what_would_close_it": "Render the pack with the judgement attribution "
-                                       "counts (services/attribution.py)."}
+                "what_would_close_it": "Recompute the run, which freezes who made each "
+                                       "judgement it rests on."}
     total = attribution["judgements"]
     named = attribution["by_a_named_person"]
     impersonal = attribution["by_an_impersonal_credential"]
+    engine = attribution["by_the_engine"]
     unknown = attribution["no_actor_recorded"]
     nc = attribution["not_captured"]
     uncaptured = nc["activities"]
-    by_record = [{k: r.get(k) for k in ("record", "label", "judgements",
-                                        "by_a_named_person", "by_an_impersonal_credential",
+    by_record = [{k: r.get(k) for k in ("record", "label", "judgements", "by_a_named_person",
+                                        "by_an_impersonal_credential", "by_the_engine",
                                         "no_actor_recorded")}
                  for r in (attribution.get("by_record") or []) if r.get("judgements")]
+    live_only = [r.get("label") for r in (attribution.get("measured_live_only") or [])]
+    basis = (" Measured on the judgements this run rests on, frozen when it was computed: "
+             "Scope 3 screens and entity assertions from the run's own frozen copies, which "
+             "carry their decider; bindings, dispositions and the consolidation approach "
+             "have no per-row frozen copy, so their decider was captured into this "
+             "statement at computation.")
+    if live_only:
+        basis += (f" Made only after a run, and so measured live under current_state "
+                  f"rather than here: {'; '.join(live_only)}.")
+    disclosure = _issuance_sentence(attribution)
+    common = {"judgements_by_record": by_record,
+              "credential_issuance": attribution.get("credential_issuance"),
+              "frozen_at": attribution.get("frozen_at")}
 
     if total == 0 and uncaptured == 0:
         return {"item": item, "expected_by": expected_by,
-                "why_absent": "NOT APPLICABLE to this run: this organisation's records hold "
-                              "no human judgement — no binding decision, misstatement "
-                              "disposition, Scope 3 screen, boundary declaration or "
-                              "assurance outcome — so there is no judgement to attribute.",
-                "judgements_by_record": by_record,
-                "what_would_close_it": "Not applicable."}
+                "why_absent": "NOT APPLICABLE to this run: it rests on no human judgement "
+                              "— no binding by a person, disposition, Scope 3 screen or "
+                              "boundary declaration — so there is none to attribute." + basis,
+                "what_would_close_it": "Not applicable.", **common}
 
-    if impersonal or unknown or uncaptured:
-        why = (f"OPEN, and measured across every judgement record this organisation "
-               f"holds: {named} of {total} judgements name the individual who made them.")
+    if impersonal or engine or unknown or uncaptured:
+        why = (f"OPEN on this run, and measured: {named} of {total} judgements it rests on "
+               f"name the individual who made them.")
         if unknown:
             why += (f" {unknown} name no actor at all — made before the platform captured "
-                    f"who made them, and not back-filled: inventing a decider for a "
-                    f"filed run is the answer this gap exists to refuse.")
+                    f"who made them (a binding a person made before the journal existed "
+                    f"counts here), and not back-filled: inventing a decider for a filed "
+                    f"run is the answer this gap exists to refuse.")
         if impersonal:
             why += (f" {impersonal} were made with a credential that names no person — "
                     f"the tenant's shared organisation key, or a token issued to a firm "
                     f"rather than an individual. Reporting those as a reviewer would "
                     f"record an ORGANISATION as though it were a person, which is the "
                     f"misleading answer this gap was kept open to avoid.")
+        if engine:
+            why += (f" {engine} were written by the engine — a machine, such as the demo "
+                    f"seed, not a credential and not a person, so nobody made them.")
         if uncaptured:
-            why += (f" {uncaptured} activities carry a preparer-declared scope, GHGP "
-                    f"category or entity attribution, and the platform does not record "
-                    f"who declares those at all.")
+            why += (f" {uncaptured} activities in this run carry a preparer-declared scope, "
+                    f"GHGP category or entity attribution, and the platform does not "
+                    f"record who declares those at all.")
         remedy = []
         if unknown:
             remedy.append("Nothing, for judgements already recorded without an actor: "
@@ -552,28 +619,30 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
         if impersonal:
             remedy.append("For future judgements, have people act under their own user "
                           "credential rather than the shared organisation key.")
+        if engine:
+            remedy.append("Have a person make, or re-make, the judgements the engine "
+                          "wrote.")
         if uncaptured:
             remedy.append("An append-only declaration journal recording who declares an "
                           "activity's scope, GHGP category and entity — not built.")
-        return {"item": item, "expected_by": expected_by, "why_absent": why,
+        return {"item": item, "expected_by": expected_by,
+                "why_absent": why + disclosure + basis,
                 "closed_from": attribution.get("earliest_attributed_at"),
                 "decisions_naming_a_person": named,
-                "decisions_naming_no_person": impersonal + unknown,
-                "judgements_by_record": by_record,
+                "decisions_naming_no_person": impersonal + engine + unknown,
                 "activity_declarations_not_captured": uncaptured,
-                "what_would_close_it": " ".join(remedy)}
+                "what_would_close_it": " ".join(remedy), **common}
 
     kinds = ", ".join(f"{r['judgements']} {r['label']}" for r in by_record)
     return {"item": item, "expected_by": expected_by,
-            "why_absent": f"CLOSED, and measured across every judgement record this "
-                          f"organisation holds: all {total} judgements ({kinds}) name "
-                          f"the INDIVIDUAL who made them, none of them is the tenant's "
-                          f"shared key or an impersonal token, and no activity carries a "
-                          f"declaration whose decider goes unrecorded.",
+            "why_absent": f"CLOSED, and measured on this run: all {total} judgements it "
+                          f"rests on ({kinds}) name the INDIVIDUAL who made them, none of "
+                          f"them is the tenant's shared key, an impersonal token or the "
+                          f"engine, and no activity in it carries a declaration whose "
+                          f"decider goes unrecorded." + disclosure + basis,
             "closed_from": attribution.get("earliest_attributed_at"),
             "decisions_naming_a_person": named,
-            "judgements_by_record": by_record,
-            "what_would_close_it": "Already closed."}
+            "what_would_close_it": "Already closed.", **common}
 
 
 def _evidence_gaps(coverage: Optional[dict] = None,
@@ -631,7 +700,8 @@ def _evidence_gaps(coverage: Optional[dict] = None,
     ]
 
 
-def _hash_over(sections: dict, keys, run_id: int, extra=None) -> str:
+def _hash_over(sections: dict, keys, run_id: int, extra=None,
+               extra_key: str = "evidence_gaps") -> str:
     """SHA-256 over a named subset of the pack — never over its generation time.
 
     `generated_at` is excluded deliberately: a hash that moved every time the pack was
@@ -640,7 +710,7 @@ def _hash_over(sections: dict, keys, run_id: int, extra=None) -> str:
     payload = {"v": PACK_VERSION, "run": run_id,
                "sections": {k: sections[k] for k in keys if k in sections}}
     if extra is not None:
-        payload["evidence_gaps"] = extra
+        payload[extra_key] = extra
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -655,15 +725,20 @@ def _content_hash(sections: dict, gaps: list, run_id: int) -> str:
     return _hash_over(sections, _FROZEN_SECTIONS, run_id, extra=gaps)
 
 
-def _current_state_hash(sections: dict, run_id: int) -> str:
+def _current_state_hash(sections: dict, run_id: int,
+                        current_state: Optional[dict] = None) -> str:
     """The stamp over what the CATALOGUE says today.
 
     Expected to move: it changes when a factor is edited, an activity re-mapped or the
     journal appended to. Comparing it between two packs for one run is how an assuror
     sees that something moved underneath a filed figure — which is the reason those
-    sections are in the pack at all.
+    sections are in the pack at all. It also covers `current_state`: everything the pack
+    MEASURES NOW (who made each judgement as the records stand, the journal's coverage,
+    whether the boundary has been edited since the run) — stamped, but by the stamp
+    that is supposed to move.
     """
-    return _hash_over(sections, _CURRENT_STATE_SECTIONS, run_id)
+    return _hash_over(sections, _CURRENT_STATE_SECTIONS, run_id, extra=current_state,
+                      extra_key="current_state")
 
 
 def build_evidence_pack(db: Session, run: CalculationRun, *,
@@ -688,8 +763,14 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     from ..reports.summary import summary
     from .calc import _utcnow_iso
 
+    from .attribution import judgement_attribution, run_statement
+    from .boundary import boundary_edited_since_run
+
     org = db.get(Organisation, run.organisation_id)
     summary_payload = summary(db, organisation_id=run.organisation_id, run_id=run.id)
+    # LIVE by design (B7), so it is lifted out of the frozen section 9 and reported under
+    # current_state instead.
+    boundary_drift = boundary_edited_since_run(db, run)
 
     sections = {
         "1_inventory_statement": _s1_inventory_statement(db, run),
@@ -701,13 +782,23 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
         "7_completeness_controls": _s7_completeness_controls(db, run, summary_payload),
         "8_data_quality_and_uncertainty": _s8_data_quality_and_uncertainty(
             db, run, summary_payload, uncertainty_iterations),
-        "9_methodology": _s9_methodology(db, run, summary_payload),
+        "9_methodology": _s9_methodology(db, run, summary_payload, boundary_drift),
         "10_readiness_and_standard": _s10_readiness_and_standard(db, run),
         "11_screening_register": _s11_screening_register(db, run),
         "12_mapping_audit": _s12_mapping_audit(db, run),
     }
-    # Measure whether the journal actually covers THIS run's bound activities, rather
-    # than asserting that the control exists.
+    # EVERY MEASURED GAP READS WHAT THE RUN FROZE. The three gaps that are measured rather
+    # than stated — reviewer identity, the override log, the reviewer timestamp — are
+    # inside content_hash, and were measured LIVE: a disposition, a re-map, a Scope 3
+    # screen for another period or the opinion on this very run each moved the stamp of a
+    # run that had not changed. They now read `attribution_statement`, frozen when the run
+    # was computed; a run that predates it reads NOT MEASURED.
+    statement = run_statement(run)
+    gaps = _evidence_gaps((statement or {}).get("journal_coverage"), statement)
+
+    # What the pack MEASURES NOW: the same questions, against the records as they stand.
+    # Shown, because an assuror needs to see what has changed since the run — and stamped
+    # by current_state_hash, which is expected to move, never by content_hash.
     from ..models import ActivityRecord, MappingAuditEvent
     _bound = {a for (a,) in db.query(ActivityRecord.id).filter(
         ActivityRecord.organisation_id == run.organisation_id,
@@ -715,19 +806,20 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     _journalled = {a for (a,) in db.query(MappingAuditEvent.activity_id).filter(
         MappingAuditEvent.organisation_id == run.organisation_id).distinct().all()
         if a in _bound}
-    journal_coverage = {
-        "bound_activities": len(_bound),
-        "journalled_activities": len(_journalled),
-        "unjournalled_activities": len(_bound) - len(_journalled),
-        "note": "Measured on this organisation's bound activities. A control is only "
-                "closed if it can be shown to have operated, not because the code that "
-                "implements it exists.",
+    current_state = {
+        "judgement_attribution": judgement_attribution(db, run.organisation_id),
+        "journal_coverage": {
+            "bound_activities": len(_bound),
+            "journalled_activities": len(_journalled),
+            "unjournalled_activities": len(_bound) - len(_journalled),
+            "note": "Measured NOW on this organisation's bound activities.",
+        },
+        "boundary_drift": boundary_drift,
+        "note": "Measured NOW, so expected to change, and covered by current_state_hash — "
+                "never by content_hash. Includes the judgements that only exist after a "
+                "run (an assuror's findings, their resolution, the opinion) and any "
+                "judgement re-made since this run was computed.",
     }
-    # Who made each judgement — across EVERY record of one, not only the journal — from
-    # the one function that computes it.
-    from .attribution import judgement_attribution
-    attribution = judgement_attribution(db, run.organisation_id)
-    gaps = _evidence_gaps(journal_coverage, attribution)
 
     return {
         "pack": {
@@ -736,14 +828,18 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             "organisation": {"id": org.id if org else run.organisation_id,
                              "name": org.name if org else None},
             "content_hash": _content_hash(sections, gaps, run.id),
-            "current_state_hash": _current_state_hash(sections, run.id),
+            "current_state_hash": _current_state_hash(sections, run.id, current_state),
             "generated_at": _utcnow_iso(),
             "hash_note": "TWO stamps, because the pack contains two kinds of thing. "
                          "content_hash covers the sections derived from FROZEN run state "
                          f"({', '.join(_FROZEN_SECTIONS)}) plus the evidence-gap list: it "
                          "is stable for the life of the run, and a mismatch means the "
-                         "pack is not of that run. current_state_hash covers the sections "
-                         f"describing the catalogue TODAY ({', '.join(_CURRENT_STATE_SECTIONS)}): "
+                         "pack is not of that run. Every gap in that list that is "
+                         "MEASURED reads what the run froze, so nothing done after the run "
+                         "moves it. current_state_hash covers the sections "
+                         f"describing the catalogue TODAY ({', '.join(_CURRENT_STATE_SECTIONS)}) "
+                         "and the current_state block (judgements, journal coverage and "
+                         "boundary drift as they stand now): "
                          "it is EXPECTED to move when a factor is edited, an activity "
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "
@@ -755,11 +851,11 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
         },
         "sections": sections,
         "evidence_gaps": gaps,
-        "journal_coverage": journal_coverage,
-        # The measurement behind the reviewer-identity gap, in full: per record, per kind.
-        # Live and org-wide like journal_coverage, and outside both stamps for the same
-        # reason — the gap entry that quotes it is inside content_hash.
-        "judgement_attribution": attribution,
+        # The FROZEN measurements the gaps quote, in full (None for a run computed before
+        # they were frozen). Inside content_hash through the gaps that read them.
+        "journal_coverage": (statement or {}).get("journal_coverage"),
+        "judgement_attribution": statement,
+        "current_state": current_state,
         "note": "Assembled from the run's frozen state plus, where an assuror needs to "
                 "see it, the CURRENT catalog and mapping state (sections 4, 5, 6, 12). "
                 "This is the evidence an assuror "
