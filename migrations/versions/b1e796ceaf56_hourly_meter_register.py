@@ -1,7 +1,7 @@
 """hourly Scope 2: a register of the metering points an organisation has
 
 Revision ID: b1e796ceaf56
-Revises: 41e341834fa2
+Revises: 834f66d3b500
 Create Date: 2026-12-09 23:00:00.000000
 
 Hourly coverage learned of a meter only from its load rows (`hourly_loads`), so a meter
@@ -29,7 +29,7 @@ import sqlalchemy as sa
 
 
 revision: str = 'b1e796ceaf56'
-down_revision: str = '41e341834fa2'
+down_revision: str = '834f66d3b500'
 branch_labels = None
 depends_on = None
 
