@@ -3388,9 +3388,8 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
     status=Active is explicitly requested.
     """
     from .services.pact_host import (
-        error, link_header, list_footprints, resolve_token,
+        error, link_header, list_footprints, resolve_token, served_document,
     )
-    from .services.pact_store import footprint_view
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
         return JSONResponse(error(auth["code"], auth["message"]), status_code=401)
@@ -3422,34 +3421,66 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
         status=status, valid_on=q.get("validOn"),
         valid_after=q.get("validAfter"), valid_before=q.get("validBefore"))
 
-    body = {"data": [footprint_view(r, include_document=True)["document"]
-                     for r in page["rows"]]}
     headers = {}
     if page["has_more"]:
         keep = {k: q.getlist(k) for k in q.keys() if k not in ("offset",)}
         base = str(request.base_url).rstrip("/")
         headers["Link"] = link_header(base, "/3/footprints", keep,
                                       page["next_offset"])
-    return JSONResponse(body, headers=headers)
+    return _pact_hand_over(
+        request, db, auth, page["rows"], via="list",
+        render=lambda: JSONResponse(
+            {"data": [served_document(r) for r in page["rows"]]}, headers=headers))
+
+
+def _pact_hand_over(request: Request, db: Session, auth: dict, rows: list, *, via: str,
+                    render):
+    """Hand footprints to a PACT partner: RENDER, then record the hand-over and commit,
+    then return the rendered bytes — so nothing is recorded that was not served, and
+    nothing is served that was not recorded (services/pact_holdings.py). Either failure
+    refuses the read with a PACT error (section 4.13.1) and serves nothing."""
+    from sqlalchemy.exc import SQLAlchemyError
+    from .services import pact_holdings
+    from .services.pact_host import error
+    try:
+        response = render()
+    except (ValueError, TypeError):
+        return JSONResponse(error("InternalError", "a stored footprint could not be "
+                                  "rendered as JSON; nothing was served"), status_code=500)
+    try:
+        pact_holdings.hand_over(
+            db, organisation_id=auth["organisation_id"],
+            pact_client_id=auth["pact_client_id"], pf_ids=[r.pf_id for r in rows],
+            via=via, source=f"//{request.url.netloc}/3/events")
+    except SQLAlchemyError:
+        db.rollback()
+        return JSONResponse(error("InternalError", "the hand-over could not be recorded, "
+                                  "so nothing was served; retry"), status_code=500)
+    return response
 
 
 @app.get("/3/footprints/{footprint_id}")
 def pact_get_footprint(footprint_id: str, request: Request,
                        db: Session = Depends(get_db)):
-    """GetFootprint by PACT id."""
+    """GetFootprint by PACT id, compared case-insensitively (RFC 4122). Served with its
+    real status (section 7.2.1), and recorded as held by this partner before it is
+    returned (services/pact_holdings.py)."""
+    from sqlalchemy import func
     from .models import ProductFootprint
-    from .services.pact_host import error, resolve_token
+    from .services.pact_host import error, resolve_token, served_document
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
         return JSONResponse(error(auth["code"], auth["message"]), status_code=401)
     row = db.query(ProductFootprint).filter(
         ProductFootprint.organisation_id == auth["organisation_id"],
         ProductFootprint.direction == "published",
-        ProductFootprint.pf_id == footprint_id).first()
+        func.lower(ProductFootprint.pf_id) == footprint_id.strip().lower()).order_by(
+        ProductFootprint.id).first()
     if row is None:
         return JSONResponse(error("NotFound", f"no footprint with id {footprint_id}"),
                             status_code=404)
-    return JSONResponse({"data": _json.loads(row.document)})
+    return _pact_hand_over(request, db, auth, [row], via="get",
+                           render=lambda: JSONResponse({"data": served_document(row)}))
 
 
 @app.post("/3/events")
@@ -3498,7 +3529,31 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
     * Every OTHER valid event type — `PublishedEvent`, and a `RequestFulfilledEvent` or
       `RequestRejectedEvent` sent to us — is validated and acknowledged with 200 and an
       empty body, and nothing further is done with it: no footprint is fetched or
-      imported as a result. This host does not send `PublishedEvent`s.
+      imported as a result.
+    * A superseded footprint is served with `status` `Deprecated` (section 7.2.1) — by
+      `GET /3/footprints`, `GET /3/footprints/{id}` and in a `RequestFulfilledEvent` —
+      and is otherwise the document as published.
+    * This host QUEUES a `PublishedEvent` (section 5.8.4) for you when a footprint you
+      were handed by any of those three is superseded, or was already superseded when it
+      was handed to you. Each one names ONE footprint in `data.pfIds`: the footprint
+      that was CURRENT when the notice was queued, reached through every supersession
+      known then. A queued notice is not rewritten: if the footprint it names is itself
+      superseded before delivery, the notice still names it — GetFootprint then serves it
+      `Deprecated` — and the newer footprint is queued to you in a notice of its own. You
+      are not told of one you were already handed. A chain that supersedes itself in a
+      cycle has no current footprint, so nothing is queued for it; its footprints are
+      served `Deprecated`. It is delivered exactly as an answer is — same retry schedule,
+      at least once, abandoned after 72 hours — to the events endpoint the data owner
+      configured for you. If none is configured it is NOT delivered: it stays in the data
+      owner's outbox as `undeliverable` until one is configured and it is requeued. A
+      notice that was abandoned, undeliverable or failed is revived — queued again — the
+      next time you are handed a footprint it concerns. Nothing is queued for a footprint
+      you were never handed, nor once your credentials are revoked.
+    * Recording what you were handed is part of a read: if it cannot be recorded, the
+      read is refused with `500` and PACT error code `InternalError`, and nothing is
+      served; retry. Likewise a `RequestCreatedEvent` whose answer was queued but whose
+      check for superseded footprints failed is answered `500` `InternalError`; resend the
+      same event (it is not answered twice).
 
     Not yet verified against the official conformance tool.
     """
@@ -3532,7 +3587,8 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
             event=body, source=f"//{request.url.netloc}/3/events")
         if not out["accepted"]:
             return JSONResponse(error(out["code"], out["message"]),
-                                status_code=403 if out["code"] == "AccessDenied" else 400)
+                                status_code={"AccessDenied": 403,
+                                             "InternalError": 500}.get(out["code"], 400))
     # 200 with an EMPTY body: the spec's "SHOULD return an empty response body". The
     # answer to a request, if any, is already committed to the outbox.
     return Response(status_code=200)
@@ -3980,11 +4036,21 @@ async def import_product_footprint(request: Request,
     A non-conforming document is REFUSED with its errors, never stored and flagged:
     a stored footprint is exactly what later becomes a primary-data factor, and a
     flag is not a barrier once the row exists.
+
+    `503` with `holder_check_completed: false`: the document IS stored, but the check
+    after the commit — supersession both ways, and the look for PACT partners to notify —
+    did not complete. Re-importing the identical document retries it.
     """
     from .services.pact_store import import_footprint
     body = await request.body()
     result = import_footprint(db, org.id, body, direction=direction,
-                              source_url=source_url)
+                              source_url=source_url,
+                              event_source=f"//{request.url.netloc}/3/events")
+    if result.get("holder_check_completed") is False:
+        # Stored (or already held), but the post-commit pass — supersession both ways and
+        # the look for partners to notify — failed. Not a 200: an automated client
+        # retries a non-2xx, and an identical re-import runs the pass again.
+        return JSONResponse(result, status_code=503)
     if result.get("stored"):
         return result
     if result.get("idempotent"):

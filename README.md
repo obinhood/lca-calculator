@@ -154,6 +154,15 @@ HYPOTHESIS_PROFILE=deep pytest tests/test_calculation_properties.py
 `DATABASE_URL` switches SQLite for Postgres with no code change; Alembic reads
 the same value. A `Dockerfile` and `railway.json` are included.
 
+SQLite serialises writers, and a PACT read (`GET /3/footprints`, `GET
+/3/footprints/{id}`) that hands a partner any footprint it does not already hold
+must record that hand-over before it answers. While another write transaction is
+open — an import, a calculation run, the delivery worker — such a read waits for
+SQLite's busy timeout (about 5 s) and then fails closed with a PACT `InternalError`
+500, serving nothing. Only a read of footprints the partner already holds, with no
+update notice due to it, avoids the write. Run a PACT host that serves partners
+alongside writes on Postgres.
+
 ## Data sources
 
 `app/ef_catalog/registry.py` is the researched landscape of emission-factor
@@ -181,11 +190,20 @@ Stated plainly because a reader deciding whether to use this deserves them:
 - **No supplier portal**, and PACT conformance is untested. The API is served but
   has not been run against the official conformance tool, which needs a hosted
   endpoint and a registered test account. Outbound delivery covers the request
-  flow only: the answer to a RequestCreatedEvent is queued with the decision and
-  delivered, with retry and a dead-letter queue, by a cron worker
-  (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin configured for
-  that partner. No PublishedEvent is sent, because nothing records which partner
-  holds which footprint.
+  flow and update notices: the answer to a RequestCreatedEvent is queued with the
+  decision, and a partner that was handed a footprint (by list, by id or in an
+  answer) that is superseded — or already was when handed over — has a PublishedEvent
+  queued naming the chain's current footprint as it stands when queued: one notice per
+  partner per footprint, and a later supersession queues a notice of its own rather
+  than rewriting one already queued. A superseded footprint is served as `Deprecated`.
+  Both are delivered, with retry and a dead-letter queue, by a cron worker
+  (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin configured for that
+  partner; a partner with none configured is not sent anything — its notices are filed
+  `undeliverable` in the outbox, and a dead notice is revived the next time that partner
+  is handed a footprint it concerns. A brand-new footprint is announced to no one; a
+  chain that supersedes itself in a cycle has no current footprint, so its holders are
+  told nothing (its footprints are served `Deprecated`); and footprints served before
+  the hand-over record existed have no recorded holders.
 - **Nothing on the reduction side** — no abatement levers, no MACC, no scenario
   modelling.
 - **No AI-assisted mapping.** The resolver is rule-based plus fuzzy matching.

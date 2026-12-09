@@ -33,6 +33,7 @@ field that is missing is an error and the document is rejected; a conditional
 A PCF that fails validation is never stored as if it had passed.
 """
 import json
+import math
 import re
 from typing import Optional
 
@@ -433,9 +434,46 @@ def kg_co2e_per_declared_unit(summary: dict, *, include_biogenic: bool = False
     return total / amount
 
 
+def _refuse_constant(name: str):
+    raise ValueError(f"{name} is not a JSON number (RFC 8259 numbers are finite)")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} overflows to infinity, which is not a JSON number "
+                         f"(RFC 8259 numbers are finite)")
+    return value
+
+
+def _non_finite_at(obj, path: str = "$") -> Optional[str]:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return path
+    if isinstance(obj, dict):
+        items = ((f"{path}.{k}", v) for k, v in obj.items())
+    elif isinstance(obj, list):
+        items = ((f"{path}[{i}]", v) for i, v in enumerate(obj))
+    else:
+        return None
+    for p, v in items:
+        found = _non_finite_at(v, p)
+        if found:
+            return found
+    return None
+
+
 def parse_document(raw) -> tuple:
-    """(document, error) from JSON text or an already-decoded object."""
+    """(document, error) from JSON text or an already-decoded object.
+
+    NaN, Infinity and numbers that overflow to infinity are REFUSED. Python's json
+    accepts them, but they are not JSON (RFC 8259), so a stored one could never be served
+    again: one such document made every partner's ListFootprints fail.
+    """
     if isinstance(raw, dict):
+        where = _non_finite_at(raw)
+        if where:
+            return None, (f"document is not valid JSON: a non-finite number at {where} "
+                          f"(RFC 8259 numbers are finite)")
         return raw, None
     if isinstance(raw, (bytes, bytearray)):
         try:
@@ -445,7 +483,8 @@ def parse_document(raw) -> tuple:
     if not isinstance(raw, str):
         return None, "document must be JSON text or an object"
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_refuse_constant,
+                            parse_float=_finite_float)
     except ValueError as exc:
         return None, f"document is not valid JSON: {exc}"
     if not isinstance(parsed, dict):

@@ -461,10 +461,22 @@ FRAMEWORKS = {
             "worker to the endpoint a tenant admin configured for that partner — eight "
             "attempts over about 44.6 hours, then a dead-letter queue; an answer not "
             "delivered within 72 hours of acceptance is abandoned rather than sent late.",
-            "NOT BUILT: outbound PublishedEvent (nothing records which partner holds "
-            "which footprint), and a run against the official conformance tool — which "
-            "since April 2025 is the only route to conformant status, peer-to-peer "
-            "testing having been retired and V2 conformance expiring 2026-04-01.",
+            "BUILT — outbound PublishedEvent: every hand-over of a footprint to a partner "
+            "(list, by id, or in a request's answer) is recorded, and a superseded "
+            "footprint is served with status Deprecated. A partner that was handed any "
+            "footprint of a supersession chain — including one already superseded when "
+            "handed over — has a PublishedEvent queued naming each current footprint of "
+            "that chain as it stands when queued (a later supersession is queued as a "
+            "notice of its own), one per partner per footprint, through the same queue, "
+            "retry and 72-hour abandonment; a notice that died is revived the next time "
+            "that partner is handed a footprint it concerns. It is delivered only to a "
+            "partner whose events endpoint the tenant admin has configured; for one "
+            "without, it is filed undeliverable in the outbox. A brand-new footprint is "
+            "announced to no one; partners find it by listing. A chain that supersedes "
+            "itself in a cycle has no current footprint, so its holders are told nothing.",
+            "NOT BUILT: a run against the official conformance tool — which since April "
+            "2025 is the only route to conformant status, peer-to-peer testing having "
+            "been retired and V2 conformance expiring 2026-04-01.",
         ],
     },
 

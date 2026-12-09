@@ -185,7 +185,7 @@ def resolve_token(db: Session, authorization: Optional[str]) -> dict:
                 "message": "the organisation that issued these credentials has revoked "
                            "access"}
     return {"ok": True, "organisation_id": row.organisation_id,
-            "client_id": row.client_id}
+            "client_id": row.client_id, "pact_client_id": client.id}
 
 
 # --- filtering ---------------------------------------------------------------
@@ -259,6 +259,18 @@ def list_footprints(db: Session, organisation_id: int, *, limit: int = DEFAULT_L
     return {"rows": page, "total_matched": len(hits),
             "has_more": (offset + limit) < len(hits),
             "next_offset": offset + limit}
+
+
+def served_document(row: ProductFootprint) -> dict:
+    """A published footprint as it is handed to a partner: the stored document, with its
+    `status` the row's. Section 7.2: after creation a footprint MUST NOT change "EXCEPT
+    for changing its status property to Deprecated", and 7.2.1: "The old PCF MUST have its
+    status set to Deprecated". The stored document is kept verbatim, as received; serving
+    it verbatim served a superseded footprint as Active — under `status=Deprecated` too."""
+    doc = json.loads(row.document)
+    if row.status in ("Active", "Deprecated"):
+        doc["status"] = row.status
+    return doc
 
 
 def link_header(base_url: str, path: str, params: dict, next_offset: int) -> str:
@@ -382,6 +394,17 @@ def build_response_event(kind: str, *, request_event_id: str, source: str,
                                 "message": "no footprints matched the request"}
     return {"type": etype, "specversion": "1.0", "id": str(uuid.uuid4()),
             "source": source, "time": _iso(_now()), "data": data}
+
+
+def build_published_event(pf_ids: list, *, source: str) -> dict:
+    """A PublishedEvent (section 5.8.4): `data.pfIds` lists the footprints "published or
+    updated", each a UUID; the recipient fetches them with GetFootprint (section 6.2.2)."""
+    import uuid
+    if not pf_ids:
+        raise ValueError("a PublishedEvent names at least one footprint")
+    return {"type": EVENT_TYPES["published"], "specversion": "1.0",
+            "id": str(uuid.uuid4()), "source": source, "time": _iso(_now()),
+            "data": {"pfIds": list(pf_ids)}}
 
 
 def revoke_client(db: Session, organisation_id: int, client_id: str) -> dict:
