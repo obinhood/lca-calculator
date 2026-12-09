@@ -38,18 +38,24 @@ The tenant's published footprints form a supersession graph (`Chain`): an edge f
 id in a footprint's `precedingPfIds` to the footprint, ids compared case-insensitively
 (RFC 4122). Its HEADS are the footprints nothing has superseded. A partner holding any
 footprint of a chain is queued one PublishedEvent per current head it neither holds nor
-has already been told of; `data.pfIds` names that head and nothing superseded (7.2.1:
-the update is the new id, and it names the old in `precedingPfIds`). The walk is
-transitive both ways and cycle-safe; a chain whose every member is superseded (a cycle)
-has no head and names nothing.
+has already been told of; `data.pfIds` names that head, as it was when the notice was
+queued (7.2.1: the update is the new id, and it names the old in `precedingPfIds`). A
+queued notice is not rewritten: if its head is superseded before delivery, the notice
+still names it — served Deprecated by then — and the new head gets a notice of its own.
+The walk is transitive both ways and cycle-safe. A CYCLE (A names B, B names A — the
+validator does not refuse one) leaves every member superseded, so it has no head, no
+notice is queued for it, and its holders are told nothing; the footprints still read as
+Deprecated.
 
   * When a published footprint is imported naming predecessors, holders of it and of
     everything it transitively replaces are told its heads (`notify_lineage`).
   * When a footprint is handed over that is ALREADY superseded, that partner is told
     its heads (`notify_handed_over`) — a late reader is not left with a dead end.
-  * Each (partner, head) is queued at most once: `pact_outbound_events.published_pf_id`
+  * Each (partner, head) has at most one outbox row: `pact_outbound_events.published_pf_id`
     is unique per partner, and the insert ignores a conflict. So every pass may look
-    again, and does.
+    again, and does. A row that is pending, in flight or delivered counts as told. A DEAD
+    one (abandoned, undeliverable, failed) told nobody, so the next pass that wants that
+    pair revives it rather than counting it (`_queue`).
 
 WHY TWO LOOKS, EACH AFTER A COMMIT
 ----------------------------------
@@ -59,7 +65,9 @@ Each side therefore looks at the OTHER side's state after its own write has comm
 the read commits the hand-over, then reads the status; the import commits the
 supersession, then reads the holders (it also looks inside its own transaction, so a
 crash after the commit loses nothing already visible). Whichever commits second sees
-the first, so one of them queues the notice, and the unique key keeps it to one.
+the first, so one of them queues the notice, and the unique key keeps it to one. Two
+imports of one chain race the same way, and are closed the same way: each re-runs its
+supersession, both directions, after its commit (`pact_store._after_commit`).
 
 WHO GETS WHAT
 -------------
@@ -70,9 +78,11 @@ WHO GETS WHAT
     notices are held by the worker (`pact_delivery`) until the revocation is lifted.
   * A holder with no events endpoint configured is still queued: the worker files the row
     `undeliverable` (no_recipient_endpoint) in the admin's outbox — it is NOT delivered —
-    and it can be requeued once an endpoint is configured. Skipping it would be silent.
+    and it can be requeued once an endpoint is configured; the partner's next read that
+    wants it revives it too. Skipping it would be silent.
 """
 import json
+import logging
 from datetime import datetime
 from typing import Dict, Iterable, List, Optional
 
@@ -83,6 +93,7 @@ from . import pact_outbound as _outbound
 
 VIAS = ("list", "get", "request")
 DEFAULT_EVENT_SOURCE = "/3/events"
+log = logging.getLogger(__name__)
 
 
 def norm(pf_id) -> str:
@@ -222,22 +233,57 @@ def _live_holdings(db: Session, organisation_id: int, pf_ids) -> Dict[int, set]:
 
 def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
            source: Optional[str]) -> int:
-    """Queue one PublishedEvent per (partner, head) not already queued. Partners told of
-    the same head in one pass share its CloudEvent and bytes. Returns how many rows were
-    added. Writes nothing when every pair is already queued. Does NOT commit."""
+    """Queue one PublishedEvent per (partner, head) the partner has not been told. Partners
+    told of the same head in one pass share its CloudEvent and bytes. Returns how many rows
+    were added or revived. Writes nothing when every pair is already told. Does NOT commit.
+
+    TOLD means a row that is pending, in flight or delivered. A DEAD row — abandoned after
+    the retry window, undeliverable for want of an endpoint, or failed — told nobody, and
+    letting it stand would suppress this notice for good: the one row per (partner, head)
+    is the idempotency key. So a dead row is REVIVED: back to pending, due now, a fresh
+    retry budget and abandonment window, its error cleared. Compare-and-set on the status
+    it was read with, so two readers revive it once, and a row the worker or an admin's
+    requeue moved meanwhile is left alone.
+    """
     from .pact_host import build_published_event
     pairs = {(c, h) for c, hs in wants.items() for h in hs}
     if not pairs:
         return 0
-    told = set(db.query(PactOutboundEvent.pact_client_id,
-                        PactOutboundEvent.published_pf_id).filter(
-        PactOutboundEvent.pact_client_id.in_({c for c, _ in pairs}),
-        PactOutboundEvent.published_pf_id.in_({h for _, h in pairs})).all())
-    missing = sorted(pairs - told)
-    if not missing:
-        return 0
+    told, dead = set(), []
+    for rid, c, h, status in db.query(
+            PactOutboundEvent.id, PactOutboundEvent.pact_client_id,
+            PactOutboundEvent.published_pf_id, PactOutboundEvent.status).filter(
+            PactOutboundEvent.pact_client_id.in_({c for c, _ in pairs}),
+            PactOutboundEvent.published_pf_id.in_({h for _, h in pairs})).order_by(
+            PactOutboundEvent.id).all():
+        if (c, h) not in pairs:
+            continue
+        told.add((c, h))
+        if status in _outbound.DEAD_LETTER_STATUSES:
+            dead.append((rid, c, h, status))
     now = _outbound.utcnow()
     now_iso, until = _outbound.iso(now), _outbound.abandon_after(now)
+    revived = 0
+    for rid, c, h, status in dead:
+        n = db.query(PactOutboundEvent).filter(
+            PactOutboundEvent.id == rid, PactOutboundEvent.status == status).update(
+            {PactOutboundEvent.status: "pending",
+             PactOutboundEvent.attempt_count: 0,
+             PactOutboundEvent.next_attempt_at: now_iso,
+             PactOutboundEvent.closed_at: None,
+             PactOutboundEvent.abandon_after: until,
+             PactOutboundEvent.last_error: None,
+             PactOutboundEvent.last_error_class: None,
+             PactOutboundEvent.last_status_code: None},
+            synchronize_session=False)
+        if n:
+            revived += 1
+            log.info("pact published event revived", extra={"fields": {
+                "outbound_event_id": rid, "pact_client_id": c, "published_pf_id": h,
+                "was": status}})
+    missing = sorted(pairs - told)
+    if not missing:
+        return revived
     events = {}
     for _, h in missing:
         if h not in events:
@@ -250,7 +296,7 @@ def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
              "created_at": now_iso, "abandon_after": until} for c, h in missing]
     stmt = _insert_for(db)(PactOutboundEvent).values(rows).on_conflict_do_nothing(
         index_elements=["pact_client_id", "published_pf_id"])
-    return db.execute(stmt).rowcount or 0
+    return revived + (db.execute(stmt).rowcount or 0)
 
 
 def notify_lineage(db: Session, *, organisation_id: int, pf_id: str,

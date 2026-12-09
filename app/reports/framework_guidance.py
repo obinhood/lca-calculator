@@ -466,10 +466,14 @@ FRAMEWORKS = {
             "footprint is served with status Deprecated. A partner that was handed any "
             "footprint of a supersession chain — including one already superseded when "
             "handed over — has a PublishedEvent queued naming each current footprint of "
-            "that chain, once, through the same queue, retry and 72-hour abandonment. It "
-            "is delivered only to a partner whose events endpoint the tenant admin has "
-            "configured; for one without, it is filed undeliverable in the outbox. A "
-            "brand-new footprint is announced to no one; partners find it by listing.",
+            "that chain as it stands when queued (a later supersession is queued as a "
+            "notice of its own), one per partner per footprint, through the same queue, "
+            "retry and 72-hour abandonment; a notice that died is revived the next time "
+            "that partner is handed a footprint it concerns. It is delivered only to a "
+            "partner whose events endpoint the tenant admin has configured; for one "
+            "without, it is filed undeliverable in the outbox. A brand-new footprint is "
+            "announced to no one; partners find it by listing. A chain that supersedes "
+            "itself in a cycle has no current footprint, so its holders are told nothing.",
             "NOT BUILT: a run against the official conformance tool — which since April "
             "2025 is the only route to conformant status, peer-to-peer testing having "
             "been retired and V2 conformance expiring 2026-04-01.",

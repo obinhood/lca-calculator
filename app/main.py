@@ -3535,15 +3535,20 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       and is otherwise the document as published.
     * This host QUEUES a `PublishedEvent` (section 5.8.4) for you when a footprint you
       were handed by any of those three is superseded, or was already superseded when it
-      was handed to you. Each one names ONE footprint in `data.pfIds`: a CURRENT one,
-      reached through every later supersession, never one that is itself superseded. You
-      are told of each current footprint once, and not of one you were already handed.
-      Fetch it with GetFootprint. It is delivered exactly as an answer is — same retry
-      schedule, at least once, abandoned after 72 hours — to the events endpoint the data
-      owner configured for you. If none is configured it is NOT delivered: it stays in the
-      data owner's outbox as `undeliverable` until one is configured and it is requeued.
-      Nothing is queued for a footprint you were never handed, nor once your credentials
-      are revoked.
+      was handed to you. Each one names ONE footprint in `data.pfIds`: the footprint
+      that was CURRENT when the notice was queued, reached through every supersession
+      known then. A queued notice is not rewritten: if the footprint it names is itself
+      superseded before delivery, the notice still names it — GetFootprint then serves it
+      `Deprecated` — and the newer footprint is queued to you in a notice of its own. You
+      are not told of one you were already handed. A chain that supersedes itself in a
+      cycle has no current footprint, so nothing is queued for it; its footprints are
+      served `Deprecated`. It is delivered exactly as an answer is — same retry schedule,
+      at least once, abandoned after 72 hours — to the events endpoint the data owner
+      configured for you. If none is configured it is NOT delivered: it stays in the data
+      owner's outbox as `undeliverable` until one is configured and it is requeued. A
+      notice that was abandoned, undeliverable or failed is revived — queued again — the
+      next time you are handed a footprint it concerns. Nothing is queued for a footprint
+      you were never handed, nor once your credentials are revoked.
     * Recording what you were handed is part of a read: if it cannot be recorded, the
       read is refused with `500` and PACT error code `InternalError`, and nothing is
       served; retry. Likewise a `RequestCreatedEvent` whose answer was queued but whose
@@ -4031,12 +4036,21 @@ async def import_product_footprint(request: Request,
     A non-conforming document is REFUSED with its errors, never stored and flagged:
     a stored footprint is exactly what later becomes a primary-data factor, and a
     flag is not a barrier once the row exists.
+
+    `503` with `holder_check_completed: false`: the document IS stored, but the check
+    after the commit — supersession both ways, and the look for PACT partners to notify —
+    did not complete. Re-importing the identical document retries it.
     """
     from .services.pact_store import import_footprint
     body = await request.body()
     result = import_footprint(db, org.id, body, direction=direction,
                               source_url=source_url,
                               event_source=f"//{request.url.netloc}/3/events")
+    if result.get("holder_check_completed") is False:
+        # Stored (or already held), but the post-commit pass — supersession both ways and
+        # the look for partners to notify — failed. Not a 200: an automated client
+        # retries a non-2xx, and an identical re-import runs the pass again.
+        return JSONResponse(result, status_code=503)
     if result.get("stored"):
         return result
     if result.get("idempotent"):

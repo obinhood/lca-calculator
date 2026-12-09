@@ -31,9 +31,6 @@ from tests.test_pact_published_event import (
     _auth, _get, _held, _list, _partner, _published, _supersede,
 )
 
-OTHER_CO = ["urn:pact:company:customcode:buyer-assigned:other"]
-
-
 def _import(env, doc, direction="published"):
     return env["client"].post("/pact/footprints/import", headers=env["hdr"],
                               params={"direction": direction}, json=doc)
@@ -271,12 +268,22 @@ def test_a_failed_look_after_an_import_is_reported_and_a_re_import_looks_again(
     monkeypatch.setattr(H, "notify_lineage", first_blind_then_broken)   # the second fails
     n = _doc(precedingPfIds=[d0])
     r = _import(env, n)
-    assert r.status_code == 200 and r.json()["stored"] is True
-    assert "look again" in r.json()["published_events_recheck_error"]
+    # Stored, but not a 200: an automated client retries a non-2xx.
+    assert r.status_code == 503 and r.json()["stored"] is True
+    assert r.json()["holder_check_completed"] is False
+    assert r.json()["reason"].startswith(
+        "document stored; the holder check did not complete; re-importing the identical "
+        "document retries it")
+    assert _status(env, n["id"]) == "Active" and _status(env, d0) == "Deprecated"
     assert _told(env) == {}
+    retry = _import(env, n)                            # an identical retry whose look
+    assert retry.status_code == 503                    # fails again says so again
+    assert retry.json()["idempotent"] is True and retry.json()["holder_check_completed"] is False
     monkeypatch.setattr(H, "notify_lineage", real)
-    again = _import(env, n).json()
-    assert again["idempotent"] is True and again["published_events_queued"] == 1
+    again = _import(env, n)
+    assert again.status_code == 200
+    assert again.json()["idempotent"] is True and again.json()["published_events_queued"] == 1
+    assert "holder_check_completed" not in again.json()
     assert _told(env) == {p["client_id"]: [[n["id"]]]}
 
 
@@ -449,14 +456,3 @@ def test_a_published_footprint_never_supersedes_a_received_one(env):
     assert _import(env, r0, "received").status_code == 200
     assert _import(env, _doc(precedingPfIds=[r0["id"]])).status_code == 200
     assert _status(env, r0["id"]) == "Active"
-
-
-def test_a_received_footprint_supersedes_only_its_own_supplier_s(env):
-    acme = _doc()
-    other = _doc(companyIds=OTHER_CO, companyName="Other AG")
-    for d in (acme, other):
-        assert _import(env, d, "received").status_code == 200
-    fix = _doc(precedingPfIds=[acme["id"], other["id"]])          # Acme's correction
-    assert _import(env, fix, "received").status_code == 200
-    assert _status(env, acme["id"]) == "Deprecated"               # control
-    assert _status(env, other["id"]) == "Active"

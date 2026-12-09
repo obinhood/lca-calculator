@@ -249,7 +249,7 @@ def test_an_out_of_order_supersession_names_the_current_footprint_only(env):
 
 def test_a_received_footprint_is_never_named_and_never_supersedes_a_published_one(env):
     """W was RECEIVED from a supplier, naming the tenant's own N: supersession does not
-    cross sources (pact_store._same_source), so N stays current and is what is named."""
+    cross sources (pact_store._supersede), so N stays current and is what is named."""
     d0 = env["docs"][0]["id"]
     _list(env, env["creds"])
     n = _doc(precedingPfIds=[d0])

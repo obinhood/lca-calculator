@@ -1,6 +1,6 @@
 """PACT: record which partner has been handed which published footprint, and tell it once
 
-Revision ID: 956fdeed261e
+Revision ID: f4131847f67d
 Revises: f5753cfb5075
 Create Date: 2026-12-09 18:00:00.000000
 
@@ -22,18 +22,24 @@ lookup a supersession does. TENANT_DIRECT, exported, and admin-only (access stat
 pact_outbound_events.published_pf_id
 ------------------------------------
 The one footprint a PublishedEvent announces; NULL for a request's answer. UNIQUE with
-pact_client_id, so a partner is told of each current footprint once although the import
-and the read each look again after their commits (services/pact_holdings.py).
+pact_client_id, so a partner has one notice of each current footprint although the import
+and the read each look again after their commits; a notice that died is revived on that
+row rather than duplicated (services/pact_holdings.py).
 
 Additive: one new table, one new nullable column and its unique index; nothing back-filled.
 Footprints served before this revision have no record, so their holders are not notified
 when they are superseded; the table fills as partners read.
+
+A NEW revision id. An earlier draft of this change shipped as 956fdeed261e revising
+431092e0db2e; a database that ran it is not silently treated as up to date by this one —
+`alembic upgrade` stops on the unknown revision. Downgrade it with the earlier
+draft's code (`alembic downgrade -1`), then upgrade with this.
 """
 from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = '956fdeed261e'
+revision: str = 'f4131847f67d'
 down_revision: str = 'f5753cfb5075'
 branch_labels = None
 depends_on = None
