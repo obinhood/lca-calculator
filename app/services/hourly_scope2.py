@@ -30,6 +30,7 @@ THREE THINGS THIS REFUSES TO DO
    rejected certificate is counted and reported rather than quietly dropped.
 """
 import json
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Optional
@@ -43,33 +44,105 @@ from ..models import (
 
 HOURLY_SCOPE2_VERSION = "s2h-v1"
 
-# Certificates whose production window spans more than one hour are apportioned
-# EVENLY across the hours they cover. EnergyTag granular certificates are issued
+# Certificates whose production window spans more than one hour are apportioned at an
+# EVEN RATE over the window: each hour takes the fraction of the window it covers (for
+# an hour-aligned window, an equal share per hour). EnergyTag granular certificates are issued
 # per hour, so this is a tolerance for imperfect inputs rather than the expected
 # case — and it is disclosed per statement, because even apportionment is an
 # assumption about a generation profile nobody measured.
 _EPS_KWH = 1e-9
 
 
-def _parse_hour(value: Optional[str]) -> Optional[datetime]:
-    """ISO-8601 to a UTC-naive datetime, or None. Never guesses a format."""
+# A trailing UTC designator or offset: "Z", "+02:00", "-0500", "+05". Searched for only
+# AFTER the date, so the "-01" of "2027-01-01" is never read as an offset.
+_OFFSET = re.compile(r"(?:([Zz])|([+-])(\d{2}):?(\d{2})?)$")
+_DATE_ONLY = "%Y-%m-%d"
+_FORMATS = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M", "%Y-%m-%dT%H", _DATE_ONLY)
+
+
+def _parse_instant(value) -> Optional[tuple]:
+    """(UTC-naive datetime, offset was stated, has a time of day), or None.
+
+    An explicit offset is CONVERTED: "13:00:00+02:00" is 11:00 UTC and "13:00:00-05:00"
+    is 18:00 UTC. ("Z" is +00:00.) This used to drop a "+hh:mm" — storing the hour two
+    hours late — and refuse a "-hh:mm" outright.
+
+    A value with NO offset is read as UTC. That is the documented meaning of every hour
+    column here (models: "ISO-8601 UTC"), of the reporting-period dates the window is
+    cut from, and of every row already stored, so it is a statement in UTC rather than
+    an unknown zone; the CSV upload counts such rows in its response so a file exported
+    in local time is visible. An offset that is not a real one ("+25:00", "+garbage")
+    makes the value unparseable — never ignored.
+    """
     if not value or not isinstance(value, str):
         return None
-    s = value.strip().replace("Z", "").replace("z", "")
-    if "+" in s[10:]:
-        s = s[:10] + s[10:].split("+")[0]
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
-                "%Y-%m-%d %H:%M", "%Y-%m-%dT%H", "%Y-%m-%d"):
+    s = value.strip()
+    head, tail = s[:10], s[10:]
+    offset = None
+    m = _OFFSET.search(tail)
+    if m:
+        if m.group(1):
+            offset = timedelta(0)
+        else:
+            hh, mm = int(m.group(3)), int(m.group(4) or 0)
+            if hh > 23 or mm > 59:
+                return None
+            offset = timedelta(hours=hh, minutes=mm) * (1 if m.group(2) == "+" else -1)
+        tail = tail[:m.start()]
+    for fmt in _FORMATS:
         try:
-            return datetime.strptime(s, fmt)
+            dt = datetime.strptime(head + tail, fmt)
         except ValueError:
             continue
+        return (dt - offset if offset is not None else dt,
+                offset is not None, fmt != _DATE_ONLY)
     return None
+
+
+def _parse_hour(value: Optional[str]) -> Optional[datetime]:
+    """ISO-8601 to a UTC-naive datetime, or None. Never guesses a format.
+
+    An explicit offset is converted to UTC; no offset means UTC (see _parse_instant).
+    """
+    parsed = _parse_instant(value)
+    return parsed[0] if parsed else None
 
 
 def _hour_key(dt: datetime) -> str:
     """The canonical hour bucket: everything is attributed to the hour it starts in."""
     return dt.replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%dT%H:00:00")
+
+
+def _on_the_hour(dt: datetime) -> bool:
+    return dt.minute == 0 and dt.second == 0 and dt.microsecond == 0
+
+
+def hour_start_key(value) -> tuple:
+    """(canonical UTC hour key, None) for a value that names the START of one UTC hour,
+    else (None, rejection dict).
+
+    Every writer of an hourly row stores this key and nothing else, so one hour has one
+    spelling: "…T00:00:00", "…T00:00:00Z", "…T00:00Z" and "…T00:00:00+00:00" are one
+    row, not four rows the matcher sums. Refused rather than bucketed:
+      * a value off the hour ("00:15", or "13:00+05:30", which is 07:30 UTC). It is part
+        of an hour, or an hour straddling two; either way storing it as an hour would
+        let a partial hour look complete, and summing quarters is the caller's job (or
+        the Green Button importer's, which checks every hour is fully covered);
+      * a date with no time ("2027-01-01"), which reads as midnight but is as likely to
+        be a daily total as the 00:00 hour.
+    The `reason` strings are part of the CSV endpoint's response contract.
+    """
+    parsed = _parse_instant(value)
+    if parsed is None:
+        return None, {"reason": "unparseable hour_start", "value": value}
+    dt, _, has_time = parsed
+    if not has_time:
+        return None, {"reason": "hour_start has no time of day", "value": value}
+    if not _on_the_hour(dt):
+        return None, {"reason": "hour_start is not the start of a UTC hour", "value": value,
+                      "utc": dt.strftime("%Y-%m-%dT%H:%M:%S")}
+    return _hour_key(dt), None
 
 
 def _hours_between(start: datetime, end: datetime) -> list:
@@ -103,17 +176,28 @@ def deliverable_regions(db: Session, organisation_id: int) -> dict:
 
 def _load_by_hour(db: Session, organisation_id: int,
                   start: datetime, end: datetime) -> tuple:
-    """{(hour, region): kwh}, the metering points, unparseable rows, and load quality.
+    """{(hour, region): kwh}, the metering points, unparseable rows, load quality, and
+    {hour: [ambiguous meter-hours]}.
 
     Load quality splits the in-period kWh by what its source could say about estimation:
     the part a utility FLAGGED as estimated, and the part from a source that cannot flag
     it at all (CSV, rows written before provenance existed). The second is unknown — it
     is never counted as actual.
+
+    ONE METER-HOUR, ONE ROW — OR THE HOUR IS WITHHELD
+    Rows stored before every writer used one canonical hour key can hold one meter's
+    hour twice ("…T00:00:00" and "…T00:00:00Z"), or hold a row that is not an hour at
+    all ("…T00:15:00", a date with no time). Summing the first double counts; bucketing
+    the second lets a quarter-hour pass for the hour. Neither is guessable, so the whole
+    hour is withheld from scoring — like an unmetered hour, it makes coverage incomplete
+    — and every such meter-hour is reported with what is stored. Nothing is summed and
+    nothing is dropped silently.
     """
     rows = db.query(HourlyLoad).filter(
         HourlyLoad.organisation_id == organisation_id).all()
     by_hour, points, bad = defaultdict(float), set(), 0
     quality = {"estimated_kwh": 0.0, "flag_capable_kwh": 0.0, "estimation_unknown_kwh": 0.0}
+    meter_hours = defaultdict(list)
     for r in rows:
         dt = _parse_hour(r.hour_start)
         if dt is None:
@@ -121,14 +205,35 @@ def _load_by_hour(db: Session, organisation_id: int,
             continue
         if not (start <= dt < end):
             continue
-        by_hour[(_hour_key(dt), _region(r.grid_region))] += r.kwh or 0.0
+        meter_hours[(r.metering_point, r.entity_id, _hour_key(dt))].append(r)
+
+    ambiguous = defaultdict(list)
+    for (point, _entity, hour), held in meter_hours.items():
+        if len(held) > 1 or hour_start_key(held[0].hour_start)[0] is None:
+            held = sorted(held, key=lambda x: x.hour_start)
+            ambiguous[hour].append({
+                "hour": hour, "metering_point": point,
+                "stored_as": [x.hour_start for x in held],
+                "kwh": [x.kwh for x in held],
+                "reason": ("this meter-hour is stored more than once, under different "
+                           "spellings; summing them would double count and choosing one "
+                           "would be a guess") if len(held) > 1 else (
+                          "stored as a time that is not the start of a UTC hour (part of "
+                          "an hour, or a date with no time); it cannot stand for the hour"),
+            })
+
+    for (point, _entity, hour), held in meter_hours.items():
+        if hour in ambiguous:
+            continue
+        r = held[0]
+        by_hour[(hour, _region(r.grid_region))] += r.kwh or 0.0
         points.add(r.metering_point or "default")
         if r.estimated_kwh is None:
             quality["estimation_unknown_kwh"] += r.kwh or 0.0
         else:
             quality["estimated_kwh"] += r.estimated_kwh
             quality["flag_capable_kwh"] += r.kwh or 0.0
-    return dict(by_hour), points, bad, quality
+    return dict(by_hour), points, bad, quality, dict(ambiguous)
 
 
 def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional[int],
@@ -161,10 +266,20 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         full = _hours_between(s, e)
         if len(full) > 1:
             apportioned_multi_hour += 1
-        # Even apportionment across the covered hours. Certificates issued per hour
-        # (the EnergyTag norm) take the whole quantity and this is a no-op.
-        share = (c.kwh or 0.0) / len(full)
+        # Apportioned at an EVEN RATE over the window, so each hour takes the part of
+        # the window it covers. Certificates issued per hour (the EnergyTag norm) take
+        # the whole quantity and this is a no-op; an hour-aligned window splits equally.
+        # A window off the hour used to be split equally per hour TOUCHED, so 03:45-05:15
+        # put a third of its energy in 03:00, which it covers for 15 of its 90 minutes.
+        aligned = _on_the_hour(s) and _on_the_hour(e)
+        window = (e - s).total_seconds()
         for h in hours:
+            if aligned:
+                share = (c.kwh or 0.0) / len(full)
+            else:
+                h0 = datetime.strptime(h, "%Y-%m-%dT%H:00:00")
+                covered = (min(e, h0 + timedelta(hours=1)) - max(s, h0)).total_seconds()
+                share = (c.kwh or 0.0) * covered / window
             by_hour[(h, _region(c.grid_region))].append({
                 "kwh": share,
                 "kg_co2e_per_kwh": c.kg_co2e_per_kwh or 0.0,
@@ -178,20 +293,31 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                             "apportioned_multi_hour": apportioned_multi_hour})
 
 
-def _intensities(db: Session, start: datetime, end: datetime) -> dict:
-    """{(hour, region): {average, residual}} — latest source/version wins per key."""
+def _intensities(db: Session, start: datetime, end: datetime) -> tuple:
+    """({(hour, region): {average, residual}}, rows not on an hour) — latest
+    source/version wins per key.
+
+    A row stored at a time that is not the start of a UTC hour (a half-hourly series'
+    "00:30") is NOT the hour's rate: it used to be bucketed into its hour and, being
+    the latest row, replace the hour's own figure. It is skipped and counted; an hour
+    left without a rate is reported unpriced, never priced at a neighbour's value.
+    """
     rows = db.query(HourlyGridIntensity).order_by(HourlyGridIntensity.id).all()
-    out = {}
+    out, not_hourly = {}, 0
     for r in rows:
         dt = _parse_hour(r.hour_start)
         if dt is None or not (start <= dt < end):
             continue
-        out[(_hour_key(dt), _region(r.grid_region))] = {
+        key, _ = hour_start_key(r.hour_start)
+        if key is None:
+            not_hourly += 1
+            continue
+        out[(key, _region(r.grid_region))] = {
             "average": r.kg_co2e_per_kwh_average,
             "residual": r.kg_co2e_per_kwh_residual,
             "source": r.source, "version": r.version,
         }
-    return out
+    return out, not_hourly
 
 
 def match(db: Session, organisation_id: int, period_id: int) -> dict:
@@ -218,16 +344,22 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # of that day.
     end = end_day + timedelta(days=1)
 
-    loads, points, bad_load_rows, load_quality = _load_by_hour(
+    loads, points, bad_load_rows, load_quality, ambiguous = _load_by_hour(
         db, organisation_id, start, end)
+    ambiguous_rows = [a for h in sorted(ambiguous) for a in ambiguous[h]]
     if not loads:
         return {"available": False, "period_id": period_id,
-                "reason": "no hourly load data for this period; an hourly Scope 2 "
-                          "figure cannot be derived from annual consumption.",
-                "malformed_load_rows": bad_load_rows}
+                "reason": ("every hour of load data in this period is withheld as "
+                           "ambiguous (see ambiguous_load); nothing can be scored until "
+                           "each meter-hour is stored once, on the hour") if ambiguous
+                          else ("no hourly load data for this period; an hourly Scope 2 "
+                                "figure cannot be derived from annual consumption."),
+                "malformed_load_rows": bad_load_rows,
+                "ambiguous_hours": len(ambiguous),
+                "ambiguous_load": ambiguous_rows[:50]}
 
     certs, cert_exclusions = _certificates_by_hour(db, organisation_id, period_id, start, end)
-    intensity = _intensities(db, start, end)
+    intensity, intensity_not_hourly = _intensities(db, start, end)
     links = deliverable_regions(db, organisation_id)
 
     total_load = matched_total = 0.0
@@ -411,12 +543,15 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                 "hourly emissions total is withheld until every hour is priced."
             ) if not priced else None,
             "residual_gaps": sorted(residual_missing_regions),
+            "intensity_rows_not_on_an_hour": intensity_not_hourly,
         },
         "hour_coverage": {
             "hours_in_period": expected_hours,
             "hours_with_load_data": hours_with_load,
             "complete": complete,
             "malformed_load_rows": bad_load_rows,
+            "ambiguous_hours": len(ambiguous),
+            "ambiguous_load": ambiguous_rows[:50],
             "metering_points": sorted(points),
             "load_quality": {
                 "estimated_kwh": round(load_quality["estimated_kwh"], 6),
@@ -433,7 +568,11 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                 f"Load data covers {hours_with_load} of {expected_hours} hours. An "
                 f"unmetered hour is MISSING, not a zero-load hour — scoring it as "
                 f"'load 0, matched 0' would count as perfectly matched and inflate "
-                f"the CFE score. This score describes only the metered hours."),
+                f"the CFE score. This score describes only the metered hours."
+                + (f" {len(ambiguous)} of the missing hours have load data that is "
+                   f"withheld as ambiguous (see ambiguous_load): a meter-hour stored "
+                   f"twice, or a row that does not start on a UTC hour. It is neither "
+                   f"summed nor guessed." if ambiguous else "")),
         },
         "deliverability": {
             "declared_links": {k: sorted(v) for k, v in sorted(links.items())},

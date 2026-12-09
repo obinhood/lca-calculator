@@ -1,13 +1,21 @@
 """The ONE rule for storing an hour of metered load, shared by every ingestion path.
 
 Hourly load arrives two ways — the CSV upload and the Green Button (ESPI) import — and
-both end in the same row. The row-level checks (a parseable hour, a finite non-negative
+both end in the same row. The row-level checks (an hour start, a finite non-negative
 kWh, a grid region) and the upsert live here so that neither path can hold a partial
 copy of them: a rule tightened in one copy and not the other is how a value one path
 refuses gets stored by the other.
 
 A rejected row is ABSENT, never stored as zero. The matcher reports an absent hour as a
 coverage gap; a zero-load hour would score as perfectly matched.
+
+ONE HOUR, ONE KEY
+Every row is stored under `hourly_scope2.hour_start_key`: the canonical UTC hour, so
+"…T00:00:00Z", "…T00:00Z" and "…+00:00" upsert onto the "…T00:00:00" row instead of
+becoming three more rows the matcher would sum. A value that does not start a UTC hour
+is refused here, for every writer. Rows written before this rule may still hold an hour
+under another spelling; a write into such an hour is refused (`differently_spelled_hours`)
+because which stored row it replaces is unknown — and the matcher withholds that hour.
 
 PROVENANCE IS WRITTEN ON EVERY WRITE, INSERT OR OVERWRITE
 An overwrite that updated `kwh` but left `source_file`, `source_format`, `source_ref`
@@ -21,57 +29,72 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import HourlyLoad
-from .hourly_scope2 import _hour_key, _parse_hour
+from .hourly_scope2 import _hour_key, _parse_hour, _parse_instant, hour_start_key
 
 SOURCE_FORMAT_CSV = "csv"
 
 
 def check_load_row(hour_start: str, kwh, grid_region: str) -> tuple:
-    """(kwh as float, None) when the row may be stored, else (None, rejection).
+    """(kwh as float, canonical hour key, None) when the row may be stored, else
+    (None, None, rejection).
 
-    The rejection is a dict with a `reason` (and, for an unparseable hour, the offending
+    The rejection is a dict with a `reason` (and, for a bad hour, the offending
     `value`). The reason strings are part of the CSV endpoint's response contract.
     """
-    if _parse_hour(hour_start) is None:
-        return None, {"reason": "unparseable hour_start", "value": hour_start}
+    key, rejection = hour_start_key(hour_start)
+    if rejection is not None:
+        return None, None, rejection
     try:
         value = float(kwh)
     except (TypeError, ValueError):
-        return None, {"reason": "non-numeric kwh"}
+        return None, None, {"reason": "non-numeric kwh"}
     if not math.isfinite(value) or value < 0:
-        return None, {"reason": "kwh must be finite and >= 0"}
+        return None, None, {"reason": "kwh must be finite and >= 0"}
     if not grid_region:
-        return None, {"reason": "missing grid_region"}
-    return value, None
+        return None, None, {"reason": "missing grid_region"}
+    return value, key, None
 
 
 def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
                    grid_region: str, metering_point: str, source_file: Optional[str],
                    source_format: str, estimated_kwh: Optional[float] = None,
-                   source_ref: Optional[str] = None) -> tuple:
+                   source_ref: Optional[str] = None,
+                   spellings: Optional[dict] = None) -> tuple:
     """Check one row and upsert it: (rejection or None, kWh it replaced or None).
 
     `estimated_kwh` is the part of this hour the source FLAGGED as estimated. None means
     the source has no way to flag estimation (CSV) — unknown, which is not the same
     answer as 0.0, "the source could have flagged it and did not".
 
+    `spellings` is `differently_spelled_hours` for this metering point, computed ONCE by
+    a caller storing many rows (it is a scan of the meter); None computes it here. Every
+    row this function writes is canonical, so the caller's copy stays valid while it
+    writes.
+
     Whether a writer may replace what is already under `metering_point` is decided by
     the writer for its whole source BEFORE it calls this (green_button_import), never
     hour by hour here: a per-hour rule refuses the colliding hours and keeps the rest,
     which interleaves two meters under one name. A CSV row names its own meter.
     """
-    value, rejection = check_load_row(hour_start, kwh, grid_region)
+    value, key, rejection = check_load_row(hour_start, kwh, grid_region)
     if rejection is not None:
         return rejection, None
+    if spellings is None:
+        spellings = differently_spelled_hours(db, organisation_id, metering_point)
+    clash = spellings.get(key)
+    if clash:
+        return {"reason": f"this hour is already stored for this metering point as "
+                          f"{sorted(clash)}; storing it again under another spelling "
+                          f"would double count it"}, None
     from .calc import _utcnow_iso
     existing = db.query(HourlyLoad).filter(
         HourlyLoad.organisation_id == organisation_id,
         HourlyLoad.metering_point == metering_point,
-        HourlyLoad.hour_start == hour_start,
+        HourlyLoad.hour_start == key,
         HourlyLoad.entity_id.is_(None)).first()
     if existing is None:
         db.add(HourlyLoad(organisation_id=organisation_id, metering_point=metering_point,
-                          hour_start=hour_start, kwh=value, grid_region=grid_region,
+                          hour_start=key, kwh=value, grid_region=grid_region,
                           source_file=source_file, source_format=source_format,
                           source_ref=source_ref, estimated_kwh=estimated_kwh,
                           created_at=_utcnow_iso()))
@@ -89,10 +112,10 @@ def differently_spelled_hours(db: Session, organisation_id: int,
                               metering_point: str) -> dict:
     """{canonical hour: {stored spellings}} for rows NOT stored in canonical form.
 
-    The upsert matches `hour_start` as a string, so "2027-01-01T13:00:00Z" and
-    "2027-01-01T13:00:00" are two rows — and the matcher, which parses both to the same
-    hour, sums them. A writer that stores the canonical spelling consults this first
-    and refuses an hour already held under another spelling rather than double count it.
+    The upsert matches `hour_start` as a string, so a row written before every writer
+    stored the canonical key — "2027-01-01T13:00:00Z", or "2027-01-01T13:15:00" — is not
+    found by it, and a second row for that hour would be summed with it. A writer into
+    such an hour is refused rather than double count it.
     """
     out = {}
     for (stored,) in db.query(HourlyLoad.hour_start).filter(
@@ -106,3 +129,52 @@ def differently_spelled_hours(db: Session, organisation_id: int,
         if stored != key:
             out.setdefault(key, set()).add(stored)
     return out
+
+
+def store_csv_rows(db: Session, organisation_id: int, records: list,
+                   source_file: Optional[str]) -> dict:
+    """Store CSV rows [(row number, hour_start, kwh, grid_region, metering_point)].
+
+    One hour named twice for one meter IN THE SAME FILE — "…T00:00:00" and "…T00:00Z",
+    or the same spelling twice — is refused on every row that names it: the file gives
+    two figures for one meter-hour, and keeping either (the last, as an upsert would)
+    is a guess. Rows that fail the row rule are refused with their own reason first,
+    so they cannot make a valid row look duplicated.
+    """
+    rejected, valid = [], []
+    for row, hour_start, kwh, region, point in records:
+        _, key, rejection = check_load_row(hour_start, kwh, region)
+        if rejection is not None:
+            rejected.append({"row": row, **rejection})
+        else:
+            valid.append((row, hour_start, kwh, region, point, key))
+    named = {}
+    for row, *_, point, key in valid:
+        named.setdefault((point, key), []).append(row)
+
+    accepted = replaced = read_as_utc = 0
+    spellings = {}
+    for row, hour_start, kwh, region, point, key in valid:
+        twins = named[(point, key)]
+        if len(twins) > 1:
+            rejected.append({
+                "row": row, "hour_start": key, "rows": twins,
+                "reason": "this hour is named more than once in the file for this "
+                          "metering point; which figure is right is unknown, so none "
+                          "is stored"})
+            continue
+        if point not in spellings:
+            spellings[point] = differently_spelled_hours(db, organisation_id, point)
+        rejection, previous = store_load_row(
+            db, organisation_id, hour_start=hour_start, kwh=kwh, grid_region=region,
+            metering_point=point, source_file=source_file,
+            source_format=SOURCE_FORMAT_CSV, spellings=spellings[point])
+        if rejection is not None:
+            rejected.append({"row": row, **rejection})
+            continue
+        accepted += 1
+        replaced += previous is not None
+        read_as_utc += not _parse_instant(hour_start)[1]
+    rejected.sort(key=lambda r: r["row"])
+    return {"accepted": accepted, "replaced": replaced, "rejected": rejected,
+            "read_as_utc": read_as_utc}

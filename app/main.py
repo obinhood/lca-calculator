@@ -3825,7 +3825,14 @@ def create_granular_certificate(
         technology: Optional[str] = None, production_device_id: Optional[str] = None,
         kg_co2e_per_kwh: float = 0.0,
         org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    """Register an hourly energy attribute certificate (EnergyTag-shaped)."""
+    """Register an hourly energy attribute certificate (EnergyTag-shaped).
+
+    The production window is stored in UTC: an explicit offset is converted, a value
+    with no offset is read as UTC. Stored as given, "13:00+02:00" was matched at 13:00
+    UTC, two hours late — and the window's SQL check compared the strings, not the
+    instants. A window off the hour is accepted (sub-hourly certificates exist) and
+    apportioned at an even rate over the time it covers.
+    """
     from .models import GranularCertificate
     from .services.calc import _utcnow_iso
     from .services.hourly_scope2 import _parse_hour
@@ -3839,6 +3846,8 @@ def create_granular_certificate(
                             detail="production_start/end must be ISO-8601 datetimes")
     if e <= s:
         raise HTTPException(status_code=400, detail="production_end must be after production_start")
+    production_start = s.strftime("%Y-%m-%dT%H:%M:%S")
+    production_end = e.strftime("%Y-%m-%dT%H:%M:%S")
     dup = db.query(GranularCertificate).filter(
         GranularCertificate.issuer == issuer,
         GranularCertificate.certificate_ref == certificate_ref).first()
@@ -3855,7 +3864,8 @@ def create_granular_certificate(
         kg_co2e_per_kwh=kg_co2e_per_kwh, created_at=_utcnow_iso())
     db.add(c); db.commit(); db.refresh(c)
     return {"id": c.id, "issuer": c.issuer, "certificate_ref": c.certificate_ref,
-            "kwh": c.kwh, "grid_region": c.grid_region}
+            "kwh": c.kwh, "grid_region": c.grid_region,
+            "production_start": c.production_start, "production_end": c.production_end}
 
 
 @app.post("/hourly/certificates/{certificate_id}/retire")
@@ -3898,40 +3908,53 @@ def upload_hourly_load(file: UploadFile = File(...),
                        db: Session = Depends(get_db)):
     """Upload metered hourly consumption. CSV: hour_start,kwh,grid_region[,metering_point].
 
+    `hour_start` is the START of a UTC hour. An explicit offset is converted
+    ("13:00+02:00" is 11:00 UTC); a value with NO offset is read as UTC, and
+    `read_as_utc` counts those rows so a file exported in local time is visible. Every
+    spelling of one hour is stored as ONE row: "…T00:00:00", "…T00:00:00Z", "…T00:00Z"
+    and "…+00:00" are the same hour, and a later upload of any of them replaces it. A
+    row that does not start on a UTC hour (a 15-minute interval; a local hour in a
+    half-hour zone) or has no time of day is refused: sum sub-hourly data to the hour
+    first, or import the utility's Green Button file, which checks each hour is complete.
+    An hour named twice for one meter in the same file is refused on both rows.
+
     A row that cannot be parsed is REJECTED and reported, never coerced to zero — an
-    hour silently scored as zero load would count as perfectly matched.
+    hour silently scored as zero load would count as perfectly matched. Capped at
+    MAX_UPLOAD_BYTES and MAX_UPLOAD_ROWS, like the activity upload.
     """
-    from .services.hourly_load_store import SOURCE_FORMAT_CSV, store_load_row
-    raw = file.file.read()
+    from .services.hourly_load_store import store_csv_rows
+    raw = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
         df = pd.read_csv(io_BytesIO(raw))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"could not parse CSV: {exc}")
+    if len(df) > MAX_UPLOAD_ROWS:
+        raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_ROWS} rows")
     df.columns = [c.strip().lower() for c in df.columns]
     required = {"hour_start", "kwh", "grid_region"}
     missing = required - set(df.columns)
     if missing:
         raise HTTPException(status_code=400,
                             detail=f"CSV is missing required column(s): {sorted(missing)}")
-    accepted, rejected = 0, []
-    for i, row in df.iterrows():
-        # pandas reads an empty cell as NaN, and NaN is TRUTHY — so `x or ""`
-        # yields the string "nan", which passes an emptiness check and would store a
-        # load row against a region called "nan" that can never match a certificate.
-        # This is the same trap services/ingestion.py documents.
-        rejection, _replaced = store_load_row(
-            db, org.id, hour_start=_csv_str(row.get("hour_start")), kwh=row.get("kwh"),
-            grid_region=_csv_str(row.get("grid_region")),
-            metering_point=_csv_str(row.get("metering_point")) or "default",
-            source_file=file.filename, source_format=SOURCE_FORMAT_CSV)
-        if rejection is not None:
-            rejected.append({"row": int(i), **rejection})
-            continue
-        accepted += 1
+    # pandas reads an empty cell as NaN, and NaN is TRUTHY — so `x or ""` yields the
+    # string "nan", which passes an emptiness check and would store a load row against a
+    # region called "nan" that can never match a certificate. This is the same trap
+    # services/ingestion.py documents.
+    records = [(int(i), _csv_str(row.get("hour_start")), row.get("kwh"),
+                _csv_str(row.get("grid_region")),
+                _csv_str(row.get("metering_point")) or "default")
+               for i, row in df.iterrows()]
+    result = store_csv_rows(db, org.id, records, file.filename)
     db.commit()
-    return {"accepted": accepted, "rejected": len(rejected), "rejections": rejected[:50],
+    return {"accepted": result["accepted"], "replaced": result["replaced"],
+            "rejected": len(result["rejected"]), "rejections": result["rejected"][:50],
+            "read_as_utc": result["read_as_utc"],
             "note": "Rejected rows are NOT stored as zero-load hours; they are absent, "
-                    "and the matching report counts the resulting hour gap."}
+                    "and the matching report counts the resulting hour gap. Each row is "
+                    "stored under its UTC hour; read_as_utc counts rows that gave no "
+                    "offset and were therefore read as UTC."}
 
 
 @app.post("/hourly/loads/green_button")
@@ -3995,11 +4018,22 @@ def add_hourly_grid_intensity(grid_region: str = Query(...), hour_start: str = Q
     intensity in force for everyone — a multiplier on a reported Scope 2 figure, not
     merely on an uncertainty band.
     """
+    from sqlalchemy.exc import IntegrityError
     from .models import HourlyGridIntensity
     from .services.calc import _utcnow_iso
-    from .services.hourly_scope2 import _parse_hour
-    if _parse_hour(hour_start) is None:
-        raise HTTPException(status_code=400, detail="hour_start must be an ISO-8601 datetime")
+    from .services.hourly_scope2 import hour_start_key
+    # Stored under the canonical UTC hour, like a load row: "…T00:00:00Z" is the same
+    # region-hour-source-version as "…T00:00:00", so the unique key refuses it instead
+    # of a second spelling silently replacing the rate in force. A half-hourly value
+    # ("00:30") is not the hour's rate and is refused rather than allowed to stand in.
+    key, why = hour_start_key(hour_start)
+    if key is None:
+        if why["reason"] == "unparseable hour_start":
+            raise HTTPException(status_code=400,
+                                detail="hour_start must be an ISO-8601 datetime")
+        raise HTTPException(status_code=400, detail=(
+            f"{why['reason']}: {hour_start!r}. Intensity is stored per UTC hour; publish "
+            f"the hour's own figure (average sub-hourly values to the hour first)."))
     for nm, v in (("kg_co2e_per_kwh_average", kg_co2e_per_kwh_average),
                   ("kg_co2e_per_kwh_residual", kg_co2e_per_kwh_residual)):
         if v is not None and (not math.isfinite(v) or v < 0):
@@ -4014,11 +4048,19 @@ def add_hourly_grid_intensity(grid_region: str = Query(...), hour_start: str = Q
                    "impossible — the residual mix has other purchasers' clean "
                    "attributes removed and is always >= the average")
     row = HourlyGridIntensity(
-        grid_region=grid_region, hour_start=hour_start,
+        grid_region=grid_region, hour_start=key,
         kg_co2e_per_kwh_average=kg_co2e_per_kwh_average,
         kg_co2e_per_kwh_residual=kg_co2e_per_kwh_residual,
         source=source, version=version, created_at=_utcnow_iso())
-    db.add(row); db.commit(); db.refresh(row)
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=(
+            f"intensity for {grid_region!r} at {key} from source {source!r} version "
+            f"{version!r} is already registered; publish a new version to change it"))
+    db.refresh(row)
     return {"id": row.id, "grid_region": row.grid_region, "hour_start": row.hour_start}
 
 
