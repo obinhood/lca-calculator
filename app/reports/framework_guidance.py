@@ -51,9 +51,13 @@ FRAMEWORKS = {
             "matched, surplus, rejected as undeliverable, produced in an hour with no "
             "load scored (whether it would have matched is unknown, so it is none of "
             "those and reduces nothing), or never placed in an hour of the period — and "
-            "the breakdown is shown only when it adds up to the certificates held. It "
-            "does NOT feed the annual figures above, because the revision is not in "
-            "force and the current guidance is what applies today.",
+            "the breakdown is shown only when it adds up to the certificates held. "
+            "Even when the report is unavailable (no load can be scored, or the period "
+            "has no hours to read) every certificate held is still listed and checked "
+            "the same way: none can be matched, because there is no load to match "
+            "against, so none is matched, surplus or rejected and none reduces "
+            "anything. It does NOT feed the annual figures above, because the revision "
+            "is not in force and the current guidance is what applies today.",
         ],
     },
     "ghg_protocol_scope3": {
