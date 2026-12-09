@@ -1561,6 +1561,11 @@ def get_run_uncertainty(run_id: int,
     ``correlation`` defaults to ``by_factor`` — lines sharing an emission factor
     share that factor's error. The response also carries the ``independent`` and
     ``perfect`` bounds so the reader sees how much the answer rests on that choice.
+
+    By default the interval is pedigree only. ``include_crosswalk=true`` adds the
+    measured variance of each line's declared classification chain (crosswalk), and is
+    the interval to disclose when any line carries a quantified chain
+    (``crosswalk.lines_with_quantified_chain`` in this response).
     """
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                           CalculationRun.organisation_id == org.id).first()
@@ -4736,9 +4741,9 @@ def get_uncertainty_report(run_id: Optional[int] = None,
                            include_crosswalk: bool = False,
                            org: Organisation = Depends(current_org),
                            db: Session = Depends(get_db)):
-    """Run-scoped alias of /runs/{run_id}/uncertainty.
+    """Run-scoped alias of /runs/{run_id}/uncertainty, include_crosswalk included.
 
-    Same payload; `run_id` moves from the path to a query parameter so the
+    Same payload and parameters; `run_id` moves from the path to a query parameter so the
     registry-driven report UI can call it like every other report instead of
     special-casing one path shape.
     """
