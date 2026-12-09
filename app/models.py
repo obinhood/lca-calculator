@@ -1652,10 +1652,14 @@ class GranularCertificate(Base):
 class HourlyLoad(Base):
     """Metered electricity consumption for one hour, one entity, one grid region.
 
-    A MISSING hour is missing — never a zero. The matcher reports hour coverage and
-    refuses to present a partial period's CFE score as a whole-period figure,
-    because an unmetered hour silently scored as fully matched (load 0, matched 0)
-    would inflate every score toward 100%.
+    A MISSING hour is missing — never a zero. Coverage is per meter: every meter with a
+    row in the period is expected in every hour of it. The matcher reports coverage per
+    meter, labels a partial period's CFE score as covering only the load data that
+    exists rather than presenting it as a whole-period figure, and withholds the
+    period's emissions total, because an unmetered hour silently scored as fully
+    matched (load 0, matched 0) would inflate every score toward 100%, and an unmetered
+    hour's consumption is unknown, not zero. A meter that drew nothing in an hour is
+    recorded with an explicit 0 kWh row: a zero is a statement, a missing row is not.
     """
     __tablename__ = "hourly_loads"
     __table_args__ = (

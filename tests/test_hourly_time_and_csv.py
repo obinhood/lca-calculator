@@ -339,7 +339,9 @@ def test_grid_intensity_is_stored_per_utc_hour(env, monkeypatch):
     assert _intensity(client, ah, "2027-01-01T00:00:00Z", 0.7).status_code == 409
     assert _intensity(client, ah, "2027-01-01", 0.7).status_code == 400
     body = _report(client, hdr, period)
-    assert body["emissions"]["hourly_market_based_kg_co2e"] == 50.0
+    # One metered hour of a day, so this is that hour's contribution; the period's total
+    # is withheld for coverage.
+    assert body["emissions"]["hours_with_load_data"]["unmatched_at_residual_kg_co2e"] == 50.0
 
 
 def test_an_hour_whose_intensity_was_stored_in_halves_is_unpriced(db):
@@ -358,8 +360,8 @@ def test_an_hour_whose_intensity_was_stored_in_halves_is_unpriced(db):
     db.commit()
     e = match(db, org.id, p.id)["emissions"]
     assert e["hourly_market_based_kg_co2e"] is None and e["priced_completely"] is False
-    assert (e["unpriced_kwh"], e["unpriced_hours"], e["unmatched_component_kg_co2e"]) == (
-        100.0, 1, 6.0)
+    assert (e["unpriced_kwh"], e["unpriced_hours"],
+            e["hours_with_load_data"]["unmatched_at_residual_kg_co2e"]) == (100.0, 1, 6.0)
     assert e["intensity_stored_in_pieces"] == [
         {"hour": H00, "grid_region": "GB", "stored_as": [H00, "2027-01-01T00:30:00"]}]
     assert e["intensity_rows_not_on_an_hour"] == 1

@@ -189,13 +189,19 @@ def test_no_hourly_load_refuses_rather_than_deriving_from_annual(db):
 
 def test_missing_residual_leaves_the_hour_unpriced_not_averaged(db):
     """Residual is always >= average, so substituting the average would UNDERSTATE
-    — the failure direction this platform refuses above all others."""
+    — the failure direction this platform refuses above all others.
+
+    Every hour of the day is metered, so pricing is the ONLY reason the total can be
+    withheld here: four hours of a 24-hour period would be withheld for coverage too,
+    and the priced guard could be deleted without this test noticing."""
     org = _org(db)
     p = _period(db, org)
-    for h in _hours(4):
+    for h in _hours():
         _load(db, org, h, 100.0)
-    # Average published, residual withheld.
-    for h in _hours(4):
+    for h in _hours()[:20]:
+        _intensity(db, h, avg=0.4, residual=0.5)
+    # The last four hours: average published, residual withheld.
+    for h in _hours()[20:]:
         db.add(HourlyGridIntensity(grid_region="GB", hour_start=h,
                                    kg_co2e_per_kwh_average=0.4,
                                    kg_co2e_per_kwh_residual=None, source="TEST"))
@@ -203,8 +209,12 @@ def test_missing_residual_leaves_the_hour_unpriced_not_averaged(db):
 
     r = match(db, org.id, p.id)
     em = r["emissions"]
+    assert r["hour_coverage"]["complete"] is True
     assert em["priced_completely"] is False
-    assert em["hourly_market_based_kg_co2e"] is None   # withheld, not 160.0
+    # Withheld, not 1160.0 (20 x 100 x 0.5 + 4 x 100 x 0.4 at the average).
+    assert em["hourly_market_based_kg_co2e"] is None
+    assert em["coverage_reason"] is None
+    assert em["hours_with_load_data"]["sum_is_the_period_total"] is False
     assert em["unpriced_kwh"] == pytest.approx(400.0)
     assert em["unpriced_hours"] == 4
     assert "not substituted" in em["unpriced_reason"] or "NOT substituted" in em["unpriced_reason"]
@@ -221,10 +231,13 @@ def test_no_intensity_row_at_all_is_distinguished_from_a_missing_residual(db):
 
 
 def test_fully_matched_hours_need_no_residual(db):
-    """Nothing is unmatched, so no residual rate is required and the total is priced."""
+    """Nothing is unmatched, so no residual rate is required and the total is priced.
+
+    Over the whole day: three hours of a 24-hour period would leave the total withheld
+    for coverage, which is a different refusal from the one this pins."""
     org = _org(db)
     p = _period(db, org)
-    for h in _hours(3):
+    for h in _hours():
         _load(db, org, h, 100.0)
         _cert(db, org, h, 100.0)
     r = match(db, org.id, p.id)
@@ -237,13 +250,14 @@ def test_certificate_intensity_is_respected_not_assumed_zero(db):
     it into an emissions claim."""
     org = _org(db)
     p = _period(db, org)
-    for h in _hours(2):
+    for h in _hours():
         _load(db, org, h, 100.0)
         _intensity(db, h)
         _cert(db, org, h, 100.0, intensity=0.02)
     r = match(db, org.id, p.id)
-    assert r["emissions"]["matched_component_kg_co2e"] == pytest.approx(4.0)
-    assert r["emissions"]["hourly_market_based_kg_co2e"] == pytest.approx(4.0)
+    # 24 hours x 100 kWh x 0.02.
+    assert r["emissions"]["hours_with_load_data"]["matched_kg_co2e"] == pytest.approx(48.0)
+    assert r["emissions"]["hourly_market_based_kg_co2e"] == pytest.approx(48.0)
 
 
 # --- deliverability ---------------------------------------------------------
@@ -689,7 +703,10 @@ def test_a_certificate_is_spent_once_across_every_region_it_can_serve(db):
         "regions they are deliverable to")
     assert cfe["cfe_score_pct"] == pytest.approx(50.0)
     # The 100 kWh that went unmatched must be priced at the residual mix, not vanish.
-    assert r["emissions"]["hourly_market_based_kg_co2e"] == pytest.approx(50.0)
+    # (One hour of a 24-hour period: the period's total is withheld for coverage, so
+    # this reads the hour's own contribution.)
+    assert r["emissions"]["hours_with_load_data"]["unmatched_at_residual_kg_co2e"] == \
+        pytest.approx(50.0)
 
 
 def test_an_hour_counts_as_fully_matched_only_when_every_region_is(db):

@@ -15,8 +15,20 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import DeliverabilityLink, GranularCertificate, HourlyGridIntensity, HourlyLoad
-from .csv_identifiers import misreadings_among
+from .csv_identifiers import DEFAULT_METER, misreadings_among, text_cell
 from .hourly_time import _hour_key, _hours_between, _on_the_hour, _parse_hour, hour_start_key
+
+
+def meter_of(metering_point: Optional[str]) -> str:
+    """The meter a stored metering_point names, read as the CSV upload reads the cell.
+
+    A row naming no meter — NULL, "" or spaces — is the one unnamed meter, which the CSV
+    upload stores as DEFAULT_METER (`text_cell(cell) or DEFAULT_METER`), so "default"
+    is that meter too: all of them are one bucket, for coverage and for the rule that a
+    meter-hour is held once. The column is NOT NULL today; NULL is read for a row
+    written some other way.
+    """
+    return text_cell(metering_point) or DEFAULT_METER
 
 
 def _region(value: Optional[str]) -> str:
@@ -39,8 +51,13 @@ def deliverable_regions(db: Session, organisation_id: int) -> dict:
 
 def _load_by_hour(db: Session, organisation_id: int,
                   start: datetime, end: datetime) -> tuple:
-    """{(hour, region): kwh}, the metering points, [unreadable rows], load quality, and
-    {hour: [ambiguous meter-hours]}.
+    """{(hour, region): kwh}, the metering points, [unreadable rows], load quality,
+    {hour: [ambiguous meter-hours]}, and {(meter, entity id): {hours it holds a row in}}.
+
+    A meter is `meter_of(metering_point)`, so a row naming no meter is the one unnamed
+    meter however the blank was stored. The last value is what per-meter coverage is
+    counted from (hourly_coverage): every meter with a row in the period is expected in
+    every hour of it.
 
     Load quality splits the in-period kWh by what its source could say about estimation:
     the part a utility FLAGGED as estimated, and the part from a source that cannot flag
@@ -85,7 +102,7 @@ def _load_by_hour(db: Session, organisation_id: int,
             continue
         if not (start <= dt < end):
             continue
-        meter_hours[(r.metering_point, r.entity_id, _hour_key(dt))].append(r)
+        meter_hours[(meter_of(r.metering_point), r.entity_id, _hour_key(dt))].append(r)
 
     ambiguous = defaultdict(list)
     for (point, _entity, hour), held in meter_hours.items():
@@ -102,6 +119,11 @@ def _load_by_hour(db: Session, organisation_id: int,
                           "stored as a time that is not the start of a UTC hour (part of "
                           "an hour, or a date with no time); it cannot stand for the hour"),
             })
+            # One meter held under two blank spellings ("" and "default") shows the
+            # same stored_as twice; the spellings say why it is held twice.
+            if len({x.metering_point for x in held}) > 1:
+                ambiguous[hour][-1]["metering_points_as_stored"] = [
+                    x.metering_point for x in held]
     for hour, entries in _one_meter_two_names(meter_hours).items():
         ambiguous[hour].extend(entries)
 
@@ -110,14 +132,17 @@ def _load_by_hour(db: Session, organisation_id: int,
             continue
         r = held[0]
         by_hour[(hour, _region(r.grid_region))] += r.kwh or 0.0
-        points.add(r.metering_point or "default")
+        points.add(point)
         if r.estimated_kwh is None:
             quality["estimation_unknown_kwh"] += r.kwh or 0.0
         else:
             quality["estimated_kwh"] += r.estimated_kwh
             quality["flag_capable_kwh"] += r.kwh or 0.0
     unreadable.sort(key=lambda u: (u["metering_point"] or "", u["stored_as"] or "", u["id"]))
-    return dict(by_hour), points, unreadable, quality, dict(ambiguous)
+    held_by_meter = defaultdict(set)
+    for (point, entity, hour) in meter_hours:
+        held_by_meter[(point, entity)].add(hour)
+    return dict(by_hour), points, unreadable, quality, dict(ambiguous), dict(held_by_meter)
 
 
 def _one_meter_two_names(meter_hours: dict) -> dict:
