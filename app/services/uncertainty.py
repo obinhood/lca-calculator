@@ -163,8 +163,12 @@ def _load_lines(db: Session, run_id: int, method: str,
         xw = detail.get("crosswalk") or {}
         xw_declared = bool(xw.get("declared"))
         xw_var = xw.get("total_variance") if xw.get("quantifiable") else None
-        xw_applied = isinstance(xw_var, (int, float)) and math.isfinite(xw_var) \
-            and xw_var > 0
+        xw_finite = isinstance(xw_var, (int, float)) and math.isfinite(xw_var)
+        xw_applied = xw_finite and xw_var > 0
+        # A chain MEASURED at exactly zero (every hop one-to-one) was quantified: it
+        # adds nothing because there is nothing to add. Counting it as unquantifiable
+        # told the reader its error was unknown when it had been measured.
+        xw_zero = xw_declared and xw_finite and xw_var == 0
         if include_crosswalk and xw_applied:
             sigma = math.sqrt(sigma ** 2 + xw_var)
 
@@ -182,9 +186,74 @@ def _load_lines(db: Session, run_id: int, method: str,
             "group": group, "unscored": unscored, "clamped": clamped, "basis": basis,
             "crosswalk_declared": xw_declared,
             "crosswalk_variance": xw_var if xw_applied else None,
-            "crosswalk_unquantifiable": xw_declared and not xw_applied,
+            "crosswalk_zero": xw_zero,
+            "crosswalk_unquantifiable": xw_declared and not xw_applied and not xw_zero,
         })
     return out
+
+
+_UNDECLARED_NOTE = (
+    "A line with no declared chain adds nothing — which is NOT the same as carrying "
+    "no crosswalk error. It is unquantified, not absent, and the count above says how "
+    "many lines are in that position.")
+
+
+def _crosswalk_counts(lines: list) -> dict:
+    """Which lines' classification-chain error is measured, measured at zero, unknown
+    or undeclared — by count and by share of line CO2e.
+
+    The ONE place this is counted: propagate() reports it beside a band and the
+    evidence pack reports it beside two, so the two can never disagree. A count alone
+    can mislead — one undeclared line may carry most of the inventory — so each bucket
+    also carries its share of the absolute line CO2e (absolute, so a negative line
+    cannot push a share past 100%).
+    """
+    def _bucket(pred):
+        return [ln for ln in lines if pred(ln)]
+
+    quantified = _bucket(lambda ln: ln["crosswalk_variance"])
+    zero = _bucket(lambda ln: ln["crosswalk_zero"])
+    unquantifiable = _bucket(lambda ln: ln["crosswalk_unquantifiable"])
+    undeclared = _bucket(lambda ln: not ln["crosswalk_declared"])
+    gross = sum(abs(ln["median"]) for ln in lines)
+
+    def _share(bucket):
+        if not gross:
+            return None
+        return round(100.0 * sum(abs(ln["median"]) for ln in bucket) / gross, 2)
+
+    return {
+        "lines_with_declared_chain": sum(1 for ln in lines if ln["crosswalk_declared"]),
+        "lines_with_quantified_chain": len(quantified),
+        "lines_with_chain_quantified_at_zero": len(zero),
+        "lines_declared_but_unquantifiable": len(unquantifiable),
+        "lines_without_a_declared_chain": len(undeclared),
+        "share_of_line_co2e_pct": {
+            "quantified_chain": _share(quantified),
+            "chain_quantified_at_zero": _share(zero),
+            "declared_but_unquantifiable": _share(unquantifiable),
+            "no_declared_chain": _share(undeclared),
+            "basis": "share of the summed absolute CO2e of the lines on this basis",
+        },
+    }
+
+
+def crosswalk_coverage(db: Session, run_id: int, method: str = "location") -> dict:
+    """The crosswalk counts for one run and basis, without sampling anything.
+
+    For a caller that must decide WHETHER a crosswalk band is worth drawing before
+    paying for one. Refuses rather than reporting zeros when there are no lines:
+    "no lines were counted" must never read as "no line declares a chain".
+    """
+    if method not in ("location", "market"):
+        return {"available": False, "reason": "method must be 'location' or 'market'"}
+    lines = _load_lines(db, run_id, method)
+    if not lines:
+        return {"available": False, "method": method,
+                "reason": f"run {run_id} has no emission lines on the {method} basis, "
+                          "so no line could be counted"}
+    return {"available": True, "method": method, "lines": len(lines),
+            **_crosswalk_counts(lines), "undeclared_note": _UNDECLARED_NOTE}
 
 
 def _fingerprint(run_id: int, method: str, correlation: str, iterations: int,
@@ -513,13 +582,7 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
             "total is the inventory, the simulation is a statement about it."),
         "crosswalk": {
             "included": include_crosswalk,
-            "lines_with_declared_chain": sum(1 for l in lines if l["crosswalk_declared"]),
-            "lines_with_quantified_chain": sum(
-                1 for l in lines if l["crosswalk_variance"]),
-            "lines_declared_but_unquantifiable": sum(
-                1 for l in lines if l["crosswalk_unquantifiable"]),
-            "lines_without_a_declared_chain": sum(
-                1 for l in lines if not l["crosswalk_declared"]),
+            **_crosswalk_counts(lines),
             "note": (
                 "Classification-chain variance is added to each line's pedigree "
                 "variance on the log scale, widening the band rather than replacing "
@@ -530,10 +593,7 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
                 "NOT INCLUDED. The interval above reflects factor-and-activity "
                 "pedigree only. Pass include_crosswalk=true to add the declared "
                 "classification chain's measured contribution."),
-            "undeclared_note": (
-                "A line with no declared chain adds nothing — which is NOT the same "
-                "as carrying no crosswalk error. It is unquantified, not absent, and "
-                "the count above says how many lines are in that position."),
+            "undeclared_note": _UNDECLARED_NOTE,
         },
         "coverage": _coverage(db, run, method, lines),
         "sensitivity": _sensitivity(group_var, group_mean, lines, top_n),

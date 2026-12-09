@@ -232,10 +232,12 @@ Stated plainly because a reader deciding whether to use this deserves them:
   choice (pdfplumber is MIT; PyMuPDF is AGPL; OCRmyPDF needs AGPL Ghostscript).
 - **Crosswalks cover published concordances only.** Versioned tables, a
   declared chain per activity frozen onto each line, and its measured variance in
-  the Monte Carlo band are built — but the variance enters the band only when
-  `include_crosswalk=true` is requested (the evidence pack's band does not ask),
-  and a tenant cannot register its own chart-of-accounts → UNSPSC table:
-  concordances are platform-admin reference data with no tenant column.
+  the Monte Carlo band are built — but the variance enters the uncertainty
+  endpoint's band only when `include_crosswalk=true` is requested (the evidence
+  pack gives both bands and says which includes it), the summary's closed-form
+  `approx_ci95` band never includes it, and a tenant cannot register its own
+  chart-of-accounts → UNSPSC table: concordances are platform-admin reference data
+  with no tenant column.
 
 ## Conventions
 
