@@ -63,8 +63,11 @@ produced.
   is withheld until each has load data in every hour and every hour is priced.
   A meter that was off, or commissioned or decommissioned mid-period, is
   completed with explicit 0 kWh rows (a zero is a statement, a gap is unknown).
-  The CFE score is labelled as covering only the load data that exists, and a
-  meter with no rows in the period is invisible to the check.
+  The CFE score is labelled as covering only the load data that exists. A meter
+  with no rows in the period is seen only through the meter register
+  (`POST /hourly/meters`): every registered meter active in the period is
+  expected too, and with no register every statement of completeness says
+  `meter_set: "not_verified"`.
 - **PACT Pathfinder v3, both sides** — import and validate a supplier's product
   carbon footprint and materialise it as a `supplier_specific` factor (which on
   a real portfolio moved the uncertainty band from ±195.6% to ±10.3%), and serve

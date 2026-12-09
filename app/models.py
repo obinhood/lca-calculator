@@ -1698,6 +1698,38 @@ class HourlyLoad(Base):
     created_at = Column(String)
 
 
+class HourlyMeter(Base):
+    """A metering point the organisation HAS, whether or not it sent load.
+
+    Hourly coverage used to learn of a meter only from its load rows, so a meter with no
+    row in a period was invisible and the period read complete without it. With any row
+    here, every registered meter active during part of a period is expected in every hour
+    of it (services/hourly_meter_register.py). Keyed as coverage counts meters: the
+    metering point as stored on its load rows, and the entity.
+
+    `active_from` / `active_to` are INCLUSIVE days (YYYY-MM-DD), like a reporting period's
+    dates. NULL `active_from` = no start recorded: expected in every period up to
+    `active_to`. Retiring sets `active_to`; a row is never deleted, because a past period
+    is still judged against the meters it had.
+    """
+    __tablename__ = "hourly_meters"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "entity_id", "metering_point",
+                         name="uq_hourly_meter_point"),
+        CheckConstraint("active_from IS NULL OR active_to IS NULL "
+                        "OR active_to >= active_from", name="ck_hourly_meter_window"),
+    )
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
+    entity_id = Column(Integer, ForeignKey("reporting_entities.id"), nullable=True)
+    metering_point = Column(String, nullable=False)
+    label = Column(String, nullable=True)
+    active_from = Column(String, nullable=True)
+    active_to = Column(String, nullable=True)
+    created_at = Column(String)
+    retired_at = Column(String, nullable=True)
+
+
 class HourlyGridIntensity(Base):
     """Average and residual grid intensity for one region-hour.
 

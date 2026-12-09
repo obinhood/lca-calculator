@@ -14,9 +14,12 @@ them (the CSV upload refuses only a negative or non-finite kWh, Green Button onl
 negative reading) and a 0 kWh row covers its hour like any other. Nothing here guesses
 that a silent meter was off.
 
-WHAT THIS CANNOT SEE
-A meter with no load row in the period is invisible: nothing says it exists, so nothing
-can say it is short. Coverage is complete only over the meters the data names.
+WHAT THIS CANNOT SEE WITHOUT A REGISTER
+A meter with no load row in the period is invisible unless the organisation registers its
+meters: then every registered meter active in the period is expected too, and one that
+sent nothing is listed here with 0 hours (hourly_meter_register). With no register,
+coverage is complete only over the meters the data names, and the report says
+`meter_set: "not_verified"` wherever it states completeness.
 """
 from typing import Optional
 
@@ -92,8 +95,11 @@ def _runs_text(runs: list, total_runs: Optional[int] = None) -> str:
 
 
 def coverage_warning(hours_with_load: int, expected_hours: int, ambiguous: dict,
-                     unreadable: list, meters: list) -> Optional[str]:
-    """Why hour coverage is incomplete, or None. Unreadable rows are NAMED (meter,
+                     unreadable: list, meters: list,
+                     register_warning: Optional[str] = None) -> Optional[str]:
+    """Why hour coverage is incomplete, then what the meter register found
+    (`register_warning`: a registered meter that sent nothing, or load from a meter the
+    register does not have for the period), or None. Unreadable rows are NAMED (meter,
     spelling, kWh): a count alone does not tell the reader which figure is missing."""
     parts = []
     if hours_with_load < expected_hours:
@@ -130,15 +136,20 @@ def coverage_warning(hours_with_load: int, expected_hours: int, ambiguous: dict,
             f"read, so the hour each belongs to is unknown and its kWh is in no hour of "
             f"any period: {named}{more} (see malformed_load). Coverage is incomplete "
             f"until each is corrected or deleted (DELETE /hourly/loads/{{id}}).")
+    if register_warning:
+        parts.append(register_warning)
     return " ".join(parts) or None
 
 
 def coverage_reason(meters: list, expected_hours: int, ambiguous: dict,
-                    unreadable: list) -> str:
+                    unreadable: list, registered: bool = False,
+                    register_reason: Optional[str] = None) -> str:
     """Why the period's emissions total is withheld for coverage, naming each meter's
     missing hours. Called only when coverage is incomplete, which is always a meter
-    without a row in some hour, an hour withheld as ambiguous, or an unreadable row."""
-    parts = []
+    without a row in some hour, an hour withheld as ambiguous, or an unreadable row.
+    `registered`: the organisation has a meter register, so a registered meter active in
+    the period is expected too; `register_reason` names each that sent nothing."""
+    parts = [register_reason] if register_reason else []
     gaps = [m for m in meters if m["hours_without_load_data"]]
     if gaps:
         named = "; ".join(
@@ -146,9 +157,10 @@ def coverage_reason(meters: list, expected_hours: int, ambiguous: dict,
             f"{expected_hours} hours: {_runs_text(m['runs_without_load_data'], m['runs_without_load_data_count'])}"
             for m in gaps[:_NAMED])
         more = f"; and {len(gaps) - _NAMED} more meter(s)" if len(gaps) > _NAMED else ""
-        parts.append(f"Every meter with load in the period is expected in every hour of "
-                     f"it, and {len(gaps)} of {len(meters)} meter(s) have hours with no "
-                     f"load data: {named}{more}; see hour_coverage.meters.")
+        also = (", and every registered meter active during it," if registered else "")
+        parts.append(f"Every meter with load in the period{also} is expected in every "
+                     f"hour of it, and {len(gaps)} of {len(meters)} meter(s) have hours "
+                     f"with no load data: {named}{more}; see hour_coverage.meters.")
     if ambiguous:
         hours = sorted(ambiguous)
         more = f", and {len(hours) - _NAMED} more" if len(hours) > _NAMED else ""

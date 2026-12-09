@@ -20,7 +20,8 @@ from .models import (
 )
 from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
-    DisposeFindingBody, EngagementBody, EntityBody, FindingBody, Iso140642Body,
+    DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
+    Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
@@ -4663,6 +4664,60 @@ def create_deliverability_link(request: Request, from_region: str = Query(...),
     return {"id": link.id, "from_region": link.from_region, "to_region": link.to_region}
 
 
+@app.post("/hourly/meters")
+def register_hourly_meter(request: Request, metering_point: Optional[str] = Query(None),
+                          entity_id: Optional[int] = Query(None),
+                          active_from: Optional[str] = Query(None),
+                          active_to: Optional[str] = Query(None),
+                          body: Optional[HourlyMeterBody] = None,
+                          principal: "Principal" = Depends(current_principal),
+                          db: Session = Depends(get_db)):
+    """Register a metering point the organisation HAS, so hourly coverage can see it
+    when it sends nothing.
+
+    Hourly Scope 2 learns of a meter from its load rows, so a meter with no row in a
+    period was invisible and the period read complete without it. Once any meter is
+    registered, every registered meter active during part of a period is expected in
+    every hour of it (as a meter with load is): one that sent nothing is listed as short
+    and the total is withheld. A meter with load that is not registered keeps its load
+    and is flagged, and the period's meter set is then `register_incomplete`, not
+    verified. With no register, nothing is withheld and every statement of completeness
+    says `meter_set: "not_verified"`.
+
+    `metering_point` is the id as the load rows store it, entity as they store it (CSV
+    and Green Button uploads store no entity, so leave `entity_id` out to match them).
+    `active_from` / `active_to` are inclusive days, YYYY-MM-DD; with no `active_from`
+    the meter is expected in every period up to `active_to`. `label` travels in the JSON
+    body. Same write gate as the other hourly configuration writes.
+    """
+    from .services import hourly_meter_register as register
+    from .services.calc import _utcnow_iso
+    _reject_narrative_query_params(request, "label")
+    try:
+        return register.register(
+            db, principal.org.id, metering_point=metering_point, entity_id=entity_id,
+            label=body.label if body else None, active_from=active_from,
+            active_to=active_to, actor=principal.actor, now=_utcnow_iso())
+    except register.RegisterRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+@app.post("/hourly/meters/{meter_id}/retire")
+def retire_hourly_meter(meter_id: int, active_to: Optional[str] = Query(None),
+                        principal: "Principal" = Depends(current_principal),
+                        db: Session = Depends(get_db)):
+    """Record a meter's last active day (inclusive, YYYY-MM-DD). Never deletes: a period
+    the meter was active in still expects it, and a later one does not. Calling it again
+    moves the day and returns the one it replaced (`previous_active_to`)."""
+    from .services import hourly_meter_register as register
+    from .services.calc import _utcnow_iso
+    try:
+        return register.retire(db, principal.org.id, meter_id, active_to=active_to,
+                               actor=principal.actor, now=_utcnow_iso())
+    except register.RegisterRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
 @app.get("/reports/hourly_scope2")
 def get_hourly_scope2(reporting_period_id: int, include_hours: bool = False,
                       org: Organisation = Depends(current_org),
@@ -5377,7 +5432,8 @@ def _register_list_endpoints():
         ActivityRecord as _Act, ApiToken as _Tok, AssuranceEngagement as _AsEng,
         CarbonCredit as _Cred, CbamGood as _Cbam, DeliverabilityLink as _Deliv,
         EmissionsTarget as _Tgt, FinancedPosition as _Fin, GranularCertificate as _Gc,
-        HourlyLoad as _Hl, LcaAssessment as _Lca, MarketInstrument as _Mi,
+        HourlyLoad as _Hl, HourlyMeter as _Hm, LcaAssessment as _Lca,
+        MarketInstrument as _Mi,
         NatureSite as _NSite, NatureTarget as _NTgt, PactClient as _PClient,
         RemovalRecord as _Rem, ReportingEntity as _Ent, ReportingPeriod as _Per,
         Scope3CategoryDeclaration as _S3Decl, TaxonomyActivity as _Tax, User as _User,
@@ -5402,6 +5458,7 @@ def _register_list_endpoints():
         ("/pact/clients", _PClient, "list_pact_clients"),
         ("/hourly/certificates", _Gc, "list_granular_certificates"),
         ("/hourly/loads", _Hl, "list_hourly_loads"),
+        ("/hourly/meters", _Hm, "list_hourly_meters"),
         ("/hourly/deliverability_links", _Deliv, "list_deliverability_links"),
         ("/targets", _Tgt, "list_emissions_targets"),
         ("/credits", _Cred, "list_carbon_credits"),
