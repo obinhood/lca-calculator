@@ -58,9 +58,13 @@ produced.
   method (`GET /reports/hourly_scope2`) for the proposed GHG Protocol revision:
   granular certificates, a CFE score, and deliverability gating. Surplus in one
   hour never offsets a deficit in another. A missing hour is unknown consumption,
-  not zero: the period's hourly emissions total is withheld until every hour has
-  load data and is priced, and the CFE score is labelled as covering only the
-  hours that have it.
+  not zero, and coverage is counted per meter: every meter with load in the
+  period is expected in every hour of it, and the period's hourly emissions total
+  is withheld until each has load data in every hour and every hour is priced.
+  A meter that was off, or commissioned or decommissioned mid-period, is
+  completed with explicit 0 kWh rows (a zero is a statement, a gap is unknown).
+  The CFE score is labelled as covering only the load data that exists, and a
+  meter with no rows in the period is invisible to the check.
 - **PACT Pathfinder v3, both sides** — import and validate a supplier's product
   carbon footprint and materialise it as a `supplier_specific` factor (which on
   a real portfolio moved the uncertainty band from ±195.6% to ±10.3%), and serve

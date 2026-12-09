@@ -65,7 +65,8 @@ def test_the_reviewers_day_already_stored_twice_is_withheld_then_corrected(env):
     (24 x 1 kWh), the re-sent day as "1001.0" (24 x 1 kWh), and the unnamed sub-meter's
     0.5 kWh at 00:00. Every hour holds both names, so every hour is withheld: nothing
     is scored, 24 hours are listed. One DELETE of meter "1001.0" removes its 24 rows and
-    leaves 24.5 kWh, complete."""
+    leaves 24.5 kWh, complete once the sub-meter's other 23 hours are stated as 0 kWh
+    (coverage is per meter: until then they are unknown)."""
     client, hdr, period, _ = env
     _plant(*[("1001", h, 1.0) for h in range(24)])
     misread = _plant(*[("1001.0", h, 1.0) for h in range(24)])
@@ -84,8 +85,15 @@ def test_the_reviewers_day_already_stored_twice_is_withheld_then_corrected(env):
     assert (r.json()["deleted"], r.json()["ids"]) == (24, misread)
     body = _report(client, hdr, period)
     assert body["cfe"]["total_load_kwh"] == 24.5
-    assert body["hour_coverage"]["complete"] is True
     assert body["hour_coverage"]["ambiguous_hours"] == 0
+    assert body["hour_coverage"]["complete"] is False
+    assert [(m["metering_point"], m["hours_present"])
+            for m in body["hour_coverage"]["meters"]] == [("default", 1), ("1001", 24)]
+    zeros = "".join(f"{T.format(h)},0,GB,\n" for h in range(1, 24))
+    assert _csv(client, hdr, H + zeros)["accepted"] == 23
+    body = _report(client, hdr, period)
+    assert body["cfe"]["total_load_kwh"] == 24.5
+    assert body["hour_coverage"]["complete"] is True
 
 
 def test_only_the_hours_both_names_hold_are_withheld(env):

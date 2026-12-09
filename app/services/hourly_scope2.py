@@ -18,13 +18,15 @@ annual one for the same portfolio and the same certificates.
 THREE THINGS THIS REFUSES TO DO
 1. Treat an unmetered hour as a zero-load hour. An hour with no meter reading is
    missing, and a missing hour scored as "load 0, matched 0" would count as
-   perfectly matched and drag every CFE score toward 100%. Hour coverage is
-   reported, and while it is incomplete the period's emissions total is WITHHELD:
-   a missing hour is unknown consumption, so the hours that have data can only
-   fall short of what the period emitted, and their sum is never published under
-   the key a complete period uses. What those hours do contribute, and the CFE score (a
-   ratio over them, not a sum), are still reported, each labelled as covering only
-   the hours with load data.
+   perfectly matched and drag every CFE score toward 100%. Coverage is counted per
+   METER: every meter with a row in the period is expected in every hour of it
+   (hourly_coverage). While any meter-hour is missing, the period's emissions total
+   is WITHHELD: a missing meter-hour is unknown consumption, so the load that is
+   there can only fall short of what the period emitted, and its sum is never
+   published under the key a complete period uses. What that load does contribute,
+   and the CFE score (a ratio over it, not a sum), are still reported, each labelled
+   as covering only the load data that exists. A meter that drew nothing in an hour
+   is completed with an explicit 0 kWh row: a zero is a statement, a gap is unknown.
 2. Price unmatched load at the grid average. Unmatched market-based load takes the
    RESIDUAL intensity, which is always >= the average because other purchasers'
    attributes have been stripped out. Where no residual rate is published the hour
@@ -36,7 +38,6 @@ THREE THINGS THIS REFUSES TO DO
 """
 import json
 from datetime import timedelta
-from typing import Optional
 
 from sqlalchemy.orm import Session
 
@@ -50,6 +51,11 @@ from .hourly_inputs import (  # noqa: F401
 from .hourly_time import (  # noqa: F401
     _hour_key, _hours_between, _on_the_hour, _parse_hour, _parse_instant, hour_start_key,
 )
+# Which meter-hours of the period have load, and the wording of every coverage refusal.
+from .hourly_coverage import (
+    COVERS, cfe_coverage_note, coverage_reason, coverage_warning, listed, meter_coverage,
+    runs_not_in,
+)
 
 HOURLY_SCOPE2_VERSION = "s2h-v1"
 
@@ -60,102 +66,6 @@ HOURLY_SCOPE2_VERSION = "s2h-v1"
 # case — and it is disclosed per statement, because even apportionment is an
 # assumption about a generation profile nobody measured.
 _EPS_KWH = 1e-9
-
-
-def _coverage_warning(hours_with_load: int, expected_hours: int, ambiguous: dict,
-                      unreadable: list) -> Optional[str]:
-    """Why hour coverage is incomplete, or None. Unreadable rows are NAMED (meter,
-    spelling, kWh): a count alone does not tell the reader which figure is missing."""
-    parts = []
-    if hours_with_load < expected_hours:
-        parts.append(
-            f"Load data covers {hours_with_load} of {expected_hours} hours. An unmetered "
-            f"hour is MISSING, not a zero-load hour — scoring it as 'load 0, matched 0' "
-            f"would count as perfectly matched and inflate the CFE score. This score "
-            f"describes only the metered hours.")
-        if ambiguous:
-            parts.append(
-                f"{len(ambiguous)} of the missing hours have load data that is withheld "
-                f"as ambiguous (see ambiguous_load): a meter-hour stored more than once, "
-                f"a row that does not start on a UTC hour, or an hour held under two "
-                f"ids one of which may be a rewrite of the other ('007' and '7', '1001' "
-                f"and '1001.0'). It is neither summed nor guessed. Two different meters "
-                f"so named are withheld too: rename one to be counted.")
-    if unreadable:
-        named = "; ".join(f"meter {u['metering_point']!r} at {u['stored_as']!r} "
-                          f"({u['kwh']} kWh)" for u in unreadable[:10])
-        more = f"; and {len(unreadable) - 10} more" if len(unreadable) > 10 else ""
-        parts.append(
-            f"{len(unreadable)} stored load row(s) have an hour_start that cannot be "
-            f"read, so the hour each belongs to is unknown and its kWh is in no hour of "
-            f"any period: {named}{more} (see malformed_load). Coverage is incomplete "
-            f"until each is corrected or deleted (DELETE /hourly/loads/{{id}}).")
-    return " ".join(parts) or None
-
-
-# The CFE block and the emissions block's hours_with_load_data say in this field that
-# their figures are computed over the hours that have load data and nothing else.
-# (deliverability and certificates are walked over the same hours and are not yet
-# labelled: a certificate produced in an hour with no load data is in neither.)
-_COVERS = "hours_with_load_data"
-
-
-def _runs_without_load_data(start, end, loaded: set, ambiguous: dict) -> list:
-    """The period's hours with no load data at all, as runs of consecutive hours.
-
-    An hour whose load is withheld as ambiguous HAS data — it is named in
-    ambiguous_load instead — so it is not in these runs.
-    """
-    runs, run = [], None
-    for key in _hours_between(start, end):
-        if key in loaded or key in ambiguous:
-            run = None
-            continue
-        if run is None:
-            run = {"from": key, "to": key, "hours": 0}
-            runs.append(run)
-        run["to"] = key
-        run["hours"] += 1
-    return runs
-
-
-def _coverage_reason(hours_with_load: int, expected_hours: int, runs: list,
-                     ambiguous: dict, unreadable: list) -> str:
-    """Why the period's emissions total is withheld for coverage, naming the hours.
-
-    Called only when coverage is incomplete. Every hour of the period is loaded,
-    ambiguous or in a run without data, so an incomplete period always has at least
-    one of the three causes below.
-    """
-    parts = []
-    without = sum(r["hours"] for r in runs)
-    if without:
-        named = ", ".join(f"{r['from']} to {r['to']} ({r['hours']} h)" for r in runs[:3])
-        more = f", and {len(runs) - 3} more run(s)" if len(runs) > 3 else ""
-        parts.append(f"{without} hour(s) of the period have no load data: {named}{more}; "
-                     f"see hour_coverage.runs_without_load_data.")
-    if ambiguous:
-        hours = sorted(ambiguous)
-        more = f", and {len(hours) - 3} more" if len(hours) > 3 else ""
-        parts.append(f"{len(hours)} hour(s) have load that is withheld as ambiguous: "
-                     f"{', '.join(hours[:3])}{more}; see hour_coverage.ambiguous_load.")
-    if unreadable:
-        named = "; ".join(f"meter {u['metering_point']!r} at {u['stored_as']!r} "
-                          f"({u['kwh']} kWh)" for u in unreadable[:3])
-        more = f"; and {len(unreadable) - 3} more" if len(unreadable) > 3 else ""
-        parts.append(f"{len(unreadable)} stored load row(s) have an hour_start that "
-                     f"cannot be read, so their kWh may belong to this period: "
-                     f"{named}{more}; see hour_coverage.malformed_load.")
-    return (
-        "The hourly emissions total is withheld because hour coverage is incomplete. "
-        + " ".join(parts) +
-        f" A missing hour is unknown consumption, not zero. Load and rates are never "
-        f"negative, so the {hours_with_load} of {expected_hours} hours that have load "
-        f"data sum to the period's emissions at most, and to less by whatever the "
-        f"missing hours drew: published as the period's total, that sum could only "
-        f"understate it. emissions.hours_with_load_data is what those hours contribute "
-        f"and nothing more. The total is published once every hour of the period has "
-        f"readable, unambiguous load data and is priced.")
 
 
 def match(db: Session, organisation_id: int, period_id: int) -> dict:
@@ -184,7 +94,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # of that day.
     end = end_day + timedelta(days=1)
 
-    loads, points, unreadable, load_quality, ambiguous = _load_by_hour(
+    loads, points, unreadable, load_quality, ambiguous, held = _load_by_hour(
         db, organisation_id, start, end)
     ambiguous_rows = [a for h in sorted(ambiguous) for a in ambiguous[h]]
     if not loads:
@@ -347,15 +257,22 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     loaded_hours = {h for (h, _) in loads}
     hours_with_load = len(loaded_hours)
     expected_hours = int((end - start).total_seconds() // 3600)
-    # A load row whose hour cannot be read is consumption in an unknown hour — this
-    # period's or another's. Every hour may have data and the total still be short.
-    complete = hours_with_load >= expected_hours and not unreadable
-    runs_without_data = _runs_without_load_data(start, end, loaded_hours, ambiguous)
+    # Every meter with a row in the period is expected in every hour of it: an hour one
+    # meter reported still lacks the others' load. A load row whose hour cannot be read
+    # is consumption in an unknown hour — this period's or another's — so every meter
+    # may have every hour and the total still be short.
+    period_hours = _hours_between(start, end)
+    meters = meter_coverage(period_hours, held, ambiguous)
+    meters_short = [m for m in meters if not m["complete"]]
+    complete = hours_with_load >= expected_hours and not unreadable and not meters_short
+    meter_hours = sum(m["hours_present"] for m in meters)
+    # Hours no meter reported at all. Ambiguous hours have data: see ambiguous_load.
+    runs_without_data = runs_not_in(period_hours, loaded_hours | ambiguous.keys())
 
     cfe_pct = round(100.0 * matched_total / total_load, 4) if total_load > _EPS_KWH else None
     priced = unpriced_kwh <= _EPS_KWH
     # The period's total needs BOTH. Unpriced: an hour's unmatched load has no residual
-    # rate. Incomplete: an hour has no load at all, or none that can be read or placed.
+    # rate. Incomplete: a meter has no row in some hour, or a row cannot be read or placed.
     # Either way the sum of what is known can only fall short of what the period emitted.
     publish_total = complete and priced
 
@@ -366,11 +283,11 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         "period": {"id": period.id, "label": period.label,
                    "start_date": period.start_date, "end_date": period.end_date},
         "cfe": {
-            # Every figure in this block is over the hours that have load data. The
-            # score is a ratio, so it is still reported when hours are missing: the
-            # part of the period it describes is stated rather than implied, and a
-            # partial period is never presented as the period's score.
-            "covers": _COVERS,
+            # Every figure in this block is over the load data that exists. The score is
+            # a ratio, so it is still reported when meter-hours are missing: the part of
+            # the period it describes is stated rather than implied, and a partial
+            # period is never presented as the period's score.
+            "covers": COVERS,
             "covers_the_whole_period": complete,
             "cfe_score_pct": cfe_pct,
             "matched_kwh": round(matched_total, 6),
@@ -379,12 +296,10 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "hours_fully_matched": hours_fully_matched,
             "hours_with_load": hours_with_load,
             "hours_in_period": expected_hours,
-            "coverage_note": None if complete else (
-                f"This score is over the {hours_with_load} of {expected_hours} hours "
-                f"that have load data, not the period's score (see hour_coverage). The "
-                f"missing hours could move it either way, and which hours were uploaded "
-                f"decides which way: load uploaded only for the hours its certificates "
-                f"cover scores 100% whatever the rest of the period did."),
+            "meter_hours_with_load_data": meter_hours,
+            "meter_hours_expected": len(meters) * expected_hours,
+            "coverage_note": None if complete else cfe_coverage_note(
+                meter_hours, len(meters), expected_hours, unreadable),
             "hours_fully_matched_basis": (
                 "Counts HOURS, not (hour, region) buckets: an hour counts only when "
                 "EVERY region's load in it was matched."),
@@ -409,25 +324,27 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "hourly_market_based_kg_co2e": (
                 round(matched_emissions + unmatched_emissions, 6) if publish_total
                 else None),
-            "coverage_reason": None if complete else _coverage_reason(
-                hours_with_load, expected_hours, runs_without_data, ambiguous, unreadable),
-            # What the hours with load data contribute. Not called "components" of the
-            # total: while the total is withheld they compose nothing, and adding them
-            # up gives the hours with data, never the period.
+            "coverage_reason": None if complete else coverage_reason(
+                meters, expected_hours, ambiguous, unreadable),
+            # What the load data that exists contributes. Not called "components" of
+            # the total: while the total is withheld they compose nothing, and adding
+            # them up gives the meter-hours with data, never the period.
             "hours_with_load_data": {
-                "covers": _COVERS,
+                "covers": COVERS,
                 "hours": hours_with_load,
                 "hours_in_period": expected_hours,
+                "meter_hours": meter_hours,
+                "meter_hours_expected": len(meters) * expected_hours,
                 "matched_kg_co2e": round(matched_emissions, 6),
                 # Unmatched load times its hour's residual rate. Unpriced kWh (no
                 # residual) is in neither figure; it is counted in unpriced_kwh.
                 "unmatched_at_residual_kg_co2e": round(unmatched_emissions, 6),
                 "sum_is_the_period_total": publish_total,
-                "note": "Over the hours that have load data only. The two figures sum "
-                        "to the period's total only when sum_is_the_period_total is "
-                        "true, and then hourly_market_based_kg_co2e already carries it. "
-                        "Otherwise their sum leaves out every missing hour and every "
-                        "unpriced kWh, so it understates the period.",
+                "note": "Over the load data that exists only. The two figures sum to "
+                        "the period's total only when sum_is_the_period_total is true, "
+                        "and then hourly_market_based_kg_co2e already carries it. "
+                        "Otherwise their sum leaves out every missing meter-hour and "
+                        "every unpriced kWh, so it understates the period.",
             },
             "priced_completely": priced,
             "unpriced_kwh": round(unpriced_kwh, 6),
@@ -455,6 +372,15 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             # have data and are listed in ambiguous_load, not here.
             "hours_without_load_data": sum(r["hours"] for r in runs_without_data),
             "runs_without_load_data": runs_without_data[:50],
+            # Every meter with a row in the period, short meters first: present of
+            # expected hours, and the runs it has no row in. A meter that drew nothing
+            # in an hour is completed with a 0 kWh row; a missing row is unknown. A
+            # meter with no row in the period is invisible here.
+            "meters_total": len(meters),
+            "meters_short": len(meters_short),
+            "meters": listed(meters),
+            "meter_hours_with_load_data": meter_hours,
+            "meter_hours_expected": len(meters) * expected_hours,
             "malformed_load_rows": len(unreadable),
             "malformed_load": unreadable[:50],
             "ambiguous_hours": len(ambiguous),
@@ -471,8 +397,8 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                         "flag estimation (CSV) — unknown, not actual. The first and last "
                         "sum to the load.",
             },
-            "warning": _coverage_warning(hours_with_load, expected_hours, ambiguous,
-                                         unreadable),
+            "warning": coverage_warning(hours_with_load, expected_hours, ambiguous,
+                                        unreadable, meters),
         },
         "deliverability": {
             "declared_links": {k: sorted(v) for k, v in sorted(links.items())},

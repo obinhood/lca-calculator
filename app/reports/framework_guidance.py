@@ -45,7 +45,9 @@ FRAMEWORKS = {
             "The platform computes hourly matching as a PARALLEL method at "
             "/reports/hourly_scope2 — hour coverage, a CFE score over the hours that "
             "have load data, and the period's hourly market-based emissions, which are "
-            "withheld unless every hour of the period has load data and is priced. It "
+            "withheld unless every meter with load in the period has load data in "
+            "every hour of it (0 kWh rows state an hour a meter drew nothing) and "
+            "every hour is priced. It "
             "does NOT feed the annual figures above, because the revision is not in "
             "force and the current guidance is what applies today.",
         ],

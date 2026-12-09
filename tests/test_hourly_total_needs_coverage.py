@@ -119,8 +119,9 @@ def test_a_partial_period_withholds_the_total_and_names_the_missing_hours(env):
     reason = em["coverage_reason"]
     assert reason.startswith("The hourly emissions total is withheld because hour "
                              "coverage is incomplete.")
-    assert f"4 hour(s) of the period have no load data: {H[20]} to {H[23]} (4 h)" in reason
-    assert "20 of 24 hours" in reason and "unknown consumption, not zero" in reason
+    assert f"meter 'm' has none in 4 of 24 hours: {H[20]} to {H[23]} (4 h)" in reason
+    assert "unknown consumption, not zero" in reason
+    assert "explicit 0 kWh rows" in reason
 
 
 def test_a_complete_priced_period_reports_the_same_total_as_before(db):
@@ -204,7 +205,7 @@ def test_the_demo_day_in_a_year_withholds_the_year_total(db):
     assert cov["runs_without_load_data"] == [
         {"from": "2025-01-01T00:00:00", "to": "2025-06-14T23:00:00", "hours": 3960},
         {"from": "2025-06-16T00:00:00", "to": "2025-12-31T23:00:00", "hours": 4776}]
-    assert ("8736 hour(s) of the period have no load data: 2025-01-01T00:00:00 to "
+    assert ("meter 'HQ' has none in 8736 of 8760 hours: 2025-01-01T00:00:00 to "
             "2025-06-14T23:00:00 (3960 h), 2025-06-16T00:00:00 to 2025-12-31T23:00:00 "
             "(4776 h)") in em["coverage_reason"]
     assert r["cfe"]["covers_the_whole_period"] is False
@@ -234,8 +235,8 @@ def test_the_contributions_and_the_score_are_labelled_as_hours_with_data_only(db
     assert cfe["covers"] == "hours_with_load_data"
     assert cfe["covers_the_whole_period"] is False
     assert (cfe["hours_with_load"], cfe["hours_in_period"]) == (20, 24)
-    assert "over the 20 of 24 hours that have load data, not the period's score" in \
-        cfe["coverage_note"]
+    assert ("over the load data that exists, not the period's score: 20 of the 24 "
+            "meter-hours the period needs (1 meter(s) x 24 hours)") in cfe["coverage_note"]
 
 
 def test_no_figure_in_the_payload_is_the_partial_sum_and_every_emissions_figure_is_labelled(env):

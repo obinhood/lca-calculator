@@ -60,14 +60,25 @@ def _stored(rows):
 def test_a_meter_re_sent_beside_a_blank_cell_is_still_one_meter(env):
     """Meter 1001 uses 1 kWh in each of 24 hours; an unnamed sub-meter 0.5 kWh at 00:00.
     The day is sent, then sent again in a file that also carries the sub-meter row with a
-    blank meter cell. True load: 24 x 1 + 0.5 = 24.5 kWh. It used to store the re-sent
-    day as meter "1001.0" beside "1001" and report 48.5, complete, no ambiguity."""
+    blank meter cell. It used to store the re-sent day as meter "1001.0" beside "1001"
+    and report 48.5, complete, no ambiguity. The sub-meter's other 23 hours are unknown
+    until a file states them, as 0 kWh rows here: true load 24 x 1 + 0.5 = 24.5 kWh."""
     client, hdr, period, rows = env
     day = "".join(f"{T.format(h)},1,GB,1001\n" for h in range(24))
     assert _csv(client, hdr, H + day).json()["accepted"] == 24
     second = _csv(client, hdr, H + day + f"{T.format(0)},0.5,GB,\n").json()
     assert (second["accepted"], second["replaced"]) == (25, 24)
     assert sorted({p for p, _ in rows()}) == ["1001", "default"]
+    cov = _report(client, hdr, period)
+    assert cov["cfe"]["total_load_kwh"] == 24.5
+    assert cov["hour_coverage"]["metering_points"] == ["1001", "default"]
+    assert cov["hour_coverage"]["ambiguous_hours"] == 0
+    # Coverage is per meter: the unnamed sub-meter holds 00:00 only.
+    assert cov["hour_coverage"]["complete"] is False
+    assert [(m["metering_point"], m["hours_present"])
+            for m in cov["hour_coverage"]["meters"]] == [("default", 1), ("1001", 24)]
+    zeros = "".join(f"{T.format(h)},0,GB,\n" for h in range(1, 24))
+    assert _csv(client, hdr, H + zeros).json()["accepted"] == 23
     cov = _report(client, hdr, period)
     assert cov["cfe"]["total_load_kwh"] == 24.5
     assert cov["hour_coverage"]["complete"] is True
