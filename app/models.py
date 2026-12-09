@@ -160,7 +160,8 @@ class ApiToken(Base):
     this carries one.
 
     THIS IS ALSO THE FIX FOR ASSUROR ACCESS. `AssuranceEngagement.access_token_hash` is a
-    bare hash column: no expiry, no revocation flag, no scope. In practice the only way
+    bare hash column: no revocation flag and no scope (and, until it gained
+    `access_token_expires_at`, no expiry either). In practice the only way
     to let an auditor read a filed run was to hand over the tenant's write key. A token
     here with `scopes='read'`, an expiry and `revoked_at` replaces that, and because the
     column is named `token_hash` it is already covered by
@@ -847,6 +848,14 @@ class AssuranceEngagement(Base):
     opinion = Column(String, nullable=True)     # unqualified|qualified|adverse|disclaimer
     opinion_note = Column(Text, nullable=True)
     access_token_hash = Column(String, nullable=True)  # read-only assuror access
+    # When the current assuror token was minted, and the ABSOLUTE instant it stops working
+    # (ISO-8601 UTC), both written by grant_access. Once the engagement is concluded the
+    # token's effective expiry is the earlier of this and concluded_at + 60 days
+    # (`services.assurance.assuror_access`). NULL beside a hash is read as EXPIRED, never
+    # as "no expiry"; the migration that added these bounded every token issued before.
+    # `access_granted_at` is NULL for those: when they were minted was never recorded.
+    access_granted_at = Column(String, nullable=True)
+    access_token_expires_at = Column(String, nullable=True)
     # Readiness checklist frozen at conclusion time, so a concluded opinion is
     # judged against the run as it stood then — not a live-recomputed checklist.
     readiness_snapshot = Column(Text, nullable=True)

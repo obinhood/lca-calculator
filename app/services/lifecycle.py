@@ -452,15 +452,16 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
 
 
 def erase_hourly_load(db: Session, organisation_id: int, load_id: int, *,
-                      reason: str) -> dict:
+                      reason: str, actor: str) -> dict:
     """Hard-delete one hourly load row of this organisation.
 
-    The correction path for a meter-hour the hourly report withholds (stored twice) or
-    cannot place (an hour_start it cannot read): no writer may overwrite such a row,
-    because which one a new figure would replace is unknown, so the operator removes the
-    wrong one by id. No calculation run freezes hourly load — the hourly Scope 2 report
-    is computed live and nothing in compute_co2e reads it — so there is no redaction
-    verb here: a delete cannot move a filed figure.
+    The correction path for a meter-hour the hourly report withholds (stored twice, or
+    held under two ids one may be a rewrite of) or cannot place (an hour_start it cannot
+    read): no writer may overwrite such a row, because which one a new figure would
+    replace is unknown, so the operator removes the wrong one by id. No calculation run
+    freezes hourly load — the hourly Scope 2 report is computed live and nothing in
+    compute_co2e reads it — so there is no redaction verb here: a delete cannot move a
+    filed figure. `actor` is the request's Principal.actor: who deleted it is logged.
     """
     from ..models import HourlyLoad
     if reason not in REDACTION_REASONS:
@@ -475,8 +476,56 @@ def erase_hourly_load(db: Session, organisation_id: int, load_id: int, *,
     db.delete(row)
     db.commit()
     log.info("hourly load hard deleted", extra={"fields": {
-        "hourly_load_id": load_id, "organisation_id": organisation_id, "reason": reason}})
+        "hourly_load_id": load_id, "organisation_id": organisation_id, "reason": reason,
+        "actor": actor}})
     return out
+
+
+def erase_hourly_loads_of_meter(db: Session, organisation_id: int, metering_point: str,
+                                *, reason: str, actor: str, from_hour=None,
+                                before_hour=None) -> dict:
+    """Hard-delete every hourly load row of one metering point of this organisation, or
+    those whose hour starts in [from_hour, before_hour) (UTC-naive datetimes, either
+    optional) — the correction for a meter stored under a wrong id, row by row otherwise.
+
+    `metering_point` is required and matched exactly: there is no "every meter". With a
+    range, a row whose hour_start cannot be read is not in it as far as anyone can tell,
+    so it is kept and named (`kept_unreadable`) for erase_hourly_load. Logged with
+    `actor`, the request's Principal.actor, and every id deleted.
+    """
+    from ..models import HourlyLoad
+    from .hourly_time import _parse_hour
+    if reason not in REDACTION_REASONS:
+        raise ValueError("reason must be one of {}".format(", ".join(REDACTION_REASONS)))
+    if not metering_point:
+        raise ValueError("metering_point is required")
+    rows = db.query(HourlyLoad).filter(
+        HourlyLoad.organisation_id == organisation_id,
+        HourlyLoad.metering_point == metering_point).order_by(HourlyLoad.id).all()
+    if not rows:
+        return {"action": "not_found", "metering_point": metering_point}
+    doomed, unreadable = [], []
+    for row in rows:
+        if from_hour is None and before_hour is None:
+            doomed.append(row)
+            continue
+        dt = _parse_hour(row.hour_start)
+        if dt is None:
+            unreadable.append(row.id)
+        elif (from_hour is None or dt >= from_hour) and (
+                before_hour is None or dt < before_hour):
+            doomed.append(row)
+    ids = [r.id for r in doomed]
+    for row in doomed:
+        db.delete(row)
+    db.commit()
+    log.info("hourly load rows of one metering point hard deleted", extra={"fields": {
+        "organisation_id": organisation_id, "metering_point": metering_point,
+        "reason": reason, "actor": actor, "deleted": len(ids), "hourly_load_ids": ids,
+        "from_hour": from_hour.isoformat() if from_hour else None,
+        "before_hour": before_hour.isoformat() if before_hour else None}})
+    return {"action": "deleted", "metering_point": metering_point, "reason": reason,
+            "deleted": len(ids), "ids": ids, "kept_unreadable": unreadable}
 
 
 # --- retention --------------------------------------------------------------------------

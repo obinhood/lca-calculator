@@ -1,6 +1,5 @@
 import hashlib
 import json as _json
-from io import BytesIO as io_BytesIO
 import math
 import secrets
 from typing import Optional
@@ -26,7 +25,7 @@ from .schemas import (
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
 from .services import applicability
-from .services.ingestion import parse_csv
+from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
 from .services.calc import compute_co2e, ReportingPeriodError, _parse_iso_date
@@ -179,31 +178,14 @@ def _page_args(limit=None, offset=None):
 _WRITE_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
 
 
-def _token_expired(expires_at: Optional[str]) -> bool:
-    """True if this expiry has passed — or cannot be read at all. FAILS CLOSED.
-
-    `services/pact_host.py:159` compares expiry strings directly and is correct to,
-    because the same `_iso()` helper writes both sides there. Here the value can also
-    reach the row from a fixture, a migration or an operator, so it is parsed instead:
-    `services.calc._parse_iso_date` records why this codebase does not compare ISO
-    strings casually — "string comparison of dates is only valid for zero-padded
-    YYYY-MM-DD, which nothing upstream guarantees".
-
-    An UNPARSEABLE expiry counts as expired. A credential whose lifetime cannot be
-    determined is the case this platform refuses rather than waves through, and the
-    opposite choice would make a malformed timestamp a token that never expires — the
-    defect this table exists to remove.
-    """
-    from datetime import datetime as _dt, timezone as _tz
-    if not expires_at:
-        return True
-    try:
-        exp = _dt.fromisoformat(expires_at.strip().replace("Z", "+00:00"))
-    except (AttributeError, ValueError, TypeError):
-        return True
-    if exp.tzinfo is None:                      # a naive stamp is read as UTC, not local
-        exp = exp.replace(tzinfo=_tz.utc)
-    return exp <= _dt.now(_tz.utc)
+# True if an expiry has passed or cannot be read (FAILS CLOSED). Moved to services.calc
+# unchanged so the assuror's engagement token (`services.assurance.assuror_access`) is
+# judged by the same comparison as an API token, without importing this module.
+#
+# `services/pact_host.py:159` compares expiry strings directly and is correct to, because
+# the same `_iso()` helper writes both sides there. API-token and assuror expiries can
+# also reach the row from a fixture, a migration or an operator, so they are parsed.
+from .services.calc import credential_expired as _token_expired  # noqa: E402
 
 
 class Principal:
@@ -921,7 +903,8 @@ def issue_token(label: str = Query(..., max_length=200),
     """Mint a scoped, expiring credential. The secret is returned ONCE.
 
     THIS IS THE FIX FOR ASSUROR ACCESS. `assurance_engagements.access_token_hash` is a
-    bare hash with no expiry, no revocation and no scope, so in practice the only way to
+    bare hash with no individual revocation and no scope (it now expires, see
+    `grant_assurance_access`), so in practice the only way to
     let an auditor read a filed run was to hand over the tenant's write key. A token with
     `scopes=read` and `user_id` pointing at an `auditor` user — or at nobody, for a firm
     rather than a person — replaces that, and can be revoked without disturbing anyone
@@ -1008,11 +991,34 @@ def revoke_token(token_id: int,
 async def upload_activities(file: UploadFile = File(...),
                             org: Organisation = Depends(current_org),
                             db: Session = Depends(get_db)):
+    """Upload activity data. CSV: date,category,subcategory,description,quantity,unit,geo
+    [,coverage_start,coverage_end].
+
+    `date` and the two window columns are read one row at a time: YYYY-MM-DD (or
+    YYYY/MM/DD) first, then day-first (DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY), never
+    inferred from the other rows.
+    A row with a problem (no date, no unit, a negative quantity, ...) is stored and
+    reported under `issues`, never dropped.
+
+    `coverage_start` and `coverage_end` are optional: the CONSUMPTION WINDOW a row
+    covers, such as a bill dated 5 January for December's gas. With a window, a
+    period-scoped run counts the row in the periods the window overlaps, prorated by
+    inclusive calendar days; without one, the row is attributed by `date`. Only these
+    two header names are read. A window needs both dates, or neither, with the end on
+    or after the start — the rules of POST /activities/coverage_window. A row that
+    breaks them is never stored without its window: the file is refused (400), nothing
+    in it is stored, and `error.context.refusals` names each such row and why.
+
+    The same file uploaded twice is refused (409). Rows uploaded before windows were
+    read were stored without theirs; declare one with POST /activities/coverage_window.
+    """
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
         df = parse_csv(content, filename=file.filename)
+    except CoverageWindowRefused as exc:
+        _refuse(400, str(exc), refused=len(exc.refusals), refusals=exc.refusals[:50])
     except Exception:
         raise HTTPException(status_code=400, detail="unable to parse CSV file")
     if len(df) > MAX_UPLOAD_ROWS:
@@ -1041,10 +1047,11 @@ async def upload_activities(file: UploadFile = File(...),
             geo=(r["geo"] or "GB").strip(),
             source_file=r["source_file"],
             upload_hash=upload_hash,
-            # Optional consumption window. Absent (the normal case) leaves both NULL and
-            # the record is attributed wholly by `date`, exactly as before.
-            coverage_start=_coverage_cell(r, "coverage_start"),
-            coverage_end=_coverage_cell(r, "coverage_end"),
+            # Optional consumption window, already validated by parse_csv: both ISO
+            # dates, or both "" — stored NULL, and the record is attributed wholly by
+            # `date`, exactly as before.
+            coverage_start=r["coverage_start"] or None,
+            coverage_end=r["coverage_end"] or None,
             provenance="process",
         ))
     db.add_all(recs); db.commit()
@@ -2217,23 +2224,6 @@ def create_entity(request: Request, name: str = Query(...),
             "note": "Attribute activities to it via POST /activities/entity, then recompute."}
 
 
-def _coverage_cell(row, key):
-    """An optional ISO date from an upload row; None when absent or unparseable.
-
-    Never guesses: a malformed window is dropped to None so the record is attributed by
-    `date` as before, rather than silently prorated on a date nobody can verify.
-    """
-    from .services.calc import _parse_iso_date
-    try:
-        v = row.get(key)
-    except Exception:
-        return None
-    if v is None or (isinstance(v, float) and v != v):      # NaN
-        return None
-    v = str(v).strip()
-    return v if (v and _parse_iso_date(v)) else None
-
-
 @app.post("/activities/coverage_window")
 def set_activity_coverage_window(
         coverage_start: str = Query(...), coverage_end: str = Query(...),
@@ -2920,8 +2910,33 @@ def conclude_engagement(engagement_id: int, request: Request,
             "concluded_by": eng.concluded_actor}
 
 
+def _assuror_valid_days(request: Request) -> int:
+    """`valid_days` as a whole number of days in 1..ASSUROR_TOKEN_MAX_DAYS, else a 400.
+
+    Read from the raw query string rather than typed as `int`: FastAPI would answer a
+    non-integer with a 422 and take the last of a repeated parameter silently. Anything
+    that is not exactly one ASCII integer in range is refused with the same 400.
+    """
+    import re
+    from .services.assurance import ASSUROR_TOKEN_DEFAULT_DAYS, ASSUROR_TOKEN_MAX_DAYS
+    raw = request.query_params.getlist("valid_days")
+    if not raw:
+        return ASSUROR_TOKEN_DEFAULT_DAYS
+    if len(raw) == 1 and re.fullmatch(r"[0-9]{1,9}", raw[0]) \
+            and 1 <= int(raw[0]) <= ASSUROR_TOKEN_MAX_DAYS:
+        return int(raw[0])
+    raise HTTPException(
+        status_code=400,
+        detail=(f"valid_days must be a whole number of days from 1 to "
+                f"{ASSUROR_TOKEN_MAX_DAYS}; omit it for the default of "
+                f"{ASSUROR_TOKEN_DEFAULT_DAYS}"))
+
+
 @app.post("/assurance/engagements/{engagement_id}/grant_access")
-def grant_assurance_access(engagement_id: int,
+def grant_assurance_access(engagement_id: int, request: Request,
+                           valid_days: Optional[str] = Query(
+                               None, description="days until the token expires, 1-365; "
+                                                 "default 180"),
                            principal: "Principal" = Depends(require_tenant_admin),
                            db: Session = Depends(get_db)):
     """Mint a read-only token so an external assuror can view the engagement +
@@ -2932,15 +2947,44 @@ def grant_assurance_access(engagement_id: int,
     Gated on `current_org`, a member's write token could do both: hand itself a reader
     for the engagement, and silently cut the assuror off mid-engagement. Pinned by
     `tests/test_credential_emitters.py`.
+
+    THE TOKEN EXPIRES. It used to die only when re-minted or when the organisation key
+    was revoked. It now carries an absolute expiry, `valid_days` after the grant (default
+    180, at most 365), and once the engagement is concluded it stops at the earlier of
+    that and the end of the final-file assembly period (`services.assurance
+    .assuror_access`, ISSA 5000 A180). Re-granting mints a new token with a new expiry.
+
+    A token that would be expired the moment it is minted is REFUSED (409) and the
+    current one is left as it is: after the assembly period of a concluded engagement,
+    a new token could not read anything, and minting it would still cut off the old one.
     """
     import secrets
+    from datetime import timedelta as _td
+    from .services.assurance import FINAL_FILE_ASSEMBLY_DAYS, assuror_access
+    from .services.calc import utcnow
     org = principal.org
+    days = _assuror_valid_days(request)
     eng = _own_engagement(db, org, engagement_id)
     token = secrets.token_urlsafe(32)
+    now = utcnow()
     eng.access_token_hash = _hash_key(token)
+    eng.access_granted_at = now.isoformat()
+    eng.access_token_expires_at = (now + _td(days=days)).isoformat()
+    access = assuror_access(eng)
+    if access["expired"]:
+        db.rollback()                           # the current token is left untouched
+        raise HTTPException(
+            status_code=409,
+            detail=(f"engagement concluded at {eng.concluded_at}; assuror access ends "
+                    f"{FINAL_FILE_ASSEMBLY_DAYS} days after conclusion (the final-file "
+                    f"assembly period, ISSA 5000 A180), so a new token could read "
+                    f"nothing"))
     db.commit()
     return {"engagement_id": eng.id, "assurance_token": token,
-            "note": "Read-only. Provide as X-Assurance-Token. Shown once."}
+            "granted_at": access["granted_at"], "expires_at": access["expires_at"],
+            "effective_expires_at": access["effective_expires_at"],
+            "note": ("Read-only. Provide as X-Assurance-Token. Shown once. Stops working "
+                     "at effective_expires_at; grant again to replace it.")}
 
 
 def _engagement_for_reader(db: Session, engagement_id: int,
@@ -2959,17 +3003,22 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     """
     import hmac
     from .models import AssuranceEngagement
+    from .services.assurance import assuror_access
     eng = db.get(AssuranceEngagement, engagement_id)
     # Check credentials against the engagement only if it exists — a nonexistent
     # id and an unauthorized one return the SAME 401, so a credential-less caller
     # cannot enumerate valid engagement ids (no existence oracle).
     if eng is not None:
         # The assuror's token is a credential this tenant issued, so it dies with the
-        # tenant's kill switch like every other one (`organisation_accepts_credentials`).
-        # Refused, it falls through to the one 401 below: a dead assuror token must not
-        # tell a real engagement id from an unknown one.
+        # tenant's kill switch like every other one (`organisation_accepts_credentials`),
+        # and it EXPIRES (`assuror_access`: its stored expiry, shortened by conclusion).
+        # Expiry is read here, when the token is used, as `_resolve_principal` reads an
+        # API token's. Refused for either reason, it falls through to the one 401 below:
+        # unlike an API token's "expired at ..." 401, a dead assuror token must not tell
+        # a real engagement id from an unknown one.
         if x_assurance_token and eng.access_token_hash and \
                 hmac.compare_digest(_hash_key(x_assurance_token), eng.access_token_hash) \
+                and not assuror_access(eng)["expired"] \
                 and organisation_accepts_credentials(
                     db.get(Organisation, eng.organisation_id)):
             # Not current_org's path, so bind the tenant here too — otherwise the log
@@ -4232,13 +4281,19 @@ def upload_hourly_load(file: UploadFile = File(...),
     A row that cannot be parsed is REJECTED and reported, never coerced to zero — an
     hour silently scored as zero load would count as perfectly matched. Capped at
     MAX_UPLOAD_BYTES and MAX_UPLOAD_ROWS, like the activity upload.
+
+    `metering_point` and `grid_region` are stored as the text in the file: "007" is
+    meter "007", "NA" is meter "NA" (and region "NA" Namibia), and a meter column with a
+    blank cell does not turn "1001" into "1001.0". Only a blank metering_point cell
+    means the default meter; a placeholder grid_region ("N/A", "null") is missing.
     """
+    from .services.csv_identifiers import read_csv_keeping_text, region_cell, text_cell
     from .services.hourly_load_store import store_csv_rows
     raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
-        df = pd.read_csv(io_BytesIO(raw))
+        df = read_csv_keeping_text(raw, {"metering_point", "grid_region"})
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"could not parse CSV: {exc}")
     if len(df) > MAX_UPLOAD_ROWS:
@@ -4249,13 +4304,14 @@ def upload_hourly_load(file: UploadFile = File(...),
     if missing:
         raise HTTPException(status_code=400,
                             detail=f"CSV is missing required column(s): {sorted(missing)}")
-    # pandas reads an empty cell as NaN, and NaN is TRUTHY — so `x or ""` yields the
-    # string "nan", which passes an emptiness check and would store a load row against a
-    # region called "nan" that can never match a certificate. This is the same trap
-    # services/ingestion.py documents.
+    # hour_start is read with pandas' default missing values, so an empty cell is NaN —
+    # TRUTHY, so `x or ""` would yield "nan" (_csv_str). The two identifier columns are
+    # read as text (csv_identifiers): a blank cell is "". A meter may be named "NA" or
+    # "None"; a grid_region of "N/A", "None", "null" ... names no region and is refused
+    # as missing, as it always was — but "NA" is Namibia.
     records = [(int(i), _csv_str(row.get("hour_start")), row.get("kwh"),
-                _csv_str(row.get("grid_region")),
-                _csv_str(row.get("metering_point")) or "default")
+                region_cell(row.get("grid_region")),
+                text_cell(row.get("metering_point")) or "default")
                for i, row in df.iterrows()]
     result = store_csv_rows(db, org.id, records, file.filename)
     db.commit()
@@ -5231,26 +5287,79 @@ def delete_activity(activity_id: int,
     return out
 
 
+@app.delete("/hourly/loads")
+def delete_hourly_loads_of_meter(metering_point: Optional[str] = Query(None),
+                                 reason: str = Query("correction"),
+                                 from_hour: Optional[str] = Query(None),
+                                 before_hour: Optional[str] = Query(None),
+                                 principal: "Principal" = Depends(current_principal),
+                                 db: Session = Depends(get_db)):
+    """Delete every stored hour of one metering point — or those whose hour starts at or
+    after `from_hour` and before `before_hour` (ISO-8601; either may be omitted).
+
+    The correction for an hour withheld because two ids may be one meter ("007" and
+    "7", "1001" and "1001.0"; see `ambiguous_load`): delete the wrong id's rows, or,
+    for two different meters, re-upload one under a new id and delete its old one.
+    `metering_point` is REQUIRED and matched exactly — without it this is a 400, never
+    "every meter". Returns how many rows were deleted and their ids. A row whose
+    hour_start cannot be read is kept when a range is given and listed in
+    `kept_unreadable` (delete it by id). Scoped to the calling organisation, refused to
+    a read-only credential, and logged with who did it. Always a hard delete: no
+    calculation run freezes hourly load.
+    """
+    from .services.hourly_time import _parse_hour
+    if metering_point is None or not metering_point.strip():
+        raise HTTPException(status_code=400,
+                            detail="metering_point is required: this deletes one meter's "
+                                   "rows and never every meter's")
+    if reason not in _lifecycle.REDACTION_REASONS:
+        raise HTTPException(
+            status_code=400,
+            detail="reason must be one of " + ", ".join(_lifecycle.REDACTION_REASONS))
+    bounds = {}
+    for name, value in (("from_hour", from_hour), ("before_hour", before_hour)):
+        if value is not None:
+            bounds[name] = _parse_hour(value)
+            if bounds[name] is None:
+                raise HTTPException(status_code=400,
+                                    detail=f"{name} must be an ISO-8601 date-time")
+    if (bounds.get("from_hour") and bounds.get("before_hour")
+            and bounds["from_hour"] >= bounds["before_hour"]):
+        raise HTTPException(status_code=400, detail="from_hour must be before before_hour")
+    out = _lifecycle.erase_hourly_loads_of_meter(
+        db, principal.org.id, metering_point, reason=reason, actor=principal.actor,
+        from_hour=bounds.get("from_hour"), before_hour=bounds.get("before_hour"))
+    if out["action"] == "not_found":
+        raise HTTPException(status_code=404,
+                            detail="no hourly load rows under this metering_point for "
+                                   "this organisation")
+    return out
+
+
 @app.delete("/hourly/loads/{load_id}")
 def delete_hourly_load(load_id: int, reason: str = Query("correction"),
-                       org: Organisation = Depends(current_org),
+                       principal: "Principal" = Depends(current_principal),
                        db: Session = Depends(get_db)):
     """Delete one stored hour of load — the correction path for an hour the hourly
     report withholds or cannot place.
 
     A meter-hour stored more than once is withheld from the hourly Scope 2 report, and a
     row whose hour_start cannot be read keeps its coverage incomplete; no upload may
-    overwrite either, because which row a new figure would replace is unknown. Both are
-    listed by id in the report (`ambiguous_load`, `malformed_load`), and this removes the
-    wrong one. Scoped to the calling organisation and, like every DELETE, refused to a
-    read-only credential. No calculation run freezes hourly load, so this is always a
-    hard delete.
+    overwrite either, because which row a new figure would replace is unknown. An hour
+    held under two metering points, one of whose ids may be a rewrite of the other's
+    ("1001.0" beside "1001"), is withheld too — DELETE /hourly/loads?metering_point=
+    removes a whole id. All are listed by id in the report (`ambiguous_load`,
+    `malformed_load`), and this removes the wrong one. Scoped
+    to the calling organisation and, like every DELETE, refused to a read-only
+    credential; logged with who did it. No calculation run freezes hourly load, so this
+    is always a hard delete.
     """
     if reason not in _lifecycle.REDACTION_REASONS:
         raise HTTPException(
             status_code=400,
             detail="reason must be one of " + ", ".join(_lifecycle.REDACTION_REASONS))
-    out = _lifecycle.erase_hourly_load(db, org.id, load_id, reason=reason)
+    out = _lifecycle.erase_hourly_load(db, principal.org.id, load_id, reason=reason,
+                                       actor=principal.actor)
     if out["action"] == "not_found":
         raise HTTPException(status_code=404,
                             detail="hourly load row not found for this organisation")

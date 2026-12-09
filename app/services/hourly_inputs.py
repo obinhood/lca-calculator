@@ -15,6 +15,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import DeliverabilityLink, GranularCertificate, HourlyGridIntensity, HourlyLoad
+from .csv_identifiers import misreadings_among
 from .hourly_time import _hour_key, _hours_between, _on_the_hour, _parse_hour, hour_start_key
 
 
@@ -61,6 +62,15 @@ def _load_by_hour(db: Session, organisation_id: int,
     Neither is guessable, so the whole hour is withheld from scoring — like an unmetered
     hour, it makes coverage incomplete — and every such meter-hour is reported with what
     is stored. Nothing is summed and nothing is dropped silently.
+
+    ONE METER UNDER TWO NAMES — THE HOUR IS WITHHELD TOO
+    The CSV upload used to let pandas type the metering_point column, so one meter could
+    be stored as "1001" by one file and "1001.0" by the next (a blank cell beside it),
+    "007" as "7", a meter named "NA" as "default". Summed, its hour counted twice and
+    read complete. A spreadsheet that re-saves a file does the same to it today. An hour
+    two metering points of one entity both hold is withheld when one id may be the other
+    as pandas rewrites it (see _one_meter_two_names) — whichever was written first, since
+    that is not recorded. Two genuinely different meters so related must be renamed.
     """
     rows = db.query(HourlyLoad).filter(
         HourlyLoad.organisation_id == organisation_id).all()
@@ -92,6 +102,8 @@ def _load_by_hour(db: Session, organisation_id: int,
                           "stored as a time that is not the start of a UTC hour (part of "
                           "an hour, or a date with no time); it cannot stand for the hour"),
             })
+    for hour, entries in _one_meter_two_names(meter_hours).items():
+        ambiguous[hour].extend(entries)
 
     for (point, _entity, hour), held in meter_hours.items():
         if hour in ambiguous:
@@ -106,6 +118,53 @@ def _load_by_hour(db: Session, organisation_id: int,
             quality["flag_capable_kwh"] += r.kwh or 0.0
     unreadable.sort(key=lambda u: (u["metering_point"] or "", u["stored_as"] or "", u["id"]))
     return dict(by_hour), points, unreadable, quality, dict(ambiguous)
+
+
+def _one_meter_two_names(meter_hours: dict) -> dict:
+    """{hour: [entries]} for each hour two metering points of one entity both hold, where
+    one may be the other as pandas rewrites an id (csv_identifiers.could_be_misread).
+
+    Withheld whichever row came first and however it was written: "007" uploaded today
+    beside "7" uploaded last year may be one meter misread by the old upload, and "7"
+    beside "007" may be one meter whose file a spreadsheet re-saved. The ids cannot say
+    which, so every meter in the pair is listed with its rows. One meter: delete the
+    wrong id's rows. Two meters: rename one to an id that is not a rewrite of the other.
+    """
+    related = defaultdict(set)               # id -> ids it may be the same meter as
+    for stored, given in misreadings_among({p for (p, _e, _h) in meter_hours}):
+        related[stored].add(given)
+        related[given].add(stored)
+    if not related:
+        return {}
+    held_at = defaultdict(dict)              # (entity, hour) -> {metering point: rows}
+    for (point, entity, hour), held in meter_hours.items():
+        if point in related:
+            held_at[(entity, hour)][point] = held
+    out = defaultdict(list)
+    for (_entity, hour), by_point in held_at.items():
+        for point in sorted(by_point):
+            partners = related[point] & by_point.keys()
+            if not partners:
+                continue
+            held = sorted(by_point[point], key=lambda x: (x.hour_start, x.id))
+            out[hour].append({
+                "hour": hour, "metering_point": point,
+                "ids": [x.id for x in held],
+                "stored_as": [x.hour_start for x in held],
+                "kwh": [x.kwh for x in held],
+                "may_be_the_same_meter_as": sorted(partners),
+                "reason": (
+                    "two metering points hold this hour and one id may be a rewrite of "
+                    "the other, as the old CSV upload rewrote ids and as a spreadsheet "
+                    "re-saving a file can ('007' becomes '7', '1001' beside a blank "
+                    "cell '1001.0', 'true' 'True', 'NA' the default meter). "
+                    "Summing them could count one meter twice and choosing one would be "
+                    "a guess. If they are one meter, delete the wrong id's rows (DELETE "
+                    "/hourly/loads?metering_point=<id>&reason=correction); if they are "
+                    "two meters, rename one to an id that is not a rewrite of the other "
+                    "and delete its rows under the old id"),
+            })
+    return dict(out)
 
 
 def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional[int],

@@ -67,8 +67,18 @@ class FactorValueError(ValueError):
 _INSTRUMENT_RANK = {"supplier_specific": 0, "ppa": 0, "rec": 0, "residual_mix": 1}
 
 
+def utcnow() -> datetime:
+    """The clock that stamps records and decides whether a credential has expired.
+
+    One module-level function, so a test can stop it the way this codebase stops its other
+    clocks (`monkeypatch.setattr(calc, "utcnow", ...)`): a grant, a conclusion and the
+    expiry check then all read the same instant.
+    """
+    return datetime.now(timezone.utc)
+
+
 def _utcnow_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return utcnow().isoformat()
 
 
 def _parse_iso_date(value: Optional[str]) -> Optional[date_cls]:
@@ -83,6 +93,45 @@ def _parse_iso_date(value: Optional[str]) -> Optional[date_cls]:
         return date_cls.fromisoformat(str(value).strip())
     except ValueError:
         return None
+
+
+def parse_instant(value) -> Optional[datetime]:
+    """An ISO-8601 instant as an aware datetime; None if missing or unreadable.
+
+    "Z" is accepted, and a naive stamp is read as UTC, not as local time. The parse half
+    of `credential_expired`, so an expiry and the instant it is derived from (an
+    engagement's `concluded_at`) are read by the same rule.
+    """
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except (AttributeError, ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:                       # a naive stamp is read as UTC, not local
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def credential_expired(expires_at) -> bool:
+    """True if this expiry has passed — or cannot be read at all. FAILS CLOSED.
+
+    The one expiry comparison for every credential with a lifetime: API tokens
+    (`main._resolve_principal`) and the assuror's engagement token
+    (`services.assurance.assuror_access`).
+
+    The value can reach a row from a fixture, a migration or an operator, so it is parsed
+    rather than compared as a string: `_parse_iso_date` above records why this codebase
+    does not compare ISO strings casually. (Where one helper writes both sides of the
+    comparison, a string compare is sound; see the note beside `_token_expired` in
+    main.py.)
+
+    An UNPARSEABLE or MISSING expiry counts as expired. A credential whose lifetime
+    cannot be determined is the case this platform refuses rather than waves through, and
+    the opposite choice would make a malformed timestamp a token that never expires.
+    """
+    exp = parse_instant(expires_at)
+    return exp is None or exp <= utcnow()
 
 
 # Bumped whenever the fingerprint's INPUTS change, so a run stamped under an older
