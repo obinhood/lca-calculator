@@ -72,6 +72,11 @@ def organisation_accepts_credentials(org: Optional[Organisation]) -> bool:
       * PACT partner client credentials at `/auth/token` (`pact_host.issue_token`);
       * PACT bearer tokens on the `/3/...` routes (`pact_host.resolve_token`).
 
+    One reader is not a credential the tenant issued: the outbound PACT worker
+    (`pact_delivery.deliver_due`) authenticates with the PARTNER's credential, so it read
+    no flag and kept sending a revoked tenant's footprints. It now HOLDS that tenant's
+    queued events, unsent, until the flag is cleared or 72 hours pass.
+
     Before this was shared, only `_resolve_principal` read the flag. The assuror's token
     kept reading the engagement and its lineage, and PACT partners kept minting bearer
     tokens and reading every published footprint, after the tenant had pulled the

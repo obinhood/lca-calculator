@@ -136,6 +136,19 @@ def test_a_non_admin_credential_cannot_configure_or_read_delivery(env, role, sco
     assert env["db"].query(PactRecipientEndpoint).count() == 0
 
 
+def test_the_admin_refusal_says_what_it_guards(env):
+    """The gate's 403 said "managing users and tokens" long after it came to guard PACT
+    partners, their deliveries, grants, retention and deletion: on this route that text
+    was simply wrong about what had been refused."""
+    h = _member_token(env)
+    for r in (env["client"].get("/pact/outbox", headers=h),
+              env["client"].post("/users", headers=h, json={"email": "x@owner.test"})):
+        assert r.status_code == 403
+        detail = r.json()["detail"]
+        assert "users and tokens" not in detail
+        assert "PACT partners" in detail and "owner or admin credential" in detail
+
+
 def test_an_admin_credential_can(env):
     h = _member_token(env, role="admin", scopes="admin")
     cid = env["creds"]["client_id"]

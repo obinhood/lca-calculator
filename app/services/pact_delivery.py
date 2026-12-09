@@ -8,6 +8,8 @@ ONE ATTEMPT, IN ORDER, STOPPING AT THE FIRST THING THAT FAILS
 -------------------------------------------------------------
   abandon    a row past its `abandon_after` (acceptance + 72 h, section 5.8) is dead-
              lettered without being sent
+  hold       the row's organisation still accepts credentials (the kill switch,
+             `models.organisation_accepts_credentials`); if not it is HELD, see below
   preflight  the recipient still exists and is not revoked; it has an endpoint; the
              encryption key is configured; the stored secret decrypts (and is re-encrypted
              under the primary key if it was under an older one); both URLs vet (https,
@@ -49,6 +51,19 @@ A retryable failure on attempt MAX_ATTEMPTS makes the row `dead`. `failed`, `dea
 `undeliverable` are the dead-letter queue, read by a tenant admin at GET /pact/outbox;
 none is deleted, and `POST /pact/outbox/{id}/requeue` gives one a fresh retry budget.
 
+A REVOKED ORGANISATION'S ROWS ARE HELD, NOT FAILED AND NOT RETRIED
+------------------------------------------------------------------
+`revoke_key` stops every credential the tenant issued (#121); a tenant that pulls it is
+presumed compromised, and whoever held admin could have pointed a recipient endpoint
+anywhere. The worker presents the PARTNER's credential, untouched by the switch, so it went
+on sending. Now that tenant's rows stay `pending`, unsent, re-checked HOLD_RECHECK_SECONDS
+later (never after `abandon_after`), `last_error_class = organisation_revoked`. `failed`
+would outlive a SUSPENSION (a failed row waits for a requeue, so lifting the switch would
+not bring its answer back); `retry` would spend the budget on attempts never made, ending
+the row `dead` ~44.6 h in, before the 72 hours that govern it, blaming an uncontacted
+partner. So a hold writes no attempt row, leaves `attempt_count` alone, and abandonment,
+checked first, applies unchanged.
+
 The schedule is deterministic: after failed attempt n the next is BACKOFF_SECONDS[n-1]
 later — 1 min, 5 min, 30 min, 2 h, 6 h, 12 h, 24 h — so the eighth and last attempt falls
 about 44.6 hours after the first, inside the 72 hours after which section 5.8 says a data
@@ -84,11 +99,12 @@ from urllib.parse import quote_plus
 
 from sqlalchemy.orm import Session
 
-from ..models import (PactClient, PactDeliveryAttempt, PactOutboundEvent,
-                      PactRecipientEndpoint)
+from ..models import (Organisation, PactClient, PactDeliveryAttempt, PactOutboundEvent,
+                      PactRecipientEndpoint, organisation_accepts_credentials)
 from .outbound_http import (DestinationRefused, ResolutionFailed, TransportError,
                             default_resolver, vet_destination)
-from .pact_outbound import ABANDON_AFTER_SECONDS, ABANDONED_ERROR_CLASS, iso
+from .pact_outbound import (ABANDON_AFTER_SECONDS, ABANDONED_ERROR_CLASS,
+                            HELD_ERROR_CLASS, iso)
 from .secret_box import (SecretKeyUnavailable, SecretUndecryptable,
                          decrypt_with_rotation)
 
@@ -97,7 +113,11 @@ log = logging.getLogger(__name__)
 BACKOFF_SECONDS = (60, 300, 1800, 7200, 21600, 43200, 86400)
 MAX_ATTEMPTS = len(BACKOFF_SECONDS) + 1
 LEASE_SECONDS = 300
+HOLD_RECHECK_SECONDS = 900          # a held row (organisation revoked) is re-checked after
 TOKEN_EXPIRY_MARGIN_SECONDS = 60
+HELD_REASON = ("held, nothing sent: this organisation's access is revoked (POST "
+               "/organisations/revoke_key). It goes once that is lifted, or is abandoned "
+               "72 hours after acceptance.")
 EVENT_CONTENT_TYPE = "application/cloudevents+json; charset=UTF-8"
 
 
@@ -363,8 +383,13 @@ def _abandon_after(row: PactOutboundEvent) -> Optional[str]:
     return iso(created + timedelta(seconds=ABANDON_AFTER_SECONDS))
 
 
-def _abandon(db: Session, row_id: int, lease: str, at: datetime) -> str:
+def _abandon(db: Session, row_id: int, lease: str, at: datetime,
+             was_held: bool = False) -> str:
     at_iso = iso(at)
+    why = ("abandoned unsent: not delivered within 72 hours of acceptance (PACT v3 "
+           "section 5.8). A resend of the request, or a requeue, re-arms it.")
+    if was_held:
+        why += " It was held: this organisation's access was revoked (revoke_key)."
     n = db.query(PactOutboundEvent).filter(
         PactOutboundEvent.id == row_id,
         PactOutboundEvent.status == "pending",
@@ -372,12 +397,31 @@ def _abandon(db: Session, row_id: int, lease: str, at: datetime) -> str:
     ).update({PactOutboundEvent.status: "dead", PactOutboundEvent.closed_at: at_iso,
               PactOutboundEvent.next_attempt_at: None,
               PactOutboundEvent.last_error_class: ABANDONED_ERROR_CLASS,
-              PactOutboundEvent.last_error:
-                  "abandoned unsent: not delivered within 72 hours of acceptance (PACT v3 "
-                  "section 5.8). A resend of the request, or a requeue, re-arms it."},
+              PactOutboundEvent.last_error: why},
              synchronize_session=False)
     db.commit()
     return "dead" if n == 1 else "lease_lost"
+
+
+def _organisation_suspended(db: Session, row: PactOutboundEvent) -> bool:
+    """The kill switch, read through the one predicate every credential reads."""
+    return not organisation_accepts_credentials(db.get(Organisation, row.organisation_id))
+
+
+def _hold(db: Session, row_id: int, lease: str, at: datetime, limit_at: str) -> str:
+    """Keep the row pending and unattempted (no attempt row, no count); due again in
+    HOLD_RECHECK_SECONDS, or at `abandon_after` if sooner. CAS on the lease."""
+    recheck = min(iso(at + timedelta(seconds=HOLD_RECHECK_SECONDS)), limit_at)
+    n = db.query(PactOutboundEvent).filter(
+        PactOutboundEvent.id == row_id,
+        PactOutboundEvent.status == "pending",
+        PactOutboundEvent.next_attempt_at == lease,
+    ).update({PactOutboundEvent.next_attempt_at: recheck,
+              PactOutboundEvent.last_error_class: HELD_ERROR_CLASS,
+              PactOutboundEvent.last_error: HELD_REASON},
+             synchronize_session=False)
+    db.commit()
+    return "held" if n == 1 else "lease_lost"
 
 
 def deliver_due(db: Session, now: datetime, transport, *,
@@ -409,7 +453,7 @@ def deliver_due(db: Session, now: datetime, transport, *,
     ).order_by(PactOutboundEvent.next_attempt_at, PactOutboundEvent.id).limit(limit).all()
 
     summary = {"attempted": 0, "delivered": 0, "retry_scheduled": 0, "failed": 0,
-               "dead": 0, "undeliverable": 0, "abandoned": 0, "lease_lost": 0,
+               "dead": 0, "undeliverable": 0, "abandoned": 0, "held": 0, "lease_lost": 0,
                "skipped_claimed_elsewhere": 0}
     tokens = _Tokens()
     for row_id, seen_next in due:
@@ -421,10 +465,14 @@ def deliver_due(db: Session, now: datetime, transport, *,
         row = db.get(PactOutboundEvent, row_id)
         limit_at = _abandon_after(row)
         if limit_at is None or iso(started) > limit_at:
-            status = _abandon(db, row_id, lease, started)
+            status = _abandon(db, row_id, lease, started,
+                              was_held=row.last_error_class == HELD_ERROR_CLASS)
             summary["abandoned" if status == "dead" else status] += 1
             if status == "dead":
                 summary["dead"] += 1
+            continue
+        if _organisation_suspended(db, row):
+            summary[_hold(db, row_id, lease, started, limit_at)] += 1
             continue
         summary["attempted"] += 1
         try:

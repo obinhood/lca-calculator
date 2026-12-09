@@ -366,7 +366,12 @@ def current_org(request: Request,
 
 
 def require_tenant_admin(principal: Principal = Depends(current_principal)) -> Principal:
-    """For managing users and tokens: an owner or admin, not merely a write credential.
+    """For tenant administration: an owner or admin, not merely a write credential.
+
+    It guards users and tokens, the organisation key, assurance access grants, PACT
+    partners with their delivery endpoints and outbox, retention and deletion. Its 403
+    says so in short; it used to say "managing users and tokens", which was wrong on
+    every other route it guards.
 
     Distinct from `require_admin`, which is the PLATFORM operator's credential for global
     reference data. This one is about authority inside one tenant.
@@ -382,7 +387,8 @@ def require_tenant_admin(principal: Principal = Depends(current_principal)) -> P
     if not principal.may_administer:
         raise HTTPException(
             status_code=403,
-            detail="managing users and tokens requires an owner or admin credential")
+            detail="tenant administration (users, tokens, keys, access grants, PACT "
+                   "partners, retention, deletion) requires an owner or admin credential")
     return principal
 
 
@@ -3435,6 +3441,9 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       reached; a 401 is answered with one resend under a freshly issued token; any other
       4xx, or a redirect, ends delivery. Redirects are not followed. An answer not
       delivered within 72 hours of acceptance is abandoned (section 5.8), not sent late.
+    * If the data owner revokes its own access (`POST /organisations/revoke_key`), answers
+      already queued for you are HELD, not sent, until that is lifted — and abandoned if
+      it is not lifted within the same 72 hours.
     * The token request uses HTTP Basic with the client id and secret each
       form-urlencoded first (RFC 6749 section 2.3.1).
     * Every OTHER valid event type — `PublishedEvent`, and a `RequestFulfilledEvent` or
@@ -3537,7 +3546,10 @@ def list_pact_outbox(status: Optional[str] = None,
     permanently, or its credentials were revoked), `dead` (retries exhausted, or —
     `abandoned: true` — not delivered within 72 hours of acceptance) and `undeliverable`
     (blocked on configuration — no endpoint, no usable key, a secret that will not
-    decrypt, a refused destination, credentials the recipient rejects). `counts` and `dead_letter_count` cover the
+    decrypt, a refused destination, credentials the recipient rejects). A `pending` event
+    with `held: true` is not being sent because this organisation's access was revoked;
+    `last_error` says so, and it goes once the revocation is lifted (or is abandoned at
+    72 hours). `counts` and `dead_letter_count` cover the
     whole outbox whatever the filter, so a dead letter is visible from any page. Nothing
     in a dead-letter state is deleted; requeue one with
     `POST /pact/outbox/{id}/requeue`. Admin only.

@@ -17,8 +17,8 @@ from sqlalchemy.pool import StaticPool
 
 from app import main as main_mod
 from app.database import Base
-from app.models import (ApiToken, PactClient, PactDeliveryAttempt, PactOutboundEvent,
-                        User)
+from app.models import (ApiToken, Organisation, PactClient, PactDeliveryAttempt,
+                        PactOutboundEvent, User)
 from app.services import pact_delivery as D
 from app.services import pact_outbound as O
 from app.services.outbound_http import TransportResponse
@@ -169,6 +169,35 @@ def _attempts(env, row_id):
     return env["db"].query(PactDeliveryAttempt).filter(
         PactDeliveryAttempt.outbound_event_id == row_id).order_by(
         PactDeliveryAttempt.attempt_no).all()
+
+
+def _second_tenant(env, name="Other"):
+    """Another organisation in the same database, with a published footprint, a partner
+    and its recipient endpoint. Returned in the same shape as `env`, so every helper here
+    works on it."""
+    c = env["client"]
+    hdr = {"X-API-Key": c.post("/organisations", params={"name": name}).json()["api_key"]}
+    docs = [_doc()]
+    assert c.post("/pact/footprints/import", headers=hdr, params={"direction": "published"},
+                  json=docs[0]).status_code == 200
+    creds = c.post("/pact/clients", headers=hdr, json={"partner_name": name}).json()
+    other = dict(env, hdr=hdr, creds=creds, docs=docs, org_name=name)
+    assert _configure(other).status_code == 200
+    return other
+
+
+def _revoke_org(env, name="Owner"):
+    """The tenant's kill switch, `POST /organisations/revoke_key` (#121)."""
+    r = env["client"].post("/organisations/revoke_key", headers=env["hdr"],
+                           params={"confirm_org_name": name})
+    assert r.status_code == 200, r.text
+
+
+def _restore_org(env, name="Owner"):
+    """What an operator does to lift a revocation: no route clears the flag (#121)."""
+    env["db"].query(Organisation).filter(Organisation.name == name).update(
+        {Organisation.api_key_revoked: False})
+    env["db"].commit()
 
 
 def _member_token(env, role="member", scopes="write"):
