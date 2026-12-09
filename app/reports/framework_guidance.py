@@ -47,7 +47,11 @@ FRAMEWORKS = {
             "have load data, and the period's hourly market-based emissions, which are "
             "withheld unless every meter with load in the period has load data in "
             "every hour of it (0 kWh rows state an hour a meter drew nothing) and "
-            "every hour is priced. It "
+            "every hour is priced. Every certificate held is accounted for once — "
+            "matched, surplus, rejected as undeliverable, produced in an hour with no "
+            "load scored (whether it would have matched is unknown, so it is none of "
+            "those and reduces nothing), or never placed in an hour of the period — and "
+            "the breakdown is shown only when it adds up to the certificates held. It "
             "does NOT feed the annual figures above, because the revision is not in "
             "force and the current guidance is what applies today.",
         ],

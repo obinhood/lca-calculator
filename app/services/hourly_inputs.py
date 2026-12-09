@@ -8,6 +8,7 @@ load stored twice has two candidate figures and neither is the answer; an hour w
 intensity was published in pieces has no single rate. Each is reported where the report
 states the figure it affects (hourly_scope2.match).
 """
+import math
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Optional
@@ -194,32 +195,42 @@ def _one_meter_two_names(meter_hours: dict) -> dict:
 
 def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional[int],
                           start: datetime, end: datetime) -> tuple:
-    """{(hour, region): [{kwh, intensity, ref}]} for certificates usable in this period.
+    """{(hour, region): [{kwh, intensity, ref}]} for certificates usable in this period,
+    the exclusion counts, and the energy it did NOT place in an hour of the period.
 
     A certificate retired against a DIFFERENT period is excluded — that exclusion is
     the double-counting guard, and the count of excluded certificates is returned so
-    it can be disclosed rather than inferred from a gap in the totals.
+    it can be disclosed rather than inferred from a gap in the totals. The third value
+    holds the kWh of each exclusion, the part of a certificate whose window straddles
+    the period's edge that falls outside it, and how many certificates were placed: with
+    the matcher's figures they account for every certificate held (hourly_certificates).
     """
     rows = db.query(GranularCertificate).filter(
         GranularCertificate.organisation_id == organisation_id).all()
     by_hour = defaultdict(list)
     retired_elsewhere, unparseable, outside = 0, 0, 0
     apportioned_multi_hour = 0
+    unplaced = defaultdict(list)
+    placed = straddling = 0
 
     for c in rows:
         if c.retired_for_period_id is not None and c.retired_for_period_id != period_id:
             retired_elsewhere += 1
+            unplaced["retired_for_another_period_kwh"].append(c.kwh or 0.0)
             continue
         s, e = _parse_hour(c.production_start), _parse_hour(c.production_end)
         if s is None or e is None or e <= s:
             unparseable += 1
+            unplaced["unparseable_window_kwh"].append(c.kwh or 0.0)
             continue
-        hours = [h for h in _hours_between(s, e)
+        full = _hours_between(s, e)
+        hours = [h for h in full
                  if start <= datetime.strptime(h, "%Y-%m-%dT%H:00:00") < end]
         if not hours:
             outside += 1
+            unplaced["outside_period_kwh"].append(c.kwh or 0.0)
             continue
-        full = _hours_between(s, e)
+        placed += 1
         if len(full) > 1:
             apportioned_multi_hour += 1
         # Apportioned at an EVEN RATE over the window, so each hour takes the part of
@@ -229,24 +240,36 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         # put a third of its energy in 03:00, which it covers for 15 of its 90 minutes.
         aligned = _on_the_hour(s) and _on_the_hour(e)
         window = (e - s).total_seconds()
-        for h in hours:
+        inside = set(hours)
+        straddling += len(inside) < len(full)
+        for h in full:
             if aligned:
                 share = (c.kwh or 0.0) / len(full)
             else:
                 h0 = datetime.strptime(h, "%Y-%m-%dT%H:00:00")
                 covered = (min(e, h0 + timedelta(hours=1)) - max(s, h0)).total_seconds()
                 share = (c.kwh or 0.0) * covered / window
+            if h not in inside:
+                # Produced before or after the period: in none of its hours, so in no
+                # figure of this report, and counted as outside it.
+                unplaced["straddling_outside_kwh"].append(share)
+                continue
             by_hour[(h, _region(c.grid_region))].append({
                 "kwh": share,
                 "kg_co2e_per_kwh": c.kg_co2e_per_kwh or 0.0,
+                "certificate_id": c.id,
                 "certificate_ref": c.certificate_ref,
                 "issuer": c.issuer,
                 "technology": c.technology,
             })
+    sums = {k: math.fsum(unplaced[k]) for k in (
+        "retired_for_another_period_kwh", "unparseable_window_kwh",
+        "outside_period_kwh", "straddling_outside_kwh")}
     return (dict(by_hour), {"retired_for_another_period": retired_elsewhere,
                             "unparseable_window": unparseable,
                             "outside_period": outside,
-                            "apportioned_multi_hour": apportioned_multi_hour})
+                            "apportioned_multi_hour": apportioned_multi_hour},
+            {**sums, "placed": placed, "straddling": straddling})
 
 
 def _intensities(db: Session, start: datetime, end: datetime) -> tuple:
