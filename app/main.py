@@ -3231,13 +3231,30 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     raise HTTPException(status_code=401, detail="valid X-API-Key (owner) or X-Assurance-Token required")
 
 
+def _reader_response(db: Session, eng, role: str, body, headers=None) -> JSONResponse:
+    """THE ONE WAY a route that admits the assuror (`_engagement_for_reader`) answers.
+
+    The owning tenant's credentials read every actor as recorded (`user:<email>`), and
+    the body goes out exactly as built. Every other reader, the external assuror and any
+    role this does not know, reads it through `services.assurance.assuror_body`: each
+    actor reduced to a role, never an email (the product owner's decision of 9 December
+    2026). Pinned by `tests/test_assuror_sees_role_only.py`, which also pins the set of
+    routes that admit the assuror, so a new one cannot answer around this.
+    """
+    if role != "owner":
+        from .services.assurance import assuror_body
+        body = assuror_body(db, eng.organisation_id, body)
+    return JSONResponse(body, headers=headers)
+
+
 @app.get("/assurance/engagements/{engagement_id}")
 def get_engagement(engagement_id: int, x_api_key: Optional[str] = Header(None),
                    x_assurance_token: Optional[str] = Header(None),
                    db: Session = Depends(get_db)):
     from .services.assurance import engagement_view
     eng, role = _engagement_for_reader(db, engagement_id, x_api_key, x_assurance_token)
-    return JSONResponse(engagement_view(db, eng, include_owner_fields=(role == "owner")))
+    return _reader_response(db, eng, role, engagement_view(
+        db, eng, include_owner_fields=(role == "owner")))
 
 
 @app.get("/assurance/engagements/{engagement_id}/lineage")
@@ -3252,11 +3269,14 @@ def get_engagement_lineage(engagement_id: int, request: Request,
     746 MB RSS peak: it serialised every line item of the run into one body, and the
     assuror — the one caller guaranteed to open it on a large inventory — was the one who
     paid for it. `page.has_more` and `Link: rel="next"` walk the rest.
+
+    The assuror reads who made each declaration a line rests on (`detail.declared_by`)
+    as a role, through `_reader_response`, like every other actor it is shown.
     """
     import json as _json
     from .models import EmissionLineItem, CalculationRun
     from .services.pagination import next_link_headers, page_block, page_of_query
-    eng, _role = _engagement_for_reader(db, engagement_id, x_api_key, x_assurance_token)
+    eng, role = _engagement_for_reader(db, engagement_id, x_api_key, x_assurance_token)
     run = db.get(CalculationRun, eng.run_id)
     limit, offset = _page_args(limit, offset)
     page = page_of_query(db.query(EmissionLineItem, ActivityRecord)
@@ -3274,7 +3294,7 @@ def get_engagement_lineage(engagement_id: int, request: Request,
                          "quantity": a.quantity, "unit": a.unit, "source_file": a.source_file},
         } for li, a in page["rows"]],
     }
-    return JSONResponse(body, headers=next_link_headers(request, page))
+    return _reader_response(db, eng, role, body, headers=next_link_headers(request, page))
 
 
 def _csv_str(value) -> str:

@@ -4,7 +4,9 @@ The immutable run's frozen lineage is the evidence base. Readiness maps the
 run's own quality signals to the assurance criteria an assuror would test, so
 "assurance-ready" is a checked claim, not a hope.
 """
+import copy
 import json
+import re
 from datetime import timedelta
 from typing import Optional
 
@@ -12,7 +14,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from ..models import (
-    CalculationRun, EmissionLineItem, AssuranceEngagement, AssuranceFinding,
+    CalculationRun, EmissionLineItem, AssuranceEngagement, AssuranceFinding, User,
 )
 from ..reports.summary import summary
 from .assurance_standards import applicable_standards, run_period_start
@@ -125,6 +127,139 @@ def grants_with_unrecorded_granter(db: Session, organisation_id: int) -> int:
         AssuranceEngagement.organisation_id == organisation_id)
     states = (assuror_access(eng) for eng in engs)
     return sum(1 for s in states if s is not None and s["granted_by"] is None)
+
+
+# --- what the external assuror is shown of WHO acted ------------------------------------
+#
+# The product owner's decision (9 December 2026, "Show role only"): the external assuror,
+# reading with X-Assurance-Token, is shown the ROLE of the tenant person who did something,
+# never their email. The tenant's own credentials keep reading `user:<email>`.
+#
+# THE ONE PLACE it is applied is `assuror_body`, and every body a route that admits the
+# assuror returns passes through it (`main._reader_response`). It walks the whole body
+# rather than naming fields, so a field added later inherits the rule. At render time
+# only: nothing stored is rewritten, and neither route publishes a hash of its body.
+#
+# The role is the one the person's account holds NOW. The platform records who acted and
+# when, never the role they held then, so a role shown here is not a claim about that time
+# and the body says so (`role_basis`).
+ROLE_BASIS = "current role; the role at the time is not recorded"
+ROLE_LABELS = {"owner": "tenant owner", "admin": "tenant admin",
+               "member": "tenant member", "auditor": "tenant auditor"}
+# A person whose account is suspended (the leaver path) holds no role in the tenant now.
+SUSPENDED_LABEL = "tenant user (account suspended)"
+# `user:<email>` naming nobody on this tenant's user table: never a guessed role.
+UNRESOLVED_LABEL = "tenant user (role not on record)"
+# The non-person actors are facts about the act itself, not about anyone's current role:
+# `token:<id>` is written only for a token acting with no named user (`Principal.actor`).
+TOKEN_LABEL = "tenant API token (no named user)"
+ORG_KEY_LABEL = "tenant organisation key"
+ENGINE_LABEL = "engine"
+# Under an actor key, a value outside the vocabulary is withheld, never passed through.
+UNRECOGNISED_LABEL = "tenant credential (not recognised)"
+
+ACTOR_NOTICE = {
+    "shown_as": "role",
+    "role_basis": ROLE_BASIS,
+    "note": ("Who acted is shown as the role the person's account holds now, never as the "
+             "person. The role they held when they acted is not recorded. Two acts shown "
+             "with the same label may be one person or several, so this view cannot show "
+             "whether the person who raised a finding also resolved it; two acts shown "
+             "with different person labels in one response were made by different user "
+             "accounts."),
+    "labels": {
+        **{label: f"a named person whose account now has the {role} role"
+           for role, label in ROLE_LABELS.items()},
+        SUSPENDED_LABEL: "a named person whose account is now suspended",
+        UNRESOLVED_LABEL: "a named person this tenant's user records no longer resolve",
+        TOKEN_LABEL: "an API token that acted with no named user",
+        ORG_KEY_LABEL: "the tenant's organisation key, which names no person",
+        ENGINE_LABEL: "the platform itself",
+        UNRECOGNISED_LABEL: "a recorded actor of a form this view does not recognise",
+    },
+}
+
+# Keys whose string value IS an actor, whatever it holds. `*_by` is not a rule: the
+# readiness block carries `superseded_by: "ISSA_5000"`.
+_ACTOR_KEYS = frozenset(("actor", "concluded_by", "raised_by", "resolved_by",
+                         "granted_by", "revoked_by", "dispositioned_by", "created_by",
+                         "issued_by"))
+# Anywhere else, only a string that IS an actor in full: text that merely contains
+# "user:" or "@" (a finding description, a file name) is the tenant's and is left alone.
+_PERSON_ACTOR = re.compile(r"user:\S+@\S+")
+_TOKEN_ACTOR = re.compile(r"token:[0-9]+")
+
+
+def _is_actor_key(key) -> bool:
+    return isinstance(key, str) and (key in _ACTOR_KEYS or key.endswith("_actor"))
+
+
+def _is_person_id_key(key) -> bool:
+    """A person's numeric id is a pseudonym, and the assuror is shown role only."""
+    return isinstance(key, str) and (key == "user_id" or key.endswith("_user_id"))
+
+
+def _is_actor_string(value) -> bool:
+    return isinstance(value, str) and bool(_PERSON_ACTOR.fullmatch(value)
+                                           or _TOKEN_ACTOR.fullmatch(value))
+
+
+def actor_role_label(actor: str, people: dict) -> str:
+    """The label an assuror is shown for one actor string. `people` maps each email on
+    this tenant's user table to (role, status)."""
+    if actor.startswith("user:"):
+        person = people.get(actor[len("user:"):])
+        if person is None:
+            return UNRESOLVED_LABEL
+        role, status = person
+        if status != "active":
+            return SUSPENDED_LABEL
+        return ROLE_LABELS.get(role, UNRESOLVED_LABEL)
+    if _TOKEN_ACTOR.fullmatch(actor):
+        return TOKEN_LABEL
+    if actor == "org_key":
+        return ORG_KEY_LABEL
+    if actor == "engine":
+        return ENGINE_LABEL
+    return UNRECOGNISED_LABEL
+
+
+def _reduced(node, people: dict):
+    if isinstance(node, dict):
+        out = {}
+        for key, value in node.items():
+            if _is_person_id_key(key):
+                continue
+            if _is_actor_string(key):
+                key = actor_role_label(key, people)
+                if key in out:          # two actors, one role: never merged silently
+                    raise ValueError("an actor-keyed mapping reached the assuror's view "
+                                     "and two of its actors share a role")
+            if isinstance(value, str) and _is_actor_key(key):
+                out[key] = actor_role_label(value, people)
+            else:
+                out[key] = _reduced(value, people)
+        return out
+    if isinstance(node, list):
+        return [_reduced(v, people) for v in node]
+    if _is_actor_string(node):
+        return actor_role_label(node, people)
+    return node
+
+
+def assuror_body(db: Session, organisation_id: int, body):
+    """`body` as the external assuror is shown it: every actor reduced to a role label,
+    every person id dropped, and the basis of the roles stated (`actor_roles`).
+
+    Returns a new structure; `body` and everything stored are left as they were. NULL
+    stays NULL: an act with no recorded actor is not given one.
+    """
+    people = {email: (role, status) for email, role, status in db.query(
+        User.email, User.role, User.status).filter(User.organisation_id == organisation_id)}
+    out = _reduced(body, people)
+    if isinstance(out, dict):
+        out["actor_roles"] = copy.deepcopy(ACTOR_NOTICE)
+    return out
 
 
 def readiness_assessment(db: Session, run: CalculationRun) -> dict:
@@ -249,14 +384,15 @@ def engagement_view(db: Session, eng: AssuranceEngagement,
             "materiality_pct": eng.materiality_pct, "status": eng.status,
             "opinion": eng.opinion, "opinion_note": eng.opinion_note,
             "created_at": eng.created_at, "concluded_at": eng.concluded_at,
-            # The authenticated principal that ENTERED the opinion — shown to the assuror
-            # too, who is the reader most entitled to know which tenant credential put an
-            # opinion on the file in their name. NULL = concluded before attribution.
+            # The authenticated principal that ENTERED the opinion. The assuror is shown it
+            # too, as a role (`assuror_body`): the reader most entitled to know what kind
+            # of tenant credential put an opinion on the file in their name. NULL =
+            # concluded before attribution.
             "concluded_by": eng.concluded_actor,
             # The assuror token's STATUS, never its hash: when it was granted and by whom,
             # when it stops working and whether it already has, or who revoked it and
             # when. Shown to the assuror too, who is owed notice of when their own access
-            # ends and, as with `concluded_by`, of which tenant credential issued it.
+            # ends and, as with `concluded_by`, of what issued it (as a role).
             # None = never granted.
             "assuror_access": assuror_access(eng),
         },
