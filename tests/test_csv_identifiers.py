@@ -4,8 +4,9 @@ Both CSV uploads let pandas infer a type for every column, which rewrote identif
   * hourly load: meter "1001" was stored as "1001.0" when the file had one blank meter
     cell, so one meter's day re-sent with a blank sub-meter row summed to 48.5 kWh,
     complete, where 24.5 kWh was used; "007" became "7"; a meter named "NA" fell to the
-    default meter and overwrote its hour; a numeric grid region beside a blank became
-    "10.0", and region "NA" was refused as missing;
+    default meter and overwrote its hour; "TRUE" became "True" and "Infinity" "inf"; a
+    numeric grid region beside a blank became "10.0", and region "NA" was refused as
+    missing (a placeholder region, "N/A" or "null", is still refused);
   * activities: geography "NA" (Namibia) was read as missing and stored as GB — bound
     to GB's factor; a NAICS code beside a blank cell became "111110.0" and SIC "01"
     became "1", so neither matched its factor.
@@ -14,6 +15,7 @@ Expected figures are worked by hand beside each test; stored values are read bac
 the database or the report, never from the request.
 """
 import io
+import random
 
 import pandas as pd
 import pytest
@@ -24,6 +26,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.database import Base
 from app.models import ActivityRecord, EmissionFactor
+from app.services import csv_identifiers
 from app.services.csv_identifiers import (
     PANDAS_DEFAULT_NA, could_be_misread, misreadings_among,
 )
@@ -96,13 +99,18 @@ def test_two_eans_that_differ_in_their_last_digit_stay_two_meters(env):
 
 def test_a_meter_named_na_does_not_replace_the_unnamed_meters_hour(env):
     """The unnamed meter holds 00:00 at 2 kWh; meter "NA" then sends 5 kWh for 00:00.
-    It used to land on "default" and replace the 2 (replaced 1): load 5 where 7 was used."""
+    It used to land on "default" and replace the 2 (replaced 1): load 5 where 7 was used.
+    Both are kept. "NA" may be the unnamed meter as an earlier upload stored it, so the
+    hour is withheld, both listed, until one is renamed or deleted."""
     client, hdr, period, rows = env
     _csv(client, hdr, H + f"{T.format(0)},2,GB,\n")
     body = _csv(client, hdr, H + f"{T.format(0)},5,GB,NA\n").json()
     assert (body["accepted"], body["replaced"]) == (1, 0)
     assert _stored(rows) == [("NA", "00", 5.0, "GB"), ("default", "00", 2.0, "GB")]
-    assert _report(client, hdr, period)["cfe"]["total_load_kwh"] == 7.0
+    rep = _report(client, hdr, period)
+    assert rep["available"] is False
+    assert [(a["metering_point"], a["kwh"]) for a in rep["ambiguous_load"]] == [
+        ("NA", [5.0]), ("default", [2.0])]
 
 
 @pytest.mark.parametrize("cell", ["", "   "])
@@ -139,6 +147,20 @@ def test_a_grid_region_is_stored_as_the_text_in_the_file(env):
     assert (body["accepted"], body["rejected"]) == (2, 1)
     assert [r["reason"] for r in body["rejections"]] == ["missing grid_region"]
     assert _stored(rows) == [("m", "03", 1.0, "10"), ("n", "05", 1.0, "NA")]
+
+
+@pytest.mark.parametrize("placeholder", [
+    "N/A", "n/a", "#N/A", "None", "none", "NONE", "null", "NULL", "nan", "NaN", "<NA>",
+    "NaT", "#NA", "-nan"])
+def test_a_placeholder_grid_region_is_refused_as_missing(env, placeholder):
+    """It names no region. Stored, it read as a region of its own that no intensity or
+    certificate is in, and coverage read complete. Refused, the hour is unmetered."""
+    client, hdr, period, rows = env
+    body = _csv(client, hdr, H + f"{T.format(0)},1,{placeholder},m\n"
+                                 f"{T.format(1)},1,GB,m\n").json()
+    assert [r["reason"] for r in body["rejections"]] == ["missing grid_region"]
+    assert _stored(rows) == [("m", "01", 1.0, "GB")]
+    assert _report(client, hdr, period)["hour_coverage"]["complete"] is False
 
 
 def test_kwh_is_still_read_as_a_number(env):
@@ -266,16 +288,23 @@ def _as_main_stored(column_cells):
 
 
 GIVEN = ["1001", "007", "+7", "-007", "0", "871687120000000001", "996286279483422392",
-         "1e3", "7.50", "NA", "N/A", "None", "none", "null", "nan", "NaT", "#N/A"]
+         "1e3", "7.50", "NA", "N/A", "None", "none", "null", "nan", "NaT", "#N/A",
+         "true", "TRUE", "fAlSe", "Infinity", "-INFINITY", "+inf", "INF",
+         "000776460178323854", "0009501675099871827", "016441501157384149",
+         "00000000000000000001", "0.000000000000000000123", "902749901483.11935",
+         "930824651288733.93"]
 
 
-@pytest.mark.parametrize("neighbours", [[], [""], ["", "0.5"]],
-                         ids=["alone", "beside_a_blank", "beside_a_blank_and_a_decimal"])
+@pytest.mark.parametrize("neighbours", [[], [""], ["", "0.5"], ["1.5"], ["true"]],
+                         ids=["alone", "beside_a_blank", "beside_a_blank_and_a_decimal",
+                              "beside_a_decimal", "beside_a_boolean"])
 @pytest.mark.parametrize("given", GIVEN)
 def test_every_rewrite_pandas_made_is_recognised(given, neighbours):
     """Run the old read for real. Alone an integer is read as one ("007" -> "7"); beside
     a blank as a float ("1001.0"); beside a decimal through pandas' own float parser,
-    which put "996286279483422392" two units in the last place from Python's float()."""
+    which put "996286279483422392" two units in the last place from Python's float() and
+    kept only 17 digits of "000776460178323854", leading zeros counted
+    ("776460178323850.0"). "TRUE" became "True", "-INFINITY" "-inf"."""
     stored = _as_main_stored([given] + neighbours)[0]
     assert stored == given or could_be_misread(stored, given)
 
@@ -290,23 +319,74 @@ def test_every_rewrite_pandas_made_is_recognised(given, neighbours):
     ("default", "MTR-1"),
     ("MTR-1", "MTR-1.0"),
     ("7", "7"),
+    ("True", "yes"), ("False", "true"),             # only its own word, in any case
+    ("inf", "infinite"), ("inf", "-Infinity"), ("-inf", "+inf"),
+    ("776460178323850.0", "000776460178323800"),     # 50 off: beyond the 17th digit's 10
+    ("7.0", "\u0667"),                               # pandas reads no Arabic-Indic 7
 ])
 def test_what_pandas_never_did_is_not_suspected(stored, given):
     assert not could_be_misread(stored, given)
 
 
+@pytest.mark.parametrize("stored,given", [
+    ("776460178323850.0", "000776460178323859"),     # 9 off: inside the 17th digit's 10
+    ("True", "tRuE"), ("-inf", "-Infinity"), ("inf", "+INF"),
+    ("0.0", "00000000000000000001"),                 # 17 zeros kept: 0
+])
+def test_what_pandas_did_is_suspected(stored, given):
+    assert could_be_misread(stored, given)
+
+
 def test_misreadings_among_finds_each_pair_once_and_only_those():
     ids = {"1001", "1001.0", "007", "7", "7.0", "0007", "default", "NA", "None", "MTR-1",
-           "8.7168712e+17", "871687120000000001", "871687120000000002"}
+           "8.7168712e+17", "871687120000000001", "871687120000000002", "True", "TRUE",
+           "yes", "inf", "Infinity", "-inf", "000776460178323854", "776460178323850.0"}
     assert misreadings_among(ids) == {
         ("1001.0", "1001"), ("7", "007"), ("7", "0007"), ("7.0", "7"), ("7.0", "007"),
         ("7.0", "0007"), ("default", "NA"), ("default", "None"),
-        ("8.7168712e+17", "871687120000000001"), ("8.7168712e+17", "871687120000000002")}
+        ("8.7168712e+17", "871687120000000001"), ("8.7168712e+17", "871687120000000002"),
+        ("True", "TRUE"), ("inf", "Infinity"),
+        ("776460178323850.0", "000776460178323854")}
 
 
 def test_misreadings_among_looks_across_a_power_of_two():
-    """2**53 prints as "9007199254740992.0" and is within 2 units in the last place of
-    2**53 - 4, but 2**53 - 1 lies between them and 3 away from 2**53 - 4 — more than
-    2 units below 2**53. The comparison window must not close there."""
-    ids = {"9007199254740988", "9007199254740991", "9007199254740992.0"}
-    assert ("9007199254740992.0", "9007199254740988") in misreadings_among(ids)
+    """2**53 + 2 prints as "9007199254740994.0"; a unit in its last place is 2, so the
+    rule's slack there is 8 and 2**53 - 6 is inside it. Below 2**53 a unit is 1: a
+    window sized at the given id's own magnitude would stop 4 short."""
+    ids = {"9007199254740986", "9007199254740994.0"}
+    assert misreadings_among(ids) == {("9007199254740994.0", "9007199254740986")}
+
+
+def _adversarial_ids(rng):
+    """Ids that sit near each other in every way the rule measures."""
+    ids = {"default", "NA", "N/A", "True", "true", "False", "inf", "-inf", "Infinity",
+           "-INFINITY", "0", "00", "-0", "0.0", "-0.0", "7", "007", "+7", "7.0", "7.5",
+           "7.50", "1e3", "1000.0"}
+    for _ in range(40):
+        v = rng.choice([2 ** 53, 2 ** 60, 10 ** 15, 10 ** 17, 776460178323854])
+        v += rng.randint(-40, 40)
+        ids |= {str(v), "0" * rng.randint(1, 5) + str(v), repr(float(v)),
+                repr(float(v) + rng.choice([-1, 1]) * rng.randint(1, 30))}
+    return ids
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_misreadings_among_is_every_pair_the_rule_accepts(seed):
+    """The pre-filter compares only some pairs; it must find all the rule accepts."""
+    ids = _adversarial_ids(random.Random(seed))
+    every = {(s, g) for s in ids for g in ids if could_be_misread(s, g)}
+    assert len(every) > 40
+    assert misreadings_among(ids) == every
+
+
+def test_two_canonical_integers_are_never_compared(monkeypatch):
+    """5,000 consecutive 18-digit EANs: no pair can qualify, and none is tried. With the
+    default meter among them, each id is tried once, against it."""
+    calls = []
+    real = csv_identifiers.could_be_misread
+    monkeypatch.setattr(csv_identifiers, "could_be_misread",
+                        lambda s, g: calls.append((s, g)) or real(s, g))
+    eans = {str(871687120000000000 + i) for i in range(5000)}
+    assert misreadings_among(eans) == set() and calls == []
+    assert misreadings_among(eans | {"default"}) == set()
+    assert len(calls) == 5001

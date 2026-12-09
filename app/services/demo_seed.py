@@ -83,7 +83,6 @@ def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
 
     for h, kwh in enumerate(_LOAD_KWH):
         db.add(HourlyLoad(organisation_id=organisation_id, metering_point="HQ",
-                          metering_point_verbatim=True,
                           hour_start=_hour(h), kwh=float(kwh), grid_region=DEMO_REGION,
                           source_file="demo"))
     for h, kwh in enumerate(_CERT_KWH):

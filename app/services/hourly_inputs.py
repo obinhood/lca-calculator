@@ -67,10 +67,10 @@ def _load_by_hour(db: Session, organisation_id: int,
     The CSV upload used to let pandas type the metering_point column, so one meter could
     be stored as "1001" by one file and "1001.0" by the next (a blank cell beside it),
     "007" as "7", a meter named "NA" as "default". Summed, its hour counted twice and
-    read complete. An hour two metering points both hold is withheld when one may be the
-    other as an earlier upload misread it, and that one's row was written before ids
-    were read as text (see _one_meter_two_names). Two ids both stored as given are two
-    meters, and are summed.
+    read complete. A spreadsheet that re-saves a file does the same to it today. An hour
+    two metering points of one entity both hold is withheld when one id may be the other
+    as pandas rewrites it (see _one_meter_two_names) — whichever was written first, since
+    that is not recorded. Two genuinely different meters so related must be renamed.
     """
     rows = db.query(HourlyLoad).filter(
         HourlyLoad.organisation_id == organisation_id).all()
@@ -122,53 +122,47 @@ def _load_by_hour(db: Session, organisation_id: int,
 
 def _one_meter_two_names(meter_hours: dict) -> dict:
     """{hour: [entries]} for each hour two metering points of one entity both hold, where
-    one may be an earlier upload's misreading of the other (csv_identifiers
-    .could_be_misread) and that one's row was not stored as given.
+    one may be the other as pandas rewrites an id (csv_identifiers.could_be_misread).
 
-    Direction matters. A stored "7.0" or "7" written before ids were read as text may be
-    meter "007"; a stored "007" never is meter "7" misread (pandas adds no zeros). Every
-    meter in the pair is listed with its rows, so the misread rows can be deleted — or,
-    if they are two meters, the older one's hours uploaded again to be stored as given.
+    Withheld whichever row came first and however it was written: "007" uploaded today
+    beside "7" uploaded last year may be one meter misread by the old upload, and "7"
+    beside "007" may be one meter whose file a spreadsheet re-saved. The ids cannot say
+    which, so every meter in the pair is listed with its rows. One meter: delete the
+    wrong id's rows. Two meters: rename one to an id that is not a rewrite of the other.
     """
-    suspects = defaultdict(set)              # stored id -> ids it may be a misreading of
+    related = defaultdict(set)               # id -> ids it may be the same meter as
     for stored, given in misreadings_among({p for (p, _e, _h) in meter_hours}):
-        suspects[stored].add(given)
-    if not suspects:
+        related[stored].add(given)
+        related[given].add(stored)
+    if not related:
         return {}
-    involved = set(suspects) | {g for gs in suspects.values() for g in gs}
     held_at = defaultdict(dict)              # (entity, hour) -> {metering point: rows}
     for (point, entity, hour), held in meter_hours.items():
-        if point in involved:
+        if point in related:
             held_at[(entity, hour)][point] = held
     out = defaultdict(list)
     for (_entity, hour), by_point in held_at.items():
-        pair = defaultdict(set)
-        for stored, givens in suspects.items():
-            rows = by_point.get(stored)
-            if rows is None or all(r.metering_point_verbatim for r in rows):
+        for point in sorted(by_point):
+            partners = related[point] & by_point.keys()
+            if not partners:
                 continue
-            for given in givens & by_point.keys():
-                pair[stored].add(given)
-                pair[given].add(stored)
-        for point in sorted(pair):
             held = sorted(by_point[point], key=lambda x: (x.hour_start, x.id))
             out[hour].append({
                 "hour": hour, "metering_point": point,
                 "ids": [x.id for x in held],
                 "stored_as": [x.hour_start for x in held],
                 "kwh": [x.kwh for x in held],
-                "may_be_the_same_meter_as": sorted(pair[point]),
-                # True = stored as the source gave it; None = written before ids were
-                # read as text, so whether it was rewritten is unknown.
-                "id_read_as_text": [x.metering_point_verbatim for x in held],
+                "may_be_the_same_meter_as": sorted(partners),
                 "reason": (
-                    "two metering points hold this hour and one may be the other as an "
-                    "earlier upload stored it — it read meter ids as numbers or blanks "
-                    "('007' became '7', '1001' beside a blank cell '1001.0', 'NA' the "
-                    "default meter). Summing them could count one meter twice and "
-                    "choosing one would be a guess. Delete the misread rows (DELETE "
-                    "/hourly/loads/{id}), or if they are two meters, upload the hours "
-                    "whose id_read_as_text is null again"),
+                    "two metering points hold this hour and one id may be a rewrite of "
+                    "the other, as the old CSV upload rewrote ids and as a spreadsheet "
+                    "re-saving a file can ('007' becomes '7', '1001' beside a blank "
+                    "cell '1001.0', 'true' 'True', 'NA' the default meter). "
+                    "Summing them could count one meter twice and choosing one would be "
+                    "a guess. If they are one meter, delete the wrong id's rows (DELETE "
+                    "/hourly/loads?metering_point=<id>&reason=correction); if they are "
+                    "two meters, rename one to an id that is not a rewrite of the other "
+                    "and delete its rows under the old id"),
             })
     return dict(out)
 
