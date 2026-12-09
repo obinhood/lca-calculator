@@ -43,9 +43,11 @@ FRAMEWORKS = {
             "metric. First consultation closed 2026-01-31; a revised draft is "
             "expected during 2026 and the final text in late 2027.",
             "The platform computes hourly matching as a PARALLEL method at "
-            "/reports/hourly_scope2 — a CFE score, hourly market-based emissions and "
-            "hour coverage. It does NOT feed the annual figures above, because the "
-            "revision is not in force and the current guidance is what applies today.",
+            "/reports/hourly_scope2 — hour coverage, a CFE score over the hours that "
+            "have load data, and the period's hourly market-based emissions, which are "
+            "withheld unless every hour of the period has load data and is priced. It "
+            "does NOT feed the annual figures above, because the revision is not in "
+            "force and the current guidance is what applies today.",
         ],
     },
     "ghg_protocol_scope3": {

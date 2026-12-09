@@ -315,7 +315,7 @@ export const FRAMEWORKS: Framework[] = [
     category: "Inventory & assurance", needs: "run", runScoped: false,
     blurb: "24/7 carbon-free-energy score: certificates matched to load hour by hour.",
     path: "/reports/hourly_scope2", exportable: false, hasChecklist: false,
-    note: "A PARALLEL method — the annual location and market figures are untouched. Surplus in one hour never offsets a deficit in another.",
+    note: "A PARALLEL method — the annual location and market figures are untouched. Surplus in one hour never offsets a deficit in another. The period's emissions total is withheld while any hour lacks load data or a residual rate; the CFE score covers only the hours with load data.",
     params: [
       { name: "reporting_period_id", label: "Reporting period id", def: "", width: 120 },
       { name: "include_hours", label: "Include hourly series", def: "false", width: 110,

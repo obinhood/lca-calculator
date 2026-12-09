@@ -4472,9 +4472,11 @@ def get_hourly_scope2(reporting_period_id: int, include_hours: bool = False,
                       db: Session = Depends(get_db)):
     """Hourly temporal matching for one reporting period.
 
-    The CFE score, the matched/unmatched split, hourly market-based emissions, hour
-    coverage, and every reason a certificate did not count. A PARALLEL method: the
-    annual location and market figures on the run are untouched.
+    The CFE score and the matched/unmatched split over the hours that have load data,
+    the period's hourly market-based emissions (withheld unless every hour of the
+    period has load data and is priced), hour coverage, and every reason a
+    certificate did not count. A PARALLEL method: the annual location and market
+    figures on the run are untouched.
     """
     from .services.hourly_scope2 import match
     result = match(db, org.id, reporting_period_id)
