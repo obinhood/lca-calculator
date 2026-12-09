@@ -20,10 +20,10 @@ can say it is short. Coverage is complete only over the meters the data names.
 """
 from typing import Optional
 
-# The CFE block and emissions.hours_with_load_data say in this field that their figures
-# are computed over the load data that exists and nothing else. (deliverability and
-# certificates are walked over the same hours and are not yet labelled: a certificate
-# produced in an hour with no load data is in neither.)
+# The CFE, deliverability and certificates blocks and emissions.hours_with_load_data say
+# in this field that their figures are computed over the load data that exists and
+# nothing else. A certificate produced in an hour with no load scored is in none of them:
+# it is counted in certificates.in_hours_with_no_scored_load (hourly_certificates).
 COVERS = "hours_with_load_data"
 
 _METERS_LISTED = 50

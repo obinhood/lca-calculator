@@ -35,8 +35,15 @@ THREE THINGS THIS REFUSES TO DO
 3. Move a certificate across a deliverability boundary on its own authority.
    Same-region is deliverable; anything else requires a declared link, and every
    rejected certificate is counted and reported rather than quietly dropped.
+
+EVERY CERTIFICATE HELD IS ACCOUNTED FOR ONCE
+Matched, surplus, rejected, produced in an hour with no load scored (whether it would
+have matched is unknown, so it is none of the first three), or never placed in an hour
+of the period. The report checks that these add up to the certificates held and does
+not show the breakdown when they do not (hourly_certificates).
 """
 import json
+import math
 from datetime import timedelta
 
 from sqlalchemy.orm import Session
@@ -56,6 +63,8 @@ from .hourly_coverage import (
     COVERS, cfe_coverage_note, coverage_reason, coverage_warning, listed, meter_coverage,
     runs_not_in,
 )
+# Certificates in hours with no load scored, and the check that every one is counted once.
+from .hourly_certificates import held as certificates_held, in_unscored_hours, reconcile
 
 HOURLY_SCOPE2_VERSION = "s2h-v1"
 
@@ -73,8 +82,8 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
 
     Returns the CFE score and the matched/unmatched split over the hours that have
     load data, the hourly market-based emissions total (withheld unless every hour of
-    the period has load data and is priced), hour coverage, and every reason a
-    certificate did not count.
+    the period has load data and is priced), hour coverage, every reason a certificate
+    did not count, and a checked account of every certificate held.
     """
     org = db.get(Organisation, organisation_id)
     period = db.query(ReportingPeriod).filter(
@@ -115,12 +124,19 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                 "ambiguous_hours": len(ambiguous),
                 "ambiguous_load": ambiguous_rows[:50]}
 
-    certs, cert_exclusions = _certificates_by_hour(db, organisation_id, period_id, start, end)
+    certs, cert_exclusions, unplaced = _certificates_by_hour(
+        db, organisation_id, period_id, start, end)
     intensity, intensity_unusable = _intensities(db, start, end)
     links = deliverable_regions(db, organisation_id)
     load_regions = {r for (_, r) in loads}
 
-    total_load = matched_total = 0.0
+    total_load = 0.0
+    # Certificate energy is summed with fsum: the reconciliation checks these figures
+    # against the certificates held to publication precision, and a running float sum
+    # over a year of hours drifts by more than that on a large holding. Surplus is
+    # supply unused in its own hour, reported because it is exactly what annual
+    # netting would have (wrongly) allowed to offset a deficit in some other hour.
+    matched_parts, surplus_parts, rejected_parts = [], [], []
     matched_emissions = unmatched_emissions = 0.0
     unpriced_kwh = 0.0
     unpriced_hours = set()
@@ -129,12 +145,6 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     cross_region_matched_kwh = 0.0
     hours_fully_matched = 0
     per_hour = []
-
-    rejected_undeliverable_kwh = 0.0
-    # Certificate supply that went unused in its own hour. Reported because it is
-    # exactly what annual netting would have (wrongly) allowed to offset a deficit
-    # in some other hour.
-    surplus_kwh = 0.0
 
     # ONE LEDGER PER HOUR, DEPLETED AS IT IS DRAWN ON.
     #
@@ -201,11 +211,8 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         for r in regions:
             deliverable_to_someone |= {r} | links.get(r, set())
         for cregion, its in ledger.items():
-            leftover = sum(i["kwh"] for i in its)
-            if cregion in deliverable_to_someone:
-                surplus_kwh += leftover
-            else:
-                rejected_undeliverable_kwh += leftover
+            (surplus_parts if cregion in deliverable_to_someone
+             else rejected_parts).extend(i["kwh"] for i in its)
 
         if regions and all(remaining[r] <= _EPS_KWH for r in regions) \
                 and any(loads[(hour, r)] > _EPS_KWH for r in regions):
@@ -217,7 +224,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             load_kwh = loads[(hour, r)]
             matched = matched_by[r]
             unmatched = remaining[r]
-            matched_total += matched
+            matched_parts.append(matched)
             cross_region_matched_kwh += cross_by[r]
             matched_emissions += emissions_by[r]
 
@@ -254,6 +261,9 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                 "unpriced": unmatched > _EPS_KWH and residual is None,
             })
 
+    matched_total = math.fsum(matched_parts)
+    surplus_kwh = math.fsum(surplus_parts)
+    rejected_undeliverable_kwh = math.fsum(rejected_parts)
     loaded_hours = {h for (h, _) in loads}
     hours_with_load = len(loaded_hours)
     expected_hours = int((end - start).total_seconds() // 3600)
@@ -276,7 +286,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # Either way the sum of what is known can only fall short of what the period emitted.
     publish_total = complete and priced
 
-    return {
+    out = {
         "available": True,
         "version": HOURLY_SCOPE2_VERSION,
         "organisation": {"id": organisation_id, "name": org.name if org else None},
@@ -401,20 +411,46 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                                         unreadable, meters),
         },
         "deliverability": {
+            # Both figures are walked over the hours with load scored, as the CFE
+            # block is: a certificate in an hour with no load scored is in neither.
+            "covers": COVERS,
+            "covers_applies_to": ["cross_region_matched_kwh", "rejected_undeliverable_kwh"],
+            "covers_the_whole_period": complete,
             "declared_links": {k: sorted(v) for k, v in sorted(links.items())},
             "cross_region_matched_kwh": round(cross_region_matched_kwh, 6),
             "rejected_undeliverable_kwh": round(rejected_undeliverable_kwh, 6),
             "note": "Same-region supply is deliverable implicitly; anything else needs "
                     "a declared link. Rejected certificate energy is reported, not "
-                    "silently dropped.",
+                    "silently dropped. Both figures are over the hours with load data: "
+                    "a certificate produced in an hour with no load scored is neither "
+                    "matched nor rejected, and is counted in "
+                    "certificates.in_hours_with_no_scored_load.",
         },
         "certificates": {
+            # `covers` is the surplus figure's. `excluded` counts certificates never
+            # placed in an hour of the period; the two blocks below state their own.
+            "covers": COVERS,
+            "covers_applies_to": ["surplus_kwh_not_carried_forward"],
+            "covers_the_whole_period": complete,
             "excluded": cert_exclusions,
             "surplus_kwh_not_carried_forward": round(surplus_kwh, 6),
-            "surplus_note": "Certificate energy exceeding load in its own hour. Under "
-                            "ANNUAL market-based accounting this would have offset a "
-                            "deficit in some other hour; hourly matching forbids that, "
-                            "and this is the quantity the difference rests on.",
+            "surplus_note": "Certificate energy exceeding the load data in its own hour. "
+                            "Under ANNUAL market-based accounting this would have offset "
+                            "a deficit in some other hour; hourly matching forbids that, "
+                            "and this is the quantity the difference rests on. A "
+                            "certificate produced in an hour with no load scored is not "
+                            "surplus: see in_hours_with_no_scored_load.",
+            "coverage_note": None if complete else (
+                "surplus_kwh_not_carried_forward is over the load data that exists. In "
+                "an hour where a meter has no load data, that meter's missing load could "
+                "have used some of it, so the hour's real surplus may be smaller (see "
+                "hour_coverage.meters)."),
+            "in_hours_with_no_scored_load": in_unscored_hours(certs, loaded_hours, ambiguous),
         },
         "hours": per_hour,
     }
+    # Every certificate held, accounted for once: the published figures above, added up
+    # against the stored certificates and shown only if they reproduce them.
+    out["certificates"]["reconciliation"] = reconcile(
+        out, *certificates_held(db, organisation_id), unplaced)
+    return out
