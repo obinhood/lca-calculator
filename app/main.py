@@ -903,8 +903,8 @@ def issue_token(label: str = Query(..., max_length=200),
     """Mint a scoped, expiring credential. The secret is returned ONCE.
 
     THIS IS THE FIX FOR ASSUROR ACCESS. `assurance_engagements.access_token_hash` is a
-    bare hash with no individual revocation and no scope (it now expires, see
-    `grant_assurance_access`), so in practice the only way to
+    bare hash with no scope (it now expires, see `grant_assurance_access`, and can be
+    revoked, see `revoke_assurance_access`), so in practice the only way to
     let an auditor read a filed run was to hand over the tenant's write key. A token with
     `scopes=read` and `user_id` pointing at an `auditor` user — or at nobody, for a firm
     rather than a person — replaces that, and can be revoked without disturbing anyone
@@ -3065,10 +3065,13 @@ def grant_assurance_access(engagement_id: int, request: Request,
     180, at most 365), and once the engagement is concluded it stops at the earlier of
     that and the end of the final-file assembly period (`services.assurance
     .assuror_access`, ISSA 5000 A180). Re-granting mints a new token with a new expiry.
+    To end the token WITHOUT minting another, use `revoke_access`; a grant after a
+    revocation issues a new token and clears the revocation record.
 
     A token that would be expired the moment it is minted is REFUSED (409) and the
     current one is left as it is: after the assembly period of a concluded engagement,
     a new token could not read anything, and minting it would still cut off the old one.
+    A revocation is left in place the same way.
     """
     import secrets
     from datetime import timedelta as _td
@@ -3082,8 +3085,11 @@ def grant_assurance_access(engagement_id: int, request: Request,
     eng.access_token_hash = _hash_key(token)
     eng.access_granted_at = now.isoformat()
     eng.access_token_expires_at = (now + _td(days=days)).isoformat()
+    # The new token is not revoked: a revocation record left beside it would refuse it.
+    eng.access_revoked_at = eng.access_revoked_actor = None
+    eng.access_revoked_actor_user_id = None
     access = assuror_access(eng)
-    if access["expired"]:
+    if access["status"] != "live":
         db.rollback()                           # the current token is left untouched
         raise HTTPException(
             status_code=409,
@@ -3096,7 +3102,67 @@ def grant_assurance_access(engagement_id: int, request: Request,
             "granted_at": access["granted_at"], "expires_at": access["expires_at"],
             "effective_expires_at": access["effective_expires_at"],
             "note": ("Read-only. Provide as X-Assurance-Token. Shown once. Stops working "
-                     "at effective_expires_at; grant again to replace it.")}
+                     "at effective_expires_at; grant again to replace it, or revoke "
+                     "access to end it without a replacement.")}
+
+
+@app.post("/assurance/engagements/{engagement_id}/revoke_access")
+def revoke_assurance_access(engagement_id: int,
+                            principal: "Principal" = Depends(require_tenant_admin),
+                            db: Session = Depends(get_db)):
+    """End the assuror's token NOW, without minting another.
+
+    Before this, the token ended only at its expiry (up to 60 days past conclusion) or
+    when `grant_access` overwrote it, which ISSUES A NEW LIVE TOKEN. A tenant whose
+    assuror's token leaked, or whose engagement ended early, had to mint a credential it
+    did not want or wait.
+
+    TENANT ADMIN, the same gate as `grant_access`: cutting the assuror off decides who may
+    read this engagement. The response carries NO token material.
+
+    The hash is cleared, so the credential is destroyed rather than flagged, and the
+    revocation is recorded on the engagement: when, and the authenticated principal that
+    did it (`actor_fields`), as the opinion records who entered it. `assuror_access`
+    then reports `status: "revoked"`, and `_engagement_for_reader` admits only "live".
+
+    NOTHING LIVE IS A 200, NOT A 409. The caller asked that no live token remain, and none
+    does: a retry after a lost response, or a revoke-everything script run in an
+    incident, must not read as a failure. `POST /tokens/{id}/revoke` answers the same
+    way. It cannot be read as "a token was live": `ended_a_live_token` is false, and
+    `assuror_access` is the state as it already was — None (never granted), expired, or
+    the EARLIER revocation with its own time and actor, which a second call never
+    overwrites. An expired token is left expired, not relabelled revoked.
+
+    The write is conditional on no revocation being recorded, so of two concurrent
+    revokes exactly one records itself; the other reports what it found.
+
+    Another tenant's engagement and a nonexistent one answer the same 404.
+    """
+    from .models import AssuranceEngagement
+    from .services.assurance import assuror_access
+    from .services.attribution import actor_fields
+    from .services.calc import utcnow
+    eng = _own_engagement(db, principal.org, engagement_id)
+    before = assuror_access(eng)
+    ended = False
+    if before is not None and before["status"] == "live":
+        actor, actor_user_id = actor_fields(principal)
+        ended = db.query(AssuranceEngagement).filter(
+            AssuranceEngagement.id == eng.id,
+            AssuranceEngagement.access_revoked_at.is_(None),
+        ).update({AssuranceEngagement.access_token_hash: None,
+                  AssuranceEngagement.access_revoked_at: utcnow().isoformat(),
+                  AssuranceEngagement.access_revoked_actor: actor,
+                  AssuranceEngagement.access_revoked_actor_user_id: actor_user_id},
+                 synchronize_session=False) == 1
+        db.commit()
+        db.refresh(eng)
+    return {"engagement_id": eng.id, "ended_a_live_token": ended,
+            "assuror_access": assuror_access(eng),
+            "note": ("The assuror's token was live and is now revoked; it stops at once. "
+                     "Grant access again to issue a new one." if ended else
+                     "No live assuror token: nothing was changed. assuror_access is the "
+                     "state it was already in.")}
 
 
 def _engagement_for_reader(db: Session, engagement_id: int,
@@ -3123,14 +3189,15 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     if eng is not None:
         # The assuror's token is a credential this tenant issued, so it dies with the
         # tenant's kill switch like every other one (`organisation_accepts_credentials`),
-        # and it EXPIRES (`assuror_access`: its stored expiry, shortened by conclusion).
-        # Expiry is read here, when the token is used, as `_resolve_principal` reads an
-        # API token's. Refused for either reason, it falls through to the one 401 below:
-        # unlike an API token's "expired at ..." 401, a dead assuror token must not tell
-        # a real engagement id from an unknown one.
+        # it EXPIRES (`assuror_access`: its stored expiry, shortened by conclusion), and
+        # the tenant can REVOKE it (`revoke_access`). Its state is read here, when the
+        # token is used, as `_resolve_principal` reads an API token's, and only "live" is
+        # admitted: a state this check does not know refuses. Refused for any reason, it
+        # falls through to the one 401 below: unlike an API token's "expired at ..."
+        # 401, a dead assuror token must not tell a real engagement id from an unknown one.
         if x_assurance_token and eng.access_token_hash and \
                 hmac.compare_digest(_hash_key(x_assurance_token), eng.access_token_hash) \
-                and not assuror_access(eng)["expired"] \
+                and (assuror_access(eng) or {}).get("status") == "live" \
                 and organisation_accepts_credentials(
                     db.get(Organisation, eng.organisation_id)):
             # Not current_org's path, so bind the tenant here too — otherwise the log
@@ -5261,8 +5328,11 @@ LIST_PAGE_MAX = 500
 
 
 def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
-               order_desc: bool = True) -> dict:
+               order_desc: bool = True, derived=None) -> dict:
     """One page of the CALLING org's rows of `model`.
+
+    `derived(row) -> dict`, where given, adds fields the columns alone do not answer,
+    computed by the one function that decides them (see `_DERIVED` below).
 
     The organisation filter is applied HERE, not by the caller. The review's worst
     finding class was handlers that resolve the caller's organisation and then never use
@@ -5283,7 +5353,8 @@ def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
     page = _lifecycle.paginate(q, limit, offset)
     cols = model.__table__.columns
     return {
-        "items": [_lifecycle.safe_row({c.name: getattr(r, c.name) for c in cols})
+        "items": [{**_lifecycle.safe_row({c.name: getattr(r, c.name) for c in cols}),
+                   **(derived(r) if derived is not None else {})}
                   for r in page["rows"]],
         "total_matched": page["total_matched"],
         "limit": limit, "offset": offset,
@@ -5338,11 +5409,25 @@ def _register_list_endpoints():
         ("/cbam/goods", _Cbam, "list_cbam_goods"),
     )
 
+    def _assuror_access_of(eng):
+        from .services.assurance import assuror_access
+        return {"assuror_access": assuror_access(eng)}
+
+    # Rows whose columns are not the whole truth. An engagement's access columns are the
+    # grant AS RECORDED: a token expired by conclusion, or revoked, keeps the future
+    # `access_token_expires_at` its grant carried. Whether it is live, expired or revoked
+    # is decided by `assuror_access`, so the list serves that block beside the columns,
+    # the same one the engagement view serves, rather than leave each client to re-derive
+    # it from columns that would read as live.
+    _DERIVED = {"assurance_engagements": _assuror_access_of}
+
     def _make(model):
+        derived = _DERIVED.get(model.__tablename__)
+
         def handler(limit: int = Query(LIST_PAGE_DEFAULT), offset: int = Query(0),
                     org: Organisation = Depends(current_org),
                     db: Session = Depends(get_db)):
-            return _list_page(db, org, model, limit, offset)
+            return _list_page(db, org, model, limit, offset, derived=derived)
         return handler
 
     def _make_admin(model):
@@ -5362,10 +5447,12 @@ def _register_list_endpoints():
         the tenant's attack surface"). Serving it to any credential at all contradicted
         that, so these two read paths take the same gate their writes already take.
         """
+        derived = _DERIVED.get(model.__tablename__)
+
         def handler(limit: int = Query(LIST_PAGE_DEFAULT), offset: int = Query(0),
                     principal: "Principal" = Depends(require_tenant_admin),
                     db: Session = Depends(get_db)):
-            return _list_page(db, principal.org, model, limit, offset)
+            return _list_page(db, principal.org, model, limit, offset, derived=derived)
         return handler
 
     # Tables whose rows describe WHO MAY ACT rather than what was measured. Keyed by

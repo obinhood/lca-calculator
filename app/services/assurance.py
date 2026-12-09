@@ -43,11 +43,21 @@ FINAL_FILE_ASSEMBLY_DAYS = 60
 
 
 def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
-    """The assuror token's lifetime. None if no token was ever granted.
+    """The assuror token's state. None if no token was ever granted.
 
-    THE ONE PLACE it is decided. `_engagement_for_reader` refuses the token when this says
-    `expired`, and the engagement view shows the same block, so the tenant reads exactly
-    the rule that is enforced.
+    THE ONE PLACE it is decided. `_engagement_for_reader` admits the token only when this
+    says `status == "live"`, and the engagement view and list show the same block, so the
+    tenant reads exactly the rule that is enforced. `status` is one of:
+
+      "live"     the token reads;
+      "expired"  past its effective expiry (`expired` is True);
+      "revoked"  the tenant ended it (`revoke_access`): when, and by whom.
+
+    A REVOKED BLOCK CARRIES NO `expired` AND NO EXPIRY. Revocation, not the clock, ended
+    the token, and either value would mislead: `expired: False` reads as live, `expired:
+    True` as expired. A revoked token's hash is cleared, so the revocation is read FIRST,
+    or it would be reported as never granted; and it is read even if a hash is somehow
+    present, so a revocation record alone refuses the token.
 
       effective expiry = the stored expiry, or, once the engagement is concluded, the
                          earlier of that and concluded_at + FINAL_FILE_ASSEMBLY_DAYS.
@@ -56,6 +66,10 @@ def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
     issued. Either bound unreadable (or missing) gives NO effective expiry, which
     `credential_expired` reads as expired: NULL never means "never".
     """
+    if eng.access_revoked_at is not None:
+        return {"status": "revoked", "granted_at": eng.access_granted_at,
+                "revoked_at": eng.access_revoked_at,
+                "revoked_by": eng.access_revoked_actor}
     if not eng.access_token_hash:
         return None
     effective = parse_instant(eng.access_token_expires_at)
@@ -68,11 +82,13 @@ def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
             bound = None
         effective = min(effective, bound) if bound is not None else None
     effective_at = effective.isoformat() if effective is not None else None
+    expired = credential_expired(effective_at)
     return {
+        "status": "expired" if expired else "live",
         "granted_at": eng.access_granted_at,
         "expires_at": eng.access_token_expires_at,
         "effective_expires_at": effective_at,
-        "expired": credential_expired(effective_at),
+        "expired": expired,
     }
 
 
@@ -203,8 +219,9 @@ def engagement_view(db: Session, eng: AssuranceEngagement,
             # opinion on the file in their name. NULL = concluded before attribution.
             "concluded_by": eng.concluded_actor,
             # The assuror token's STATUS, never its hash: when it was granted, when it
-            # stops working and whether it already has. Shown to the assuror too, who is
-            # owed notice of when their own access ends. None = never granted.
+            # stops working and whether it already has, or who revoked it and when. Shown
+            # to the assuror too, who is owed notice of when their own access ends.
+            # None = never granted.
             "assuror_access": assuror_access(eng),
         },
         "run": {"id": run.id, "gwp_set": run.gwp_set,

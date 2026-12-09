@@ -160,8 +160,8 @@ class ApiToken(Base):
     this carries one.
 
     THIS IS ALSO THE FIX FOR ASSUROR ACCESS. `AssuranceEngagement.access_token_hash` is a
-    bare hash column: no revocation flag and no scope (and, until it gained
-    `access_token_expires_at`, no expiry either). In practice the only way
+    bare hash column with no scope (and, until it gained `access_token_expires_at` and
+    `access_revoked_at`, no expiry and no revocation either). In practice the only way
     to let an auditor read a filed run was to hand over the tenant's write key. A token
     here with `scopes='read'`, an expiry and `revoked_at` replaces that, and because the
     column is named `token_hash` it is already covered by
@@ -886,6 +886,14 @@ class AssuranceEngagement(Base):
     # `access_granted_at` is NULL for those: when they were minted was never recorded.
     access_granted_at = Column(String, nullable=True)
     access_token_expires_at = Column(String, nullable=True)
+    # The tenant ENDED the token (`revoke_access`): when, and the authenticated principal
+    # that did it (`actor_fields`). Revoking also clears `access_token_hash`, so these are
+    # what tell a revoked token from one never granted; `assuror_access` reads them first.
+    # `access_granted_at` / `access_token_expires_at` are kept as the record of the grant
+    # that was revoked. A re-grant clears all three. No ForeignKey: services/attribution.py.
+    access_revoked_at = Column(String, nullable=True)
+    access_revoked_actor = Column(String, nullable=True)
+    access_revoked_actor_user_id = Column(Integer, nullable=True)
     # Readiness checklist frozen at conclusion time, so a concluded opinion is
     # judged against the run as it stood then — not a live-recomputed checklist.
     readiness_snapshot = Column(Text, nullable=True)
