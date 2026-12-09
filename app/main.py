@@ -178,31 +178,14 @@ def _page_args(limit=None, offset=None):
 _WRITE_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
 
 
-def _token_expired(expires_at: Optional[str]) -> bool:
-    """True if this expiry has passed — or cannot be read at all. FAILS CLOSED.
-
-    `services/pact_host.py:159` compares expiry strings directly and is correct to,
-    because the same `_iso()` helper writes both sides there. Here the value can also
-    reach the row from a fixture, a migration or an operator, so it is parsed instead:
-    `services.calc._parse_iso_date` records why this codebase does not compare ISO
-    strings casually — "string comparison of dates is only valid for zero-padded
-    YYYY-MM-DD, which nothing upstream guarantees".
-
-    An UNPARSEABLE expiry counts as expired. A credential whose lifetime cannot be
-    determined is the case this platform refuses rather than waves through, and the
-    opposite choice would make a malformed timestamp a token that never expires — the
-    defect this table exists to remove.
-    """
-    from datetime import datetime as _dt, timezone as _tz
-    if not expires_at:
-        return True
-    try:
-        exp = _dt.fromisoformat(expires_at.strip().replace("Z", "+00:00"))
-    except (AttributeError, ValueError, TypeError):
-        return True
-    if exp.tzinfo is None:                      # a naive stamp is read as UTC, not local
-        exp = exp.replace(tzinfo=_tz.utc)
-    return exp <= _dt.now(_tz.utc)
+# True if an expiry has passed or cannot be read (FAILS CLOSED). Moved to services.calc
+# unchanged so the assuror's engagement token (`services.assurance.assuror_access`) is
+# judged by the same comparison as an API token, without importing this module.
+#
+# `services/pact_host.py:159` compares expiry strings directly and is correct to, because
+# the same `_iso()` helper writes both sides there. API-token and assuror expiries can
+# also reach the row from a fixture, a migration or an operator, so they are parsed.
+from .services.calc import credential_expired as _token_expired  # noqa: E402
 
 
 class Principal:
@@ -920,7 +903,8 @@ def issue_token(label: str = Query(..., max_length=200),
     """Mint a scoped, expiring credential. The secret is returned ONCE.
 
     THIS IS THE FIX FOR ASSUROR ACCESS. `assurance_engagements.access_token_hash` is a
-    bare hash with no expiry, no revocation and no scope, so in practice the only way to
+    bare hash with no individual revocation and no scope (it now expires, see
+    `grant_assurance_access`), so in practice the only way to
     let an auditor read a filed run was to hand over the tenant's write key. A token with
     `scopes=read` and `user_id` pointing at an `auditor` user — or at nobody, for a firm
     rather than a person — replaces that, and can be revoked without disturbing anyone
@@ -2926,8 +2910,33 @@ def conclude_engagement(engagement_id: int, request: Request,
             "concluded_by": eng.concluded_actor}
 
 
+def _assuror_valid_days(request: Request) -> int:
+    """`valid_days` as a whole number of days in 1..ASSUROR_TOKEN_MAX_DAYS, else a 400.
+
+    Read from the raw query string rather than typed as `int`: FastAPI would answer a
+    non-integer with a 422 and take the last of a repeated parameter silently. Anything
+    that is not exactly one ASCII integer in range is refused with the same 400.
+    """
+    import re
+    from .services.assurance import ASSUROR_TOKEN_DEFAULT_DAYS, ASSUROR_TOKEN_MAX_DAYS
+    raw = request.query_params.getlist("valid_days")
+    if not raw:
+        return ASSUROR_TOKEN_DEFAULT_DAYS
+    if len(raw) == 1 and re.fullmatch(r"[0-9]{1,9}", raw[0]) \
+            and 1 <= int(raw[0]) <= ASSUROR_TOKEN_MAX_DAYS:
+        return int(raw[0])
+    raise HTTPException(
+        status_code=400,
+        detail=(f"valid_days must be a whole number of days from 1 to "
+                f"{ASSUROR_TOKEN_MAX_DAYS}; omit it for the default of "
+                f"{ASSUROR_TOKEN_DEFAULT_DAYS}"))
+
+
 @app.post("/assurance/engagements/{engagement_id}/grant_access")
-def grant_assurance_access(engagement_id: int,
+def grant_assurance_access(engagement_id: int, request: Request,
+                           valid_days: Optional[str] = Query(
+                               None, description="days until the token expires, 1-365; "
+                                                 "default 180"),
                            principal: "Principal" = Depends(require_tenant_admin),
                            db: Session = Depends(get_db)):
     """Mint a read-only token so an external assuror can view the engagement +
@@ -2938,15 +2947,44 @@ def grant_assurance_access(engagement_id: int,
     Gated on `current_org`, a member's write token could do both: hand itself a reader
     for the engagement, and silently cut the assuror off mid-engagement. Pinned by
     `tests/test_credential_emitters.py`.
+
+    THE TOKEN EXPIRES. It used to die only when re-minted or when the organisation key
+    was revoked. It now carries an absolute expiry, `valid_days` after the grant (default
+    180, at most 365), and once the engagement is concluded it stops at the earlier of
+    that and the end of the final-file assembly period (`services.assurance
+    .assuror_access`, ISSA 5000 A180). Re-granting mints a new token with a new expiry.
+
+    A token that would be expired the moment it is minted is REFUSED (409) and the
+    current one is left as it is: after the assembly period of a concluded engagement,
+    a new token could not read anything, and minting it would still cut off the old one.
     """
     import secrets
+    from datetime import timedelta as _td
+    from .services.assurance import FINAL_FILE_ASSEMBLY_DAYS, assuror_access
+    from .services.calc import utcnow
     org = principal.org
+    days = _assuror_valid_days(request)
     eng = _own_engagement(db, org, engagement_id)
     token = secrets.token_urlsafe(32)
+    now = utcnow()
     eng.access_token_hash = _hash_key(token)
+    eng.access_granted_at = now.isoformat()
+    eng.access_token_expires_at = (now + _td(days=days)).isoformat()
+    access = assuror_access(eng)
+    if access["expired"]:
+        db.rollback()                           # the current token is left untouched
+        raise HTTPException(
+            status_code=409,
+            detail=(f"engagement concluded at {eng.concluded_at}; assuror access ends "
+                    f"{FINAL_FILE_ASSEMBLY_DAYS} days after conclusion (the final-file "
+                    f"assembly period, ISSA 5000 A180), so a new token could read "
+                    f"nothing"))
     db.commit()
     return {"engagement_id": eng.id, "assurance_token": token,
-            "note": "Read-only. Provide as X-Assurance-Token. Shown once."}
+            "granted_at": access["granted_at"], "expires_at": access["expires_at"],
+            "effective_expires_at": access["effective_expires_at"],
+            "note": ("Read-only. Provide as X-Assurance-Token. Shown once. Stops working "
+                     "at effective_expires_at; grant again to replace it.")}
 
 
 def _engagement_for_reader(db: Session, engagement_id: int,
@@ -2965,17 +3003,22 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     """
     import hmac
     from .models import AssuranceEngagement
+    from .services.assurance import assuror_access
     eng = db.get(AssuranceEngagement, engagement_id)
     # Check credentials against the engagement only if it exists — a nonexistent
     # id and an unauthorized one return the SAME 401, so a credential-less caller
     # cannot enumerate valid engagement ids (no existence oracle).
     if eng is not None:
         # The assuror's token is a credential this tenant issued, so it dies with the
-        # tenant's kill switch like every other one (`organisation_accepts_credentials`).
-        # Refused, it falls through to the one 401 below: a dead assuror token must not
-        # tell a real engagement id from an unknown one.
+        # tenant's kill switch like every other one (`organisation_accepts_credentials`),
+        # and it EXPIRES (`assuror_access`: its stored expiry, shortened by conclusion).
+        # Expiry is read here, when the token is used, as `_resolve_principal` reads an
+        # API token's. Refused for either reason, it falls through to the one 401 below:
+        # unlike an API token's "expired at ..." 401, a dead assuror token must not tell
+        # a real engagement id from an unknown one.
         if x_assurance_token and eng.access_token_hash and \
                 hmac.compare_digest(_hash_key(x_assurance_token), eng.access_token_hash) \
+                and not assuror_access(eng)["expired"] \
                 and organisation_accepts_credentials(
                     db.get(Organisation, eng.organisation_id)):
             # Not current_org's path, so bind the tenant here too — otherwise the log

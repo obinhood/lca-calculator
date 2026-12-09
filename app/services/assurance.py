@@ -5,6 +5,7 @@ run's own quality signals to the assurance criteria an assuror would test, so
 "assurance-ready" is a checked claim, not a hope.
 """
 import json
+from datetime import timedelta
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -15,7 +16,64 @@ from ..models import (
 )
 from ..reports.summary import summary
 from .assurance_standards import applicable_standards, run_period_start
+from .calc import credential_expired, parse_instant
 from .frozen import parse_detail, parse_optional
+
+
+# --- the assuror's engagement token ----------------------------------------------------
+#
+# The product owner's policy: the token `grant_access` mints expires. Its lifetime is
+# chosen at grant (default 180 days, at most 365), and a concluded engagement shortens it
+# to the end of the period an assuror has to assemble the final engagement file.
+ASSUROR_TOKEN_DEFAULT_DAYS = 180
+ASSUROR_TOKEN_MAX_DAYS = 365
+
+# ISSA 5000 (IAASB final pronouncement, November 2024), paragraph 72 requires the
+# practitioner to assemble the final engagement file on a timely basis after the date of
+# the assurance report. Its application material, A180, sets the limit: "ordinarily not
+# more than 60 days after the date of the assurance report". ISQM 1 A83, as amended by
+# ISSA 5000, gives the same 60 days for engagements under the ISAs, ISSAs and ISAEs (ISA
+# 230 A21 for audits). Assembly is administrative, with no new procedures, but the assuror
+# still reads the evidence to do it; past this window there is nothing left to read for.
+#
+# `concluded_at` stands in for the date of the assurance report. The platform does not
+# record the report date: the tenant enters the opinion, so `concluded_at` is when the
+# opinion was put on file here, which may be later than the date the report bears.
+FINAL_FILE_ASSEMBLY_DAYS = 60
+
+
+def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
+    """The assuror token's lifetime. None if no token was ever granted.
+
+    THE ONE PLACE it is decided. `_engagement_for_reader` refuses the token when this says
+    `expired`, and the engagement view shows the same block, so the tenant reads exactly
+    the rule that is enforced.
+
+      effective expiry = the stored expiry, or, once the engagement is concluded, the
+                         earlier of that and concluded_at + FINAL_FILE_ASSEMBLY_DAYS.
+
+    Read when the token is used, never stored, so a conclusion shortens a token already
+    issued. Either bound unreadable (or missing) gives NO effective expiry, which
+    `credential_expired` reads as expired: NULL never means "never".
+    """
+    if not eng.access_token_hash:
+        return None
+    effective = parse_instant(eng.access_token_expires_at)
+    if effective is not None and (eng.status == "concluded" or eng.concluded_at):
+        concluded = parse_instant(eng.concluded_at)
+        try:
+            bound = (concluded + timedelta(days=FINAL_FILE_ASSEMBLY_DAYS)
+                     if concluded is not None else None)
+        except OverflowError:                   # a year-9999 stamp: unreadable, so closed
+            bound = None
+        effective = min(effective, bound) if bound is not None else None
+    effective_at = effective.isoformat() if effective is not None else None
+    return {
+        "granted_at": eng.access_granted_at,
+        "expires_at": eng.access_token_expires_at,
+        "effective_expires_at": effective_at,
+        "expired": credential_expired(effective_at),
+    }
 
 
 def readiness_assessment(db: Session, run: CalculationRun) -> dict:
@@ -144,6 +202,10 @@ def engagement_view(db: Session, eng: AssuranceEngagement,
             # too, who is the reader most entitled to know which tenant credential put an
             # opinion on the file in their name. NULL = concluded before attribution.
             "concluded_by": eng.concluded_actor,
+            # The assuror token's STATUS, never its hash: when it was granted, when it
+            # stops working and whether it already has. Shown to the assuror too, who is
+            # owed notice of when their own access ends. None = never granted.
+            "assuror_access": assuror_access(eng),
         },
         "run": {"id": run.id, "gwp_set": run.gwp_set,
                 "total_co2e_tco2e": round((run.total_co2e or 0.0) / 1000.0, 6),

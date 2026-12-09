@@ -104,6 +104,10 @@ corrected.
 
 Assurance engagements are first-class (`ISAE 3410` / `ISO 14064-3` /
 `ISSA 5000`) with findings, lineage and access grants — not a PDF export.
+The external assuror's read-only token expires: 180 days after the grant by
+default (`valid_days`, 1–365), and never later than 60 days after the
+engagement is concluded, the period ISSA 5000 (A180) allows for assembling the
+final engagement file. The engagement view shows the tenant when it stops.
 
 ## Quickstart
 
