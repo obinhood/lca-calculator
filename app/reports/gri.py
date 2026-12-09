@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
+from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness, boundary_comparable
@@ -244,7 +245,10 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         "methodology": f"GHG Protocol Corporate Standard; {run.gwp_set} GWP-100; "
                        f"factors: {', '.join(ef_sources) or 'none'}; immutable run "
                        f"#{run.id}; coverage {cov['coverage_pct']}%; DQ "
-                       f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'}.",
+                       f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'}."
+                       + methodology_sentence(dq),
+        # The DQ cited above is pedigree only; this says what that leaves out.
+        "data_quality_crosswalk": dq.get("crosswalk"),
         "coverage": cov,
         "exclusions": s["exclusions"],
     }

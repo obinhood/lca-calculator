@@ -257,6 +257,9 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
                   <span key={k} className={`badge ${k}`} style={{ marginLeft: 4 }}>{k} {fmt(v)}</span>)}
               </p>
             )}
+            {dq?.has_data && ["quantified", "declared_no_measured_variance"].includes(dq.crosswalk?.status) && (
+              <p className={dq.crosswalk.status === "quantified" ? "warn" : "muted"}>{dq.crosswalk.statement}</p>
+            )}
             {(summary.exclusions || []).length > 0 && (
               <details>
                 <summary className="warn">{summary.exclusions.length} excluded activities (click)</summary>

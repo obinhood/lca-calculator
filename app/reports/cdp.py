@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..models import CalculationRun
 from ..services.comparability import denominator_period_comparable
 from .summary import summary, run_factor_sources
+from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
@@ -125,7 +126,10 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
                        f"immutable run #{run.id}; coverage {cov['coverage_pct']}%; "
                        f"emissions-weighted DQ "
                        f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'}; "
-                       f"primary-data share {s['method_split']['primary_data_share_pct']}%.",
+                       f"primary-data share {s['method_split']['primary_data_share_pct']}%."
+                       + methodology_sentence(dq),
+        # The DQ cited above is pedigree only; this says what that leaves out.
+        "data_quality_crosswalk": dq.get("crosswalk"),
         "coverage": cov,
         "exclusions": s["exclusions"],
     }

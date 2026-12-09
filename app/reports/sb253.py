@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
+from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
@@ -98,7 +99,7 @@ def sb253_report(db: Session, organisation_id: int, run_id: Optional[int] = None
         f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'} "
         f"(1 best..5 worst); primary-data share "
         f"{s['method_split']['primary_data_share_pct']}%."
-    )
+    ) + methodology_sentence(dq)
 
     return {
         "framework": "California SB 253 (CCDAA)",
