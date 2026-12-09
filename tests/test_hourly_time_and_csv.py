@@ -342,19 +342,27 @@ def test_grid_intensity_is_stored_per_utc_hour(env, monkeypatch):
     assert body["emissions"]["hourly_market_based_kg_co2e"] == 50.0
 
 
-def test_a_stored_half_hour_intensity_row_is_skipped_and_counted(db):
-    """Written before the endpoint refused it. Hour 00 is priced at its own 0.5, not
-    the 00:30 row's 0.9: 100 kWh x 0.5 = 50 kg."""
+def test_an_hour_whose_intensity_was_stored_in_halves_is_unpriced(db):
+    """Written before the endpoint refused it: 00:00 at 0.5 and 00:30 at 0.9. Neither is
+    the hour's rate. Main priced 100 kWh at the 00:30 row's 0.9 (90 kg); skipping 00:30
+    priced it at the first half-hour's 0.5 (50 kg); the mean 0.7 (70 kg) assumes a flat
+    load. So the hour is unpriced and named, and the total is withheld. Hour 01 (10 kWh
+    at its own 0.6 = 6 kg) is still priced."""
     org, p = _org_period(db)
-    _rows(db, org, ("m", H00, 100.0))
-    for hour, residual in ((H00, 0.5), ("2027-01-01T00:30:00", 0.9)):
+    _rows(db, org, ("m", H00, 100.0), ("m", "2027-01-01T01:00:00", 10.0))
+    for hour, residual in ((H00, 0.5), ("2027-01-01T00:30:00", 0.9),
+                           ("2027-01-01T01:00:00", 0.6)):
         db.add(HourlyGridIntensity(grid_region="GB", hour_start=hour, source="T",
                                    kg_co2e_per_kwh_average=0.4,
                                    kg_co2e_per_kwh_residual=residual))
     db.commit()
-    r = match(db, org.id, p.id)
-    assert r["emissions"]["hourly_market_based_kg_co2e"] == 50.0
-    assert r["emissions"]["intensity_rows_not_on_an_hour"] == 1
+    e = match(db, org.id, p.id)["emissions"]
+    assert e["hourly_market_based_kg_co2e"] is None and e["priced_completely"] is False
+    assert (e["unpriced_kwh"], e["unpriced_hours"], e["unmatched_component_kg_co2e"]) == (
+        100.0, 1, 6.0)
+    assert e["intensity_stored_in_pieces"] == [
+        {"hour": H00, "grid_region": "GB", "stored_as": [H00, "2027-01-01T00:30:00"]}]
+    assert e["intensity_rows_not_on_an_hour"] == 1
 
 
 # --- the migration that re-spells stored rows ----------------------------------

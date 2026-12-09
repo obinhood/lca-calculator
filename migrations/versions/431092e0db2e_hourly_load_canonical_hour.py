@@ -22,10 +22,13 @@ re-spells them, ONLY where that cannot merge two rows:
     the writers refuse to add another row to it.
   * a row that is not on the hour ("…T00:15:00") or has no time of day is left as it
     is, for the same reason: it is not an hour, and the matcher withholds its hour.
-  * an unparseable row is left; the matcher already counts it as malformed.
+  * an unparseable row is left; the matcher names it and marks coverage incomplete.
+    That includes an instant within a day of the edge of what Python's datetime can
+    hold ("0001-01-01T00:00:00+01:00"): converting it used to raise OverflowError and
+    abort the upgrade.
 
 The parser is replicated here rather than imported, and PINNED to this revision's rule:
-a migration must keep doing what it did when it ran, whatever services.hourly_scope2
+a migration must keep doing what it did when it ran, whatever services.hourly_time
 becomes. An explicit offset is converted to UTC; no offset means UTC.
 
 The downgrade does nothing: the original spellings are not kept, and the canonical one
@@ -48,6 +51,8 @@ log = logging.getLogger("alembic.runtime.migration")
 _OFFSET = re.compile(r"(?:([Zz])|([+-])(\d{2}):?(\d{2})?)$")
 _FORMATS = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S",
             "%Y-%m-%d %H:%M", "%Y-%m-%dT%H", "%Y-%m-%d")
+_EARLIEST = datetime.min + timedelta(days=1)
+_LATEST = datetime.max - timedelta(days=1)
 
 
 def _parse(value):
@@ -72,7 +77,13 @@ def _parse(value):
             dt = datetime.strptime(head + tail, fmt)
         except ValueError:
             continue
-        return (dt - offset if offset is not None else dt), fmt != "%Y-%m-%d"
+        try:
+            dt = dt - offset if offset is not None else dt
+        except OverflowError:
+            return None
+        if not (_EARLIEST <= dt <= _LATEST):
+            return None
+        return dt, fmt != "%Y-%m-%d"
     return None
 
 

@@ -4055,7 +4055,7 @@ def create_granular_certificate(
     """
     from .models import GranularCertificate
     from .services.calc import _utcnow_iso
-    from .services.hourly_scope2 import _parse_hour
+    from .services.hourly_time import _parse_hour
     if not math.isfinite(kwh) or kwh <= 0:
         raise HTTPException(status_code=400, detail="kwh must be a positive finite number")
     if not math.isfinite(kg_co2e_per_kwh) or kg_co2e_per_kwh < 0:
@@ -4241,7 +4241,7 @@ def add_hourly_grid_intensity(grid_region: str = Query(...), hour_start: str = Q
     from sqlalchemy.exc import IntegrityError
     from .models import HourlyGridIntensity
     from .services.calc import _utcnow_iso
-    from .services.hourly_scope2 import hour_start_key
+    from .services.hourly_time import hour_start_key
     # Stored under the canonical UTC hour, like a load row: "…T00:00:00Z" is the same
     # region-hour-source-version as "…T00:00:00", so the unique key refuses it instead
     # of a second spelling silently replacing the rate in force. A half-hourly value
@@ -5134,6 +5134,32 @@ def delete_activity(activity_id: int,
         # 409, and the body names every blocking run. A bare refusal would leave the
         # caller unable to find out which filed disclosure they would have broken.
         raise HTTPException(status_code=409, detail=out)
+    return out
+
+
+@app.delete("/hourly/loads/{load_id}")
+def delete_hourly_load(load_id: int, reason: str = Query("correction"),
+                       org: Organisation = Depends(current_org),
+                       db: Session = Depends(get_db)):
+    """Delete one stored hour of load — the correction path for an hour the hourly
+    report withholds or cannot place.
+
+    A meter-hour stored more than once is withheld from the hourly Scope 2 report, and a
+    row whose hour_start cannot be read keeps its coverage incomplete; no upload may
+    overwrite either, because which row a new figure would replace is unknown. Both are
+    listed by id in the report (`ambiguous_load`, `malformed_load`), and this removes the
+    wrong one. Scoped to the calling organisation and, like every DELETE, refused to a
+    read-only credential. No calculation run freezes hourly load, so this is always a
+    hard delete.
+    """
+    if reason not in _lifecycle.REDACTION_REASONS:
+        raise HTTPException(
+            status_code=400,
+            detail="reason must be one of " + ", ".join(_lifecycle.REDACTION_REASONS))
+    out = _lifecycle.erase_hourly_load(db, org.id, load_id, reason=reason)
+    if out["action"] == "not_found":
+        raise HTTPException(status_code=404,
+                            detail="hourly load row not found for this organisation")
     return out
 
 

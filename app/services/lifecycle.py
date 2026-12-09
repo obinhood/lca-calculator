@@ -451,6 +451,34 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
     return out
 
 
+def erase_hourly_load(db: Session, organisation_id: int, load_id: int, *,
+                      reason: str) -> dict:
+    """Hard-delete one hourly load row of this organisation.
+
+    The correction path for a meter-hour the hourly report withholds (stored twice) or
+    cannot place (an hour_start it cannot read): no writer may overwrite such a row,
+    because which one a new figure would replace is unknown, so the operator removes the
+    wrong one by id. No calculation run freezes hourly load — the hourly Scope 2 report
+    is computed live and nothing in compute_co2e reads it — so there is no redaction
+    verb here: a delete cannot move a filed figure.
+    """
+    from ..models import HourlyLoad
+    if reason not in REDACTION_REASONS:
+        raise ValueError("reason must be one of {}".format(", ".join(REDACTION_REASONS)))
+    row = db.query(HourlyLoad).filter(HourlyLoad.id == load_id,
+                                      HourlyLoad.organisation_id == organisation_id).first()
+    if row is None:
+        return {"action": "not_found", "hourly_load_id": load_id}
+    out = {"action": "deleted", "hourly_load_id": load_id, "reason": reason,
+           "metering_point": row.metering_point, "hour_start": row.hour_start,
+           "kwh": row.kwh}
+    db.delete(row)
+    db.commit()
+    log.info("hourly load hard deleted", extra={"fields": {
+        "hourly_load_id": load_id, "organisation_id": organisation_id, "reason": reason}})
+    return out
+
+
 # --- retention --------------------------------------------------------------------------
 
 def _cutoff(retention_days: int, as_of: str) -> str:

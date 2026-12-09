@@ -10,12 +10,14 @@ A rejected row is ABSENT, never stored as zero. The matcher reports an absent ho
 coverage gap; a zero-load hour would score as perfectly matched.
 
 ONE HOUR, ONE KEY
-Every row is stored under `hourly_scope2.hour_start_key`: the canonical UTC hour, so
+Every row is stored under `hourly_time.hour_start_key`: the canonical UTC hour, so
 "…T00:00:00Z", "…T00:00Z" and "…+00:00" upsert onto the "…T00:00:00" row instead of
 becoming three more rows the matcher would sum. A value that does not start a UTC hour
 is refused here, for every writer. Rows written before this rule may still hold an hour
-under another spelling; a write into such an hour is refused (`differently_spelled_hours`)
-because which stored row it replaces is unknown — and the matcher withholds that hour.
+under another spelling, or hold it twice under the SAME spelling (a file naming the hour
+twice, stored without a flush between). A write into such an hour is refused
+(`hours_not_stored_once`): which stored row it would replace is unknown, and updating one
+of two leaves the other beside it — and the matcher withholds that hour.
 
 PROVENANCE IS WRITTEN ON EVERY WRITE, INSERT OR OVERWRITE
 An overwrite that updated `kwh` but left `source_file`, `source_format`, `source_ref`
@@ -29,7 +31,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import HourlyLoad
-from .hourly_scope2 import _hour_key, _parse_hour, _parse_instant, hour_start_key
+from .hourly_time import _hour_key, _parse_hour, _parse_instant, hour_start_key
 
 SOURCE_FORMAT_CSV = "csv"
 
@@ -66,10 +68,10 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
     the source has no way to flag estimation (CSV) — unknown, which is not the same
     answer as 0.0, "the source could have flagged it and did not".
 
-    `spellings` is `differently_spelled_hours` for this metering point, computed ONCE by
-    a caller storing many rows (it is a scan of the meter); None computes it here. Every
-    row this function writes is canonical, so the caller's copy stays valid while it
-    writes.
+    `spellings` is `hours_not_stored_once` for this metering point, computed ONCE by a
+    caller storing many rows (it is a scan of the meter); None computes it here. Every
+    row this function writes is canonical and goes to an hour that held at most one
+    canonical row, so the caller's copy stays valid while it writes.
 
     Whether a writer may replace what is already under `metering_point` is decided by
     the writer for its whole source BEFORE it calls this (green_button_import), never
@@ -80,8 +82,12 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
     if rejection is not None:
         return rejection, None
     if spellings is None:
-        spellings = differently_spelled_hours(db, organisation_id, metering_point)
+        spellings = hours_not_stored_once(db, organisation_id, metering_point)
     clash = spellings.get(key)
+    if clash and len(clash) > 1:
+        return {"reason": f"this hour is already stored {len(clash)} times for this "
+                          f"metering point (as {sorted(clash)}); which row a new figure "
+                          f"would replace is unknown, so it is not stored"}, None
     if clash:
         return {"reason": f"this hour is already stored for this metering point as "
                           f"{sorted(clash)}; storing it again under another spelling "
@@ -108,16 +114,19 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
     return None, previous
 
 
-def differently_spelled_hours(db: Session, organisation_id: int,
-                              metering_point: str) -> dict:
-    """{canonical hour: {stored spellings}} for rows NOT stored in canonical form.
+def hours_not_stored_once(db: Session, organisation_id: int,
+                          metering_point: str) -> dict:
+    """{canonical hour: [stored spellings]} for every hour this meter does NOT hold as
+    exactly one canonical row: an hour held under another spelling, or held more than
+    once (under any spellings, the same one included).
 
-    The upsert matches `hour_start` as a string, so a row written before every writer
-    stored the canonical key — "2027-01-01T13:00:00Z", or "2027-01-01T13:15:00" — is not
-    found by it, and a second row for that hour would be summed with it. A writer into
-    such an hour is refused rather than double count it.
+    The upsert matches `hour_start` as a string and updates the FIRST row it finds, so a
+    row written before every writer stored the canonical key — "2027-01-01T13:00:00Z",
+    or "2027-01-01T13:15:00" — is not found by it, and a second row for that hour would
+    be summed with it; and of two identical rows it updates one and leaves the other.
+    A writer into any such hour is refused rather than double count it.
     """
-    out = {}
+    held = {}
     for (stored,) in db.query(HourlyLoad.hour_start).filter(
             HourlyLoad.organisation_id == organisation_id,
             HourlyLoad.metering_point == metering_point,
@@ -125,10 +134,9 @@ def differently_spelled_hours(db: Session, organisation_id: int,
         dt = _parse_hour(stored)
         if dt is None:
             continue
-        key = _hour_key(dt)
-        if stored != key:
-            out.setdefault(key, set()).add(stored)
-    return out
+        held.setdefault(_hour_key(dt), []).append(stored)
+    return {key: sorted(rows) for key, rows in held.items()
+            if len(rows) > 1 or rows[0] != key}
 
 
 def store_csv_rows(db: Session, organisation_id: int, records: list,
@@ -164,7 +172,7 @@ def store_csv_rows(db: Session, organisation_id: int, records: list,
                           "is stored"})
             continue
         if point not in spellings:
-            spellings[point] = differently_spelled_hours(db, organisation_id, point)
+            spellings[point] = hours_not_stored_once(db, organisation_id, point)
         rejection, previous = store_load_row(
             db, organisation_id, hour_start=hour_start, kwh=kwh, grid_region=region,
             metering_point=point, source_file=source_file,

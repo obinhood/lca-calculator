@@ -32,7 +32,7 @@ from typing import Optional
 
 from ..models import HourlyLoad
 from .green_button import SOURCE_FORMAT, parse_green_button
-from .hourly_load_store import differently_spelled_hours, store_load_row
+from .hourly_load_store import hours_not_stored_once, store_load_row
 
 SAME, AMBIGUOUS, DIFFERENT = "same", "ambiguous", "different"
 
@@ -145,12 +145,12 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
                 refused_sources.append({"metering_point": point, "source_ref": ref,
                                         "reason": why})
         if point not in spellings:
-            spellings[point] = differently_spelled_hours(db, organisation_id, point)
+            spellings[point] = hours_not_stored_once(db, organisation_id, point)
         if decided[(point, ref)]:
             rejection = {"reason": decided[(point, ref)]}
         else:
-            # The store refuses an hour already held under another spelling; the scan
-            # of this meter is done once per import, not once per hour.
+            # The store refuses an hour held under another spelling or more than once;
+            # the scan of this meter is done once per import, not once per hour.
             rejection, previous = store_load_row(
                 db, organisation_id, hour_start=hour, kwh=row["kwh"],
                 grid_region=grid_region, metering_point=point, source_file=filename,

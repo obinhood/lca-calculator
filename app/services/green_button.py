@@ -37,7 +37,7 @@ from decimal import Decimal
 from typing import Optional
 from urllib.parse import urlparse
 
-from .hourly_scope2 import _hour_key
+from .hourly_time import _hour_key
 from .safe_xml import XMLRefused, parse as _parse_xml
 
 ATOM = "{http://www.w3.org/2005/Atom}"
