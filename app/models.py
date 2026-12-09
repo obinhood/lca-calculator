@@ -886,11 +886,21 @@ class AssuranceEngagement(Base):
     # `access_granted_at` is NULL for those: when they were minted was never recorded.
     access_granted_at = Column(String, nullable=True)
     access_token_expires_at = Column(String, nullable=True)
+    # WHO granted the current token: the authenticated principal (`actor_fields`), written
+    # by grant_access beside `access_granted_at`. Issuing a credential to an outside party
+    # is the more consequential act, and only its revocation recorded a principal. A
+    # re-grant replaces both, as it replaces the time; a revocation keeps them as the
+    # record of the grant it ended. NULL beside a grant = granted before this was
+    # recorded (834f66d3b500): unknown, never back-filled. No ForeignKey:
+    # services/attribution.py.
+    access_granted_actor = Column(String, nullable=True)
+    access_granted_actor_user_id = Column(Integer, nullable=True)
     # The tenant ENDED the token (`revoke_access`): when, and the authenticated principal
     # that did it (`actor_fields`). Revoking also clears `access_token_hash`, so these are
     # what tell a revoked token from one never granted; `assuror_access` reads them first.
-    # `access_granted_at` / `access_token_expires_at` are kept as the record of the grant
-    # that was revoked. A re-grant clears all three. No ForeignKey: services/attribution.py.
+    # `access_granted_at` / `access_token_expires_at` / `access_granted_actor*` are kept as
+    # the record of the grant that was revoked. A re-grant clears all three. No ForeignKey:
+    # services/attribution.py.
     access_revoked_at = Column(String, nullable=True)
     access_revoked_actor = Column(String, nullable=True)
     access_revoked_actor_user_id = Column(Integer, nullable=True)

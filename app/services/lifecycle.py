@@ -1098,6 +1098,15 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         "reference data shared by every tenant. Figures already computed are "
         "reproducible from the frozen `details` on each emission line item.",
     ]
+    # The columns are served as recorded, so a grant whose granter was never recorded and
+    # an engagement never granted both carry a NULL `access_granted_actor`. Say which.
+    from .assurance import GRANTED_BY_UNKNOWN_REASON, grants_with_unrecorded_granter
+    unrecorded = (grants_with_unrecorded_granter(db, organisation_id)
+                  if "assurance_engagements" in data else 0)
+    if unrecorded:
+        notes.append(
+            f"assurance_engagements: {unrecorded} engagement(s) have an assuror access "
+            "grant whose access_granted_actor is NULL. " + GRANTED_BY_UNKNOWN_REASON)
     if withheld:
         notes.append(
             "This export is PARTIAL. The credential that requested it may not administer "

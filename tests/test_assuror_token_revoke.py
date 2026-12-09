@@ -350,6 +350,7 @@ def test_the_engagement_view_shows_revoked_never_live_expired_or_never_granted(e
     assert live["status"] == "live" and live["expired"] is False      # positive control
     _revoked(env, env.admin)
     assert _access(env) == {"status": "revoked", "granted_at": _iso(T0),
+                            "granted_by": "org_key", "granted_by_unknown_reason": None,
                             "revoked_at": _iso(T0), "revoked_by": "user:admin@acme.test"}
     # Long after the grant's own expiry it is still revoked, not expired.
     env.clock.now = T0 + 400 * DAY
@@ -429,6 +430,7 @@ def test_a_grant_after_a_revocation_issues_a_new_token(env):
     assert _reads(env, new) == (200, 200)
     assert _reads(env, old) == (401, 401)
     assert _access(env) == {"status": "live", "granted_at": _iso(T1),
+                            "granted_by": "org_key", "granted_by_unknown_reason": None,
                             "expires_at": _iso(T1 + 180 * DAY),
                             "effective_expires_at": _iso(T1 + 180 * DAY), "expired": False}
     row = _row(env)
@@ -481,7 +483,8 @@ def test_the_revoke_response_carries_no_token_material(env):
     r = _revoke(env)
     assert r.status_code == 200, r.text
     assert set(r.json()) == RESPONSE_KEYS
-    assert set(r.json()["assuror_access"]) == {"status", "granted_at", "revoked_at",
+    assert set(r.json()["assuror_access"]) == {"status", "granted_at", "granted_by",
+                                               "granted_by_unknown_reason", "revoked_at",
                                                "revoked_by"}
     for secret in (tok[A], stored, "assurance_token"):
         assert secret not in r.text
