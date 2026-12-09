@@ -73,6 +73,8 @@ from .secret_box import SecretKeyUnavailable, encrypt, key_configured
 STATUSES = ("pending", "delivered", "failed", "dead", "undeliverable")
 ABANDON_AFTER_SECONDS = 72 * 3600
 ABANDONED_ERROR_CLASS = "abandoned_after_72h"
+# A pending row the worker is holding because its organisation is revoked (`pact_delivery`).
+HELD_ERROR_CLASS = "organisation_revoked"
 # The dead-letter queue: every state the worker will not leave on its own.
 DEAD_LETTER_STATUSES = ("failed", "dead", "undeliverable")
 # The most footprints one RequestFulfilledEvent carries. Same as the ListFootprints page
@@ -290,6 +292,9 @@ def outbound_view(row: PactOutboundEvent, client: Optional[PactClient],
         "status": row.status,
         "dead_letter": row.status in DEAD_LETTER_STATUSES,
         "abandoned": row.last_error_class == ABANDONED_ERROR_CLASS,
+        # Pending, but not being sent: the organisation's access is revoked. `last_error`
+        # says so. Nothing is attempted while held, so `attempts` does not grow.
+        "held": row.status == "pending" and row.last_error_class == HELD_ERROR_CLASS,
         "abandon_after": row.abandon_after,
         "attempt_count": row.attempt_count,
         "next_attempt_at": row.next_attempt_at,

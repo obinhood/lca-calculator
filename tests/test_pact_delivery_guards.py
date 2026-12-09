@@ -6,7 +6,8 @@ be claimed again mid-send; a late worker overwriting `delivered` with `failed`; 
 what a PACT host MUST answer to an expired token — dead-lettering every remaining row for
 that partner; nothing abandoning an event at 72 hours; a rotated-out key that could never
 be retired; and a resend of a dead-lettered request acknowledged with 200 and never
-answered.
+answered. The last section is a reproduced defect too: after `revoke_key`, the worker kept
+sending the revoked tenant's footprints.
 """
 import base64
 import json
@@ -15,12 +16,13 @@ from urllib.parse import unquote_plus
 
 from cryptography.fernet import Fernet
 
-from app.models import PactOutboundEvent, PactRecipientEndpoint
+from app.models import PactClient, PactOutboundEvent, PactRecipientEndpoint
 from app.services.outbound_http import TransportResponse
 from app.services.secret_box import KEY_ENV_VAR
 from tests.pact_outbound_util import (  # noqa: F401  (env is a fixture)
     ACCEPTED_AT, KEY, SECRET, EVENTS_URL, TOKEN_URL, NOW, FakeTransport, env, _configure,
-    _request, _rows, _queued, _deliver, _attempts,
+    _request, _rows, _queued, _deliver, _attempts, _revoke_org, _restore_org,
+    _second_tenant,
 )
 
 
@@ -310,3 +312,102 @@ def test_a_resend_of_a_delivered_request_sends_nothing_again(env):
     t = FakeTransport()
     _deliver(env, t, now=NOW + timedelta(minutes=1))
     assert t.calls == [] and _rows(env)[0].status == "delivered"
+
+
+# --- a suspended organisation -----------------------------------------------------------------
+# `POST /organisations/revoke_key` is the tenant's kill switch (#121). A revoked tenant is
+# presumed compromised, and whoever held admin could have pointed a partner's recipient
+# endpoint anywhere, so the worker must not send that tenant's footprints. Revocation is a
+# SUSPENSION, so its answers are HELD — not failed, not retried — until it is lifted or the
+# 72 hours of section 5.8 run out.
+
+def test_a_revoked_organisation_s_answer_is_held_and_nothing_is_sent(env):
+    _queued(env)
+    _revoke_org(env)
+    t = FakeTransport()
+    summary = _deliver(env, t)
+    assert t.calls == []
+    assert summary["held"] == 1 and summary["attempted"] == 0
+    (row,) = _rows(env)
+    assert row.status == "pending"
+    assert row.last_error_class == "organisation_revoked"
+    assert row.next_attempt_at == "2027-03-01T12:15:00Z"
+    # Nothing was attempted, so nothing says it was: no attempt row, no attempt counted.
+    assert _attempts(env, row.id) == []
+    assert row.attempt_count == 0 and row.last_attempt_at is None
+
+
+def test_lifting_the_revocation_releases_the_held_answer_with_its_full_budget(env):
+    _queued(env)
+    _revoke_org(env)
+    for minutes in (0, 15, 30, 45):                      # held four times over an hour
+        _deliver(env, FakeTransport(), now=NOW + timedelta(minutes=minutes))
+    _restore_org(env)
+    t = FakeTransport(events=(503,))
+    _deliver(env, t, now=NOW + timedelta(minutes=60))
+    (row,) = _rows(env)
+    assert len(t.event_calls()) == 1
+    # The first real attempt is attempt 1, retried on the FIRST backoff step: the hold
+    # consumed none of the eight.
+    assert row.status == "pending" and row.attempt_count == 1
+    assert row.next_attempt_at == "2027-03-01T13:01:00Z"
+    assert [a.attempt_no for a in _attempts(env, row.id)] == [1]
+    _deliver(env, FakeTransport(), now=NOW + timedelta(minutes=61))
+    assert _rows(env)[0].status == "delivered"
+
+
+def test_a_held_answer_is_still_abandoned_72_hours_after_acceptance(env):
+    _queued(env)
+    _revoke_org(env)
+    t = FakeTransport()
+    _deliver(env, t, now=ACCEPTED_AT + timedelta(hours=71))
+    assert _rows(env)[0].status == "pending"
+    _deliver(env, t, now=ACCEPTED_AT + timedelta(hours=72, seconds=1))
+    assert t.calls == []
+    (row,) = _rows(env)
+    assert row.status == "dead" and row.last_error_class == "abandoned_after_72h"
+    assert "revoke" in row.last_error                     # why it never went
+    _restore_org(env)
+    item = env["client"].get("/pact/outbox", headers=env["hdr"]).json()["items"][0]
+    assert item["abandoned"] is True and item["held"] is False
+
+
+def test_a_hold_never_pushes_the_next_check_past_the_72_hour_window(env):
+    """Lifted five minutes before the deadline, the answer still goes at the deadline."""
+    _queued(env)
+    _revoke_org(env)
+    _deliver(env, FakeTransport(), now=ACCEPTED_AT + timedelta(hours=71, minutes=50))
+    _restore_org(env)
+    t = FakeTransport()
+    _deliver(env, t, now=ACCEPTED_AT + timedelta(hours=72))
+    assert len(t.event_calls()) == 1 and _rows(env)[0].status == "delivered"
+
+
+def test_the_outbox_says_why_an_answer_is_held(env):
+    _queued(env)
+    _revoke_org(env)
+    _deliver(env, FakeTransport())
+    _restore_org(env)          # the admin can read again; the worker has not run since
+    item = env["client"].get("/pact/outbox", headers=env["hdr"]).json()["items"][0]
+    assert item["status"] == "pending" and item["held"] is True
+    assert item["dead_letter"] is False
+    assert item["last_error_class"] == "organisation_revoked"
+    assert "/organisations/revoke_key" in item["last_error"]
+    assert item["attempts"] == [] and item["attempt_count"] == 0
+
+
+def test_a_live_organisation_s_partner_still_gets_its_answer_in_the_same_run(env):
+    _queued(env)
+    other = _second_tenant(env)
+    assert _request(other, [other["docs"][0]["productIds"][0]]).status_code == 200
+    _revoke_org(env)
+    t = FakeTransport()
+    summary = _deliver(env, t)
+    assert summary["delivered"] == 1 and summary["held"] == 1
+    (sent,) = t.event_calls()
+    status = {r.organisation_id: r.status for r in _rows(env)}
+    assert sorted(status.values()) == ["delivered", "pending"]
+    held_org = next(o for o, s in status.items() if s == "pending")
+    assert held_org == env["db"].query(PactClient).filter(
+        PactClient.client_id == env["creds"]["client_id"]).one().organisation_id
+    assert json.loads(sent["body"])["data"]["pfs"][0]["id"] == other["docs"][0]["id"]
