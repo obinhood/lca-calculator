@@ -19,6 +19,8 @@ const COLUMNS: [string, string, string, boolean][] = [
   ["quantity", "How much", "1200", true],
   ["unit", "Unit of the quantity", "kWh", true],
   ["geo", "Country (ISO code, defaults to GB)", "GB", false],
+  ["coverage_start", "First day the row covers, e.g. a bill's period (with coverage_end)", "2024-12-01", false],
+  ["coverage_end", "Last day the row covers (with coverage_start)", "2024-12-31", false],
 ];
 
 const EXAMPLES: [string, string, string, string][] = [

@@ -25,7 +25,7 @@ from .schemas import (
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
 from .services import applicability
-from .services.ingestion import parse_csv
+from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
 from .services.calc import compute_co2e, ReportingPeriodError, _parse_iso_date
@@ -1007,11 +1007,34 @@ def revoke_token(token_id: int,
 async def upload_activities(file: UploadFile = File(...),
                             org: Organisation = Depends(current_org),
                             db: Session = Depends(get_db)):
+    """Upload activity data. CSV: date,category,subcategory,description,quantity,unit,geo
+    [,coverage_start,coverage_end].
+
+    `date` and the two window columns are read one row at a time: YYYY-MM-DD (or
+    YYYY/MM/DD) first, then day-first (DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY), never
+    inferred from the other rows.
+    A row with a problem (no date, no unit, a negative quantity, ...) is stored and
+    reported under `issues`, never dropped.
+
+    `coverage_start` and `coverage_end` are optional: the CONSUMPTION WINDOW a row
+    covers, such as a bill dated 5 January for December's gas. With a window, a
+    period-scoped run counts the row in the periods the window overlaps, prorated by
+    inclusive calendar days; without one, the row is attributed by `date`. Only these
+    two header names are read. A window needs both dates, or neither, with the end on
+    or after the start — the rules of POST /activities/coverage_window. A row that
+    breaks them is never stored without its window: the file is refused (400), nothing
+    in it is stored, and `error.context.refusals` names each such row and why.
+
+    The same file uploaded twice is refused (409). Rows uploaded before windows were
+    read were stored without theirs; declare one with POST /activities/coverage_window.
+    """
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
         df = parse_csv(content, filename=file.filename)
+    except CoverageWindowRefused as exc:
+        _refuse(400, str(exc), refused=len(exc.refusals), refusals=exc.refusals[:50])
     except Exception:
         raise HTTPException(status_code=400, detail="unable to parse CSV file")
     if len(df) > MAX_UPLOAD_ROWS:
@@ -1040,10 +1063,11 @@ async def upload_activities(file: UploadFile = File(...),
             geo=(r["geo"] or "GB").strip(),
             source_file=r["source_file"],
             upload_hash=upload_hash,
-            # Optional consumption window. Absent (the normal case) leaves both NULL and
-            # the record is attributed wholly by `date`, exactly as before.
-            coverage_start=_coverage_cell(r, "coverage_start"),
-            coverage_end=_coverage_cell(r, "coverage_end"),
+            # Optional consumption window, already validated by parse_csv: both ISO
+            # dates, or both "" — stored NULL, and the record is attributed wholly by
+            # `date`, exactly as before.
+            coverage_start=r["coverage_start"] or None,
+            coverage_end=r["coverage_end"] or None,
             provenance="process",
         ))
     db.add_all(recs); db.commit()
@@ -2214,23 +2238,6 @@ def create_entity(request: Request, name: str = Query(...),
     db.add(e); db.commit(); db.refresh(e)
     return {"id": e.id, "name": e.name, "accounting_category": e.accounting_category,
             "note": "Attribute activities to it via POST /activities/entity, then recompute."}
-
-
-def _coverage_cell(row, key):
-    """An optional ISO date from an upload row; None when absent or unparseable.
-
-    Never guesses: a malformed window is dropped to None so the record is attributed by
-    `date` as before, rather than silently prorated on a date nobody can verify.
-    """
-    from .services.calc import _parse_iso_date
-    try:
-        v = row.get(key)
-    except Exception:
-        return None
-    if v is None or (isinstance(v, float) and v != v):      # NaN
-        return None
-    v = str(v).strip()
-    return v if (v and _parse_iso_date(v)) else None
 
 
 @app.post("/activities/coverage_window")
