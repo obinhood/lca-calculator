@@ -43,11 +43,13 @@ def _row_document(row: ProductFootprint) -> dict:
 def import_footprint(db: Session, organisation_id: int, raw, *,
                      direction: str = "received",
                      source_url: Optional[str] = None,
-                     now: Optional[str] = None) -> dict:
+                     now: Optional[str] = None,
+                     event_source: Optional[str] = None) -> dict:
     """Validate and store one ProductFootprint document.
 
     Returns ``{stored, pf_id, id, warnings, errors, deprecated, reason}``.
     ``stored`` is False for every refusal, and the reason says which.
+    ``event_source`` is the CloudEvents `source` of any PublishedEvent this queues.
     """
     from .calc import _utcnow_iso
     now = now or _utcnow_iso()
@@ -140,12 +142,26 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
     # which is exactly what a backfill or a replayed feed does — left the superseded
     # footprint Active and materialisable as a best-pedigree supplier_specific factor.
     # A figure its own author has withdrawn would then price next year's inventory.
-    superseded_by = [r.pf_id for r in db.query(ProductFootprint).filter(
+    successors = [r for r in db.query(ProductFootprint).filter(
         ProductFootprint.organisation_id == organisation_id,
         ProductFootprint.pf_id != row.pf_id).all()
         if row.pf_id in _preceding_ids(r)]
+    superseded_by = [r.pf_id for r in successors]
     if superseded_by and row.status != "Deprecated":
         row.status = "Deprecated"
+
+    # PACT v3 section 5.8.4 / 6.2.2: a partner that was handed a footprint this one
+    # replaces is sent a PublishedEvent naming it (and, if it arrived already superseded,
+    # its PUBLISHED successors — a received one is not served, so a partner could not
+    # fetch it). Queued in THIS transaction, so the footprint and the notification commit
+    # together. See services/pact_holdings.py.
+    published_events = 0
+    if direction == "published" and s["preceding_pf_ids"]:
+        from .pact_holdings import enqueue_published
+        servable = [r.pf_id for r in successors if r.direction == "published"]
+        published_events = enqueue_published(
+            db, organisation_id=organisation_id, pf_ids=[row.pf_id] + servable,
+            superseded_pf_ids=s["preceding_pf_ids"], source=event_source)
 
     db.commit()
     db.refresh(row)
@@ -162,6 +178,9 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
                 f"Deprecated. It is kept, because a filed run that used it must still be "
                 f"able to show what it used."
             ) if superseded_by else None,
+            # A count, not names: which partners hold what is admin-only access state,
+            # and this route takes any write credential.
+            "published_events_queued": published_events,
             "errors": [], "warnings": verdict["warnings"],
             "reason": None}
 

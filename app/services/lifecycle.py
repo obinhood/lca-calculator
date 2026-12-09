@@ -605,7 +605,7 @@ TENANT_DIRECT = (
     "carbon_credits", "cbam_goods", "calculation_runs", "deliverability_links",
     "emissions_targets", "financed_positions", "granular_certificates", "hourly_loads",
     "lca_assessments", "mapping_audit_events", "market_instruments", "nature_sites",
-    "nature_targets", "pact_clients", "pact_outbound_events",
+    "nature_targets", "pact_clients", "pact_footprint_holdings", "pact_outbound_events",
     "pact_recipient_endpoints", "pact_tokens", "product_footprints",
     "removal_records", "reporting_entities", "reporting_periods",
     "scope3_category_declarations", "taxonomy_activities", "users",
@@ -904,6 +904,9 @@ EXPORT_TABLES = (
     # record of disclosure: the payloads are its published footprints, and the attempts
     # carry no credential (see models.PactDeliveryAttempt).
     "pact_outbound_events", "pact_delivery_attempts",
+    # Which partner was handed which published footprint, and when first: the rest of the
+    # tenant's record of disclosure, and who a PublishedEvent goes to. No credential.
+    "pact_footprint_holdings",
     # Per-gas masses of the factors this tenant CONTRIBUTED. Exported rather than
     # excluded: the rows under own_emission_factors are incomplete without them — an
     # F-gas or refrigerant factor has NO column-backed mass at all, so exporting the
@@ -971,6 +974,8 @@ ADMIN_ONLY_TABLES = {
     "pact_outbound_events": ("what was sent to which PACT partner, and why delivery "
                              "failed: " + _WITHHELD),
     "pact_delivery_attempts": "every attempt to deliver to a PACT partner: " + _WITHHELD,
+    "pact_footprint_holdings": ("which PACT partner has been handed which published "
+                                "footprint: " + _WITHHELD),
     "pact_recipient_endpoints": ("where, and as whom, PACT events are delivered: "
                                  + _WITHHELD),
 }

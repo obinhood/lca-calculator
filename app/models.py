@@ -2039,6 +2039,40 @@ class PactDeliveryAttempt(Base):
     detail = Column(Text, nullable=True)
 
 
+class PactFootprintHolding(Base):
+    """Which PACT partner has been HANDED which of this tenant's published footprints.
+
+    The record that PACT v3 section 5.8.4 presupposes: a PublishedEvent goes "to relevant
+    data recipients", and section 6.2.2 sends one to a recipient "after a data owner has
+    sent a PCF to" it. Before this, `GET /3/footprints` served every footprint to every
+    client and logged nothing, so no one could say who had to be told when a footprint
+    was superseded. One row per (partner credential, pfId), written on EVERY path that
+    hands a footprint over — the list, the by-id read, and the RequestFulfilledEvent
+    queued for an async request — by an insert that ignores a conflict on the unique
+    constraint, so a repeated or concurrent read can never make a second row.
+
+    `first_served_via`: list | get | request. A `request` row is written when the answer
+    is QUEUED, in the same transaction, not when it is delivered: a footprint superseded
+    while its answer is still in the outbox must still reach that partner as a
+    PublishedEvent, and an extra notification is harmless where a missing one is not.
+
+    Access-control state (who holds what), so it is in `lifecycle.ADMIN_ONLY_TABLES`.
+    """
+    __tablename__ = "pact_footprint_holdings"
+    __table_args__ = (
+        UniqueConstraint("pact_client_id", "pf_id", name="uq_pact_holding_client_pf"),
+        CheckConstraint("first_served_via IN ('list','get','request')",
+                        name="ck_pact_holding_via"),
+        Index("ix_pact_holding_org_pf", "organisation_id", "pf_id"),
+    )
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
+    pact_client_id = Column(Integer, ForeignKey("pact_clients.id"), nullable=False)
+    pf_id = Column(String, nullable=False)              # the PACT UUID served
+    first_served_at = Column(String, nullable=False)    # fixed-width ISO-8601 UTC
+    first_served_via = Column(String, nullable=False)
+
+
 # --- Versioned classification crosswalks -------------------------------------
 
 class Crosswalk(Base):

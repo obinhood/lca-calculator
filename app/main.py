@@ -3338,6 +3338,7 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
     compared case-insensitively. Deprecated footprints are included unless
     status=Active is explicitly requested.
     """
+    from .services.pact_holdings import record_served
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token,
     )
@@ -3375,6 +3376,12 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
 
     body = {"data": [footprint_view(r, include_document=True)["document"]
                      for r in page["rows"]]}
+    # Who now holds what, recorded BEFORE the page is returned: a footprint served without
+    # a record is a partner a PublishedEvent would later miss. One statement per page.
+    record_served(db, organisation_id=auth["organisation_id"],
+                  pact_client_id=auth["pact_client_id"],
+                  pf_ids=[r.pf_id for r in page["rows"]], via="list")
+    db.commit()
     headers = {}
     if page["has_more"]:
         keep = {k: q.getlist(k) for k in q.keys() if k not in ("offset",)}
@@ -3387,8 +3394,10 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
 @app.get("/3/footprints/{footprint_id}")
 def pact_get_footprint(footprint_id: str, request: Request,
                        db: Session = Depends(get_db)):
-    """GetFootprint by PACT id."""
+    """GetFootprint by PACT id. Records that this partner now holds it (see
+    services/pact_holdings.py), before answering."""
     from .models import ProductFootprint
+    from .services.pact_holdings import record_served
     from .services.pact_host import error, resolve_token
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
@@ -3400,7 +3409,11 @@ def pact_get_footprint(footprint_id: str, request: Request,
     if row is None:
         return JSONResponse(error("NotFound", f"no footprint with id {footprint_id}"),
                             status_code=404)
-    return JSONResponse({"data": _json.loads(row.document)})
+    body = {"data": _json.loads(row.document)}
+    record_served(db, organisation_id=auth["organisation_id"],
+                  pact_client_id=auth["pact_client_id"], pf_ids=[row.pf_id], via="get")
+    db.commit()
+    return JSONResponse(body)
 
 
 @app.post("/3/events")
@@ -3449,7 +3462,14 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
     * Every OTHER valid event type — `PublishedEvent`, and a `RequestFulfilledEvent` or
       `RequestRejectedEvent` sent to us — is validated and acknowledged with 200 and an
       empty body, and nothing further is done with it: no footprint is fetched or
-      imported as a result. This host does not send `PublishedEvent`s.
+      imported as a result.
+    * This host SENDS a `PublishedEvent` (section 5.8.4) to YOUR events endpoint when a
+      footprint you were handed — by `GET /3/footprints`, `GET /3/footprints/{id}` or in
+      a `RequestFulfilledEvent` — is superseded by a new one (section 7.2.1). Its
+      `data.pfIds` names the NEW footprint, which lists the old in `precedingPfIds`;
+      fetch it with GetFootprint. It is queued and delivered exactly as an answer is:
+      same retry schedule, at least once, abandoned after 72 hours. Nothing is sent
+      for a footprint you were never handed, nor once your credentials are revoked.
 
     Not yet verified against the official conformance tool.
     """
@@ -3935,7 +3955,8 @@ async def import_product_footprint(request: Request,
     from .services.pact_store import import_footprint
     body = await request.body()
     result = import_footprint(db, org.id, body, direction=direction,
-                              source_url=source_url)
+                              source_url=source_url,
+                              event_source=f"//{request.url.netloc}/3/events")
     if result.get("stored"):
         return result
     if result.get("idempotent"):

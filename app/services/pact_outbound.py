@@ -47,15 +47,15 @@ Every row carries `abandon_after` (acceptance + 72 h, or requeue/re-arm + 72 h);
 worker dead-letters a row it finds past that instant instead of sending it, so a worker
 that was down for days does not answer a request its partner has long given up on.
 
-WHY THERE IS NO OUTBOUND PublishedEvent
----------------------------------------
-The spec sends a PublishedEvent "to relevant data recipients" once a footprint they hold
-is updated. Nothing here records which partner holds which footprint: `GET /3/footprints`
-serves every published footprint to every client of the tenant and logs no per-partner
-read. The only record of a footprint reaching a partner is this outbox, which covers the
-asynchronous path alone — so notifying from it would silently miss every partner that
-pulled synchronously, a partial notification presented as a complete one. It is left out
-until there is a real notion of who should receive it.
+THE OUTBOUND PublishedEvent USES THIS OUTBOX TOO
+-----------------------------------------------
+The spec sends a PublishedEvent "to relevant data recipients" (section 5.8.4) once a
+footprint they were sent is updated (6.2.2). The outbox alone could not say who those
+are: it covers the asynchronous path only, and `GET /3/footprints` used to log no
+per-partner read, so notifying from it would have missed every partner that pulled
+synchronously. `pact_holdings` now records every hand-over — list, by-id, and the answer
+queued here, in this transaction — and queues the PublishedEvent as ordinary outbox rows
+(`request_event_id` NULL) when a held footprint is superseded. See that module.
 """
 import json
 from datetime import datetime, timedelta, timezone
@@ -245,6 +245,12 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
     if docs:
         evt = build_response_event("fulfilled", request_event_id=rid, source=source,
                                    pfs=docs)
+        # Handed over the moment the answer is queued, in the same transaction: see
+        # models.PactFootprintHolding. A rejected answer hands nothing over.
+        from .pact_holdings import record_served
+        record_served(db, organisation_id=organisation_id, pact_client_id=client.id,
+                      pf_ids=[r.pf_id for r in page["rows"]], via="request",
+                      now=now or utcnow())
     else:
         evt = build_response_event("rejected", request_event_id=rid, source=source,
                                    err={"code": "NotFound",
