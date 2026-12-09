@@ -444,7 +444,10 @@ class _StubSession:
         self._engagement, self._org = engagement, org
 
     def get(self, model, pk):
-        return self._engagement
+        # Per table as well: both paths now ask whether the engagement's organisation
+        # still accepts credentials (`organisation_accepts_credentials`).
+        from app.models import Organisation
+        return self._org if model is Organisation else self._engagement
 
     def query(self, model):
         # Per table, as a real session answers: the owner path resolves its key through
@@ -462,10 +465,11 @@ def test_assurance_reader_attributes_the_tenant_on_both_credentials():
 
     engagement = SimpleNamespace(id=1, organisation_id=7,
                                  access_token_hash=_hash_key("assuror-token"))
+    live_org = SimpleNamespace(id=7, api_key_revoked=False)
 
     ctx, token = observability.bind_request("rid")
     try:
-        _, role = _engagement_for_reader(_StubSession(engagement), 1,
+        _, role = _engagement_for_reader(_StubSession(engagement, org=live_org), 1,
                                          x_api_key=None, x_assurance_token="assuror-token")
         assert role == "assuror"
         assert ctx["org_id"] == 7              # the org whose data the assuror read
