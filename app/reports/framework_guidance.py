@@ -11,6 +11,11 @@ This is guidance, not legal advice; verify against the current official text.
 """
 from typing import Optional
 
+# Every pointer here to the uncertainty endpoint carries this: its default interval leaves
+# out declared classification-chain error. The wording is dq_crosswalk's, so the guidance
+# and the run-level disclosures cannot drift apart.
+from .dq_crosswalk import STATIC_INTERVAL_QUALIFIER
+
 FRAMEWORKS = {
     # --- Carbon accounting ---
     "ghg_protocol_corporate": {
@@ -99,7 +104,8 @@ FRAMEWORKS = {
             "Quantify direct emissions, indirect energy emissions, and other indirect (value chain) categories.",
             "Document methodologies, GWP source, base year, and uncertainty.",
             "Uncertainty is quantified per line (pedigree matrix) and propagated to an "
-            "inventory-level 95% interval at /runs/{run_id}/uncertainty.",
+            "inventory-level 95% interval at /runs/{run_id}/uncertainty. "
+            + STATIC_INTERVAL_QUALIFIER,
             "Establish an inventory for verification against ISO 14064-3.",
         ],
     },
@@ -227,7 +233,8 @@ FRAMEWORKS = {
             "E1-5 energy consumption/mix; E1-7 removals & carbon credits (separate from gross); E1-4 targets; E1-1 transition plan.",
             "Double materiality; digital tagging in inline XBRL against the ESRS taxonomy.",
             "Measurement uncertainty: an inventory-level 95% interval with a variance-share "
-            "ranking of its drivers is available at /runs/{run_id}/uncertainty.",
+            "ranking of its drivers is available at /runs/{run_id}/uncertainty. "
+            + STATIC_INTERVAL_QUALIFIER,
             "Assurance escalates from limited toward reasonable over the phase-in.",
         ],
     },

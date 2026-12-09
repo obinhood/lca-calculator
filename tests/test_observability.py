@@ -467,7 +467,7 @@ def test_assurance_reader_attributes_the_tenant_on_both_credentials():
     # a stub without one would be refused for that instead of exercising the binding.
     engagement = SimpleNamespace(id=1, organisation_id=7,
                                  access_token_hash=_hash_key("assuror-token"),
-                                 access_granted_at=None,
+                                 access_granted_at=None, access_granted_actor=None,
                                  access_token_expires_at="9999-01-01T00:00:00+00:00",
                                  access_revoked_at=None,
                                  status="in_progress", concluded_at=None)

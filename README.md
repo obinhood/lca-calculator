@@ -93,7 +93,10 @@ produced.
   `GET /runs/{run_id}/uncertainty`. Correlation is explicit: lines sharing an
   emission factor share its error, and the narrowest (`independent`) and widest
   (`perfect`) bounds are always reported alongside the `by_factor` default so
-  the reader can see how much the answer rests on that assumption.
+  the reader can see how much the answer rests on that assumption. That default
+  is pedigree only: when a run's lines declare a classification chain with a
+  quantified variance, the interval to disclose is
+  `GET /runs/{run_id}/uncertainty?include_crosswalk=true`, which adds it.
 - **Pre-calculation screening** as an assurance misstatement ledger, not an
   anomaly detector — `POST /activities/screen`. Each finding carries a stated
   expectation, the threshold in force, a quantified effect and an auditable

@@ -287,7 +287,7 @@ export const FRAMEWORKS: Framework[] = [
       { name: "confidence", label: "Confidence", def: "0.95", width: 90 },
       { name: "include_crosswalk", label: "Include crosswalk error", def: "false", width: 110,
         options: ["false", "true"],
-        help: "adds the declared classification chain's measured contribution" } ] },
+        help: "the default is pedigree only; turn on when lines carry a quantified classification chain, to add its measured variance" } ] },
   { key: "evidence_pack", label: "Evidence pack", full: "Assurance working-paper file",
     category: "Inventory & assurance", needs: "run",
     blurb: "The twelve-section file an assuror works from, hash-stamped so the handover is provable.",
