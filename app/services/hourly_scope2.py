@@ -40,7 +40,8 @@ EVERY CERTIFICATE HELD IS ACCOUNTED FOR ONCE
 Matched, surplus, rejected, produced in an hour with no load scored (whether it would
 have matched is unknown, so it is none of the first three), or never placed in an hour
 of the period. The report checks that these add up to the certificates held and does
-not show the breakdown when they do not (hourly_certificates).
+not show the breakdown when they do not (hourly_certificates). A report that is not
+available lists and checks them too: none can be matched with no load to match against.
 """
 import json
 import math
@@ -63,8 +64,11 @@ from .hourly_coverage import (
     COVERS, cfe_coverage_note, coverage_reason, coverage_warning, listed, meter_coverage,
     runs_not_in,
 )
-# Certificates in hours with no load scored, and the check that every one is counted once.
-from .hourly_certificates import held as certificates_held, in_unscored_hours, reconcile
+# Certificates in hours with no load scored, and the check that every one is counted once
+# (an unavailable report's too).
+from .hourly_certificates import (
+    held as certificates_held, in_unscored_hours, reconcile, unavailable,
+)
 
 HOURLY_SCOPE2_VERSION = "s2h-v1"
 
@@ -91,14 +95,18 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         ReportingPeriod.organisation_id == organisation_id).first()
     if period is None:
         return {"available": False,
-                "reason": f"reporting period {period_id} not found for this organisation"}
+                "reason": f"reporting period {period_id} not found for this organisation",
+                "certificates": unavailable(db, organisation_id, period_id,
+                                            unscoped="not_found")}
 
     start = _parse_hour(period.start_date)
     end_day = _parse_hour(period.end_date)
     if start is None or end_day is None:
         return {"available": False, "period_id": period_id,
                 "reason": "the reporting period has no usable start/end date; hourly "
-                          "matching cannot be scoped without one"}
+                          "matching cannot be scoped without one",
+                "certificates": unavailable(db, organisation_id, period_id,
+                                            unscoped="no_dates")}
     # ReportingPeriod.end_date is an INCLUSIVE day; the hour window runs to the end
     # of that day.
     end = end_day + timedelta(days=1)
@@ -122,7 +130,9 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                 "malformed_load_rows": len(unreadable),
                 "malformed_load": unreadable[:50],
                 "ambiguous_hours": len(ambiguous),
-                "ambiguous_load": ambiguous_rows[:50]}
+                "ambiguous_load": ambiguous_rows[:50],
+                "certificates": unavailable(db, organisation_id, period_id, start, end,
+                                            ambiguous)}
 
     certs, cert_exclusions, unplaced = _certificates_by_hour(
         db, organisation_id, period_id, start, end)

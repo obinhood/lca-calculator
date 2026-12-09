@@ -3733,9 +3733,14 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       at least once, abandoned after 72 hours — to the events endpoint the data owner
       configured for you. If none is configured it is NOT delivered: it stays in the data
       owner's outbox as `undeliverable` until one is configured and it is requeued. A
-      notice that was abandoned, undeliverable or failed is revived — queued again — the
-      next time you are handed a footprint it concerns. Nothing is queued for a footprint
-      you were never handed, nor once your credentials are revoked.
+      notice abandoned after its retries is revived — queued again — the next time you
+      are handed a footprint it concerns; one that was `undeliverable` is revived that way
+      only once your endpoint has been configured since. A notice your endpoint refused
+      — delivery ended by a 4xx or a redirect, as above — is NOT sent again because you
+      read the footprint again: the same event would be refused again. It stays in the
+      data owner's outbox until the data owner requeues it. A newer footprint is a notice
+      of its own. Nothing is queued for a footprint you were never handed, nor once your
+      credentials are revoked.
     * Recording what you were handed is part of a read: if it cannot be recorded, the
       read is refused with `500` and PACT error code `InternalError`, and nothing is
       served; retry. Likewise a `RequestCreatedEvent` whose answer was queued but whose

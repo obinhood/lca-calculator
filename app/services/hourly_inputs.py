@@ -194,7 +194,7 @@ def _one_meter_two_names(meter_hours: dict) -> dict:
 
 
 def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional[int],
-                          start: datetime, end: datetime) -> tuple:
+                          start: Optional[datetime], end: Optional[datetime]) -> tuple:
     """{(hour, region): [{kwh, intensity, ref}]} for certificates usable in this period,
     the exclusion counts, and the energy it did NOT place in an hour of the period.
 
@@ -204,6 +204,11 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     holds the kWh of each exclusion, the part of a certificate whose window straddles
     the period's edge that falls outside it, and how many certificates were placed: with
     the matcher's figures they account for every certificate held (hourly_certificates).
+
+    With no window (`start` None: the period was not found, or has no usable dates)
+    there is no hour to place a certificate in and no edge to be outside of, so a
+    certificate not retired elsewhere and with a readable window is counted as
+    `period_cannot_be_scoped`, in place of `outside_period`: unknown, not outside.
     """
     rows = db.query(GranularCertificate).filter(
         GranularCertificate.organisation_id == organisation_id).all()
@@ -211,7 +216,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     retired_elsewhere, unparseable, outside = 0, 0, 0
     apportioned_multi_hour = 0
     unplaced = defaultdict(list)
-    placed = straddling = 0
+    placed = straddling = unscoped = 0
 
     for c in rows:
         if c.retired_for_period_id is not None and c.retired_for_period_id != period_id:
@@ -222,6 +227,12 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         if s is None or e is None or e <= s:
             unparseable += 1
             unplaced["unparseable_window_kwh"].append(c.kwh or 0.0)
+            continue
+        if start is None:
+            unscoped += 1
+            unplaced["period_cannot_be_scoped_kwh"].append(c.kwh or 0.0)
+            unplaced["period_cannot_be_scoped_refs"].append(
+                f"{c.issuer}/{c.certificate_ref}")
             continue
         full = _hours_between(s, e)
         hours = [h for h in full
@@ -264,12 +275,15 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
             })
     sums = {k: math.fsum(unplaced[k]) for k in (
         "retired_for_another_period_kwh", "unparseable_window_kwh",
-        "outside_period_kwh", "straddling_outside_kwh")}
+        "outside_period_kwh", "straddling_outside_kwh", "period_cannot_be_scoped_kwh")}
+    where = ({"period_cannot_be_scoped": unscoped} if start is None
+             else {"outside_period": outside})
     return (dict(by_hour), {"retired_for_another_period": retired_elsewhere,
-                            "unparseable_window": unparseable,
-                            "outside_period": outside,
+                            "unparseable_window": unparseable, **where,
                             "apportioned_multi_hour": apportioned_multi_hour},
-            {**sums, "placed": placed, "straddling": straddling})
+            {**sums, "placed": placed, "straddling": straddling,
+             "period_cannot_be_scoped_refs": sorted(
+                 unplaced["period_cannot_be_scoped_refs"])})
 
 
 def _intensities(db: Session, start: datetime, end: datetime) -> tuple:

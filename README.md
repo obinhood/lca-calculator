@@ -206,8 +206,11 @@ Stated plainly because a reader deciding whether to use this deserves them:
   Both are delivered, with retry and a dead-letter queue, by a cron worker
   (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin configured for that
   partner; a partner with none configured is not sent anything — its notices are filed
-  `undeliverable` in the outbox, and a dead notice is revived the next time that partner
-  is handed a footprint it concerns. A brand-new footprint is announced to no one; a
+  `undeliverable` in the outbox. A notice abandoned after its retries is revived the
+  next time that partner is handed a footprint it concerns, an undeliverable one only
+  once that partner's endpoint has been configured since, and one the partner refused is
+  never re-sent by a read: it waits in the dead-letter queue for an admin's requeue. A
+  brand-new footprint is announced to no one; a
   chain that supersedes itself in a cycle has no current footprint, so its holders are
   told nothing (its footprints are served `Deprecated`); and footprints served before
   the hand-over record existed have no recorded holders.

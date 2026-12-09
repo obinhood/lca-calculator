@@ -51,9 +51,13 @@ FRAMEWORKS = {
             "matched, surplus, rejected as undeliverable, produced in an hour with no "
             "load scored (whether it would have matched is unknown, so it is none of "
             "those and reduces nothing), or never placed in an hour of the period — and "
-            "the breakdown is shown only when it adds up to the certificates held. It "
-            "does NOT feed the annual figures above, because the revision is not in "
-            "force and the current guidance is what applies today.",
+            "the breakdown is shown only when it adds up to the certificates held. "
+            "Even when the report is unavailable (no load can be scored, or the period "
+            "has no hours to read) every certificate held is still listed and checked "
+            "the same way: none can be matched, because there is no load to match "
+            "against, so none is matched, surplus or rejected and none reduces "
+            "anything. It does NOT feed the annual figures above, because the revision "
+            "is not in force and the current guidance is what applies today.",
         ],
     },
     "ghg_protocol_scope3": {
@@ -476,8 +480,11 @@ FRAMEWORKS = {
             "handed over — has a PublishedEvent queued naming each current footprint of "
             "that chain as it stands when queued (a later supersession is queued as a "
             "notice of its own), one per partner per footprint, through the same queue, "
-            "retry and 72-hour abandonment; a notice that died is revived the next time "
-            "that partner is handed a footprint it concerns. It is delivered only to a "
+            "retry and 72-hour abandonment; a notice abandoned after its retries is "
+            "revived the next time that partner is handed a footprint it concerns, one "
+            "filed undeliverable only once its endpoint has been configured since, and "
+            "one the partner refused is never re-sent by a read — it waits in the "
+            "dead-letter queue for an admin's requeue. It is delivered only to a "
             "partner whose events endpoint the tenant admin has configured; for one "
             "without, it is filed undeliverable in the outbox. A brand-new footprint is "
             "announced to no one; partners find it by listing. A chain that supersedes "

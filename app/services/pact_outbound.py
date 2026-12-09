@@ -341,7 +341,10 @@ def outbound_view(row: PactOutboundEvent, client: Optional[PactClient],
                       "revoked": bool(client.revoked) if client else None},
         "status": row.status,
         "dead_letter": row.status in DEAD_LETTER_STATUSES,
-        "abandoned": row.last_error_class == ABANDONED_ERROR_CLASS,
+        # Dead BY abandonment. A re-armed row keeps the error that says so (rearm_values)
+        # until its next attempt, but is no longer abandoned: it is pending again.
+        "abandoned": (row.status == "dead"
+                      and row.last_error_class == ABANDONED_ERROR_CLASS),
         # Pending, but not being sent: the organisation's access is revoked. `last_error`
         # says so. Nothing is attempted while held, so `attempts` does not grow.
         "held": row.status == "pending" and row.last_error_class == HELD_ERROR_CLASS,
@@ -402,8 +405,9 @@ def requeue(db: Session, organisation_id: int, outbound_id: int,
     """Put a dead letter back in the queue, with a fresh retry budget.
 
     The remedy for `undeliverable` in particular: once an admin has fixed the endpoint,
-    the credentials or the key, the event can go. Its attempt history is kept — the new
-    attempts continue its numbering.
+    the credentials or the key, the event can go. And the only one for a PublishedEvent
+    the partner `failed` (refused): no read or import revives that (`pact_holdings._queue`).
+    Its attempt history is kept — the new attempts continue its numbering.
     """
     row = db.query(PactOutboundEvent).filter(
         PactOutboundEvent.organisation_id == organisation_id,
@@ -421,6 +425,23 @@ def requeue(db: Session, organisation_id: int, outbound_id: int,
             "next_attempt_at": row.next_attempt_at, "abandon_after": row.abandon_after}
 
 
+def rearm_values(now: datetime) -> dict:
+    """What re-arming a dead letter writes, whichever path re-arms it: an admin's requeue,
+    a resent request (`_rearm`), or a PublishedEvent wanted again
+    (`pact_holdings._queue`). Pending, due now, a fresh retry budget and 72-hour window.
+
+    `last_status_code`, `last_error_class` and `last_error` are NOT cleared: they say why
+    the row died until its next attempt replaces them, and an abandonment
+    (`pact_delivery._abandon`) is recorded nowhere else — it writes no attempt row. Every
+    attempt is kept in `pact_delivery_attempts`, numbered across re-arms.
+    """
+    return {PactOutboundEvent.status: "pending",
+            PactOutboundEvent.attempt_count: 0,
+            PactOutboundEvent.next_attempt_at: iso(now),
+            PactOutboundEvent.closed_at: None,
+            PactOutboundEvent.abandon_after: abandon_after(now)}
+
+
 def _rearm(db: Session, row: PactOutboundEvent, now: datetime) -> bool:
     """Dead letter -> pending, due now, fresh retry budget and 72-hour window. Its attempt
     history is kept. A no-op (False) for a row that is not a dead letter.
@@ -430,16 +451,10 @@ def _rearm(db: Session, row: PactOutboundEvent, now: datetime) -> bool:
     """
     if row.status not in DEAD_LETTER_STATUSES:
         return False
-    now_iso = iso(now)
     n = db.query(PactOutboundEvent).filter(
         PactOutboundEvent.id == row.id,
         PactOutboundEvent.status == row.status,
-    ).update({PactOutboundEvent.status: "pending",
-              PactOutboundEvent.attempt_count: 0,
-              PactOutboundEvent.next_attempt_at: now_iso,
-              PactOutboundEvent.closed_at: None,
-              PactOutboundEvent.abandon_after: abandon_after(now)},
-             synchronize_session=False)
+    ).update(rearm_values(now), synchronize_session=False)
     db.commit()
     return n == 1
 
