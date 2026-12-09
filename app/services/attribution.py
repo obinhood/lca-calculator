@@ -26,9 +26,9 @@ TWO MEASUREMENTS, because a pack is about a run and a run is immutable:
     reviewer-identity gap (inside content_hash) reads ONLY this, so nothing done after
     the run — a re-declaration, an `unset`, a later disposition, the opinion — can
     rewrite what the pack says about it, or move the stamp. Scope 3 screens and entity
-    assertions are read from the run's own frozen copies, which now freeze their
-    decider; the rest have no per-row frozen copy, so their decider is captured into
-    the statement at computation.
+    assertions are read from the run's own frozen copies, and activity declarations from
+    the run's own lines, which freeze their decider; the rest have no per-row frozen
+    copy, so their decider is captured into the statement at computation.
   * `judgement_attribution(db, org)` — every record AS IT STANDS NOW, including the
     judgements that only exist after a run (an assuror's finding, its resolution, the
     opinion). Served under the pack's current_state block and current_state_hash, which
@@ -40,18 +40,25 @@ the journal existed has no event at all; it is counted as NO_ACTOR, not skipped 
 journal's migration back-filled nothing, so skipping it would close the gap over every
 pre-journal approval.
 
-WHAT IS NOT CAPTURED, AND IS COUNTED AGAINST THE CLAIM: a preparer's declared scope, GHGP
-category or entity on an activity. The platform records no actor for those. They move
-figures between scopes, categories and consolidation shares, so they are counted (by
-activity) and keep the gap OPEN — for a run, from what the run's lines FROZE.
+AN ACTIVITY DECLARATION is one declaration on one activity: its declared scope, GHGP
+category, entity, consumption window, classification chain or screening series. Each is
+written in bulk by an /activities/* endpoint (a window also by a CSV upload), which
+records its decider on the row through `stamp_declaration`, the same `actor_fields` pair
+every judgement uses. Until attr-v3 nobody was recorded, and the pack counted these
+under `not_captured` and kept the gap open whoever made them; a declaration made before
+then still carries NULL and counts as NO_ACTOR, never back-filled. A run freezes the
+decider of each declaration a line rests on onto that line (`line_declarers`), read from
+the same row in the same moment as the value, and its statement reads them from there.
 """
 import json
 from typing import Iterable, Optional, Tuple
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-ATTRIBUTION_VERSION = "attr-v2"
+# attr-v3: activity declarations are judgements with a recorded decider, counted under
+# by_record (one per activity per declaration) instead of under `not_captured`.
+ATTRIBUTION_VERSION = "attr-v3"
 
 NAMED_PERSON = "named_person"
 IMPERSONAL = "impersonal_credential"
@@ -86,6 +93,35 @@ def actor_fields(principal) -> Tuple[str, Optional[int]]:
     return principal.actor, (user.id if user is not None else None)
 
 
+# What a machine is recorded as, in the (actor, actor_user_id) shape actor_fields returns.
+ENGINE_ACTOR = ("engine", None)
+
+# An activity's preparer declarations: record key -> declaration. The declaration names
+# its three columns on `activities`: `<decl>_actor`, `<decl>_actor_user_id` and
+# `<decl>_declared_at`.
+ACTIVITY_RECORDS = {
+    "activity_scope": "scope",
+    "activity_ghgp_category": "ghgp_category",
+    "activity_entity": "entity",
+    "activity_coverage_window": "coverage_window",
+    "activity_crosswalk_chain": "crosswalk_chain",
+    "activity_series_key": "series_key",
+}
+
+
+def stamp_declaration(activity, declaration: str, who: Tuple[str, Optional[int]],
+                      at: str) -> None:
+    """Record WHO made `declaration` on this activity, and when. Every writer of an
+    activity declaration calls this with `actor_fields(principal)` (or ENGINE_ACTOR), so
+    none of them names its decider differently from any other judgement."""
+    if declaration not in ACTIVITY_RECORDS.values():
+        raise ValueError(f"unknown activity declaration {declaration!r}")
+    actor, user_id = who
+    setattr(activity, f"{declaration}_actor", actor)
+    setattr(activity, f"{declaration}_actor_user_id", user_id)
+    setattr(activity, f"{declaration}_declared_at", at)
+
+
 # (record key, what one judgement is, the table that holds it). Fixed order: the order the
 # pack lists them in.
 RECORDS = {
@@ -102,12 +138,28 @@ RECORDS = {
     "assurance_finding_resolution": ("resolutions of an assuror's findings",
                                      "assurance_findings"),
     "assurance_conclusion": ("assurance opinions entered", "assurance_engagements"),
+    # One judgement per activity per declaration, made in bulk by /activities/*.
+    "activity_scope": ("activities' declared GHG Protocol scopes", "activities"),
+    "activity_ghgp_category": ("activities' declared GHGP Scope 3 categories", "activities"),
+    "activity_entity": ("activities' attributions to a reporting entity", "activities"),
+    "activity_coverage_window": ("activities' declared consumption windows", "activities"),
+    "activity_crosswalk_chain": ("activities' declared classification chains", "activities"),
+    "activity_series_key": ("activities' declared screening series", "activities"),
 }
-# What a RUN rests on. The assurance kinds happen after a run by definition, so they are
-# measured live only — the frozen statement says so rather than leaving them out silently.
+# What a RUN rests on. The rest are measured live only, and the frozen statement names
+# each with why rather than leaving it out silently.
 RUN_RECORDS = ("binding_decision", "misstatement_disposition", "scope3_screen",
-               "consolidation_approach", "boundary_entity")
+               "consolidation_approach", "boundary_entity", "activity_scope",
+               "activity_ghgp_category", "activity_entity", "activity_coverage_window",
+               "activity_crosswalk_chain")
 LIVE_RECORDS = tuple(RECORDS)
+_LIVE_ONLY_WHY = {
+    "assurance_finding_raised": "made only after a run",
+    "assurance_finding_resolution": "made only after a run",
+    "assurance_conclusion": "made only after a run",
+    "activity_series_key": "it enrols activities in period-over-period screening, which "
+                           "no run computes",
+}
 
 
 def tally(rows: Iterable[tuple]) -> dict:
@@ -150,13 +202,36 @@ def _binding_rows(db: Session, organisation_id: int, activity_ids=None) -> list:
     return [latest.get(a, (None, None, None)) for a in bound]
 
 
+def _declared_now(declaration: str):
+    """The SQL predicate "this activity carries `declaration` now". A blank string is no
+    declaration, as the engine reads it (`if a.scope:`)."""
+    from ..models import ActivityRecord as A
+
+    def _text(col):
+        return and_(col.isnot(None), col != "")
+    return {
+        "scope": lambda: _text(A.scope),
+        "ghgp_category": lambda: A.ghgp_category.isnot(None),
+        "entity": lambda: A.entity_id.isnot(None),
+        "coverage_window": lambda: and_(_text(A.coverage_start), _text(A.coverage_end)),
+        "series_key": lambda: _text(A.series_key),
+        "crosswalk_chain": lambda: _text(A.crosswalk_chain),
+    }[declaration]()
+
+
 def _live_rows(db: Session, organisation_id: int, record: str) -> list:
     from ..models import (
-        ActivityFinding, AssuranceEngagement, AssuranceFinding, Organisation,
-        ReportingEntity, Scope3CategoryDeclaration,
+        ActivityFinding, ActivityRecord, AssuranceEngagement, AssuranceFinding,
+        Organisation, ReportingEntity, Scope3CategoryDeclaration,
     )
     if record == "binding_decision":
         return _binding_rows(db, organisation_id)
+    if record in ACTIVITY_RECORDS:
+        d = ACTIVITY_RECORDS[record]
+        return db.query(getattr(ActivityRecord, f"{d}_actor"),
+                        getattr(ActivityRecord, f"{d}_declared_at"),
+                        getattr(ActivityRecord, f"{d}_actor_user_id")).filter(
+            ActivityRecord.organisation_id == organisation_id, _declared_now(d)).all()
     if record == "misstatement_disposition":
         # A disposition is recorded when a reason code is — the DB requires one for
         # 'corrected'/'accepted', and a superseded finding KEEPS its disposition.
@@ -203,11 +278,16 @@ def _live_rows(db: Session, organisation_id: int, record: str) -> list:
     raise ValueError(f"unknown judgement record {record!r}")
 
 
-def _run_rows(db: Session, run, record: str) -> list:
-    """The judgements a RUN rests on, read where possible from what the run froze."""
+def _run_rows(db: Session, run, record: str, declarations: Optional[dict] = None) -> list:
+    """The judgements a RUN rests on, read where possible from what the run froze.
+    `declarations` is `_run_declaration_rows(db, run)`, passed to read the lines once."""
     from ..models import Organisation, ReportingEntity, RunEntityBoundary, RunScope3Declaration
     if record == "binding_decision":
         return _binding_rows(db, run.organisation_id, _run_activity_ids(db, run))
+    if record in ACTIVITY_RECORDS and record in RUN_RECORDS:
+        if declarations is None:
+            declarations = _run_declaration_rows(db, run)
+        return list(declarations[ACTIVITY_RECORDS[record]].values())
     if record == "misstatement_disposition":
         # The screening statement frozen onto the run is org-wide, so the dispositions it
         # counted are too — captured here at the same moment.
@@ -240,52 +320,81 @@ def _run_activity_ids(db: Session, run) -> set:
         EmissionLineItem.run_id == run.id).distinct() if a is not None}
 
 
-# --- what the platform does not capture ----------------------------------------------------
+# --- activity declarations: frozen onto the run's own lines --------------------------------
 
 _DECLARED_GHGP_SOURCES = ("explicit", "conflict_non_scope3", "invalid_explicit")
-_UNCAPTURED_WHY = ("A preparer's declared scope, GHGP category and entity attribution are "
-                   "written in bulk over many activities, several to a row, and the "
-                   "platform records no actor for any of them. They move figures between "
-                   "scopes, categories and consolidation shares, so they are judgements "
-                   "an assuror relies on, and they are counted rather than left out of "
-                   "the claim.")
+# Every declaration that reaches a figure now names its decider, so a v3 statement leaves
+# nothing here; the key stays because a statement without it is unreadable (fails closed).
+_NOTHING_UNCAPTURED_WHY = (
+    "Nothing a run rests on goes unrecorded: an activity's declared scope, GHGP category, "
+    "entity, consumption window and classification chain are counted under by_record, "
+    "one judgement per activity, with the principal that declared each. One declared "
+    "before deciders were recorded counts there as no actor recorded, never as captured.")
 
 
-def _uncaptured_live(db: Session, organisation_id: int) -> dict:
-    """Activity-level declarations, as they stand now. Counted per activity."""
-    from ..models import ActivityRecord
-    base = db.query(func.count(ActivityRecord.id)).filter(
-        ActivityRecord.organisation_id == organisation_id)
-    scope = base.filter(ActivityRecord.scope.isnot(None)).scalar() or 0
-    category = base.filter(ActivityRecord.ghgp_category.isnot(None)).scalar() or 0
-    entity = base.filter(ActivityRecord.entity_id.isnot(None)).scalar() or 0
-    any_ = base.filter(or_(ActivityRecord.scope.isnot(None),
-                           ActivityRecord.ghgp_category.isnot(None),
-                           ActivityRecord.entity_id.isnot(None))).scalar() or 0
-    return {"activities": int(any_), "with_a_declared_scope": int(scope),
-            "with_a_declared_ghgp_category": int(category),
-            "attributed_to_an_entity": int(entity), "why": _UNCAPTURED_WHY}
+def _not_captured() -> dict:
+    return {"activities": 0, "why": _NOTHING_UNCAPTURED_WHY}
 
 
-def _uncaptured_in_run(db: Session, run) -> dict:
-    """The same count, from what the run's own lines FROZE — so clearing a declaration
-    after the run cannot remove it from the run's verdict."""
+def _decider(activity, declaration: str) -> dict:
+    return {"actor": getattr(activity, f"{declaration}_actor", None),
+            "actor_user_id": getattr(activity, f"{declaration}_actor_user_id", None),
+            "at": getattr(activity, f"{declaration}_declared_at", None)}
+
+
+def line_declarers(activity, *, scope_source: str, ghgp_category_source: Optional[str],
+                   window_used: bool) -> dict:
+    """WHO made each declaration one line rests on, to freeze onto that line.
+
+    Called by compute_co2e while it builds the line, from the same row it read the value
+    from, so a value and its decider cannot come from two different moments. A line rests
+    on: an explicit scope; a declared GHGP category the derivation read; an entity; a
+    window that decided its period membership or proration (`window_used`); a declared
+    classification chain. A declaration with no recorded decider is frozen as such — the
+    key present, the actor None — and counts as NO_ACTOR.
+    """
+    rests = (("scope", scope_source == "explicit"),
+             ("ghgp_category", ghgp_category_source in _DECLARED_GHGP_SOURCES),
+             ("entity", activity.entity_id is not None),
+             ("coverage_window", bool(window_used)),
+             ("crosswalk_chain", bool(activity.crosswalk_chain)))
+    return {decl: _decider(activity, decl) for decl, yes in rests if yes}
+
+
+def _run_declaration_rows(db: Session, run) -> dict:
+    """{declaration: {activity_id: (actor, at, user_id)}} for every declaration the run's
+    lines rest on, from what the lines FROZE — so re-declaring or clearing after the run
+    cannot change the run's verdict.
+
+    FAILS CLOSED. A line whose own lineage shows it used a declaration (scope_source,
+    ghgp_category_source, consolidation.entity_id, temporal_proration, crosswalk) counts
+    it even when no decider was frozen with it, and then as NO_ACTOR — a line that lost
+    its `declared_by` must not close the gap over the declaration it used.
+    """
     from ..models import EmissionLineItem
     from .frozen import parse_detail
-    scope, category, entity = set(), set(), set()
+    out = {d: {} for d in ACTIVITY_RECORDS.values()}
     for aid, details in db.query(EmissionLineItem.activity_id, EmissionLineItem.details)\
             .filter(EmissionLineItem.run_id == run.id):
+        if aid is None:
+            continue
         d = parse_detail(details)
-        if d.get("scope_source") == "explicit":
-            scope.add(aid)
-        if d.get("ghgp_category_source") in _DECLARED_GHGP_SOURCES:
-            category.add(aid)
-        if (d.get("consolidation") or {}).get("entity_id") is not None:
-            entity.add(aid)
-    return {"activities": len(scope | category | entity),
-            "with_a_declared_scope": len(scope),
-            "with_a_declared_ghgp_category": len(category),
-            "attributed_to_an_entity": len(entity), "why": _UNCAPTURED_WHY}
+        frozen = d.get("declared_by")
+        frozen = frozen if isinstance(frozen, dict) else {}
+        used = {
+            "scope": d.get("scope_source") == "explicit",
+            "ghgp_category": d.get("ghgp_category_source") in _DECLARED_GHGP_SOURCES,
+            "entity": (d.get("consolidation") or {}).get("entity_id") is not None,
+            "coverage_window": d.get("temporal_proration") is not None,
+            "crosswalk_chain": d.get("crosswalk") is not None,
+        }
+        for decl in used:
+            if not (used[decl] or decl in frozen):
+                continue
+            who = frozen.get(decl)
+            who = who if isinstance(who, dict) else {}
+            out[decl][aid] = (who.get("actor"), who.get("at"), who.get("actor_user_id"))
+    return out
 
 
 # --- who minted the credential a named person acted with ---------------------------------
@@ -407,7 +516,7 @@ def _records(rows_for, keys) -> Tuple[list, list]:
 def judgement_attribution(db: Session, organisation_id: int) -> dict:
     """Every judgement record this organisation holds, AS IT STANDS NOW."""
     by_record, rows = _records(lambda k: _live_rows(db, organisation_id, k), LIVE_RECORDS)
-    out = _assemble(by_record, _uncaptured_live(db, organisation_id),
+    out = _assemble(by_record, _not_captured(),
                     credential_issuance(db, organisation_id, rows))
     out["measured_on"] = ("every judgement record this organisation holds, as it stands "
                           "now — live, so expected to change")
@@ -428,14 +537,16 @@ def journal_coverage_of_run(db: Session, run) -> dict:
 
 def freeze_statement(db: Session, run, now: str) -> dict:
     """Who made each judgement this run rests on, as they stood at computation."""
-    by_record, rows = _records(lambda k: _run_rows(db, run, k), RUN_RECORDS)
-    out = _assemble(by_record, _uncaptured_in_run(db, run),
+    declarations = _run_declaration_rows(db, run)
+    by_record, rows = _records(lambda k: _run_rows(db, run, k, declarations), RUN_RECORDS)
+    out = _assemble(by_record, _not_captured(),
                     credential_issuance(db, run.organisation_id, rows))
     out.update({
         "run_id": run.id,
         "frozen_at": now,
         "journal_coverage": journal_coverage_of_run(db, run),
-        "measured_live_only": [{"record": k, "label": RECORDS[k][0]}
+        "measured_live_only": [{"record": k, "label": RECORDS[k][0],
+                                "why": _LIVE_ONLY_WHY[k]}
                                for k in LIVE_RECORDS if k not in RUN_RECORDS],
         "measured_on": "the judgements this run rests on, frozen when it was computed",
     })
