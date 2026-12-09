@@ -280,6 +280,36 @@ class ActivityRecord(Base):
     # Existence + org ownership are validated at the API boundary and re-checked by the gate.
     entity_id = Column(Integer, nullable=True, index=True)
 
+    # --- WHO made each preparer declaration above (services/attribution.py) -----------
+    # scope, ghgp_category, entity_id, the coverage window, series_key and crosswalk_chain
+    # are each a preparer's JUDGEMENT. Each records the authenticated principal that last
+    # wrote it, through the same `actor_fields` as every other judgement: `<decl>_actor`
+    # is `Principal.actor` ('user:<email>', 'token:<id>', 'org_key', or 'engine' for the
+    # demo seed), `<decl>_actor_user_id` is set only for a named user, and
+    # `<decl>_declared_at` is when. NULL = declared before this was recorded, and NEVER
+    # back-filled: a run counts it as "no actor recorded". A run freezes these onto its
+    # own lines (EmissionLineItem.details["declared_by"]), so a later re-declaration
+    # cannot rewrite who a filed run rested on. Not in activities_fingerprint: who
+    # declared a value does not change the figure.
+    scope_actor = Column(String, nullable=True)
+    scope_actor_user_id = Column(Integer, nullable=True)
+    scope_declared_at = Column(String, nullable=True)
+    ghgp_category_actor = Column(String, nullable=True)
+    ghgp_category_actor_user_id = Column(Integer, nullable=True)
+    ghgp_category_declared_at = Column(String, nullable=True)
+    entity_actor = Column(String, nullable=True)
+    entity_actor_user_id = Column(Integer, nullable=True)
+    entity_declared_at = Column(String, nullable=True)
+    coverage_window_actor = Column(String, nullable=True)
+    coverage_window_actor_user_id = Column(Integer, nullable=True)
+    coverage_window_declared_at = Column(String, nullable=True)
+    series_key_actor = Column(String, nullable=True)
+    series_key_actor_user_id = Column(Integer, nullable=True)
+    series_key_declared_at = Column(String, nullable=True)
+    crosswalk_chain_actor = Column(String, nullable=True)
+    crosswalk_chain_actor_user_id = Column(Integer, nullable=True)
+    crosswalk_chain_declared_at = Column(String, nullable=True)
+
     # --- Erasure tombstone (GDPR Art. 17 / Art. 28(3)(g)) -----------------------------
     # Set when this row's FREE TEXT was erased but the row itself had to stay because a
     # filed calculation run froze it. NULL = never redacted. See services/lifecycle.py

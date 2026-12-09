@@ -115,13 +115,19 @@ def seed_series_keys(db: Session, organisation_id: int) -> dict:
 
     Declared, never inferred: the key is the thing that says "these rows are the same
     meter over time", and guessing it would make the screen compare unrelated series.
+    A machine declares these, and the rows say so: 'engine', as the seeded Scope 3
+    screens do — never the caller of /demo/seed, and never NULL.
     """
+    from .attribution import ENGINE_ACTOR, stamp_declaration
+    from .calc import _utcnow_iso
     updated = 0
+    now = _utcnow_iso()
     for a in db.query(ActivityRecord).filter(
             ActivityRecord.organisation_id == organisation_id,
             ActivityRecord.series_key.is_(None)).all():
         if a.category in ("electricity", "gas"):
             a.series_key = f"demo:{a.category}:HQ"
+            stamp_declaration(a, "series_key", ENGINE_ACTOR, now)
             updated += 1
     db.commit()
     return {"activities_enrolled": updated}

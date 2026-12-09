@@ -989,7 +989,7 @@ def revoke_token(token_id: int,
 
 @app.post("/activities/upload_csv")
 async def upload_activities(file: UploadFile = File(...),
-                            org: Organisation = Depends(current_org),
+                            principal: "Principal" = Depends(current_principal),
                             db: Session = Depends(get_db)):
     """Upload activity data. CSV: date,category,subcategory,description,quantity,unit,geo
     [,coverage_start,coverage_end].
@@ -1010,8 +1010,16 @@ async def upload_activities(file: UploadFile = File(...),
     in it is stored, and `error.context.refusals` names each such row and why.
 
     The same file uploaded twice is refused (409). Rows uploaded before windows were
-    read were stored without theirs; declare one with POST /activities/coverage_window.
+    read were stored without theirs; declare one with POST /activities/coverage_window,
+    which takes `activity_ids` to give each row its own.
+
+    A window in the file is the uploader's declaration, so a row that carries one records
+    the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
+    exactly as POST /activities/coverage_window would.
     """
+    from .services.attribution import actor_fields, stamp_declaration
+    from .services.calc import _utcnow_iso
+    org = principal.org
     content = await file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
@@ -1035,6 +1043,7 @@ async def upload_activities(file: UploadFile = File(...),
                             detail="this exact file was already uploaded for this organisation")
 
     recs = []
+    who, now = actor_fields(principal), _utcnow_iso()
     for _, r in df.iterrows():
         recs.append(ActivityRecord(
             organisation_id=org.id,
@@ -1054,6 +1063,8 @@ async def upload_activities(file: UploadFile = File(...),
             coverage_end=r["coverage_end"] or None,
             provenance="process",
         ))
+        if recs[-1].coverage_start and recs[-1].coverage_end:
+            stamp_declaration(recs[-1], "coverage_window", who, now)
     db.add_all(recs); db.commit()
 
     # Mapping policy (Gap 6): exact matches bind automatically; coarser matches
@@ -2227,8 +2238,9 @@ def create_entity(request: Request, name: str = Query(...),
 @app.post("/activities/coverage_window")
 def set_activity_coverage_window(
         coverage_start: str = Query(...), coverage_end: str = Query(...),
+        activity_ids: Optional[str] = Query(None),
         category: Optional[str] = Query(None), source_file: Optional[str] = Query(None),
-        org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+        principal: "Principal" = Depends(current_principal), db: Session = Depends(get_db)):
     """Declare the CONSUMPTION WINDOW a set of activities covers.
 
     A record carries a single `date`, so an invoice spanning 15 Dec - 15 Jan was
@@ -2236,10 +2248,22 @@ def set_activity_coverage_window(
     a period-scoped run prorates the quantity by the overlapping share (inclusive calendar
     days, frozen onto the line) so the emissions land in the year they occurred.
 
+    Select by explicit `activity_ids` (comma-separated), or in bulk by category and/or
+    source_file; with no selector at all, every activity of the organisation, as before.
+    Ids are how a legacy upload whose rows cover different windows is repaired row by
+    row, and they are ALL OR NOTHING: an id that is not this organisation's activity is
+    404, an empty list or one the category/source_file selectors exclude is 400, and in
+    every case nothing is updated — a request never touches fewer rows than it named.
+
+    The window is a preparer's judgement, so the authenticated principal that declared
+    it is recorded on each row (`coverage_window_actor`, services/attribution.py).
+
     Recompute afterwards: the window is part of the activity fingerprint, so an existing
     run becomes STALE rather than silently changing.
     """
-    from .services.calc import _parse_iso_date
+    from .services.attribution import actor_fields, stamp_declaration
+    from .services.calc import _parse_iso_date, _utcnow_iso
+    org = principal.org
     cs, ce = _parse_iso_date(coverage_start), _parse_iso_date(coverage_end)
     if cs is None or ce is None:
         raise HTTPException(status_code=400,
@@ -2248,16 +2272,45 @@ def set_activity_coverage_window(
         raise HTTPException(status_code=400,
                             detail="coverage_end must not precede coverage_start")
     q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
+    ids = None
+    if activity_ids is not None:
+        try:
+            ids = sorted({int(x) for x in activity_ids.split(",") if x.strip()})
+        except ValueError:
+            raise HTTPException(status_code=400,
+                                detail="activity_ids must be comma-separated integers")
+        if not ids:
+            # Never read as "no selector": that is the whole organisation.
+            raise HTTPException(status_code=400,
+                                detail="activity_ids names no activity — omit it to select "
+                                       "in bulk, or list the ids to declare a window for")
+        found = {i for (i,) in db.query(ActivityRecord.id).filter(
+            ActivityRecord.organisation_id == org.id, ActivityRecord.id.in_(ids))}
+        missing = [i for i in ids if i not in found]
+        if missing:
+            _refuse(404, f"activity not found for this organisation: {missing[:50]} — "
+                         f"nothing was updated", activity_ids=missing[:50],
+                    not_found=len(missing))
+        q = q.filter(ActivityRecord.id.in_(ids))
     if category:
         q = q.filter(ActivityRecord.category == category.strip().lower())
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
+    if ids is not None:
+        excluded = sorted(set(ids) - {a.id for a in rows})
+        if excluded:
+            _refuse(400, f"activity_ids {excluded[:50]} are not selected by the category "
+                         f"or source_file also given — nothing was updated",
+                    activity_ids=excluded[:50], excluded=len(excluded))
+    who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.coverage_start, a.coverage_end = cs.isoformat(), ce.isoformat()
+        stamp_declaration(a, "coverage_window", who, now)
     db.commit()
     return {"updated": len(rows), "coverage_start": cs.isoformat(),
-            "coverage_end": ce.isoformat(),
+            "coverage_end": ce.isoformat(), "activity_ids": [a.id for a in rows],
+            "declared_by": who[0],
             "note": "Recompute the run: the window is part of the activity fingerprint, "
                     "so existing runs are now STALE rather than silently changed."}
 
@@ -2266,10 +2319,16 @@ def set_activity_coverage_window(
 def attribute_activities_to_entity(entity_id: int = Query(...),
                                    category: Optional[str] = None,
                                    source_file: Optional[str] = None,
-                                   org: Organisation = Depends(current_org),
+                                   principal: "Principal" = Depends(current_principal),
                                    db: Session = Depends(get_db)):
-    """Attribute the org's activities to an entity (bulk, by category/source file)."""
+    """Attribute the org's activities to an entity (bulk, by category/source file).
+
+    The attribution decides each activity's consolidation share, so it is a judgement and
+    records the authenticated principal that made it (`entity_actor`)."""
     from .models import ReportingEntity
+    from .services.attribution import actor_fields, stamp_declaration
+    from .services.calc import _utcnow_iso
+    org = principal.org
     e = db.query(ReportingEntity).filter(ReportingEntity.id == entity_id,
                                          ReportingEntity.organisation_id == org.id).first()
     if e is None:
@@ -2280,10 +2339,13 @@ def attribute_activities_to_entity(entity_id: int = Query(...),
     if source_file is not None:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
+    who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.entity_id = e.id
+        stamp_declaration(a, "entity", who, now)
     db.commit()
-    return {"updated": len(rows), "entity_id": e.id, "note": "Recompute the run to apply."}
+    return {"updated": len(rows), "entity_id": e.id, "declared_by": who[0],
+            "note": "Recompute the run to apply."}
 
 
 @app.post("/activities/scope")
@@ -2291,7 +2353,7 @@ def declare_activity_scope(scope: str = Query(...),
                            activity_ids: Optional[str] = None,
                            category: Optional[str] = None,
                            source_file: Optional[str] = None,
-                           org: Organisation = Depends(current_org),
+                           principal: "Principal" = Depends(current_principal),
                            db: Session = Depends(get_db)):
     """Declare the GHG Protocol SCOPE a set of activities belongs to.
 
@@ -2317,7 +2379,13 @@ def declare_activity_scope(scope: str = Query(...),
 
     Select by explicit ids, or in bulk by category and/or source_file — the same
     selectors /activities/series_key and /activities/crosswalk_chain use.
+
+    A declaration (and an `unset`) is a judgement, so it records the authenticated
+    principal that made it (`scope_actor`, services/attribution.py).
     """
+    from .services.attribution import actor_fields, stamp_declaration
+    from .services.calc import _utcnow_iso
+    org = principal.org
     _valid = ("1", "2", "3")
     _s = (scope or "").strip().lower()
     if _s == "unset":
@@ -2349,11 +2417,13 @@ def declare_activity_scope(scope: str = Query(...),
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
+    who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.scope = _value
+        stamp_declaration(a, "scope", who, now)
     db.commit()
     return {"scope": _value, "activities_updated": len(rows),
-            "activity_ids": [a.id for a in rows],
+            "activity_ids": [a.id for a in rows], "declared_by": who[0],
             "note": "Recompute the run to apply: the derived scope is frozen onto the "
                     "line items, never written back onto the activity, so the "
                     "declaration takes effect at the NEXT calculation and an existing "
@@ -2560,20 +2630,29 @@ def upsert_scope3_declaration(
 @app.post("/activities/ghgp-categories")
 def bulk_assign_ghgp_category(category: str = Query(...), ghgp_category: int = Query(..., ge=1, le=15),
                               subcategory: Optional[str] = None,
-                              org: Organisation = Depends(current_org),
+                              principal: "Principal" = Depends(current_principal),
                               db: Session = Depends(get_db)):
     """Bulk-assign a GHGP category to the org's activities matching a free-text
-    category (so `unassigned` Scope 3 lines can be resolved without re-uploading)."""
+    category (so `unassigned` Scope 3 lines can be resolved without re-uploading).
+
+    The category decides which Scope 3 line a figure is disclosed under, so it is a
+    judgement and records the authenticated principal that made it
+    (`ghgp_category_actor`, services/attribution.py)."""
+    from .services.attribution import actor_fields, stamp_declaration
+    from .services.calc import _utcnow_iso
+    org = principal.org
     q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id,
                                         ActivityRecord.category == category)
     if subcategory is not None:
         q = q.filter(ActivityRecord.subcategory == subcategory)
     rows = q.all()
+    who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.ghgp_category = ghgp_category
+        stamp_declaration(a, "ghgp_category", who, now)
     db.commit()
     return {"updated": len(rows), "category": category, "ghgp_category": ghgp_category,
-            "note": "Recompute the run to apply."}
+            "declared_by": who[0], "note": "Recompute the run to apply."}
 
 
 @app.get("/reports/scope3_inventory")
@@ -3194,19 +3273,24 @@ async def declare_crosswalk_chain(request: Request,
                                   activity_ids: Optional[str] = None,
                                   category: Optional[str] = None,
                                   source_file: Optional[str] = None,
-                                  org: Organisation = Depends(current_org),
+                                  principal: "Principal" = Depends(current_principal),
                                   db: Session = Depends(get_db)):
     """Declare the classification chain a set of activities was mapped through.
 
     Body is a JSON array of hops: {from_scheme, from_code, to_scheme,
     table_version?}. PREPARER-DECLARED and never written by the engine — an
     inferred chain would be indistinguishable from one the preparer stood behind.
+    Being a judgement, it records the authenticated principal that declared it
+    (`crosswalk_chain_actor`, services/attribution.py).
 
     Once declared, the chain's measured variance is frozen onto each line at the
     next calculation and widens that line's Monte Carlo band when the propagation
     is asked to include it.
     """
+    from .services.attribution import actor_fields, stamp_declaration
+    from .services.calc import _utcnow_iso
     from .services.crosswalk import chain_uncertainty
+    org = principal.org
     try:
         hops = _json.loads(await request.body())
     except ValueError:
@@ -3234,14 +3318,17 @@ async def declare_crosswalk_chain(request: Request,
         q = q.filter(ActivityRecord.source_file == source_file)
 
     rows = q.all()
+    who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.crosswalk_chain = _json.dumps(hops)
+        stamp_declaration(a, "crosswalk_chain", who, now)
     db.commit()
     # Show the caller what they just committed to, resolved now.
     preview = chain_uncertainty(db, hops, org.id)
     return JSONResponse({
         "activities_updated": len(rows),
         "activity_ids": [a.id for a in rows],
+        "declared_by": who[0],
         "chain": preview,
         "note": "The chain is frozen onto each line at the NEXT calculation, so a "
                 "later concordance revision cannot move an already-filed interval.",
@@ -3755,7 +3842,7 @@ def declare_series_key(series_key: str = Query(...),
                        activity_ids: Optional[str] = None,
                        category: Optional[str] = None,
                        source_file: Optional[str] = None,
-                       org: Organisation = Depends(current_org),
+                       principal: "Principal" = Depends(current_principal),
                        db: Session = Depends(get_db)):
     """Declare which physical series a set of activities belongs to.
 
@@ -3763,11 +3850,15 @@ def declare_series_key(series_key: str = Query(...),
     and `ghgp_category` are not: a derived value written here would be
     indistinguishable from a declaration on the next run. Nothing else on the row
     identifies a meter or a site, so an inferred key would merge physically
-    distinct sites and report their sum as one trend.
+    distinct sites and report their sum as one trend. Being a judgement, it records
+    the authenticated principal that declared it (`series_key_actor`).
 
     Select by explicit ids, or in bulk by category and/or source_file — the same
     two selectors /activities/coverage_window and /activities/entity use.
     """
+    from .services.attribution import actor_fields, stamp_declaration
+    from .services.calc import _utcnow_iso
+    org = principal.org
     if not series_key.strip():
         raise HTTPException(status_code=400, detail="series_key must not be empty")
     q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
@@ -3788,11 +3879,13 @@ def declare_series_key(series_key: str = Query(...),
             detail="supply activity_ids, category or source_file — declaring a series "
                    "across an entire organisation would defeat the purpose of the key")
     rows = q.all()
+    who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.series_key = series_key.strip()
+        stamp_declaration(a, "series_key", who, now)
     db.commit()
     return {"series_key": series_key.strip(), "activities_updated": len(rows),
-            "activity_ids": [a.id for a in rows]}
+            "activity_ids": [a.id for a in rows], "declared_by": who[0]}
 
 
 @app.post("/bills/validate")
