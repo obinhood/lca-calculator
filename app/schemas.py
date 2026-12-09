@@ -112,6 +112,10 @@ class DeliverabilityLinkBody(NarrativeBody):
     rationale: Optional[str] = None
 
 
+class HourlyMeterBody(NarrativeBody):
+    label: Optional[str] = None              # a site's name; may name a household
+
+
 class PactClientBody(NarrativeBody):
     partner_name: Optional[str] = None       # names a counterparty
 

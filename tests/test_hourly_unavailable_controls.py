@@ -102,7 +102,10 @@ def test_the_available_path_is_unchanged(db):
     r = match(db, org.id, p.id)
     c = r["certificates"]
     assert r["available"] is True
+    # meter_set / meter_set_note: the meter register's label (hourly_meter_register),
+    # beside every statement of completeness. Added after this test was written.
     assert list(c) == ["covers", "covers_applies_to", "covers_the_whole_period",
+                       "meter_set", "meter_set_note",
                        "excluded", "surplus_kwh_not_carried_forward", "surplus_note",
                        "coverage_note", "in_hours_with_no_scored_load", "reconciliation"]
     assert c["excluded"] == {"retired_for_another_period": 1, "unparseable_window": 0,

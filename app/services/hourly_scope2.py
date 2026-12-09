@@ -19,14 +19,16 @@ THREE THINGS THIS REFUSES TO DO
 1. Treat an unmetered hour as a zero-load hour. An hour with no meter reading is
    missing, and a missing hour scored as "load 0, matched 0" would count as
    perfectly matched and drag every CFE score toward 100%. Coverage is counted per
-   METER: every meter with a row in the period is expected in every hour of it
-   (hourly_coverage). While any meter-hour is missing, the period's emissions total
-   is WITHHELD: a missing meter-hour is unknown consumption, so the load that is
-   there can only fall short of what the period emitted, and its sum is never
-   published under the key a complete period uses. What that load does contribute,
-   and the CFE score (a ratio over it, not a sum), are still reported, each labelled
-   as covering only the load data that exists. A meter that drew nothing in an hour
-   is completed with an explicit 0 kWh row: a zero is a statement, a gap is unknown.
+   METER: every meter with a row in the period, and every registered meter active in
+   it, is expected in every hour of it (hourly_coverage, hourly_meter_register; with no
+   register the meter set is labelled not_verified). While any meter-hour is missing,
+   the period's emissions total is WITHHELD: a missing meter-hour is unknown
+   consumption, so the load that is there can only fall short of what the period
+   emitted, and its sum is never published under the key a complete period uses.
+   What that load does contribute, and the CFE score (a ratio over it, not a sum),
+   are still reported, each labelled as covering only the load data that exists.
+   A meter that drew nothing in an hour is completed with an explicit 0 kWh row: a
+   zero is a statement, a gap is unknown.
 2. Price unmatched load at the grid average. Unmatched market-based load takes the
    RESIDUAL intensity, which is always >= the average because other purchasers'
    attributes have been stripped out. Where no residual rate is published the hour
@@ -69,6 +71,8 @@ from .hourly_coverage import (
 from .hourly_certificates import (
     held as certificates_held, in_unscored_hours, reconcile, unavailable,
 )
+# Which meters the organisation HAS, so a meter that sent nothing is still expected.
+from .hourly_meter_register import annotate, check as check_register, labels
 
 HOURLY_SCOPE2_VERSION = "s2h-v1"
 
@@ -282,7 +286,10 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # is consumption in an unknown hour — this period's or another's — so every meter
     # may have every hour and the total still be short.
     period_hours = _hours_between(start, end)
-    meters = meter_coverage(period_hours, held, ambiguous)
+    reg = check_register(db, organisation_id, start, end, held)
+    meters = meter_coverage(period_hours, reg["held"], ambiguous)
+    annotate(meters, reg)
+    meter_set = labels(reg)
     meters_short = [m for m in meters if not m["complete"]]
     complete = hours_with_load >= expected_hours and not unreadable and not meters_short
     meter_hours = sum(m["hours_present"] for m in meters)
@@ -309,6 +316,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             # period is never presented as the period's score.
             "covers": COVERS,
             "covers_the_whole_period": complete,
+            **meter_set,
             "cfe_score_pct": cfe_pct,
             "matched_kwh": round(matched_total, 6),
             "unmatched_kwh": round(total_load - matched_total, 6),
@@ -344,8 +352,10 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "hourly_market_based_kg_co2e": (
                 round(matched_emissions + unmatched_emissions, 6) if publish_total
                 else None),
+            **meter_set,
             "coverage_reason": None if complete else coverage_reason(
-                meters, expected_hours, ambiguous, unreadable),
+                meters, expected_hours, ambiguous, unreadable,
+                reg["standing"] is not None, reg["reason"]),
             # What the load data that exists contributes. Not called "components" of
             # the total: while the total is withheld they compose nothing, and adding
             # them up gives the meter-hours with data, never the period.
@@ -360,6 +370,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                 # residual) is in neither figure; it is counted in unpriced_kwh.
                 "unmatched_at_residual_kg_co2e": round(unmatched_emissions, 6),
                 "sum_is_the_period_total": publish_total,
+                **meter_set,
                 "note": "Over the load data that exists only. The two figures sum to "
                         "the period's total only when sum_is_the_period_total is true, "
                         "and then hourly_market_based_kg_co2e already carries it. "
@@ -388,14 +399,17 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "hours_in_period": expected_hours,
             "hours_with_load_data": hours_with_load,
             "complete": complete,
+            **meter_set,
+            # Which meters exist: the register, or `not_verified` without one.
+            "meter_register": reg["block"],
             # Hours with no load at all, as runs of consecutive hours. Ambiguous hours
             # have data and are listed in ambiguous_load, not here.
             "hours_without_load_data": sum(r["hours"] for r in runs_without_data),
             "runs_without_load_data": runs_without_data[:50],
-            # Every meter with a row in the period, short meters first: present of
+            # Every meter with a row in the period, and every registered meter active
+            # in it (at 0 hours if it sent nothing), short meters first: present of
             # expected hours, and the runs it has no row in. A meter that drew nothing
-            # in an hour is completed with a 0 kWh row; a missing row is unknown. A
-            # meter with no row in the period is invisible here.
+            # in an hour is completed with a 0 kWh row; a missing row is unknown.
             "meters_total": len(meters),
             "meters_short": len(meters_short),
             "meters": listed(meters),
@@ -418,7 +432,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                         "sum to the load.",
             },
             "warning": coverage_warning(hours_with_load, expected_hours, ambiguous,
-                                        unreadable, meters),
+                                        unreadable, meters, reg["warning"]),
         },
         "deliverability": {
             # Both figures are walked over the hours with load scored, as the CFE
@@ -426,6 +440,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "covers": COVERS,
             "covers_applies_to": ["cross_region_matched_kwh", "rejected_undeliverable_kwh"],
             "covers_the_whole_period": complete,
+            **meter_set,
             "declared_links": {k: sorted(v) for k, v in sorted(links.items())},
             "cross_region_matched_kwh": round(cross_region_matched_kwh, 6),
             "rejected_undeliverable_kwh": round(rejected_undeliverable_kwh, 6),
@@ -442,6 +457,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "covers": COVERS,
             "covers_applies_to": ["surplus_kwh_not_carried_forward"],
             "covers_the_whole_period": complete,
+            **meter_set,
             "excluded": cert_exclusions,
             "surplus_kwh_not_carried_forward": round(surplus_kwh, 6),
             "surplus_note": "Certificate energy exceeding the load data in its own hour. "
