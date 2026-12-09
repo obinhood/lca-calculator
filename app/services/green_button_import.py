@@ -32,7 +32,7 @@ from typing import Optional
 
 from ..models import HourlyLoad
 from .green_button import SOURCE_FORMAT, parse_green_button
-from .hourly_load_store import differently_spelled_hours, store_load_row
+from .hourly_load_store import hours_not_stored_once, store_load_row
 
 SAME, AMBIGUOUS, DIFFERENT = "same", "ambiguous", "different"
 
@@ -145,20 +145,17 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
                 refused_sources.append({"metering_point": point, "source_ref": ref,
                                         "reason": why})
         if point not in spellings:
-            spellings[point] = differently_spelled_hours(db, organisation_id, point)
-        clash = spellings[point].get(hour)
+            spellings[point] = hours_not_stored_once(db, organisation_id, point)
         if decided[(point, ref)]:
             rejection = {"reason": decided[(point, ref)]}
-        elif clash:
-            rejection = {"reason": f"this hour is already stored for this metering point "
-                                   f"as {sorted(clash)}; storing it again under another "
-                                   f"spelling would double count it"}
         else:
+            # The store refuses an hour held under another spelling or more than once;
+            # the scan of this meter is done once per import, not once per hour.
             rejection, previous = store_load_row(
                 db, organisation_id, hour_start=hour, kwh=row["kwh"],
                 grid_region=grid_region, metering_point=point, source_file=filename,
                 source_format=SOURCE_FORMAT, estimated_kwh=row["estimated_kwh"],
-                source_ref=ref)
+                source_ref=ref, spellings=spellings[point])
         if rejection is None:
             stored.append(row)
             if previous is not None:
