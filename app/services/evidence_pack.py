@@ -53,7 +53,12 @@ from ..models import (
 # from what the run FROZE, never measured live; the live B7 boundary-drift blocker leaves
 # section 9; and everything measured now moves under current_state / current_state_hash.
 # The content_hash of an unchanged run therefore changes once, here, and then stops moving.
-PACK_VERSION = "evp-v8"
+# evp-v9: section 8 states which band includes classification-chain (crosswalk) error and
+# whose mapping error is in neither, and adds a second band with the declared chains'
+# variance when a line carries one. The pedigree-only `monte_carlo` band is unchanged key
+# for key, but section 8 is inside content_hash, so the hash of an unchanged run moves
+# once. Old packs keep evp-v8.
+PACK_VERSION = "evp-v9"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
@@ -296,10 +301,133 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
     }
 
 
+_PEDIGREE_BAND = "monte_carlo"
+_CROSSWALK_BAND = "monte_carlo_with_crosswalk"
+
+
+def _reproduce_with(mc: Optional[dict], include_crosswalk: bool) -> Optional[dict]:
+    """Every argument needed to re-draw one band bit-for-bit, the crosswalk flag included.
+
+    The flag is part of the seed, so a band whose flag is not recorded cannot be
+    reproduced: the same run, iterations and confidence give a different draw. None
+    for a band that was not drawn — there is nothing to reproduce.
+    """
+    if not mc or not mc.get("available"):
+        return None
+    rep = mc["reproducibility"]
+    return {
+        "endpoint": f"GET /runs/{mc['run_id']}/uncertainty",
+        "method": mc["method"], "correlation": mc["correlation"],
+        "confidence": mc["confidence"], "iterations": rep["iterations"],
+        "include_crosswalk": include_crosswalk,
+        "seed": rep["seed"], "input_fingerprint": rep["input_fingerprint"],
+    }
+
+
+def _width(mc: Optional[dict]):
+    if not mc or not mc.get("available"):
+        return None
+    return (mc.get("interval") or {}).get("relative_half_width_pct")
+
+
+def _crosswalk_disclosure(xw: dict, mc: dict, mcx: Optional[dict]) -> dict:
+    """Which band includes what, in plain words, and whose mapping error is in neither.
+
+    The status is read from the counts, never from the absence of a band: a run whose
+    lines could not be counted is `not_determined`, not "no chains declared".
+    """
+    bands = {
+        _PEDIGREE_BAND: {
+            "includes": "Factor-and-activity pedigree uncertainty only. "
+                        "Classification-chain (crosswalk) error is NOT included.",
+            "include_crosswalk": False,
+            "reproduce_with": _reproduce_with(mc, False),
+        },
+        "pedigree.approx_ci95_low/high": {
+            "includes": "Pedigree only, in closed form, assuming fully correlated line "
+                        "errors. Classification-chain error is NOT included.",
+        },
+    }
+    pedigree_sentence = (
+        f"'{_PEDIGREE_BAND}' (like the closed-form pedigree.approx_ci95 band) covers "
+        "factor-and-activity pedigree uncertainty only. It leaves out the error of the "
+        "classification chains (crosswalks) the preparer declared, and is kept exactly "
+        "as earlier packs computed it so they stay comparable.")
+    if not xw.get("available"):
+        return {
+            "status": "not_determined",
+            "statement": "Whether any line declares a classification chain could not be "
+                         f"determined ({xw.get('reason')}). No statement is made about "
+                         "classification-chain error, and no crosswalk band is given.",
+            "bands": bands, "chain_coverage": None,
+        }
+
+    n = xw["lines"]
+    q, z = xw["lines_with_quantified_chain"], xw["lines_with_chain_quantified_at_zero"]
+    u, k = xw["lines_declared_but_unquantifiable"], xw["lines_without_a_declared_chain"]
+    share = xw["share_of_line_co2e_pct"]
+    tail = []
+    if u:
+        tail.append(f"{u} line(s) ({share['declared_but_unquantifiable']}% of line CO2e) "
+                    "declare a chain that could not be quantified: their mapping error is "
+                    "unknown, not zero, and is in neither band.")
+    if z:
+        tail.append(f"{z} line(s) declare a chain measured at exactly zero variance (every "
+                    "hop one-to-one), which adds nothing to any band.")
+    if k:
+        tail.append(f"{k} line(s) ({share['no_declared_chain']}% of line CO2e) declare no "
+                    "chain: their mapping error is unquantified, not absent, and is in "
+                    "neither band.")
+
+    if q:
+        status = "quantified"
+        bands[_CROSSWALK_BAND] = {
+            "includes": "Pedigree uncertainty PLUS the measured variance of each line's "
+                        "declared classification chain, added on the log scale and "
+                        "frozen when the run was computed.",
+            "include_crosswalk": True,
+            "reproduce_with": _reproduce_with(mcx, True),
+        }
+        if mcx and mcx.get("available"):
+            w0, w1 = _width(mc), _width(mcx)
+            widths = (f" Relative half-width: ±{w1}% with the declared chains, against "
+                      f"±{w0}% without." if w0 is not None and w1 is not None else "")
+            head = ("Two Monte Carlo bands are given. " + pedigree_sentence +
+                    f" '{_CROSSWALK_BAND}' adds the declared chains' measured error; it is "
+                    "the band that includes it." + widths)
+        else:
+            head = ("One Monte Carlo band is given. " + pedigree_sentence +
+                    f" '{_CROSSWALK_BAND}', which would add the declared chains' measured "
+                    "error, could not be computed: "
+                    f"{(mcx or {}).get('reason') or 'it was not drawn'}.")
+        tail.insert(0, f"{q} of {n} line(s) carry a quantified chain "
+                       f"({share['quantified_chain']}% of line CO2e).")
+    elif xw["lines_with_declared_chain"]:
+        status = "declared_no_measured_variance"
+        head = ("One Monte Carlo band is given. " + pedigree_sentence +
+                " No declared chain carries a measured variance to add, so a crosswalk "
+                f"band would restate '{_PEDIGREE_BAND}' and none is given.")
+    else:
+        status = "none_declared"
+        head = ("One Monte Carlo band is given. " + pedigree_sentence +
+                " No line in this run declares a classification chain, so there is no "
+                "crosswalk variance to add and no second band. That is not a finding of "
+                f"no crosswalk error: for all {n} line(s) it is unquantified, not absent.")
+        tail = []      # the head already says it for every line
+    return {
+        "status": status,
+        "statement": " ".join([head] + tail),
+        "bands": bands,
+        "chain_coverage": {key: v for key, v in xw.items() if key != "available"},
+    }
+
+
 def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
                                      summary_payload: dict, iterations: int) -> dict:
-    from .uncertainty import propagate
+    from .uncertainty import crosswalk_coverage, propagate
     dq = summary_payload.get("data_quality") or {}
+    # PEDIGREE ONLY, exactly as every earlier pack drew it: same call, same keys, same
+    # seed. Packs already delivered are compared against this band, so it never moves.
     mc = propagate(db, run.id, method="location", iterations=iterations)
     block = {
         "pedigree": {
@@ -328,6 +456,31 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
         }
     else:
         block["monte_carlo"] = {"available": False, "reason": mc.get("reason")}
+
+    # The declared classification chains' error is ADDED as a second band, never folded
+    # into the first. It is drawn only when some line carries a measured chain variance:
+    # otherwise it would be the first band under another seed, and the disclosure says
+    # why there is none instead.
+    xw = crosswalk_coverage(db, run.id, "location")
+    mcx = None
+    if xw.get("available") and xw["lines_with_quantified_chain"]:
+        mcx = propagate(db, run.id, method="location", iterations=iterations,
+                        include_crosswalk=True)
+        if mcx.get("available"):
+            block[_CROSSWALK_BAND] = {
+                "interval": mcx["interval"],
+                "correlation": mcx["correlation"],
+                "correlation_bounds": mcx["correlation_bounds"],
+                "coverage": mcx["coverage"],
+                "sensitivity": mcx["sensitivity"],
+                "reproducibility": dict(
+                    mcx["reproducibility"], include_crosswalk=True,
+                    method=mcx["method"], correlation=mcx["correlation"],
+                    confidence=mcx["confidence"]),
+            }
+        else:
+            block[_CROSSWALK_BAND] = {"available": False, "reason": mcx.get("reason")}
+    block["crosswalk"] = _crosswalk_disclosure(xw, mc, mcx)
     return block
 
 
