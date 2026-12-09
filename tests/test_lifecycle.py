@@ -705,8 +705,8 @@ def test_export_counts_redactions_so_erased_text_is_visible(env):
 
 def test_export_json_is_stable_for_unchanged_data(env):
     db = env["Session"]()
-    a = L.export_json(db, env["org_a"], "2026-01-01T00:00:00Z")
-    b = L.export_json(db, env["org_a"], "2026-01-01T00:00:00Z")
+    a = L.export_json(db, env["org_a"], "2026-01-01T00:00:00Z", may_administer=True)
+    b = L.export_json(db, env["org_a"], "2026-01-01T00:00:00Z", may_administer=True)
     db.close()
     assert a == b
 
