@@ -324,6 +324,7 @@ def test_the_tenant_sees_the_tokens_status_never_its_hash(env):
     env.db.refresh(row)
     owner = env.c.get(f"/assurance/engagements/{env.eng}", headers=env.owner)
     assert owner.json()["engagement"]["assuror_access"] == {
+        "status": "live",
         "granted_at": _iso(T0), "expires_at": _iso(T0 + 90 * DAY),
         "effective_expires_at": _iso(T0 + 90 * DAY), "expired": False}
     assert row.access_token_hash not in owner.text

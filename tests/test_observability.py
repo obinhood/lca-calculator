@@ -469,6 +469,7 @@ def test_assurance_reader_attributes_the_tenant_on_both_credentials():
                                  access_token_hash=_hash_key("assuror-token"),
                                  access_granted_at=None,
                                  access_token_expires_at="9999-01-01T00:00:00+00:00",
+                                 access_revoked_at=None,
                                  status="in_progress", concluded_at=None)
     live_org = SimpleNamespace(id=7, api_key_revoked=False)
 
