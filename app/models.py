@@ -60,6 +60,36 @@ class Organisation(Base):
     # scheduler, so nothing is ever deleted by the mere passage of time.
     retention_days = Column(Integer, nullable=True)
 
+
+def organisation_accepts_credentials(org: Optional[Organisation]) -> bool:
+    """THE KILL SWITCH. One definition, read by every credential the tenant has issued.
+
+    `POST /organisations/revoke_key` sets `api_key_revoked`, and every credential whose
+    authority comes from this organisation must then stop working:
+
+      * the organisation key and every scoped API token (`main._resolve_principal`);
+      * the assuror's engagement token (`main._engagement_for_reader`);
+      * PACT partner client credentials at `/auth/token` (`pact_host.issue_token`);
+      * PACT bearer tokens on the `/3/...` routes (`pact_host.resolve_token`).
+
+    Before this was shared, only `_resolve_principal` read the flag. The assuror's token
+    kept reading the engagement and its lineage, and PACT partners kept minting bearer
+    tokens and reading every published footprint, after the tenant had pulled the
+    switch.
+
+    A SUSPENSION, NOT A DELETION. The flag is read when a credential is used, and nothing
+    is deleted when it is set, so clearing it brings back every credential that is
+    otherwise still valid (not revoked one by one, not expired, its user not suspended).
+    That was already how `_resolve_principal` treated API tokens, and every other
+    credential now matches it. The tenant cannot clear the flag itself: `rotate_key`
+    needs a live admin credential, and none exists while the flag is set. Restoring a
+    revoked organisation is an operator action.
+
+    `None` (no such organisation) never accepts a credential.
+    """
+    return org is not None and not org.api_key_revoked
+
+
 class User(Base):
     """A named person inside ONE organisation, so "who decided" can be recorded.
 

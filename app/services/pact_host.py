@@ -46,7 +46,8 @@ from urllib.parse import urlencode
 
 from sqlalchemy.orm import Session
 
-from ..models import PactClient, PactToken, ProductFootprint
+from ..models import (Organisation, PactClient, PactToken, ProductFootprint,
+                      organisation_accepts_credentials)
 
 PACT_API_VERSION = "3"
 TOKEN_TTL_SECONDS = 3600
@@ -131,10 +132,18 @@ def parse_basic_auth(header: Optional[str]) -> Optional[tuple]:
 
 
 def issue_token(db: Session, client_id: str, client_secret: str) -> dict:
-    """The client-credentials grant."""
+    """The client-credentials grant.
+
+    Refused, with the same `invalid_client` as a wrong secret, once the organisation
+    that issued the credentials has thrown its kill switch
+    (`models.organisation_accepts_credentials`). Before, a partner kept minting fresh
+    bearer tokens after `POST /organisations/revoke_key`.
+    """
     from .calc import _utcnow_iso
     row = db.query(PactClient).filter(PactClient.client_id == client_id).first()
-    if row is None or row.revoked or row.client_secret_hash != _hash(client_secret):
+    if row is None or row.revoked or row.client_secret_hash != _hash(client_secret) \
+            or not organisation_accepts_credentials(
+                db.get(Organisation, row.organisation_id)):
         return {"ok": False, "error": "invalid_client",
                 "error_description": "client authentication failed"}
     token = secrets.token_urlsafe(32)
@@ -167,6 +176,14 @@ def resolve_token(db: Session, authorization: Optional[str]) -> dict:
     if client is None or client.revoked:
         return {"ok": False, "code": "AccessDenied",
                 "message": "these client credentials have been revoked"}
+    # The tenant's kill switch, read here as everywhere (`organisation_accepts_credentials`).
+    # Deleting this tenant's tokens on revocation would also have stopped them, but then
+    # clearing the flag could not bring them back, as it brings back the tenant's API
+    # tokens. Read when the token is used, it is a suspension for both alike.
+    if not organisation_accepts_credentials(db.get(Organisation, row.organisation_id)):
+        return {"ok": False, "code": "AccessDenied",
+                "message": "the organisation that issued these credentials has revoked "
+                           "access"}
     return {"ok": True, "organisation_id": row.organisation_id,
             "client_id": row.client_id}
 

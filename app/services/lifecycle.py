@@ -942,7 +942,42 @@ EXPORT_EXCLUDED = {
 }
 
 
-def export_tenant(db: Session, organisation_id: int, now: str) -> dict:
+# THE TENANT'S ACCESS-CONTROL STATE, keyed by table: rows that describe WHO MAY ACT on
+# this tenant rather than what was measured. ONE definition with two readers, so they
+# cannot disagree:
+#
+#   * `main._register_list_endpoints` gates a list route on `require_tenant_admin` when
+#     its model's table is here (`/users`, `/tokens`, `/pact/clients`);
+#   * `export_tenant` withholds these tables from a principal that may not administer.
+#
+# Before they shared it, the list gate was a set of PATHS in main.py and the export was
+# gated only on `current_org`. An auditor's read token was refused `GET /users` and
+# `GET /pact/clients` and got both, whole, from `GET /organisations/export`.
+#
+# The outbox tables are here because their only other read path, `GET /pact/outbox`, is
+# admin-only: it names every partner and why delivery to each failed. The same was true
+# of the export, for any credential. `api_tokens` and `pact_recipient_endpoints` are here
+# for the list gate and for completeness; the export already leaves them out for everyone
+# (`EXPORT_EXCLUDED`).
+#
+# Each value is the reason the export gives when it withholds the table.
+_WITHHELD = ("withheld from this credential, which may not administer the tenant; an "
+             "owner's or admin's export includes it")
+ADMIN_ONLY_TABLES = {
+    "users": "who has access to this tenant and in which role: " + _WITHHELD,
+    "api_tokens": "the tenant's issued credentials: " + _WITHHELD,
+    "pact_clients": ("which PACT partners may read this tenant's published footprints, "
+                     "and whether each grant is live: " + _WITHHELD),
+    "pact_outbound_events": ("what was sent to which PACT partner, and why delivery "
+                             "failed: " + _WITHHELD),
+    "pact_delivery_attempts": "every attempt to deliver to a PACT partner: " + _WITHHELD,
+    "pact_recipient_endpoints": ("where, and as whom, PACT events are delivered: "
+                                 + _WITHHELD),
+}
+
+
+def export_tenant(db: Session, organisation_id: int, now: str, *,
+                  may_administer: bool) -> dict:
     """Everything this tenant owns, as plain JSON-able rows.
 
     Also the GDPR Art. 15 subject-access substrate: a data subject's rows live in
@@ -952,14 +987,25 @@ def export_tenant(db: Session, organisation_id: int, now: str) -> dict:
 
     Rows are emitted column-for-column from the table metadata, so this cannot drift out
     of date as the schema grows.
+
+    `may_administer` is REQUIRED and has no default. When it is False, the tables in
+    `ADMIN_ONLY_TABLES` are left out of `data` and `counts`, and each is listed in
+    `excluded` with its reason, so a partial export says that it is partial. An owner's
+    or admin's export is unchanged.
     """
     md = Base.metadata
 
     assert_tables_classified(md)
 
+    withheld = {} if may_administer else {
+        name: reason for name, reason in ADMIN_ONLY_TABLES.items()
+        if name in EXPORT_TABLES}
+
     data: Dict[str, list] = {}
     counts: Dict[str, int] = {}
     for name in EXPORT_TABLES:
+        if name in withheld:
+            continue
         t = md.tables[name]
         if name in TENANT_DIRECT:
             stmt = select(t).where(t.c.organisation_id == organisation_id)
@@ -987,32 +1033,42 @@ def export_tenant(db: Session, organisation_id: int, now: str) -> dict:
         ActivityRecord.organisation_id == organisation_id,
         ActivityRecord.redacted_at.isnot(None)).scalar() or 0
 
+    notes = [
+        "Credential columns are omitted ({}): they are secrets, not inventory, and "
+        "an export file gets copied and mailed. The plaintext API key was never "
+        "stored at all.".format(", ".join(sorted(NEVER_SERIALISE))),
+        "Rows whose free text was erased carry a [redacted ...] tombstone and a "
+        "redacted_at timestamp; redacted_activities counts them, so a reader can "
+        "tell erased text from text that was never recorded.",
+        "The platform's global emission factor catalogue is NOT included: it is "
+        "reference data shared by every tenant. Figures already computed are "
+        "reproducible from the frozen `details` on each emission line item.",
+    ]
+    if withheld:
+        notes.append(
+            "This export is PARTIAL. The credential that requested it may not administer "
+            "the tenant, so the tenant's access-control state is withheld ({}); each is "
+            "listed under `excluded`. An owner's or admin's export includes them."
+            .format(", ".join(sorted(withheld))))
+
     return {
         "export_version": 1,
         "exported_at": now,
         "organisation": org_row,
         "counts": counts,
         "redacted_activities": int(redacted),
-        "excluded": EXPORT_EXCLUDED,
-        "notes": [
-            "Credential columns are omitted ({}): they are secrets, not inventory, and "
-            "an export file gets copied and mailed. The plaintext API key was never "
-            "stored at all.".format(", ".join(sorted(NEVER_SERIALISE))),
-            "Rows whose free text was erased carry a [redacted ...] tombstone and a "
-            "redacted_at timestamp; redacted_activities counts them, so a reader can "
-            "tell erased text from text that was never recorded.",
-            "The platform's global emission factor catalogue is NOT included: it is "
-            "reference data shared by every tenant. Figures already computed are "
-            "reproducible from the frozen `details` on each emission line item.",
-        ],
+        "excluded": {**EXPORT_EXCLUDED, **withheld},
+        "notes": notes,
         "data": data,
     }
 
 
-def export_json(db: Session, organisation_id: int, now: str) -> str:
+def export_json(db: Session, organisation_id: int, now: str, *,
+                may_administer: bool) -> str:
     """The export as a JSON string, keys sorted so two exports of unchanged data are
     byte-identical and can be diffed."""
-    return json.dumps(export_tenant(db, organisation_id, now),
+    return json.dumps(export_tenant(db, organisation_id, now,
+                                    may_administer=may_administer),
                       sort_keys=True, default=str, indent=2)
 
 
