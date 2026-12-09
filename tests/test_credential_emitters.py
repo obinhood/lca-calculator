@@ -237,8 +237,19 @@ def test_the_assuror_token_and_the_org_key_still_read(env):
     assert "assuror_name" not in assuror_view["engagement"]
 
 
+def _expired_assuror(e):
+    """A real assuror token for this engagement whose expiry has passed."""
+    hdr = {A: _grant(e, e.owner).json()["assurance_token"]}
+    stored = e.db.get(AssuranceEngagement, e.eng)
+    e.db.refresh(stored)
+    stored.access_token_expires_at = _iso(-1)
+    e.db.commit()
+    return hdr
+
+
 def _dead_credentials(e):
-    """Credentials that `_resolve_principal` refuses, each for a different reason."""
+    """Credentials refused, each for a different reason: by `_resolve_principal`, and an
+    assuror token refused by `_engagement_for_reader` because it has expired."""
     db = e.db
     return {
         "garbage": {H: "not-a-key"},
@@ -247,26 +258,18 @@ def _dead_credentials(e):
         "suspended user": {H: _person(db, e.org, "gone@acme.test", "member", "sus",
                                       "read", status="suspended")},
         "another tenant": e.foreign,
+        "expired assuror token": _expired_assuror(e),
     }
 
 
 def test_dead_credentials_cannot_read_the_engagement(env):
-    """Each refused for its own reason by `_resolve_principal`, and each must be refused
-    here too — this path used to be the one place a credential did not pass through it."""
+    """Each refused for its own reason, and each must be refused here too — this path
+    used to be the one place a credential did not pass through `_resolve_principal`."""
     for label, hdr in _dead_credentials(env).items():
         assert _reads_engagement(env, hdr) == (401, 401), label
 
 
-def test_why_a_credential_failed_is_not_an_existence_oracle(env):
-    """`_resolve_principal` says WHY it refused (revoked, expired, suspended). Raised only
-    for an engagement that exists, that reason would tell the holder of a dead credential
-    which ids are real. Every failure must answer exactly as an unknown id does."""
-    creds = _dead_credentials(env)
-    o = env.db.get(Organisation, env.org.id)
-    o.api_key_revoked = True
-    env.db.commit()
-    creds["revoked org key"] = env.owner
-    creds["no credential"] = {}
+def _assert_no_oracle(env, creds):
     for label, hdr in creds.items():
         for suffix in ("", "/lineage"):
             real = env.c.get(f"/assurance/engagements/{env.eng}{suffix}", headers=hdr)
@@ -275,6 +278,23 @@ def test_why_a_credential_failed_is_not_an_existence_oracle(env):
                 (unknown.status_code, unknown.json().get("detail")) == \
                 (401, "valid X-API-Key (owner) or X-Assurance-Token required"), \
                 f"{label}{suffix}: {real.text[:160]} vs {unknown.text[:160]}"
+
+
+def test_why_a_credential_failed_is_not_an_existence_oracle(env):
+    """`_resolve_principal` says WHY it refused (revoked, expired, suspended). Raised only
+    for an engagement that exists, that reason would tell the holder of a dead credential
+    which ids are real. Every failure must answer exactly as an unknown id does.
+
+    Checked first with the organisation live, so each credential is dead for its OWN
+    reason only (an expired assuror token is otherwise valid), then again revoked."""
+    creds = _dead_credentials(env)
+    _assert_no_oracle(env, creds)
+    o = env.db.get(Organisation, env.org.id)
+    o.api_key_revoked = True
+    env.db.commit()
+    creds["revoked org key"] = env.owner
+    creds["no credential"] = {}
+    _assert_no_oracle(env, creds)
 
 
 def test_the_engagement_row_never_carries_the_assuror_hash_to_a_reader(env):
