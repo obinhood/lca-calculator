@@ -1,11 +1,11 @@
 """The append-only journal of factor-binding decisions.
 
 Closes two of the six gaps the evidence pack has to declare about itself: the
-override log with before and after values, and the decision timestamp. It does
-NOT close the third, reviewer identity, and does not pretend to — authentication
-is an organisation-scoped API key with no concept of a person, so there is no
-actor to record. Recording the organisation as though it were a reviewer would
-turn an honest gap into a misleading answer, so the pack keeps naming it.
+override log with before and after values, and the decision timestamp. Each event
+also records the principal that made it (#114), so the journal carries reviewer
+identity for BINDING decisions. The pack's reviewer-identity gap is wider than this
+journal and is measured across every judgement record (services/attribution.py);
+this journal is one of them, counted with the same `actor_kind`.
 
 APPEND-ONLY BY CONSTRUCTION. There is no update path and no status column to
 flip. The older AssuranceFinding table resolves in place with no journal, which
@@ -27,6 +27,11 @@ AUDIT_VERSION = "map-v1"
 
 ACTIONS = ("auto_mapped", "suggested", "approved", "overridden", "unmapped",
            "pact_bound")
+
+# The actions a PERSON takes — the ones that are a judgement and must name who made it.
+# One tuple, read by `summary` below and by services/attribution.py, so the journal and
+# the evidence pack cannot disagree about which events are human decisions.
+HUMAN_ACTIONS = ("approved", "overridden", "pact_bound")
 
 
 def record(db: Session, activity: ActivityRecord, action: str, *,
@@ -136,8 +141,8 @@ def summary(db: Session, organisation_id: int) -> dict:
     by_action = {}
     for e in rows:
         by_action[e.action] = by_action.get(e.action, 0) + 1
-    human_actions = ("approved", "overridden", "pact_bound")
-    human_rows = [e for e in rows if e.action in human_actions]
+    from .attribution import ENGINE, NAMED_PERSON, IMPERSONAL, NO_ACTOR, actor_kind
+    human_rows = [e for e in rows if e.action in HUMAN_ACTIONS]
     human = len(human_rows)
     # ATTRIBUTION IS COUNTED, NOT ASSERTED. Every row written before `users` existed
     # carries actor IS NULL, and no migration back-filled them, so this journal is
@@ -154,13 +159,16 @@ def summary(db: Session, organisation_id: int) -> dict:
     # it were a reviewer would turn an honest gap into a misleading answer".
     #
     # ISSA 5000 / ISAE 3410 ask WHO made each judgement. Only "user:<email>" answers it.
-    attributed = [e for e in human_rows if str(e.actor or "").startswith("user:")]
+    # The classification lives in services/attribution.actor_kind, shared with the pack's
+    # measurement across every other judgement record, so the two cannot disagree.
+    attributed = [e for e in human_rows if actor_kind(e.actor) == NAMED_PERSON]
     # The rest are split out rather than lumped together, because "a credential acted and
     # we know which" is genuinely more than "we have no idea", and an assuror deciding
     # how much weight to give the journal needs to tell them apart.
-    impersonal = [e for e in human_rows
-                  if e.actor and not str(e.actor).startswith("user:")]
-    unknown = [e for e in human_rows if not e.actor]
+    # The journal keeps three buckets, so a machine actor on a human action (which no
+    # writer produces) still lands in one rather than in none: it names no person.
+    impersonal = [e for e in human_rows if actor_kind(e.actor) in (IMPERSONAL, ENGINE)]
+    unknown = [e for e in human_rows if actor_kind(e.actor) == NO_ACTOR]
     unattributed = len(impersonal) + len(unknown)
     named_person = len(attributed)
     earliest_attributed = min((e.at for e in attributed), default=None)

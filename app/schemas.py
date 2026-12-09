@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from typing import Optional, List, Any
 
 class UploadResponse(BaseModel):
@@ -114,6 +114,24 @@ class DeliverabilityLinkBody(NarrativeBody):
 
 class PactClientBody(NarrativeBody):
     partner_name: Optional[str] = None       # names a counterparty
+
+
+class PactRecipientBody(BaseModel):
+    """Where, and with which partner-issued credentials, to deliver PACT events.
+
+    Not narrative, but in the body for the stronger reason: `recipient_client_secret` is
+    a credential, and a query string is logged verbatim. `SecretStr` keeps it out of any
+    repr or validation message; unknown keys are refused, as for every body here.
+
+    Named `recipient_*` because the path already carries a `client_id` — the one THIS
+    tenant issued to the partner. These are the opposite pair: what the partner issued
+    to us.
+    """
+    model_config = ConfigDict(extra="forbid")
+    events_url: str = Field(min_length=1, max_length=2048)
+    token_url: str = Field(min_length=1, max_length=2048)
+    recipient_client_id: str = Field(min_length=1, max_length=512)
+    recipient_client_secret: SecretStr = Field(min_length=1, max_length=4096)
 
 
 class Iso140642Body(NarrativeBody):

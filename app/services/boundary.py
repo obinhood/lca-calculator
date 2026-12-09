@@ -234,6 +234,33 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
     return None
 
 
+def boundary_edited_since_run(db: Session, run) -> Optional[str]:
+    """B7: the LIVE boundary no longer matches the one this run froze, as the blocker
+    message; None when it still matches (or the run predates the fingerprint).
+
+    A LIVE comparison by design — it exists to see an edit made after the run. It is its
+    own function so a reader that must stay stable for the life of a run (the evidence
+    pack's content_hash) can tell this one blocker apart from the frozen verdicts beside
+    it, and report it as current state instead.
+    """
+    from ..models import Organisation, ReportingEntity
+    if not run.consolidation_fingerprint:
+        return None
+    org = db.get(Organisation, run.organisation_id)
+    live_entities = db.query(ReportingEntity).filter(
+        ReportingEntity.organisation_id == run.organisation_id)\
+        .order_by(ReportingEntity.id).all()
+    live_fp = consolidation_fingerprint(
+        (org.consolidation_approach or "operational_control") if org else None,
+        org.consolidation_approach_reason if org else None, live_entities)
+    if live_fp == run.consolidation_fingerprint:
+        return None
+    return ("the organisational boundary has been EDITED since this run froze it — the filed "
+            "figures no longer match the declared boundary; recompute. A change of consolidation "
+            "approach is a change to the inventory boundary and triggers a GHG Protocol Ch.5 "
+            "base-year recalculation assessment (organic growth does not)")
+
+
 def boundary_completeness(db: Session, run) -> dict:
     """Blockers + warnings for one run's organisational boundary, from FROZEN state."""
     from ..models import RunEntityBoundary, ReportingEntity, Organisation
@@ -298,19 +325,9 @@ def boundary_completeness(db: Session, run) -> dict:
             warnings.append(msg)
 
     # B7 — forgery-by-edit: the boundary changed since the run froze it.
-    org = db.get(Organisation, run.organisation_id)
-    live_entities = db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == run.organisation_id)\
-        .order_by(ReportingEntity.id).all()
-    live_fp = consolidation_fingerprint(
-        (org.consolidation_approach or "operational_control") if org else None,
-        org.consolidation_approach_reason if org else None, live_entities)
-    if run.consolidation_fingerprint and live_fp != run.consolidation_fingerprint:
-        blockers.append(
-            "the organisational boundary has been EDITED since this run froze it — the filed "
-            "figures no longer match the declared boundary; recompute. A change of consolidation "
-            "approach is a change to the inventory boundary and triggers a GHG Protocol Ch.5 "
-            "base-year recalculation assessment (organic growth does not)")
+    edited = boundary_edited_since_run(db, run)
+    if edited:
+        blockers.append(edited)
 
     # B8 — the residual has no Scope 3 home. Applying a share without re-routing the
     # excluded operations creates a REAL completeness hole; the platform measures it

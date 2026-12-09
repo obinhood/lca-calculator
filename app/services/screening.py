@@ -449,6 +449,10 @@ def screen(db: Session, organisation_id: int, *,
                 row.disposition_reason_code = None
                 row.disposition_note = None
                 row.dispositioned_at = None
+                # WHO disposed it goes with the disposition. Left behind, a re-opened
+                # finding would name a decider for a judgement it no longer carries.
+                row.disposition_actor = None
+                row.disposition_actor_user_id = None
                 reopened += 1
 
     superseded = 0
@@ -668,7 +672,9 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
 
 def dispose(db: Session, organisation_id: int, finding_id: int, *,
             status: str, reason_code: str, note: str,
-            now: Optional[str] = None) -> dict:
+            now: Optional[str] = None,
+            actor: Optional[str] = None,
+            actor_user_id: Optional[int] = None) -> dict:
     """Record a disposition against a finding.
 
     PCAOB SAPA 11: "Verifying that a review was signed off provides little or no
@@ -676,6 +682,10 @@ def dispose(db: Session, organisation_id: int, finding_id: int, *,
     acknowledgement is refused — a disposition must carry a reason code from the
     closed vocabulary AND a substantive note describing what was investigated and
     concluded. A note of "ok" is not audit evidence.
+
+    `actor` is the principal that made the disposition (services/attribution.py). It
+    defaults to None and never to a stand-in, as `mapping_audit.record` does: a caller
+    that cannot name who decided leaves it NULL, which reads as unattributed.
     """
     from .calc import _utcnow_iso
     now = now or _utcnow_iso()
@@ -710,10 +720,13 @@ def dispose(db: Session, organisation_id: int, finding_id: int, *,
     row.disposition_reason_code = reason_code
     row.disposition_note = note.strip()
     row.dispositioned_at = now
+    row.disposition_actor = actor
+    row.disposition_actor_user_id = actor_user_id
     db.commit()
     return {"disposed": True, "finding_id": row.id, "status": row.status,
             "reason_code": row.disposition_reason_code,
-            "dispositioned_at": row.dispositioned_at}
+            "dispositioned_at": row.dispositioned_at,
+            "dispositioned_by": row.disposition_actor}
 
 
 def finding_view(row: ActivityFinding) -> dict:
@@ -731,6 +744,10 @@ def finding_view(row: ActivityFinding) -> dict:
             "reason_code": row.disposition_reason_code,
             "note": row.disposition_note,
             "at": row.dispositioned_at,
+            # Always present, so an unattributed disposition (NULL: made before
+            # attribution existed) reads differently from a serialiser that forgot.
+            "by": row.disposition_actor,
+            "by_user_id": row.disposition_actor_user_id,
         },
         "screening_version": row.screening_version,
         "detected_at": row.detected_at,

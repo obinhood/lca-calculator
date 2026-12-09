@@ -176,17 +176,30 @@ Stated plainly because a reader deciding whether to use this deserves them:
 - **Ingestion is CSV only.** No ERP, utility, expense or travel connectors.
 - **No supplier portal**, and PACT conformance is untested. The API is served but
   has not been run against the official conformance tool, which needs a hosted
-  endpoint and a registered test account. Outbound event delivery with retry is
-  not built.
+  endpoint and a registered test account. Outbound delivery covers the request
+  flow only: the answer to a RequestCreatedEvent is queued with the decision and
+  delivered, with retry and a dead-letter queue, by a cron worker
+  (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin configured for
+  that partner. No PublishedEvent is sent, because nothing records which partner
+  holds which footprint.
 - **Nothing on the reduction side** — no abatement levers, no MACC, no scenario
   modelling.
 - **No AI-assisted mapping.** The resolver is rule-based plus fuzzy matching.
 - **Period-over-period screening covers declared series only.** `series_key` is
   preparer-supplied and never written by the engine; a row without one is not
   screened for year-on-year change, and the unenrolled share is reported by name.
-- **Reviewer identity is still unavailable.** The mapping audit trail records
-  what changed and when, but authentication is an organisation-scoped API key
-  with no concept of a person, so *who* decided cannot be recorded.
+- **Reviewer identity is recorded going forward, not for history, and not for
+  every judgement.** Mapping approvals and overrides, misstatement dispositions,
+  Scope 3 screens, the consolidation approach, entity control assertions, and
+  assurance findings, their resolutions and the opinion record the authenticated
+  principal that made them. Each run freezes who made the judgements it rests
+  on, and its evidence pack reports that, not today's records. Records made
+  before this, including bindings approved before the journal existed, carry no
+  actor and are not back-filled. The shared organisation key, tokens issued to
+  no individual and the engine are recorded but never counted as a person, and
+  a person's judgement is disclosed when the shared key minted their token. An
+  activity's declared scope, GHGP category and entity still record no actor, so
+  a run that carries one keeps the gap open.
 - **Hourly Scope 2 has no automatic data feed.** Interval load can be uploaded
   as CSV or as a utility's Green Button "Download My Data" file
   (`POST /hourly/loads/green_button`, NAESB ESPI XML), but nothing fetches it:
@@ -195,9 +208,12 @@ Stated plainly because a reader deciding whether to use this deserves them:
   reconciliation, MPAN check, read quality, supersession — is built; character
   recognition sits behind a pluggable protocol and the library is the operator's
   choice (pdfplumber is MIT; PyMuPDF is AGPL; OCRmyPDF needs AGPL Ghostscript).
-- Crosswalk versioning (chart-of-accounts → UNSPSC → NAICS/NACE) is documented in
-  the registry but not implemented, so spend-mapping error is not yet carried
-  into the uncertainty band.
+- **Crosswalks cover published concordances only.** Versioned tables, a
+  declared chain per activity frozen onto each line, and its measured variance in
+  the Monte Carlo band are built — but the variance enters the band only when
+  `include_crosswalk=true` is requested (the evidence pack's band does not ask),
+  and a tenant cannot register its own chart-of-accounts → UNSPSC table:
+  concordances are platform-admin reference data with no tenant column.
 
 ## Conventions
 

@@ -12,3 +12,4 @@ jinja2==3.1.4
 psycopg2-binary==2.9.9  # Postgres driver (production); SQLite needs no driver
 gunicorn==23.0.0        # production WSGI/ASGI server (with uvicorn workers)
 reportlab==4.2.5        # PDF disclosure documents (pure-Python wheel)
+cryptography==50.0.2    # Fernet: partner-issued PACT secrets encrypted at rest (services/secret_box.py)

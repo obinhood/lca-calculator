@@ -22,7 +22,7 @@ from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
-    ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
+    PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
 from .services import applicability
 from .services.ingestion import parse_csv
@@ -813,8 +813,12 @@ def create_user(body: UserBody,
                               _User.email == email).first():
         raise HTTPException(status_code=409,
                             detail=f"{email} is already a user of this organisation")
+    from .services.attribution import actor_fields
     u = _User(organisation_id=principal.org.id, email=email, name=name, role=role,
               status="active", created_at=_utcnow_iso())
+    # WHO vouched for this identity. The shared key can create a person in one call, and
+    # every judgement later recorded as theirs rests on this row.
+    u.created_by, u.created_by_user_id = actor_fields(principal)
     db.add(u); db.commit(); db.refresh(u)
     return {"id": u.id, "email": u.email, "name": u.name, "role": u.role,
             "status": u.status, "created_at": u.created_at,
@@ -916,9 +920,13 @@ def issue_token(label: str = Query(..., max_length=200),
                         "would not work — issue scopes=read, or change the role"))
     secret = secrets.token_urlsafe(32)
     expires = (_dt.now(_tz.utc) + _td(days=expires_in_days)).isoformat()
+    from .services.attribution import actor_fields
     tok = ApiToken(organisation_id=principal.org.id, user_id=user.id if user else None,
                    label=label, token_hash=_hash_key(secret), scopes=scopes,
                    expires_at=expires, created_at=_utcnow_iso())
+    # WHO minted it. Whoever holds the shared key can mint a token for ANY user and act
+    # as them; recording the minter is what lets the evidence pack disclose that.
+    tok.issued_by, tok.issued_by_user_id = actor_fields(principal)
     db.add(tok); db.commit(); db.refresh(tok)
     return {"id": tok.id, "api_key": secret, "label": tok.label, "scopes": tok.scopes,
             "expires_at": tok.expires_at,
@@ -2078,15 +2086,19 @@ def get_removals_report(run_id: Optional[int] = None,
 def set_consolidation_approach(request: Request,
                                body: Optional[ConsolidationBody] = None,
                                approach: str = Query(...),
-                               org: Organisation = Depends(current_org),
+                               principal: "Principal" = Depends(current_principal),
                                db: Session = Depends(get_db)):
     """Set the org's GHGP Ch.3 consolidation approach and the reason for the choice.
 
     The approach decides what share of each entity's emissions is consolidated, so it
-    is a determinant of every reported figure — recompute after changing it.
+    is a determinant of every reported figure — recompute after changing it. It is a
+    judgement, so it records who stated it and when.
     """
+    from .services.attribution import actor_fields
     from .services.boundary import APPROACHES
+    from .services.calc import _utcnow_iso
     from .services.ghgp import is_boilerplate, MIN_JUSTIFICATION_CHARS
+    org = principal.org
     _reject_narrative_query_params(request, "reason")
     reason = _require_body(body, "reason").reason
     if approach not in APPROACHES:
@@ -2099,8 +2111,12 @@ def set_consolidation_approach(request: Request,
                    f"its chosen consolidation approach")
     org.consolidation_approach = approach
     org.consolidation_approach_reason = reason
+    (org.consolidation_approach_actor,
+     org.consolidation_approach_actor_user_id) = actor_fields(principal)
+    org.consolidation_approach_decided_at = _utcnow_iso()
     db.commit()
     return {"consolidation_approach": approach,
+            "decided_by": org.consolidation_approach_actor,
             "note": "Recompute the run — the approach changes the reported figures, and a "
                     "change of boundary triggers a GHG Protocol Ch.5 base-year recalculation "
                     "assessment."}
@@ -2117,16 +2133,20 @@ def create_entity(request: Request, name: str = Query(...),
                   entity_ref: Optional[str] = None,
                   effective_from: Optional[str] = None, effective_to: Optional[str] = None,
                   body: Optional[EntityBody] = None,
-                  org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                  principal: "Principal" = Depends(current_principal),
+                  db: Session = Depends(get_db)):
     """Declare an operation inside the organisational boundary (GHGP Ch.3).
 
     The control facts are ASSERTED judgements, independent of ownership %: the same 20%
     associate is consolidated at 100% or 0% purely on whether operational control is
-    asserted. NULL means "not asserted" (which blocks disclosure), never "no".
+    asserted. NULL means "not asserted" (which blocks disclosure), never "no". Being
+    judgements, they record the principal that asserted them (`declared_actor`).
     """
     from .models import ReportingEntity
+    from .services.attribution import actor_fields
     from .services.boundary import ACCOUNTING_CATEGORIES
     from .services.calc import _utcnow_iso
+    org = principal.org
     _reject_narrative_query_params(request, "equity_share_basis", "control_rationale")
     equity_share_basis = body.equity_share_basis if body else None
     control_rationale = body.control_rationale if body else None
@@ -2155,6 +2175,7 @@ def create_entity(request: Request, name: str = Query(...),
                         in_consolidated_accounting_group=in_consolidated_accounting_group,
                         effective_from=effective_from, effective_to=effective_to,
                         created_at=_utcnow_iso())
+    e.declared_actor, e.declared_actor_user_id = actor_fields(principal)
     db.add(e); db.commit(); db.refresh(e)
     return {"id": e.id, "name": e.name, "accounting_category": e.accounting_category,
             "note": "Attribute activities to it via POST /activities/entity, then recompute."}
@@ -2334,8 +2355,14 @@ def upsert_scope3_declaration(
         basis_units_sold: Optional[float] = None,
         basis_lifetime_years: Optional[float] = None,
         basis_per_unit_annual_co2e_kg: Optional[float] = None,
-        org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+        principal: "Principal" = Depends(current_principal),
+        db: Session = Depends(get_db)):
     """Declare one Scope 3 category for a reporting period.
+
+    Excluding a category is a completeness judgement, so the declaration records the
+    authenticated principal that made it (`declared_actor`). `declared_by` in the body is
+    still accepted and stored, but it is SELF-ASSERTED — any credential can type any name
+    — and nothing counts it as evidence of who decided.
 
     The evidence a status requires is enforced HERE, at the boundary — an
     unjustified exclusion is rejected rather than surfacing later as a blocker.
@@ -2358,6 +2385,8 @@ def upsert_scope3_declaration(
         MIN_JUSTIFICATION_CHARS, MATERIALITY_DENOMINATOR_NOTE,
     )
     from .services.calc import _utcnow_iso
+    from .services.attribution import actor_fields
+    org = principal.org
     _reject_narrative_query_params(request, "justification", "method_description",
                                    "declared_by")
     justification = body.justification if body else None
@@ -2489,6 +2518,7 @@ def upsert_scope3_declaration(
     d.gross_exposure_currency = gross_exposure_currency
     d.screened_at = screened_at or now[:10]
     d.declared_by = declared_by
+    d.declared_actor, d.declared_actor_user_id = actor_fields(principal)
     d.standard_version = GHGP_STANDARD_VERSION
     d.updated_at = now
     db.commit(); db.refresh(d)
@@ -2740,8 +2770,17 @@ def _own_engagement(db: Session, org: Organisation, engagement_id: int):
 def add_finding(engagement_id: int, request: Request,
                 body: Optional[FindingBody] = None,
                 severity: str = Query(...), line_item_id: Optional[int] = None,
-                org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                principal: "Principal" = Depends(current_principal),
+                db: Session = Depends(get_db)):
+    """Record an assurance finding.
+
+    The assuror holds only a read-only engagement token, so a finding — and its SEVERITY,
+    which decides whether an unqualified opinion is permitted — is entered by a tenant
+    credential. It names which one, for the same reason the opinion does.
+    """
     from .models import AssuranceFinding, EmissionLineItem
+    from .services.attribution import actor_fields
+    org = principal.org
     _reject_narrative_query_params(request, "description")
     description = _require_body(body, "description").description
     from .services.calc import _utcnow_iso
@@ -2759,15 +2798,23 @@ def add_finding(engagement_id: int, request: Request,
         eng.status = "in_progress"
     f = AssuranceFinding(engagement_id=eng.id, line_item_id=line_item_id, severity=severity,
                          description=description, status="open", created_at=_utcnow_iso())
+    f.raised_actor, f.raised_actor_user_id = actor_fields(principal)
     db.add(f); db.commit(); db.refresh(f)
-    return {"id": f.id, "severity": f.severity, "status": f.status}
+    return {"id": f.id, "severity": f.severity, "status": f.status,
+            "raised_by": f.raised_actor}
 
 
 @app.post("/assurance/findings/{finding_id}/resolve")
 def resolve_finding(finding_id: int, request: Request,
                     body: Optional[ResolveFindingBody] = None,
-                    org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                    principal: "Principal" = Depends(current_principal),
+                    db: Session = Depends(get_db)):
+    """Answer an assuror's finding. A judgement the assuror relies on, so it names its
+    principal and its time — a resolution carried neither."""
     from .models import AssuranceFinding, AssuranceEngagement
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    org = principal.org
     _reject_narrative_query_params(request, "resolution_note")
     resolution_note = _require_body(body, "resolution_note").resolution_note
     row = db.query(AssuranceFinding, AssuranceEngagement).join(
@@ -2782,16 +2829,29 @@ def resolve_finding(finding_id: int, request: Request,
     if eng.status == "concluded":
         raise HTTPException(status_code=409, detail="engagement is concluded; findings are frozen")
     f.status = "resolved"; f.resolution_note = resolution_note
+    f.resolved_actor, f.resolved_actor_user_id = actor_fields(principal)
+    f.resolved_at = _utcnow_iso()
     db.commit()
-    return {"id": f.id, "status": f.status}
+    return {"id": f.id, "status": f.status, "resolved_by": f.resolved_actor,
+            "resolved_at": f.resolved_at}
 
 
 @app.post("/assurance/engagements/{engagement_id}/conclude")
 def conclude_engagement(engagement_id: int, request: Request,
                         opinion: str = Query(...),
                         body: Optional[ConcludeBody] = None,
-                        org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+                        principal: "Principal" = Depends(current_principal),
+                        db: Session = Depends(get_db)):
+    """Enter the assurance opinion.
+
+    The assuror holds only a read-only engagement token, so the opinion is always entered
+    by a TENANT credential. That is the reason it must name which one: `assuror_name` is
+    free text, and the authenticated principal is the only verifiable record of who put
+    an opinion on the file.
+    """
     from .models import CalculationRun, AssuranceFinding
+    from .services.attribution import actor_fields
+    org = principal.org
     _reject_narrative_query_params(request, "opinion_note")
     opinion_note = body.opinion_note if body else None
     from .services.assurance import readiness_assessment
@@ -2817,9 +2877,11 @@ def conclude_engagement(engagement_id: int, request: Request,
                                        "qualified/adverse/disclaimer")
     eng.status = "concluded"; eng.opinion = opinion; eng.opinion_note = opinion_note
     eng.concluded_at = _utcnow_iso()
+    eng.concluded_actor, eng.concluded_actor_user_id = actor_fields(principal)
     eng.readiness_snapshot = _json.dumps(readiness)   # freeze the checklist as-issued
     db.commit()
-    return {"id": eng.id, "opinion": opinion, "status": eng.status}
+    return {"id": eng.id, "opinion": opinion, "status": eng.status,
+            "concluded_by": eng.concluded_actor}
 
 
 @app.post("/assurance/engagements/{engagement_id}/grant_access")
@@ -3272,24 +3334,55 @@ def pact_get_footprint(footprint_id: str, request: Request,
 
 @app.post("/3/events")
 async def pact_events(request: Request, db: Session = Depends(get_db)):
-    """Events endpoint, CloudEvents structured content mode.
+    """Events endpoint, CloudEvents structured content mode (PACT v3 section 5.8).
 
-    Anything invalid is a 4xx with an Error object.
+    WHAT A PARTNER CAN RELY ON — this description is what a partner integrates against.
 
-    NOT YET THE FULL v3 CONTRACT, and this description is what a partner integrates
-    against, so it says so. The spec has an accepted event return 200 with an EMPTY body
-    and then answers a RequestCreatedEvent asynchronously with exactly one fulfilled OR
-    rejected callback delivered to the requester. This handler answers synchronously with
-    a non-empty body describing what it found, and delivers no callback — there is no
-    outbound HTTP client on this path. `pact_host.build_response_event` constructs a
-    conformant callback and is deliberately retained for when delivery is wired; until
-    then a partner must not wait on one.
+    * Authentication is the PACT bearer token from `/auth/token`. Anything invalid —
+      credentials, media type, JSON, envelope, event data — is a 4xx with the spec's
+      Error object `{code, message}`.
+    * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
+      body is returned at all; a client that read the former `callback` description will
+      find nothing, and must wait for the event instead.
+    * A `RequestCreatedEvent` that is accepted gets EXACTLY ONE answer: a
+      `RequestFulfilledEvent` carrying every matching footprint, or — when nothing
+      matches, since a fulfilled event with zero footprints is non-conformant — a
+      `RequestRejectedEvent` with error code `NotFound`. Its `data.requestEventId` echoes
+      your event's `id` byte-for-byte. The answer is decided and queued in the same
+      transaction before the 200 is sent, so a 200 always means an answer is queued or
+      was already delivered. Resending the same request (same `id`, same client) is
+      acknowledged again with 200 and is NOT answered a second time — except that if
+      delivery of its answer had been given up on, the resend re-arms delivery of that
+      same answer (same CloudEvents `id`, same bytes).
+    * The answer is POSTed ASYNCHRONOUSLY, by a separate delivery worker, to the events
+      URL the data owner configured for YOUR client (`PUT /pact/clients/{id}/recipient`)
+      — never to the event's `source` or any other address taken from the event. The
+      worker first obtains a token from the token URL configured alongside it, using
+      the client id and secret you issued to the data owner (OAuth2 client credentials,
+      HTTP Basic). If no events URL is configured for your client, the request is refused
+      with `400` and nothing is queued, because there would be nowhere to answer.
+    * A request matching more than 1000 footprints is refused with `400` and nothing is
+      queued; narrow it. A partial answer would be indistinguishable from a complete one.
+    * Delivery is AT LEAST ONCE: a redelivery carries the same CloudEvents `id` and the
+      same bytes, so discard duplicates by `id`. Failures are retried on a fixed schedule
+      (1 min, 5 min, 30 min, 2 h, 6 h, 12 h, 24 h — eight attempts, the last about 44.6
+      hours after the first) when your endpoint answers 408, 429 or 5xx or cannot be
+      reached; a 401 is answered with one resend under a freshly issued token; any other
+      4xx, or a redirect, ends delivery. Redirects are not followed. An answer not
+      delivered within 72 hours of acceptance is abandoned (section 5.8), not sent late.
+    * The token request uses HTTP Basic with the client id and secret each
+      form-urlencoded first (RFC 6749 section 2.3.1).
+    * Every OTHER valid event type — `PublishedEvent`, and a `RequestFulfilledEvent` or
+      `RequestRejectedEvent` sent to us — is validated and acknowledged with 200 and an
+      empty body, and nothing further is done with it: no footprint is fetched or
+      imported as a result. This host does not send `PublishedEvent`s.
+
+    Not yet verified against the official conformance tool.
     """
     from .services.pact_host import (
-        EVENT_TYPES, error, is_cloudevents_media_type, list_footprints,
-        request_filters, resolve_token, validate_event,
+        EVENT_TYPES, error, is_cloudevents_media_type, resolve_token, validate_event,
     )
-    from .services.pact_store import footprint_view
+    from .services.pact_outbound import accept_request_created
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
         return JSONResponse(error(auth["code"], auth["message"]), status_code=401)
@@ -3310,23 +3403,104 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
         return JSONResponse(error(verdict["code"], verdict["message"]),
                             status_code=400)
 
-    result = {"accepted": True, "event_type": verdict["event_type"]}
     if verdict["event_type"] == EVENT_TYPES["request_created"]:
-        f = request_filters(verdict["data"])
-        page = list_footprints(db, auth["organisation_id"], limit=1000, offset=0, **f)
-        docs = [footprint_view(r, include_document=True)["document"]
-                for r in page["rows"]]
-        # The id is echoed BYTE-FOR-BYTE: the runner encodes routing data into it
-        # and recovers it by splitting on '/'.
-        result["callback"] = {
-            "would_send": "fulfilled" if docs else "rejected",
-            "request_event_id": body["id"],
-            "footprints_matched": len(docs),
-            "note": "A RequestFulfilledEvent needs at least one footprint (pfs has "
-                    "minItems 1), so an empty match sends RequestRejectedEvent "
-                    "instead — 'success with zero results' is not conformant.",
-        }
-    return JSONResponse(result)
+        out = accept_request_created(
+            db, organisation_id=auth["organisation_id"], client_id=auth["client_id"],
+            event=body, source=f"//{request.url.netloc}/3/events")
+        if not out["accepted"]:
+            return JSONResponse(error(out["code"], out["message"]),
+                                status_code=403 if out["code"] == "AccessDenied" else 400)
+    # 200 with an EMPTY body: the spec's "SHOULD return an empty response body". The
+    # answer to a request, if any, is already committed to the outbox.
+    return Response(status_code=200)
+
+
+# --- PACT v3 outbound: recipient endpoints and the delivery outbox -----------------
+# TENANT ADMINISTRATION, every one: configuring where a partner's events go — and with
+# which of its credentials — decides where this tenant's footprints are sent, and the
+# outbox names every partner and why delivery to it failed. A member's write token is a
+# credential for inventory, not for this (#115).
+
+@app.put("/pact/clients/{client_id}/recipient")
+def put_pact_recipient(client_id: str, body: PactRecipientBody,
+                       principal: Principal = Depends(require_tenant_admin),
+                       db: Session = Depends(get_db)):
+    """Configure where, and as whom, PACT events are delivered to this partner.
+
+    `client_id` in the path is the credential this tenant issued to the partner
+    (`POST /pact/clients`). In the body: `events_url` is the partner's `{base}/3/events`;
+    `token_url` its OAuth2 token endpoint (PACT puts it at `{auth-base}/auth/token`);
+    `recipient_client_id` and `recipient_client_secret` are the credentials THE PARTNER
+    issued to this tenant. Both URLs must be https with no credentials, query or
+    fragment; they are resolved and vetted again at every delivery.
+
+    The secret is stored ENCRYPTED with the key in `PACT_OUTBOUND_SECRET_KEY`. Without a
+    usable key this answers 503 and stores nothing. The secret is never returned — not
+    here, not by GET, not in the export, not in an error. Every field is replaced on each
+    call, the secret included. Requires an owner or admin credential.
+    """
+    from .services.pact_outbound import configure_recipient
+    out = configure_recipient(
+        db, principal.org.id, client_id, events_url=body.events_url,
+        token_url=body.token_url, recipient_client_id=body.recipient_client_id,
+        client_secret=body.recipient_client_secret.get_secret_value())
+    if not out["ok"]:
+        raise HTTPException(status_code=out["status"], detail=out["reason"])
+    return JSONResponse(out["recipient"])
+
+
+@app.get("/pact/clients/{client_id}/recipient")
+def get_pact_recipient(client_id: str,
+                       principal: Principal = Depends(require_tenant_admin),
+                       db: Session = Depends(get_db)):
+    """The delivery configuration for one partner, without its secret. Admin only."""
+    from .services.pact_outbound import get_recipient
+    out = get_recipient(db, principal.org.id, client_id)
+    if not out["ok"]:
+        raise HTTPException(status_code=out["status"], detail=out["reason"])
+    return JSONResponse(out["recipient"])
+
+
+@app.get("/pact/outbox")
+def list_pact_outbox(status: Optional[str] = None,
+                     limit: Optional[int] = None, offset: Optional[int] = None,
+                     principal: Principal = Depends(require_tenant_admin),
+                     db: Session = Depends(get_db)):
+    """The outbound PACT events and every attempt to deliver each, newest first.
+
+    `status=dead_letter` returns the dead-letter queue: `failed` (the recipient refused
+    permanently, or its credentials were revoked), `dead` (retries exhausted, or —
+    `abandoned: true` — not delivered within 72 hours of acceptance) and `undeliverable`
+    (blocked on configuration — no endpoint, no usable key, a secret that will not
+    decrypt, a refused destination, credentials the recipient rejects). `counts` and `dead_letter_count` cover the
+    whole outbox whatever the filter, so a dead letter is visible from any page. Nothing
+    in a dead-letter state is deleted; requeue one with
+    `POST /pact/outbox/{id}/requeue`. Admin only.
+    """
+    from .services.pact_outbound import outbox_page
+    limit, offset = _page_args(limit, offset)
+    try:
+        return JSONResponse(outbox_page(db, principal.org.id, status=status,
+                                        limit=limit, offset=offset))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/pact/outbox/{outbound_id}/requeue")
+def requeue_pact_outbound(outbound_id: int,
+                          principal: Principal = Depends(require_tenant_admin),
+                          db: Session = Depends(get_db)):
+    """Put one dead letter back in the queue, due now, with a fresh retry budget and a
+    fresh 72-hour window.
+
+    For after the cause is fixed: an endpoint or credential corrected, the key set.
+    409 for an event that is pending or delivered. Its attempt history is kept. Admin only.
+    """
+    from .services.pact_outbound import requeue
+    out = requeue(db, principal.org.id, outbound_id)
+    if not out["ok"]:
+        raise HTTPException(status_code=out["status"], detail=out["reason"])
+    return JSONResponse(out)
 
 
 # --- SBTi Corporate Net-Zero Standard V2.0 -----------------------------------
@@ -3612,7 +3786,7 @@ def list_findings(request: Request, status: Optional[str] = None,
 def dispose_finding(finding_id: int, request: Request,
                     body: Optional[DisposeFindingBody] = None,
                     status: str = Query(...), reason_code: str = Query(...),
-                    org: Organisation = Depends(current_org),
+                    principal: "Principal" = Depends(current_principal),
                     db: Session = Depends(get_db)):
     """Record a disposition: corrected, or accepted with a reason.
 
@@ -3621,12 +3795,20 @@ def dispose_finding(finding_id: int, request: Request,
     itself about the control's effectiveness." A disposition needs a reason code
     from the closed vocabulary AND a substantive note saying what was investigated
     and concluded.
+
+    Depends on `current_principal`, not `current_org`, because accepting a misstatement
+    uncorrected is a judgement ISSA 5000 para 161 has the file record — and "who decided"
+    is half of it. Same authorisation as before: `current_org` is a wrapper over this.
     """
+    from .services.attribution import actor_fields
     from .services.screening import dispose
+    org = principal.org
     _reject_narrative_query_params(request, "note")
     note = _require_body(body, "note").note
+    actor, actor_user_id = actor_fields(principal)
     result = dispose(db, org.id, finding_id, status=status,
-                     reason_code=reason_code, note=note)
+                     reason_code=reason_code, note=note,
+                     actor=actor, actor_user_id=actor_user_id)
     if result["disposed"]:
         return JSONResponse(result)
     if "not found" in result["reason"]:
