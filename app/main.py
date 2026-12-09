@@ -369,6 +369,14 @@ def require_tenant_admin(principal: Principal = Depends(current_principal)) -> P
 
     Distinct from `require_admin`, which is the PLATFORM operator's credential for global
     reference data. This one is about authority inside one tenant.
+
+    THE RULE FOR WHAT TAKES THIS GATE. `current_org` decides only READ vs WRITE, so a
+    member's write token reaches every route that depends on it. Two kinds of route must
+    not: one whose RESPONSE carries a credential (the org key, an API token, the assuror's
+    engagement token, a PACT partner's client secret), because handing a member a
+    credential is handing them whatever that credential can do; and one that decides who
+    else may act (users, tokens, partners, where a partner's events go). `models.User`
+    promises a member only "read and write inventory data".
     """
     if not principal.may_administer:
         raise HTTPException(
@@ -738,7 +746,8 @@ def rotate_api_key(principal: "Principal" = Depends(require_tenant_admin),
     — scopes 'admin', `may_administer` True. Gated on `current_org` it was a complete
     privilege escalation: a member-role write token was refused POST /users with 403,
     called this, was handed the org key, and created users with it. Reproduced before
-    this fix, and pinned by `test_identity_escalation.py`.
+    this fix, and pinned by `test_identity.py::
+    test_a_write_token_cannot_obtain_the_organisation_key`.
     """
     org = principal.org
     from .services.calc import _utcnow_iso
@@ -2886,12 +2895,19 @@ def conclude_engagement(engagement_id: int, request: Request,
 
 @app.post("/assurance/engagements/{engagement_id}/grant_access")
 def grant_assurance_access(engagement_id: int,
-                           org: Organisation = Depends(current_org),
+                           principal: "Principal" = Depends(require_tenant_admin),
                            db: Session = Depends(get_db)):
     """Mint a read-only token so an external assuror can view the engagement +
-    the run's lineage WITHOUT an org key."""
+    the run's lineage WITHOUT an org key.
+
+    TENANT ADMIN, NOT MERELY WRITE. The response IS a credential, and minting one
+    overwrites `access_token_hash`, so the assuror's existing token stops working at once.
+    Gated on `current_org`, a member's write token could do both: hand itself a reader
+    for the engagement, and silently cut the assuror off mid-engagement. Pinned by
+    `tests/test_credential_emitters.py`.
+    """
     import secrets
-    from .services.calc import _utcnow_iso  # noqa: F401
+    org = principal.org
     eng = _own_engagement(db, org, engagement_id)
     token = secrets.token_urlsafe(32)
     eng.access_token_hash = _hash_key(token)
@@ -2903,7 +2919,17 @@ def grant_assurance_access(engagement_id: int,
 def _engagement_for_reader(db: Session, engagement_id: int,
                            x_api_key: Optional[str], x_assurance_token: Optional[str]):
     """Resolve an engagement for either the owning org (X-API-Key) or an
-    assuror holding the engagement's read-only token (X-Assurance-Token)."""
+    assuror holding the engagement's read-only token (X-Assurance-Token).
+
+    The owner path goes through `_resolve_principal`, the one place a credential becomes
+    a principal. It used to look the org up by `api_key_hash` itself, which did two
+    things wrong at once: it never checked `api_key_revoked`, so a key the tenant had
+    revoked as a kill switch still read the engagement and its lineage; and it knew only
+    the org key, so a read token issued to the tenant's own auditor user — the credential
+    `POST /tokens` exists to provide instead of the org key — was refused its own
+    engagement. Every credential type now gets the same revocation, expiry, suspension
+    and tenant checks here as on every other route.
+    """
     import hmac
     from .models import AssuranceEngagement
     eng = db.get(AssuranceEngagement, engagement_id)
@@ -2918,10 +2944,14 @@ def _engagement_for_reader(db: Session, engagement_id: int,
             _bind_tenant(eng.organisation_id)
             return eng, "assuror"
         if x_api_key:
-            o = db.query(Organisation).filter(
-                Organisation.api_key_hash == _hash_key(x_api_key)).first()
-            if o and eng.organisation_id == o.id:
-                _bind_tenant(o.id)
+            # `_resolve_principal`'s own 401s say WHY (revoked, expired, suspended). They
+            # are swallowed into the one 401 below: raised only for an engagement that
+            # exists, they would tell a caller holding a dead credential which ids are real.
+            try:
+                principal = _resolve_principal(x_api_key, db)
+            except HTTPException:
+                principal = None
+            if principal is not None and principal.org.id == eng.organisation_id:
                 return eng, "owner"
     raise HTTPException(status_code=401, detail="valid X-API-Key (owner) or X-Assurance-Token required")
 
@@ -3179,31 +3209,39 @@ async def resolve_crosswalk_chain(request: Request,
 @app.post("/pact/clients")
 def create_pact_client(request: Request,
                        body: Optional[PactClientBody] = None,
-                       org: Organisation = Depends(current_org),
+                       principal: Principal = Depends(require_tenant_admin),
                        db: Session = Depends(get_db)):
     """Mint client credentials for one data recipient.
 
     Separate from the tenant X-API-Key: a partner must be revocable without
     touching the owner's own access.
+
+    TENANT ADMIN, NOT MERELY WRITE. The response carries a client secret that exchanges
+    at `/auth/token` for a bearer reading every footprint this tenant publishes. Gated on
+    `current_org`, a member's write token could mint one and hand the tenant's published
+    data to a party nobody with authority over access had approved.
     """
     from .services.pact_host import create_client
     _reject_narrative_query_params(request, "partner_name")
     return JSONResponse(create_client(
-        db, org.id, body.partner_name if body else None))
+        db, principal.org.id, body.partner_name if body else None))
 
 
 @app.post("/pact/clients/{client_id}/revoke")
 def revoke_pact_client(client_id: str,
-                       org: Organisation = Depends(current_org),
+                       principal: Principal = Depends(require_tenant_admin),
                        db: Session = Depends(get_db)):
     """Revoke one partner's client credentials and invalidate its live tokens.
 
     The promise that a partner is revocable without touching the owner's own access had
     no route behind it, and `PactClient.revoked` was written by nothing. Scoped to the
     calling organisation: one tenant cannot revoke another's partner.
+
+    TENANT ADMIN, the same gate as `POST /tokens/{id}/revoke`: cutting off a partner is
+    deciding who may read this tenant's data, not editing inventory.
     """
     from .services.pact_host import revoke_client
-    out = revoke_client(db, org.id, client_id)
+    out = revoke_client(db, principal.org.id, client_id)
     if not out["revoked"]:
         raise HTTPException(status_code=404, detail=out["reason"])
     return JSONResponse(out)
@@ -5037,7 +5075,13 @@ def _register_list_endpoints():
         return handler
 
     # Paths whose rows describe WHO MAY ACT rather than what was measured.
-    _ADMIN_ONLY = {"/users", "/tokens"}
+    #
+    # `/pact/clients` is the PACT host's access list: which outside parties may read this
+    # tenant's published footprints, whether each grant is still live, and each one's
+    # `client_id` — the public half of the credential pair `/auth/token` accepts. It is
+    # `/tokens` for partners (label -> partner_name, revoked_at -> revoked), and every
+    # route that acts on a row of it (mint, revoke, recipient) is already admin-only.
+    _ADMIN_ONLY = {"/users", "/tokens", "/pact/clients"}
 
     for path, model, name in specs:
         app.add_api_route(
