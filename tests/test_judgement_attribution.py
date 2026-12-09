@@ -853,7 +853,8 @@ def test_a_token_minted_before_issuance_was_recorded_is_unknown_not_clean(env):
 # --- what the engagement and the register show --------------------------------------------
 
 def test_the_engagement_shows_who_raised_answered_and_concluded(env):
-    """Including to the assuror, reading with the engagement's read-only token."""
+    """To the tenant as recorded; to the assuror, reading with the engagement's read-only
+    token, as roles, never a person's email (tests/test_assuror_sees_role_only.py)."""
     eid = _engagement(env)
     fid = env.c.post(f"/assurance/engagements/{eid}/findings", headers=env.admin,
                      params={"severity": "minor"},
@@ -865,12 +866,15 @@ def test_the_engagement_shows_who_raised_answered_and_concluded(env):
                params={"opinion": "qualified"})
     tok = env.c.post(f"/assurance/engagements/{eid}/grant_access",
                      headers=env.admin).json()["assurance_token"]
-    view = env.c.get(f"/assurance/engagements/{eid}",
-                     headers={"X-Assurance-Token": tok}).json()
-    assert view["engagement"]["concluded_by"] == env.expect["firm"]
-    f = {x["id"]: x for x in view["findings"]}[fid]
-    assert f["raised_by"] == "org_key"
-    assert f["resolved_by"] == f"user:{PERSON}" and f["resolved_at"]
+    for hdr, expect in (
+            (env.admin, (env.expect["firm"], "org_key", f"user:{PERSON}")),
+            ({"X-Assurance-Token": tok}, ("tenant API token (no named user)",
+                                          "tenant organisation key", "tenant member"))):
+        view = env.c.get(f"/assurance/engagements/{eid}", headers=hdr).json()
+        f = {x["id"]: x for x in view["findings"]}[fid]
+        assert (view["engagement"]["concluded_by"], f["raised_by"], f["resolved_by"]) \
+            == expect
+        assert f["resolved_at"]
 
 
 def test_the_register_shows_who_disposed_each_finding(env):

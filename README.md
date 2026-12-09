@@ -121,6 +121,9 @@ The external assuror's read-only token expires: 180 days after the grant by
 default (`valid_days`, 1–365), and never later than 60 days after the
 engagement is concluded, the period ISSA 5000 (A180) allows for assembling the
 final engagement file. The engagement view shows the tenant when it stops.
+The assuror reads who acted as a role (`tenant admin`, `tenant member`, a
+token, the organisation key), never a person's email; the tenant's own
+credentials read the recorded actor.
 
 ## Quickstart
 

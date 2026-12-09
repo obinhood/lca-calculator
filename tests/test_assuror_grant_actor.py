@@ -78,12 +78,14 @@ def test_the_grant_names_its_principal_on_every_surface(env, who):
             exported["access_granted_actor_user_id"]) == (actor, uid)
     assert _unknown_notes(body.json()) == []        # recorded, so nothing to explain
 
-    # The assuror is shown which tenant credential issued their access, as they are
-    # shown which one entered the opinion (`concluded_by`).
+    # The assuror is shown what issued their access, as they are shown what entered the
+    # opinion (`concluded_by`): as a role, never a person's email
+    # (tests/test_assuror_sees_role_only.py).
     mine = env.c.get(f"/assurance/engagements/{env.eng}",
                      headers={A: r.json()["assurance_token"]})
     assert mine.status_code == 200, mine.text
-    assert mine.json()["engagement"]["assuror_access"]["granted_by"] == actor
+    assert mine.json()["engagement"]["assuror_access"]["granted_by"] == \
+        {"admin": "tenant admin", "owner": "tenant organisation key"}[who]
 
 
 # --- 2. it outlives the token ----------------------------------------------------------------
