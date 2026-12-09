@@ -1,12 +1,19 @@
-import io
 import pandas as pd
+
+from .csv_identifiers import read_csv_keeping_text
 
 CANON_COLUMNS = [
     "date","category","subcategory","description","quantity","unit","geo","source_file"
 ]
 
+# The columns a factor is matched on, read as the text in the file (csv_identifiers).
+# Inferred, a geography "NA" (Namibia) was read as missing and stored as the default,
+# GB; a NAICS code beside a blank cell became "111110.0"; SIC "01" became "1". The
+# headers are matched before the mapping below renames country/region to geo.
+IDENTIFIER_COLUMNS = {"category", "subcategory", "geo", "country", "region"}
+
 def parse_csv(file_bytes: bytes, filename: str) -> pd.DataFrame:
-    df = pd.read_csv(io.BytesIO(file_bytes))
+    df = read_csv_keeping_text(file_bytes, IDENTIFIER_COLUMNS)
     # Normalise headers
     df.columns = [c.strip().lower() for c in df.columns]
     # Minimal mapping heuristics
@@ -22,10 +29,13 @@ def parse_csv(file_bytes: bytes, filename: str) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = None
 
-    # Normalise string columns: missing cells become "" — never the string
-    # "nan", which would defeat exact factor matching downstream.
+    # Normalise string columns: missing cells become "" — never the string "nan",
+    # which would defeat exact factor matching downstream. The identifier columns hold
+    # the file's text (a blank is "", and "NA" is Namibia); description and unit are
+    # read with pandas' default missing values and keep the old handling.
     for col in ("category", "subcategory", "description", "unit", "geo"):
         df[col] = df[col].fillna("").astype(str).str.strip()
+    for col in ("description", "unit"):
         df.loc[df[col].str.lower() == "nan", col] = ""
 
     # Ensure types

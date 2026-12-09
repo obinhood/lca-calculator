@@ -15,6 +15,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import DeliverabilityLink, GranularCertificate, HourlyGridIntensity, HourlyLoad
+from .csv_identifiers import misreadings_among
 from .hourly_time import _hour_key, _hours_between, _on_the_hour, _parse_hour, hour_start_key
 
 
@@ -61,6 +62,15 @@ def _load_by_hour(db: Session, organisation_id: int,
     Neither is guessable, so the whole hour is withheld from scoring — like an unmetered
     hour, it makes coverage incomplete — and every such meter-hour is reported with what
     is stored. Nothing is summed and nothing is dropped silently.
+
+    ONE METER UNDER TWO NAMES — THE HOUR IS WITHHELD TOO
+    The CSV upload used to let pandas type the metering_point column, so one meter could
+    be stored as "1001" by one file and "1001.0" by the next (a blank cell beside it),
+    "007" as "7", a meter named "NA" as "default". Summed, its hour counted twice and
+    read complete. An hour two metering points both hold is withheld when one may be the
+    other as an earlier upload misread it, and that one's row was written before ids
+    were read as text (see _one_meter_two_names). Two ids both stored as given are two
+    meters, and are summed.
     """
     rows = db.query(HourlyLoad).filter(
         HourlyLoad.organisation_id == organisation_id).all()
@@ -92,6 +102,8 @@ def _load_by_hour(db: Session, organisation_id: int,
                           "stored as a time that is not the start of a UTC hour (part of "
                           "an hour, or a date with no time); it cannot stand for the hour"),
             })
+    for hour, entries in _one_meter_two_names(meter_hours).items():
+        ambiguous[hour].extend(entries)
 
     for (point, _entity, hour), held in meter_hours.items():
         if hour in ambiguous:
@@ -106,6 +118,59 @@ def _load_by_hour(db: Session, organisation_id: int,
             quality["flag_capable_kwh"] += r.kwh or 0.0
     unreadable.sort(key=lambda u: (u["metering_point"] or "", u["stored_as"] or "", u["id"]))
     return dict(by_hour), points, unreadable, quality, dict(ambiguous)
+
+
+def _one_meter_two_names(meter_hours: dict) -> dict:
+    """{hour: [entries]} for each hour two metering points of one entity both hold, where
+    one may be an earlier upload's misreading of the other (csv_identifiers
+    .could_be_misread) and that one's row was not stored as given.
+
+    Direction matters. A stored "7.0" or "7" written before ids were read as text may be
+    meter "007"; a stored "007" never is meter "7" misread (pandas adds no zeros). Every
+    meter in the pair is listed with its rows, so the misread rows can be deleted — or,
+    if they are two meters, the older one's hours uploaded again to be stored as given.
+    """
+    suspects = defaultdict(set)              # stored id -> ids it may be a misreading of
+    for stored, given in misreadings_among({p for (p, _e, _h) in meter_hours}):
+        suspects[stored].add(given)
+    if not suspects:
+        return {}
+    involved = set(suspects) | {g for gs in suspects.values() for g in gs}
+    held_at = defaultdict(dict)              # (entity, hour) -> {metering point: rows}
+    for (point, entity, hour), held in meter_hours.items():
+        if point in involved:
+            held_at[(entity, hour)][point] = held
+    out = defaultdict(list)
+    for (_entity, hour), by_point in held_at.items():
+        pair = defaultdict(set)
+        for stored, givens in suspects.items():
+            rows = by_point.get(stored)
+            if rows is None or all(r.metering_point_verbatim for r in rows):
+                continue
+            for given in givens & by_point.keys():
+                pair[stored].add(given)
+                pair[given].add(stored)
+        for point in sorted(pair):
+            held = sorted(by_point[point], key=lambda x: (x.hour_start, x.id))
+            out[hour].append({
+                "hour": hour, "metering_point": point,
+                "ids": [x.id for x in held],
+                "stored_as": [x.hour_start for x in held],
+                "kwh": [x.kwh for x in held],
+                "may_be_the_same_meter_as": sorted(pair[point]),
+                # True = stored as the source gave it; None = written before ids were
+                # read as text, so whether it was rewritten is unknown.
+                "id_read_as_text": [x.metering_point_verbatim for x in held],
+                "reason": (
+                    "two metering points hold this hour and one may be the other as an "
+                    "earlier upload stored it — it read meter ids as numbers or blanks "
+                    "('007' became '7', '1001' beside a blank cell '1001.0', 'NA' the "
+                    "default meter). Summing them could count one meter twice and "
+                    "choosing one would be a guess. Delete the misread rows (DELETE "
+                    "/hourly/loads/{id}), or if they are two meters, upload the hours "
+                    "whose id_read_as_text is null again"),
+            })
+    return dict(out)
 
 
 def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional[int],

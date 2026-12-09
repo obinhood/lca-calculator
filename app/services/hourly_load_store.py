@@ -24,6 +24,13 @@ An overwrite that updated `kwh` but left `source_file`, `source_format`, `source
 or `estimated_kwh` from the previous writer would describe a figure it no longer holds
 — a Green Button hour overwritten by a CSV row would keep claiming the utility had
 flagged it as estimated. So the upsert sets all of them together.
+
+THE METERING POINT IS STORED AS ITS SOURCE GAVE IT
+Every writer passes the id exactly as its source spelled it: the CSV upload reads that
+column as text (csv_identifiers); Green Button names the meter by query or by href. So
+every write marks the row `metering_point_verbatim`, overwrites included: the row then
+holds this source's figure under this source's id. A row left unmarked was written when
+the CSV upload let pandas type the column, and the matcher treats its id as unknown.
 """
 import math
 from typing import Optional
@@ -100,12 +107,14 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
         HourlyLoad.entity_id.is_(None)).first()
     if existing is None:
         db.add(HourlyLoad(organisation_id=organisation_id, metering_point=metering_point,
+                          metering_point_verbatim=True,
                           hour_start=key, kwh=value, grid_region=grid_region,
                           source_file=source_file, source_format=source_format,
                           source_ref=source_ref, estimated_kwh=estimated_kwh,
                           created_at=_utcnow_iso()))
         return None, None
     previous = existing.kwh
+    existing.metering_point_verbatim = True
     existing.kwh, existing.grid_region = value, grid_region
     existing.source_file = source_file
     existing.source_format = source_format

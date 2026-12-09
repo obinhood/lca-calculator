@@ -72,8 +72,9 @@ def _coverage_warning(hours_with_load: int, expected_hours: int, ambiguous: dict
             parts.append(
                 f"{len(ambiguous)} of the missing hours have load data that is withheld "
                 f"as ambiguous (see ambiguous_load): a meter-hour stored more than once, "
-                f"or a row that does not start on a UTC hour. It is neither summed nor "
-                f"guessed.")
+                f"a row that does not start on a UTC hour, or one meter's hour that may "
+                f"be stored under two ids an earlier upload read differently. It is "
+                f"neither summed nor guessed.")
     if unreadable:
         named = "; ".join(f"meter {u['metering_point']!r} at {u['stored_as']!r} "
                           f"({u['kwh']} kWh)" for u in unreadable[:10])
@@ -117,7 +118,8 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         return {"available": False, "period_id": period_id,
                 "reason": ("every hour of load data in this period is withheld as "
                            "ambiguous (see ambiguous_load); nothing can be scored until "
-                           "each meter-hour is stored once, on the hour") if ambiguous
+                           "each meter-hour is stored once, on the hour, under one "
+                           "id") if ambiguous
                           else (f"no readable hourly load data for this period; "
                                 f"{len(unreadable)} stored load row(s) have an hour_start "
                                 f"that cannot be read and may belong to it (see "

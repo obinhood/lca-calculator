@@ -1593,6 +1593,12 @@ class HourlyLoad(Base):
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
     entity_id = Column(Integer, ForeignKey("reporting_entities.id"), nullable=True)
     metering_point = Column(String, nullable=False, default="default")
+    # TRUE = `metering_point` is the id exactly as the source gave it (every writer since
+    # the CSV upload read identifiers as text). NULL = written before: the CSV upload let
+    # pandas type the column, so "007" may be stored as "7", "1001" as "1001.0", and a
+    # meter named "NA" as "default". Unknown, not "no" — the matcher withholds an hour
+    # such a row shares with an id it may be a misreading of (csv_identifiers).
+    metering_point_verbatim = Column(Boolean, nullable=True)
     hour_start = Column(String, nullable=False)       # ISO-8601 UTC, start of the hour
     kwh = Column(Float, nullable=False)
     grid_region = Column(String, nullable=False)

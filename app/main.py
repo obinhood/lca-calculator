@@ -1,6 +1,5 @@
 import hashlib
 import json as _json
-from io import BytesIO as io_BytesIO
 import math
 import secrets
 from typing import Optional
@@ -4141,13 +4140,18 @@ def upload_hourly_load(file: UploadFile = File(...),
     A row that cannot be parsed is REJECTED and reported, never coerced to zero — an
     hour silently scored as zero load would count as perfectly matched. Capped at
     MAX_UPLOAD_BYTES and MAX_UPLOAD_ROWS, like the activity upload.
+
+    `metering_point` and `grid_region` are stored as the text in the file: "007" is
+    meter "007", "NA" is meter "NA", and a meter column with a blank cell does not turn
+    "1001" into "1001.0". Only a blank metering_point cell means the default meter.
     """
+    from .services.csv_identifiers import read_csv_keeping_text, text_cell
     from .services.hourly_load_store import store_csv_rows
     raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
-        df = pd.read_csv(io_BytesIO(raw))
+        df = read_csv_keeping_text(raw, {"metering_point", "grid_region"})
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"could not parse CSV: {exc}")
     if len(df) > MAX_UPLOAD_ROWS:
@@ -4158,13 +4162,12 @@ def upload_hourly_load(file: UploadFile = File(...),
     if missing:
         raise HTTPException(status_code=400,
                             detail=f"CSV is missing required column(s): {sorted(missing)}")
-    # pandas reads an empty cell as NaN, and NaN is TRUTHY — so `x or ""` yields the
-    # string "nan", which passes an emptiness check and would store a load row against a
-    # region called "nan" that can never match a certificate. This is the same trap
-    # services/ingestion.py documents.
+    # hour_start is read with pandas' default missing values, so an empty cell is NaN —
+    # TRUTHY, so `x or ""` would yield "nan" (_csv_str). The two identifier columns are
+    # read as text (csv_identifiers): a blank cell is "", and no spelling is blank.
     records = [(int(i), _csv_str(row.get("hour_start")), row.get("kwh"),
-                _csv_str(row.get("grid_region")),
-                _csv_str(row.get("metering_point")) or "default")
+                text_cell(row.get("grid_region")),
+                text_cell(row.get("metering_point")) or "default")
                for i, row in df.iterrows()]
     result = store_csv_rows(db, org.id, records, file.filename)
     db.commit()
@@ -5146,11 +5149,12 @@ def delete_hourly_load(load_id: int, reason: str = Query("correction"),
 
     A meter-hour stored more than once is withheld from the hourly Scope 2 report, and a
     row whose hour_start cannot be read keeps its coverage incomplete; no upload may
-    overwrite either, because which row a new figure would replace is unknown. Both are
-    listed by id in the report (`ambiguous_load`, `malformed_load`), and this removes the
-    wrong one. Scoped to the calling organisation and, like every DELETE, refused to a
-    read-only credential. No calculation run freezes hourly load, so this is always a
-    hard delete.
+    overwrite either, because which row a new figure would replace is unknown. An hour
+    held under two metering points, one of which an earlier upload may have misread from
+    the other ("1001.0" beside "1001"), is withheld too. All are listed by id in the
+    report (`ambiguous_load`, `malformed_load`), and this removes the wrong one. Scoped
+    to the calling organisation and, like every DELETE, refused to a read-only
+    credential. No calculation run freezes hourly load, so this is always a hard delete.
     """
     if reason not in _lifecycle.REDACTION_REASONS:
         raise HTTPException(
