@@ -1,7 +1,7 @@
 """hourly loads: store each hour under one canonical UTC key
 
 Revision ID: 431092e0db2e
-Revises: 4c86c4316605
+Revises: f3a4218309cf
 Create Date: 2026-12-03 23:00:00.000000
 
 Every writer now stores `hourly_loads.hour_start` as the canonical UTC hour
@@ -39,7 +39,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = '431092e0db2e'
-down_revision: str = '4c86c4316605'
+down_revision: str = 'f3a4218309cf'
 branch_labels = None
 depends_on = None
 
