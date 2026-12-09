@@ -54,8 +54,10 @@ Deprecated.
   * Each (partner, head) has at most one outbox row: `pact_outbound_events.published_pf_id`
     is unique per partner, and the insert ignores a conflict. So every pass may look
     again, and does. A row that is pending, in flight or delivered counts as told. A DEAD
-    one (abandoned, undeliverable, failed) told nobody, so the next pass that wants that
-    pair revives it rather than counting it (`_queue`).
+    LETTER told nobody, and the next pass that wants that pair judges it by why it died
+    (`_queue`): `dead` (transient failures) is revived; `undeliverable` (configuration)
+    only once the partner's endpoint has been configured since; `failed` (the partner
+    refused the event) never — an admin's requeue is the way to send it again.
 
 WHY TWO LOOKS, EACH AFTER A COMMIT
 ----------------------------------
@@ -79,7 +81,8 @@ WHO GETS WHAT
   * A holder with no events endpoint configured is still queued: the worker files the row
     `undeliverable` (no_recipient_endpoint) in the admin's outbox — it is NOT delivered —
     and it can be requeued once an endpoint is configured; the partner's next read that
-    wants it revives it too. Skipping it would be silent.
+    wants it, after the endpoint is configured, revives it too. Skipping it would be
+    silent.
 """
 import json
 import logging
@@ -88,7 +91,8 @@ from typing import Dict, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
 
-from ..models import PactClient, PactFootprintHolding, PactOutboundEvent, ProductFootprint
+from ..models import (PactClient, PactFootprintHolding, PactOutboundEvent,
+                      PactRecipientEndpoint, ProductFootprint)
 from . import pact_outbound as _outbound
 
 VIAS = ("list", "get", "request")
@@ -231,28 +235,56 @@ def _live_holdings(db: Session, organisation_id: int, pf_ids) -> Dict[int, set]:
     return out
 
 
+def _revivable(status: str, closed_at: Optional[str],
+               configured_at: Optional[str]) -> bool:
+    """Whether a dead letter wanted again is worth sending again. See `_queue`."""
+    if status == "dead":                    # transient: the partner may answer now
+        return True
+    if status == "undeliverable":           # configuration: only if it has changed since
+        return bool(closed_at and configured_at and configured_at > closed_at)
+    return False                            # failed: the partner refused this very event
+
+
 def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
            source: Optional[str]) -> int:
     """Queue one PublishedEvent per (partner, head) the partner has not been told. Partners
     told of the same head in one pass share its CloudEvent and bytes. Returns how many rows
     were added or revived. Writes nothing when every pair is already told. Does NOT commit.
 
-    TOLD means a row that is pending, in flight or delivered. A DEAD row — abandoned after
-    the retry window, undeliverable for want of an endpoint, or failed — told nobody, and
-    letting it stand would suppress this notice for good: the one row per (partner, head)
-    is the idempotency key. So a dead row is REVIVED: back to pending, due now, a fresh
-    retry budget and abandonment window, its error cleared. Compare-and-set on the status
-    it was read with, so two readers revive it once, and a row the worker or an admin's
-    requeue moved meanwhile is left alone.
+    TOLD means any row for the pair: the one row per (partner, head) is the idempotency
+    key, so a pair with a row is never queued a second row. A row that is pending, in
+    flight or delivered is left as it is. A DEAD LETTER told nobody, and is judged by why:
+
+      dead           retries exhausted, or abandoned 72 hours after acceptance: every
+                     failure was transient, so it is REVIVED.
+      undeliverable  blocked on configuration. Sent again unchanged it fails again, so it
+                     is revived only if the partner's recipient endpoint was configured
+                     (`PactRecipientEndpoint.updated_at`, written by every PUT) AFTER the
+                     row closed. A fix this database cannot see — the encryption key set
+                     in the worker's environment, the partner re-authorising our
+                     credentials on its side — is an admin's requeue.
+      failed         the partner refused THIS event (a 4xx or a redirect), or its
+                     credentials were revoked. The same bytes would be refused again, so it
+                     is NOT revived; it stays in the dead-letter queue with its evidence
+                     until an admin requeues it. A newer head is a different notice, with
+                     a row of its own.
+
+    REVIVED is `pact_outbound.rearm_values`, exactly as an admin's requeue: back to
+    pending, due now, a fresh retry budget and abandonment window. The row's last error is
+    kept until its next attempt replaces it, and every attempt is in
+    `pact_delivery_attempts`. Compare-and-set on the status and `closed_at` it was judged
+    by, so two readers revive it once, and a row the worker or an admin's requeue moved
+    meanwhile — even one that died again since — is left alone.
     """
     from .pact_host import build_published_event
     pairs = {(c, h) for c, hs in wants.items() for h in hs}
     if not pairs:
         return 0
     told, dead = set(), []
-    for rid, c, h, status in db.query(
+    for rid, c, h, status, closed in db.query(
             PactOutboundEvent.id, PactOutboundEvent.pact_client_id,
-            PactOutboundEvent.published_pf_id, PactOutboundEvent.status).filter(
+            PactOutboundEvent.published_pf_id, PactOutboundEvent.status,
+            PactOutboundEvent.closed_at).filter(
             PactOutboundEvent.pact_client_id.in_({c for c, _ in pairs}),
             PactOutboundEvent.published_pf_id.in_({h for _, h in pairs})).order_by(
             PactOutboundEvent.id).all():
@@ -260,22 +292,21 @@ def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
             continue
         told.add((c, h))
         if status in _outbound.DEAD_LETTER_STATUSES:
-            dead.append((rid, c, h, status))
+            dead.append((rid, c, h, status, closed))
+    blocked = {c for _, c, _, status, _ in dead if status == "undeliverable"}
+    configured = dict(db.query(PactRecipientEndpoint.pact_client_id,
+                               PactRecipientEndpoint.updated_at).filter(
+        PactRecipientEndpoint.pact_client_id.in_(blocked))) if blocked else {}
     now = _outbound.utcnow()
     now_iso, until = _outbound.iso(now), _outbound.abandon_after(now)
     revived = 0
-    for rid, c, h, status in dead:
+    for rid, c, h, status, closed in dead:
+        if not _revivable(status, closed, configured.get(c)):
+            continue
         n = db.query(PactOutboundEvent).filter(
-            PactOutboundEvent.id == rid, PactOutboundEvent.status == status).update(
-            {PactOutboundEvent.status: "pending",
-             PactOutboundEvent.attempt_count: 0,
-             PactOutboundEvent.next_attempt_at: now_iso,
-             PactOutboundEvent.closed_at: None,
-             PactOutboundEvent.abandon_after: until,
-             PactOutboundEvent.last_error: None,
-             PactOutboundEvent.last_error_class: None,
-             PactOutboundEvent.last_status_code: None},
-            synchronize_session=False)
+            PactOutboundEvent.id == rid, PactOutboundEvent.status == status,
+            PactOutboundEvent.closed_at == closed).update(
+            _outbound.rearm_values(now), synchronize_session=False)
         if n:
             revived += 1
             log.info("pact published event revived", extra={"fields": {

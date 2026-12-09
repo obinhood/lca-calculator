@@ -8,12 +8,15 @@ company, two imports of one chain committing at once, and a notice that died.
   * Two imports of one chain can each look before the other commits. Each import re-runs
     supersession, BOTH directions, after its own commit (pact_store._after_commit), so
     whichever commits second deprecates what the first could not see.
-  * One outbox row per (partner, head) is the idempotency key, so a DEAD row — abandoned,
-    undeliverable, failed — must not count as told: it told nobody. It is revived.
+  * One outbox row per (partner, head) is the idempotency key, so a DEAD row told nobody
+    and letting it stand would suppress the notice for good. A `dead` one (transient
+    failures) is revived; an `undeliverable` one once its endpoint is configured; one the
+    partner refused (`failed`) is not — test_pact_refused_notice.py.
 The failed post-commit look (503) is in test_pact_published_chain.py.
 """
 import json
 import logging
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import event
@@ -23,7 +26,7 @@ from app.services import pact_holdings as H
 from app.services import pact_outbound as O
 from app.services import pact_store as S
 from tests.pact_outbound_util import (  # noqa: F401  (env is a fixture)
-    ACCEPTED_AT, FakeTransport, env, _configure, _deliver,
+    ACCEPTED_AT, NOW, FakeTransport, env, _configure, _deliver,
 )
 from tests.test_pact_host import _doc
 from tests.test_pact_published_chain import (  # noqa: F401  (file_env is a fixture)
@@ -217,12 +220,17 @@ DIED = dict(attempt_count=9, next_attempt_at=None, closed_at="2027-02-27T00:00:0
             last_error_class="http_status", last_status_code=503)
 
 
-@pytest.mark.parametrize("status", ["dead", "undeliverable", "failed"])
+@pytest.mark.parametrize("status, configure", [
+    ("dead", False),                 # transient failures: the partner may answer now
+    ("undeliverable", True),         # configuration, and the endpoint was set since
+])
 def test_a_dead_notice_is_revived_when_its_partner_is_handed_the_old_footprint_again(
-        env, status, caplog):
+        env, status, configure, caplog):
     d0, n, row = _notice(env)
     payload, row_id = row.payload, row.id
     _set(env, row_id, status=status, **DIED)
+    if configure:                    # at ACCEPTED_AT, after DIED closed the row
+        assert _configure(env).status_code == 200
     with caplog.at_level(logging.INFO, logger="app.services.pact_holdings"):
         assert _get(env, env["creds"], d0).status_code == 200
     (back,) = _published(env)
@@ -230,10 +238,41 @@ def test_a_dead_notice_is_revived_when_its_partner_is_handed_the_old_footprint_a
     assert (back.status, back.attempt_count) == ("pending", 0)
     assert back.next_attempt_at == O.iso(ACCEPTED_AT)
     assert back.abandon_after == O.abandon_after(ACCEPTED_AT)
-    assert (back.closed_at, back.last_error, back.last_error_class,
-            back.last_status_code) == (None, None, None, None)
+    assert back.closed_at is None
+    # Why it died is kept until its next attempt says otherwise, as a requeue keeps it.
+    assert (back.last_error, back.last_error_class, back.last_status_code) == (
+        DIED["last_error"], DIED["last_error_class"], DIED["last_status_code"])
     (rec,) = [r for r in caplog.records if r.getMessage() == "pact published event revived"]
     assert rec.fields["outbound_event_id"] == row_id and rec.fields["was"] == status
+
+
+@pytest.mark.parametrize("status, configure", [
+    ("failed", False),               # the partner refused this very event
+    ("failed", True),                # ... and a new endpoint does not change that
+    ("undeliverable", False),        # configuration, unchanged
+])
+def test_a_dead_notice_that_would_die_again_is_left_as_it_is_when_wanted_again(
+        env, status, configure, caplog):
+    d0, n, row = _notice(env)
+    if configure:
+        assert _configure(env).status_code == 200
+    _set(env, row.id, status=status, **DIED)
+    with caplog.at_level(logging.INFO, logger="app.services.pact_holdings"):
+        assert _get(env, env["creds"], d0).status_code == 200
+    (same,) = _published(env)
+    assert same.id == row.id
+    assert {k: getattr(same, k) for k in DIED} == DIED and same.status == status
+    assert [r for r in caplog.records if r.getMessage() == "pact published event revived"] == []
+
+
+def test_an_undeliverable_notice_is_not_revived_by_an_endpoint_configured_before_it_died(env):
+    d0, n, row = _notice(env)
+    assert _configure(env).status_code == 200                 # at ACCEPTED_AT, 11:59
+    _set(env, row.id, status="undeliverable", **dict(DIED, closed_at=O.iso(NOW)))
+    assert _get(env, env["creds"], d0).status_code == 200
+    (same,) = _published(env)
+    assert (same.status, same.closed_at, same.last_error) == (
+        "undeliverable", O.iso(NOW), DIED["last_error"])
 
 
 @pytest.mark.parametrize("status, lease", [
@@ -304,14 +343,17 @@ def test_two_readers_revive_a_dead_notice_once(file_env):
     assert {k: getattr(same, k) for k in theirs} == theirs
 
 
-def test_an_undeliverable_notice_is_delivered_once_an_endpoint_exists_and_it_reads_again(env):
+def test_an_undeliverable_notice_is_delivered_once_an_endpoint_exists_and_it_reads_again(
+        env, monkeypatch):
     d0, n, _ = _notice(env)
     t = FakeTransport()
-    _deliver(env, t)
+    _deliver(env, t)                                       # filed undeliverable at NOW
     assert _published(env)[0].status == "undeliverable" and t.event_calls() == []
+    later = NOW + timedelta(minutes=5)
+    monkeypatch.setattr(O, "utcnow", lambda: later)        # the admin configures after
     assert _configure(env).status_code == 200
     assert _get(env, env["creds"], d0).status_code == 200
-    _deliver(env, t)
+    _deliver(env, t, now=later)
     (done,) = _published(env)
     assert done.status == "delivered"
     (call,) = t.event_calls()
