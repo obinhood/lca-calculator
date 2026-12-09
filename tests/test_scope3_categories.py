@@ -848,13 +848,18 @@ def test_activities_scope_endpoint_is_org_scoped(client):
     with Session() as s:
         assert s.get(ActivityRecord, ids["B"]).scope is None
 
-    # And B's own call cannot reach A's row even by explicit id.
+    # And B's own call cannot reach A's row even by explicit id. Nor is it narrowed to
+    # B's row beside it, which a 200 would have let B believe declared both: the whole
+    # request is refused, with the answer a missing id gets (tests/
+    # test_declarations_all_or_nothing.py).
     r = c.post("/activities/scope",
                params={"scope": "3", "activity_ids": f"{ids['A']},{ids['B']}"},
                headers={"X-API-Key": key_b})
-    assert r.json()["activity_ids"] == [ids["B"]]
+    assert r.status_code == 404, r.text
+    assert r.json()["error"]["context"]["activity_ids"] == [ids["A"]]
     with Session() as s:
         assert s.get(ActivityRecord, ids["A"]).scope == "1"
+        assert s.get(ActivityRecord, ids["B"]).scope is None
 
 
 def test_a_declared_scope_is_read_as_explicit_not_assumed(client):

@@ -2235,6 +2235,62 @@ def create_entity(request: Request, name: str = Query(...),
             "note": "Attribute activities to it via POST /activities/entity, then recompute."}
 
 
+# --- Explicit activity ids: ALL OR NOTHING -------------------------------------------
+# Every /activities/* declaration that takes `activity_ids` checks them here, before it
+# writes anything. Filtering the ids by organisation and updating what remained turned an
+# id that was not the caller's — mistyped, or another tenant's — into a 200 over fewer
+# rows than were named, and the preparer believed every listed row was declared.
+
+_MAX_ACTIVITY_ID = 2 ** 63 - 1        # the widest integer key the column can hold
+
+
+def _named_activity_ids(db: Session, org_id: int,
+                        activity_ids: Optional[str]) -> Optional[list]:
+    """The ids an explicit `activity_ids` selector names, sorted and de-duplicated, or
+    None when no selector was given. Refuses the whole request, before any write:
+
+    - 400 for anything but comma-separated decimal integers (so a typo like "1_0" is not
+      read as 10, and an id past the column's range is not a server error), or for a list
+      that names nothing — never read as "no selector", which would widen the request;
+    - 404 for ids that are not this organisation's activities. Another tenant's id and an
+      id that exists nowhere get the same answer, so nothing discloses which exists.
+    """
+    if activity_ids is None:
+        return None
+    parts = [x.strip() for x in activity_ids.split(",") if x.strip()]
+    # Digit count first: int() of a very long string is itself an error, not a number.
+    if not all(p.isascii() and p.isdigit() and len(p.lstrip("0")) <= 19
+               and int(p) <= _MAX_ACTIVITY_ID for p in parts):
+        raise HTTPException(status_code=400,
+                            detail="activity_ids must be comma-separated integers")
+    ids = sorted({int(p) for p in parts})
+    if not ids:
+        raise HTTPException(status_code=400,
+                            detail="activity_ids names no activity — omit it to select in "
+                                   "bulk, or list the ids to declare")
+    found = {i for (i,) in db.query(ActivityRecord.id).filter(
+        ActivityRecord.organisation_id == org_id, ActivityRecord.id.in_(ids))}
+    missing = [i for i in ids if i not in found]
+    if missing:
+        _refuse(404, f"activity not found for this organisation: {missing[:50]} — "
+                     f"nothing was updated", activity_ids=missing[:50],
+                not_found=len(missing))
+    return ids
+
+
+def _refuse_ids_excluded(ids: Optional[list], rows) -> None:
+    """The second half of the all-or-nothing check, once the category/source_file
+    selectors have also applied: an id of this organisation's that they exclude refuses
+    the whole request (400), rather than updating fewer rows than were named."""
+    if ids is None:
+        return
+    excluded = sorted(set(ids) - {a.id for a in rows})
+    if excluded:
+        _refuse(400, f"activity_ids {excluded[:50]} are not selected by the category "
+                     f"or source_file also given — nothing was updated",
+                activity_ids=excluded[:50], excluded=len(excluded))
+
+
 @app.post("/activities/coverage_window")
 def set_activity_coverage_window(
         coverage_start: str = Query(...), coverage_end: str = Query(...),
@@ -2272,37 +2328,15 @@ def set_activity_coverage_window(
         raise HTTPException(status_code=400,
                             detail="coverage_end must not precede coverage_start")
     q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
-    ids = None
-    if activity_ids is not None:
-        try:
-            ids = sorted({int(x) for x in activity_ids.split(",") if x.strip()})
-        except ValueError:
-            raise HTTPException(status_code=400,
-                                detail="activity_ids must be comma-separated integers")
-        if not ids:
-            # Never read as "no selector": that is the whole organisation.
-            raise HTTPException(status_code=400,
-                                detail="activity_ids names no activity — omit it to select "
-                                       "in bulk, or list the ids to declare a window for")
-        found = {i for (i,) in db.query(ActivityRecord.id).filter(
-            ActivityRecord.organisation_id == org.id, ActivityRecord.id.in_(ids))}
-        missing = [i for i in ids if i not in found]
-        if missing:
-            _refuse(404, f"activity not found for this organisation: {missing[:50]} — "
-                         f"nothing was updated", activity_ids=missing[:50],
-                    not_found=len(missing))
+    ids = _named_activity_ids(db, org.id, activity_ids)
+    if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category:
         q = q.filter(ActivityRecord.category == category.strip().lower())
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
-    if ids is not None:
-        excluded = sorted(set(ids) - {a.id for a in rows})
-        if excluded:
-            _refuse(400, f"activity_ids {excluded[:50]} are not selected by the category "
-                         f"or source_file also given — nothing was updated",
-                    activity_ids=excluded[:50], excluded=len(excluded))
+    _refuse_ids_excluded(ids, rows)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.coverage_start, a.coverage_end = cs.isoformat(), ce.isoformat()
@@ -2378,7 +2412,9 @@ def declare_activity_scope(scope: str = Query(...),
     is correctable rather than frozen onto the row forever.
 
     Select by explicit ids, or in bulk by category and/or source_file — the same
-    selectors /activities/series_key and /activities/crosswalk_chain use.
+    selectors /activities/series_key and /activities/crosswalk_chain use. Explicit ids
+    are ALL OR NOTHING, as on every declaration (`_named_activity_ids`): one that is not
+    this organisation's activity is 404, and nothing is updated.
 
     A declaration (and an `unset`) is a judgement, so it records the authenticated
     principal that made it (`scope_actor`, services/attribution.py).
@@ -2405,18 +2441,15 @@ def declare_activity_scope(scope: str = Query(...),
                    "across an entire organisation would assert a scope for activities "
                    "nobody screened")
     q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
-    if activity_ids:
-        try:
-            ids = [int(x) for x in activity_ids.split(",") if x.strip()]
-        except ValueError:
-            raise HTTPException(status_code=400,
-                                detail="activity_ids must be comma-separated integers")
+    ids = _named_activity_ids(db, org.id, activity_ids)
+    if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category:
         q = q.filter(ActivityRecord.category == category)
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
+    _refuse_ids_excluded(ids, rows)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.scope = _value
@@ -3286,6 +3319,9 @@ async def declare_crosswalk_chain(request: Request,
     Once declared, the chain's measured variance is frozen onto each line at the
     next calculation and widens that line's Monte Carlo band when the propagation
     is asked to include it.
+
+    Explicit `activity_ids` are ALL OR NOTHING (`_named_activity_ids`): one that is not
+    this organisation's activity is 404, and nothing is updated.
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
@@ -3305,12 +3341,8 @@ async def declare_crosswalk_chain(request: Request,
                    "chain across an entire organisation would defeat the purpose")
 
     q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
-    if activity_ids:
-        try:
-            ids = [int(x) for x in activity_ids.split(",") if x.strip()]
-        except ValueError:
-            raise HTTPException(status_code=400,
-                                detail="activity_ids must be comma-separated integers")
+    ids = _named_activity_ids(db, org.id, activity_ids)
+    if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category:
         q = q.filter(ActivityRecord.category == category)
@@ -3318,6 +3350,7 @@ async def declare_crosswalk_chain(request: Request,
         q = q.filter(ActivityRecord.source_file == source_file)
 
     rows = q.all()
+    _refuse_ids_excluded(ids, rows)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.crosswalk_chain = _json.dumps(hops)
@@ -3854,31 +3887,30 @@ def declare_series_key(series_key: str = Query(...),
     the authenticated principal that declared it (`series_key_actor`).
 
     Select by explicit ids, or in bulk by category and/or source_file — the same
-    two selectors /activities/coverage_window and /activities/entity use.
+    two selectors /activities/coverage_window and /activities/entity use. Explicit ids
+    are ALL OR NOTHING (`_named_activity_ids`): one that is not this organisation's
+    activity is 404, and nothing is updated.
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
     if not series_key.strip():
         raise HTTPException(status_code=400, detail="series_key must not be empty")
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
-    if activity_ids:
-        try:
-            ids = [int(x) for x in activity_ids.split(",") if x.strip()]
-        except ValueError:
-            raise HTTPException(status_code=400,
-                                detail="activity_ids must be comma-separated integers")
-        q = q.filter(ActivityRecord.id.in_(ids))
-    if category:
-        q = q.filter(ActivityRecord.category == category)
-    if source_file:
-        q = q.filter(ActivityRecord.source_file == source_file)
     if not (activity_ids or category or source_file):
         raise HTTPException(
             status_code=400,
             detail="supply activity_ids, category or source_file — declaring a series "
                    "across an entire organisation would defeat the purpose of the key")
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
+    ids = _named_activity_ids(db, org.id, activity_ids)
+    if ids is not None:
+        q = q.filter(ActivityRecord.id.in_(ids))
+    if category:
+        q = q.filter(ActivityRecord.category == category)
+    if source_file:
+        q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
+    _refuse_ids_excluded(ids, rows)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.series_key = series_key.strip()
