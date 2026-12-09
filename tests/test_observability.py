@@ -447,7 +447,11 @@ class _StubSession:
         return self._engagement
 
     def query(self, model):
-        return _StubQuery(self._org)
+        # Per table, as a real session answers: the owner path resolves its key through
+        # `_resolve_principal`, which asks `api_tokens` first. No token matches here, so
+        # the key resolves as the organisation key.
+        from app.models import Organisation
+        return _StubQuery(self._org if model is Organisation else None)
 
 
 def test_assurance_reader_attributes_the_tenant_on_both_credentials():
@@ -472,7 +476,8 @@ def test_assurance_reader_attributes_the_tenant_on_both_credentials():
     ctx, token = observability.bind_request("rid")
     try:
         _, role = _engagement_for_reader(
-            _StubSession(owner_engagement, org=SimpleNamespace(id=7)), 1,
+            _StubSession(owner_engagement, org=SimpleNamespace(id=7, api_key_revoked=False)),
+            1,
             x_api_key="owner-key", x_assurance_token=None)
         assert role == "owner"
         assert ctx["org_id"] == 7
