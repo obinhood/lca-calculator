@@ -29,6 +29,7 @@ from ..models import CalculationRun, EmissionLineItem
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
+from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from .secr import _energy_kwh
 from ..services.ghgp import scope3_completeness
@@ -365,7 +366,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'} "
         f"(1 best..5 worst); primary-data share "
         f"{s['method_split']['primary_data_share_pct']}%."
-    )
+    ) + methodology_sentence(dq)
 
     return {
         "framework": "CSRD ESRS E1",

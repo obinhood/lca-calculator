@@ -529,6 +529,10 @@ def _data_quality(db: Session, run: CalculationRun, li):
     # No emitting lines -> no score. None (not 0.0) so nothing reads as
     # "better than the best possible 1.0" on the 1..5 scale.
     has_data = total > 0
+    # The band is pedigree only. What it leaves out of a run whose lines declare a
+    # classification chain is stated beside it, from the evidence pack's own counts.
+    from .dq_crosswalk import band_disclosure, relationship_note
+    xw = band_disclosure(db, run.id)
     return {
         "has_data": has_data,
         "emissions_weighted_score": run.data_quality_score if has_data else None,
@@ -549,10 +553,9 @@ def _data_quality(db: Session, run: CalculationRun, li):
         # this figure deliberately does not attempt.
         "full_propagation": {
             "endpoint": "/runs/{run_id}/uncertainty",
-            "relationship": "This band equals that endpoint's 'perfect' correlation "
-                            "bound. Its headline 'by_factor' interval is narrower "
-                            "and is the one to disclose.",
+            "relationship": relationship_note(xw, run.id),
         },
+        "crosswalk": xw,
     }
 
 

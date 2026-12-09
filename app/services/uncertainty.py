@@ -238,6 +238,30 @@ def _crosswalk_counts(lines: list) -> dict:
     }
 
 
+def _reconciliation(lines: list, include_crosswalk: bool) -> str:
+    """How the summary's closed-form band relates to this payload, true in every case.
+
+    That band is pedigree only. Once a line's measured chain variance is in this
+    payload it is NOT the 'perfect' bound and bounds nothing; without it, the
+    'by_factor' interval leaves the same term out and is not the one to disclose.
+    """
+    q = sum(1 for ln in lines if ln["crosswalk_variance"])
+    if q and include_crosswalk:
+        return ("That closed-form band is pedigree only. This payload adds the measured "
+                f"classification-chain variance {q} line(s) carry, so that band is NOT "
+                "this payload's 'perfect' bound and is no outer limit on it. Disclose "
+                "this payload's 'by_factor' interval.")
+    head = ("That closed-form band assumes fully correlated line errors, and under one "
+            "shared draw the total is monotone in it — so it IS this payload's 'perfect' "
+            "bound, and the two agree to Monte Carlo sampling noise. ")
+    if q:
+        return head + ("Neither includes the measured classification-chain variance "
+                       f"{q} line(s) carry: disclose the 'by_factor' interval drawn with "
+                       "include_crosswalk=true, not this one.")
+    return head + ("Disclose the 'by_factor' interval; the summary band is the "
+                   "conservative outer limit, not a competing estimate.")
+
+
 def crosswalk_coverage(db: Session, run_id: int, method: str = "location") -> dict:
     """The crosswalk counts for one run and basis, without sampling anything.
 
@@ -567,12 +591,7 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
         "reconciles_with": {
             "summary_data_quality_band": "reports/summary.py -> data_quality."
                                          "approx_ci95_low/high",
-            "relationship": "That closed-form band assumes fully correlated line "
-                            "errors, and under one shared draw the total is monotone "
-                            "in it — so it IS this payload's 'perfect' bound, and the "
-                            "two agree to Monte Carlo sampling noise. Disclose the "
-                            "'by_factor' interval; the summary band is the "
-                            "conservative outer limit, not a competing estimate.",
+            "relationship": _reconciliation(lines, include_crosswalk),
         },
         "skew_note": (
             "A pedigree GSD describes a lognormal whose MEDIAN is the reported "
