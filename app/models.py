@@ -43,6 +43,14 @@ class Organisation(Base):
     # cannot be defaulted or back-filled — fabricating one is the very failure this fixes —
     # so it is NULL until a human writes it.
     consolidation_approach_reason = Column(Text, nullable=True)
+    # WHO stated that reason, and when. `Principal.actor` of the request that set it —
+    # see services/attribution.py for the vocabulary and why NULL is never back-filled.
+    # Plain Integer, no ForeignKey: organisations is an FK target, so an FK here would
+    # need a batch recreate of the tenant table itself; `actor` is the evidence and
+    # survives the user row, the id is a reporting convenience.
+    consolidation_approach_actor = Column(String, nullable=True)
+    consolidation_approach_actor_user_id = Column(Integer, nullable=True)
+    consolidation_approach_decided_at = Column(String, nullable=True)   # ISO-8601 UTC
     # --- Data lifecycle (GDPR Art. 5(1)(e) storage limitation) -------------------------
     # How many days of activity history this tenant wants kept. NULL is the ONLY default
     # and means "keep indefinitely" — NOT "keep zero". A processor must never invent a
@@ -100,6 +108,12 @@ class User(Base):
     status = Column(String, nullable=False, default="active")
     created_at = Column(String, nullable=True)
     suspended_at = Column(String, nullable=True)
+    # WHO created this person's account — `Principal.actor` of the request. A named
+    # person's judgement is only as good as the identity behind it, and the shared
+    # organisation key can create a user in one call. NULL = created before this was
+    # recorded; never back-filled. No ForeignKey (see services/attribution.py).
+    created_by = Column(String, nullable=True)
+    created_by_user_id = Column(Integer, nullable=True)
 
 
 class ApiToken(Base):
@@ -140,6 +154,13 @@ class ApiToken(Base):
     # Revocation is recorded rather than deleted so a filed audit trail can still say
     # which credential acted, after that credential stops working.
     revoked_at = Column(String, nullable=True)
+    # WHO minted it. The shared organisation key can mint a token for ANY user, so
+    # whoever holds that key can act as any named person — and a judgement recorded as
+    # 'user:<email>' says nothing about that unless issuance is recorded. The evidence
+    # pack discloses named-person judgements by holders of such tokens. NULL = issued
+    # before this was recorded, which the pack reports as UNKNOWN, never as clean.
+    issued_by = Column(String, nullable=True)
+    issued_by_user_id = Column(Integer, nullable=True)
 
 
 class ActivityRecord(Base):
@@ -796,6 +817,13 @@ class AssuranceEngagement(Base):
     readiness_snapshot = Column(Text, nullable=True)
     created_at = Column(String)
     concluded_at = Column(String, nullable=True)
+    # WHO entered the opinion. The assuror holds only a read-only engagement token, so
+    # every opinion on this platform is entered by a TENANT credential — which is exactly
+    # why the record must say whose. `assuror_name` is free text the caller types and
+    # names nobody verifiably; this is the authenticated principal. NULL = concluded
+    # before attribution existed. No ForeignKey: see services/attribution.py.
+    concluded_actor = Column(String, nullable=True)
+    concluded_actor_user_id = Column(Integer, nullable=True)
 
 
 class AssuranceFinding(Base):
@@ -810,6 +838,17 @@ class AssuranceFinding(Base):
     status = Column(String, nullable=False, default="open")  # open | resolved
     resolution_note = Column(Text, nullable=True)
     created_at = Column(String)
+    # WHO raised it. The assuror holds only a read-only token, so a finding — and its
+    # SEVERITY, which gates an unqualified opinion — is entered by a TENANT credential.
+    # NULL = raised before this was recorded. See services/attribution.py.
+    raised_actor = Column(String, nullable=True)
+    raised_actor_user_id = Column(Integer, nullable=True)
+    # WHO resolved it, and WHEN — a resolution carried neither. The tenant answers the
+    # assuror's finding, so this is a judgement the assuror relies on. NULL = resolved
+    # before attribution existed (or not resolved). See services/attribution.py.
+    resolved_actor = Column(String, nullable=True)
+    resolved_actor_user_id = Column(Integer, nullable=True)
+    resolved_at = Column(String, nullable=True)          # ISO-8601 UTC
 
 
 class CbamDefaultValue(Base):
@@ -981,6 +1020,12 @@ class CalculationRun(Base):
     # Hash of the declaration set frozen onto this run — detects an exclusion
     # statement being edited AFTER the run that filed it.
     scope3_declaration_fingerprint = Column(String, nullable=True)
+    # WHO MADE EACH JUDGEMENT THIS RUN RESTS ON, frozen when it was computed (JSON; see
+    # services/attribution.freeze_statement). Measured then and never again, so a
+    # re-declaration, an `unset` or a judgement recorded later cannot rewrite what the
+    # run's evidence pack says about it, and its content_hash cannot move. NULL = the run
+    # predates the freeze; never back-filled — the pack reports it NOT MEASURED.
+    attribution_statement = Column(Text, nullable=True)
     # --- Scope 3 Category 15 = PCAF financed emissions, frozen onto the run ---
     # KG. NULL = financed emissions were NOT evaluated for this run; 0.0 = evaluated
     # and genuinely zero. NEVER added to total_co2e (which is activity-derived and is
@@ -1152,6 +1197,10 @@ class ReportingEntity(Base):
     effective_from = Column(String, nullable=True)      # ISO; NULL = unbounded
     effective_to = Column(String, nullable=True)
     created_at = Column(String, nullable=True)
+    # WHO asserted the ownership and control facts above. NULL = declared before
+    # attribution existed. See services/attribution.py.
+    declared_actor = Column(String, nullable=True)
+    declared_actor_user_id = Column(Integer, nullable=True)
 
 
 class RunEntityBoundary(Base):
@@ -1207,6 +1256,12 @@ class RunEntityBoundary(Base):
     line_count = Column(Integer, nullable=False, default=0)
     boundary_version = Column(String, nullable=False)
     frozen_at = Column(String, nullable=False)
+    # WHO asserted this entity's ownership and control facts, FROZEN with them — the
+    # live entity row can be deleted or re-declared, and a filed boundary must still
+    # say who stood behind it. NULL for 'self', for an unknown entity, and for a run
+    # frozen before this was recorded.
+    declared_actor = Column(String, nullable=True)
+    declared_actor_user_id = Column(Integer, nullable=True)
 
 
 class Scope3CategoryDeclaration(Base):
@@ -1277,7 +1332,16 @@ class Scope3CategoryDeclaration(Base):
     basis_lifetime_years = Column(Float, nullable=True)
     basis_per_unit_annual_co2e_kg = Column(Float, nullable=True)
     screened_at = Column(String, nullable=False)        # ISO date — drives the 3-year clock
+    # SELF-ASSERTED, NOT ATTRIBUTION. Free text the caller types — any credential can
+    # write any name here. Kept because it has a purpose a principal cannot serve: the
+    # preparer naming the person ACCOUNTABLE for the screen, who need not be the one at
+    # the keyboard. It is never counted as evidence of who decided.
     declared_by = Column(String, nullable=True)
+    # WHO actually made the declaration: the authenticated principal of the request.
+    # NULL = declared before attribution existed, never back-filled — and never filled
+    # from `declared_by`, which would launder a typed name into an authenticated one.
+    declared_actor = Column(String, nullable=True)
+    declared_actor_user_id = Column(Integer, nullable=True)
     standard_version = Column(String, nullable=False, default="ghgp-scope3-2011")
     created_at = Column(String, nullable=True)
     updated_at = Column(String, nullable=True)
@@ -1333,6 +1397,13 @@ class RunScope3Declaration(Base):
     basis_per_unit_annual_co2e_kg = Column(Float, nullable=True)
     ghgp_standard_version = Column(String, nullable=False)
     frozen_at = Column(String, nullable=False)
+    # WHO made the screen, FROZEN with it. The live declaration is upserted in place, so
+    # a re-declaration replaces its decider; without this a person re-saving an
+    # org-key exclusion would rewrite who stood behind a filed run's statement.
+    # `declared_by` (free text) is deliberately not frozen here: it was never
+    # attribution. NULL for 'undeclared' and for runs frozen before this was recorded.
+    declared_actor = Column(String, nullable=True)
+    declared_actor_user_id = Column(Integer, nullable=True)
 
 
 class RunFinancedLine(Base):
@@ -1721,6 +1792,12 @@ class ActivityFinding(Base):
     disposition_reason_code = Column(String, nullable=True)
     disposition_note = Column(Text, nullable=True)
     dispositioned_at = Column(String, nullable=True)
+    # WHO made the disposition — accepting a misstatement uncorrected is the judgement
+    # ISSA 5000 para 161 has the file record. Part of the disposition: cleared with it
+    # when a superseded finding re-opens. NULL = disposed before attribution existed.
+    # See services/attribution.py.
+    disposition_actor = Column(String, nullable=True)
+    disposition_actor_user_id = Column(Integer, nullable=True)
     screening_version = Column(String, nullable=False)
     detected_at = Column(String, nullable=True)
     created_at = Column(String)
@@ -1985,9 +2062,12 @@ class CrosswalkMapping(Base):
 class MappingAuditEvent(Base):
     """An append-only record of every change to an activity's factor binding.
 
-    Closes three of the six gaps the evidence pack has to declare: the override log
-    with before/after values, the decision timestamp, and — since `users` and
-    `api_tokens` exist — reviewer identity.
+    Closes two of the six gaps the evidence pack has to declare — the override log
+    with before/after values, and the decision timestamp — and, since `users` and
+    `api_tokens` exist, carries reviewer identity for the BINDING decisions it records.
+    The pack's reviewer-identity gap is wider than this table: it is measured across
+    every judgement record the platform holds (services/attribution.py), of which a
+    binding decision is one kind.
 
     REVIEWER IDENTITY IS CLOSED GOING FORWARD ONLY, and the distinction is the whole
     point of `actor` being nullable. This table predates authentication having any

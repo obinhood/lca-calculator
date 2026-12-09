@@ -174,7 +174,11 @@ def seed_scope3_declarations(db: Session, organisation_id: int, period_id: int,
         db.add(Scope3CategoryDeclaration(
             organisation_id=organisation_id, reporting_period_id=period_id,
             category=cat, standard_version="2004-revised",
-            screened_at=f"{DEMO_YEAR + 1}-01-15T00:00:00", declared_by="demo seed", **kw))
+            screened_at=f"{DEMO_YEAR + 1}-01-15T00:00:00", declared_by="demo seed",
+            # A machine wrote these, and the record says so: 'engine', never the caller
+            # of /demo/seed (who decided nothing) and never NULL (which would read as
+            # "made before attribution existed"). See services/attribution.py.
+            declared_actor="engine", **kw))
         added += 1
     db.commit()
     return {"categories_declared": added}
