@@ -698,6 +698,26 @@ def _issuance_sentence(attribution: dict) -> str:
     return out
 
 
+def _activity_declarations(attribution: dict):
+    """(whether the statement counts activity declarations at all, and — by declaration —
+    those whose decider is not a named person). An attr-v2 statement counts none and
+    yields (False, []), so it renders exactly as it did when it was frozen."""
+    from .attribution import ACTIVITY_RECORDS
+    rows = [r for r in (attribution.get("by_record") or [])
+            if r.get("record") in ACTIVITY_RECORDS]
+    named = []
+    for r in rows:
+        parts = [f"{r.get(k)} {phrase}" for k, phrase in (
+            ("no_actor_recorded", "with no actor recorded"),
+            ("by_an_impersonal_credential", "by a credential naming no person"),
+            ("by_the_engine", "by the engine")) if r.get(k)]
+        if parts:
+            nobody = (r.get("judgements") or 0) - (r.get("by_a_named_person") or 0)
+            named.append(f"{r.get('label')} — {nobody} of {r.get('judgements')} name no "
+                         f"person ({', '.join(parts)})")
+    return bool(rows), named
+
+
 def _identity_gap(attribution: Optional[dict]) -> dict:
     """Reviewer identity, MEASURED on the judgements THIS RUN rests on, as frozen.
 
@@ -712,6 +732,12 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
 
     A run computed before that freeze is NOT MEASURED. Measuring it today and calling the
     answer the run's would be the live-for-frozen substitution this replaces.
+
+    An activity's declarations (scope, GHGP category, entity, window, chain) recorded
+    nobody, so until attr-v3 a run carrying one stayed OPEN whoever declared it. A v3
+    statement counts each as a judgement with its frozen decider and names, by
+    declaration, those made by no person. A statement frozen before that carries no such
+    record and renders exactly as it always did, so a filed run's content_hash holds.
     """
     item = "Reviewer identity"
     expected_by = "ISSA 5000 / ISAE 3410 — who made each judgement"
@@ -732,15 +758,25 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
                                         "by_an_impersonal_credential", "by_the_engine",
                                         "no_actor_recorded")}
                  for r in (attribution.get("by_record") or []) if r.get("judgements")]
-    live_only = [r.get("label") for r in (attribution.get("measured_live_only") or [])]
+    counts_declarations, declarations_naming_no_person = _activity_declarations(attribution)
+    live_only = attribution.get("measured_live_only") or []
     basis = (" Measured on the judgements this run rests on, frozen when it was computed: "
-             "Scope 3 screens and entity assertions from the run's own frozen copies, which "
-             "carry their decider; bindings, dispositions and the consolidation approach "
-             "have no per-row frozen copy, so their decider was captured into this "
+             "Scope 3 screens and entity assertions from the run's own frozen copies"
+             + (" and activity declarations from its own lines" if counts_declarations
+                else "")
+             + ", which carry their decider; bindings, dispositions and the consolidation "
+             "approach have no per-row frozen copy, so their decider was captured into this "
              "statement at computation.")
-    if live_only:
+    if live_only and all(r.get("why") for r in live_only):
+        groups = {}
+        for r in live_only:
+            groups.setdefault(r.get("why"), []).append(r.get("label"))
+        basis += (" Measured live under current_state rather than here: "
+                  + "; ".join(f"{'; '.join(labels)} ({why})" for why, labels in groups.items())
+                  + ".")
+    elif live_only:
         basis += (f" Made only after a run, and so measured live under current_state "
-                  f"rather than here: {'; '.join(live_only)}.")
+                  f"rather than here: {'; '.join(r.get('label') for r in live_only)}.")
     disclosure = _issuance_sentence(attribution)
     common = {"judgements_by_record": by_record,
               "credential_issuance": attribution.get("credential_issuance"),
@@ -770,6 +806,9 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
         if engine:
             why += (f" {engine} were written by the engine — a machine, such as the demo "
                     f"seed, not a credential and not a person, so nobody made them.")
+        if declarations_naming_no_person:
+            why += (" By declaration, the activity declarations naming no person: "
+                    + "; ".join(declarations_naming_no_person) + ".")
         if uncaptured:
             why += (f" {uncaptured} activities in this run carry a preparer-declared scope, "
                     f"GHGP category or entity attribution, and the platform does not "
@@ -784,6 +823,10 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
         if engine:
             remedy.append("Have a person make, or re-make, the judgements the engine "
                           "wrote.")
+        if declarations_naming_no_person:
+            remedy.append("Re-declare those activity declarations under a person's own "
+                          "credential and recompute: the next run freezes who made each. "
+                          "One declared before deciders were recorded is never back-filled.")
         if uncaptured:
             remedy.append("An append-only declaration journal recording who declares an "
                           "activity's scope, GHGP category and entity — not built.")

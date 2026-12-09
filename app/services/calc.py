@@ -27,6 +27,7 @@ from .gwp import co2e_from_gases, gas_masses_for_factor, gwp
 from .dq import line_dq, PEDIGREE_METHOD
 from .screening import freeze_onto_run as screening_freeze_onto_run
 from .crosswalk import activity_verdict as crosswalk_verdict
+from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
 
@@ -212,6 +213,15 @@ def activities_in_scope(db: Session, organisation_id: int,
             continue
         in_period.append(a)
     return in_period
+
+
+def window_declared(a) -> bool:
+    """Whether `a` carries a usable consumption window: the test activities_in_scope and
+    coverage_overlap each apply before reading one. In a period-scoped run such a window
+    decides the record's membership (and any proration), so the run rests on it."""
+    cs = _parse_iso_date(getattr(a, "coverage_start", None))
+    ce = _parse_iso_date(getattr(a, "coverage_end", None))
+    return cs is not None and ce is not None and ce >= cs
 
 
 def coverage_overlap(a, p_start, p_end):
@@ -940,6 +950,14 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 detail["ghgp_boundary_token"] = _token
                 detail["ghgp_boundary_verdict_basis"] = _basis
                 detail["ghgp_sale_year_lifetime"] = t["sale_year_lifetime"]
+            # WHO made each preparer declaration this line rests on, frozen with it and
+            # read from the same row as the values above (services/attribution.py). A
+            # line resting on none carries no key, so its lineage is unchanged.
+            _declared_by = line_declarers(
+                a, scope_source=scope_source, ghgp_category_source=ghgp_src,
+                window_used=(period is not None and window_declared(a)))
+            if _declared_by:
+                detail["declared_by"] = _declared_by
             line_items.append(EmissionLineItem(
                 run_id=run.id, activity_id=a.id, scope=scope, method="location", co2e=co2e,
                 details=json.dumps(detail),
@@ -1435,8 +1453,8 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 
         # --- Freeze WHO MADE EACH JUDGEMENT this run rests on ---
         # After every other freeze, because it reads them: the Scope 3 and entity
-        # deciders come from the frozen rows written above, the uncaptured declarations
-        # from this run's own lines. Measured now and never again, so nothing done after
+        # deciders come from the frozen rows written above, the activity declarations'
+        # deciders from this run's own lines. Measured now and never again, so nothing done after
         # the run can rewrite what its evidence pack says, or move its content_hash.
         from .attribution import freeze_statement as _freeze_attribution
         db.flush()

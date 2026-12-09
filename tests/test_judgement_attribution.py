@@ -344,6 +344,81 @@ def _conclude(e, who):
     return r, AssuranceEngagement, eid, "concluded_actor"
 
 
+# An activity's declarations (attr-v3). Each lands on ONE activity in the FY25 run, so a
+# run resting on it carries exactly one judgement of its kind.
+
+def _own(e, **marker):
+    """A MACHINE-bound activity of the tenant's own, in the FY25 run, selected by a
+    category or source file nothing else carries. The same one on every call, so making
+    a declaration twice re-makes it rather than adding a second activity."""
+    s = e.Session()
+    try:
+        q = s.query(ActivityRecord).filter(ActivityRecord.organisation_id == e.org_id)
+        for col, val in marker.items():
+            q = q.filter(getattr(ActivityRecord, col) == val)
+        a = q.first()
+        if a is None:
+            a = ActivityRecord(organisation_id=e.org_id, date="2025-01-15",
+                               category=marker.get("category", "electricity"),
+                               subcategory="", description="declared", quantity=10.0,
+                               unit="kWh", geo="GB", factor_id=e.factor2,
+                               mapping_basis="exact", mapping_status="auto",
+                               source_file=marker.get("source_file"))
+            s.add(a); s.commit()
+        return a.id
+    finally:
+        s.close()
+
+
+def _declare_scope(e, who):
+    r = e.c.post("/activities/scope", headers=who,
+                 params={"scope": "2", "activity_ids": str(e.act)})
+    return r, ActivityRecord, e.act, "scope_actor"
+
+
+def _declare_ghgp_category(e, who):
+    aid = _own(e, category="freight")
+    r = e.c.post("/activities/ghgp-categories", headers=who,
+                 params={"category": "freight", "ghgp_category": 4})
+    return r, ActivityRecord, aid, "ghgp_category_actor"
+
+
+def _attribute_entity(e, who):
+    """The entity is a judgement of its own (boundary_entity), so `who` asserts it too and
+    the org holds only `who`'s judgements. A read-only credential cannot assert one, so
+    for it the person does, and the refusal under test is the attribution's."""
+    r = _entity(e, e.person if who is e.auditor else who)[0]
+    if r.status_code == 409:                                  # "Sub A" already asserted
+        eid = [x["id"] for x in e.c.get("/entities", headers=e.admin).json()["items"]
+               if x["name"] == "Sub A"][0]
+    else:
+        eid = r.json()["id"]
+    aid = _own(e, source_file="attributed.csv")
+    r = e.c.post("/activities/entity", headers=who,
+                 params={"entity_id": eid, "source_file": "attributed.csv"})
+    return r, ActivityRecord, aid, "entity_actor"
+
+
+def _declare_window(e, who):
+    r = e.c.post("/activities/coverage_window", headers=who,
+                 params={"activity_ids": str(e.act), "coverage_start": "2025-01-01",
+                         "coverage_end": "2025-01-31"})
+    return r, ActivityRecord, e.act, "coverage_window_actor"
+
+
+def _declare_chain(e, who):
+    r = e.c.post("/activities/crosswalk_chain", headers=who,
+                 params={"activity_ids": str(e.act)},
+                 json=[{"from_scheme": "GL", "from_code": "6100", "to_scheme": "UNSPSC"}])
+    return r, ActivityRecord, e.act, "crosswalk_chain_actor"
+
+
+def _declare_series(e, who):
+    r = e.c.post("/activities/series_key", headers=who,
+                 params={"series_key": "hq-meter", "activity_ids": str(e.act)})
+    return r, ActivityRecord, e.act, "series_key_actor"
+
+
 JUDGEMENTS = {
     "misstatement_disposition": _dispose,
     "scope3_screen": _scope3,
@@ -352,8 +427,25 @@ JUDGEMENTS = {
     "assurance_finding_raised": _raise,
     "assurance_finding_resolution": _resolve,
     "assurance_conclusion": _conclude,
+    "activity_scope": _declare_scope,
+    "activity_ghgp_category": _declare_ghgp_category,
+    "activity_entity": _attribute_entity,
+    "activity_coverage_window": _declare_window,
+    "activity_crosswalk_chain": _declare_chain,
+    "activity_series_key": _declare_series,
 }
 PRE_RUN = [k for k in JUDGEMENTS if k in RUN_RECORDS]
+# Written out, not derived from RUN_RECORDS: derived, a kind dropped from RUN_RECORDS
+# would leave the tests parametrized over it with nothing to run, which reads as a skip.
+RUN_DECLARATIONS = ["activity_scope", "activity_ghgp_category", "activity_entity",
+                    "activity_coverage_window", "activity_crosswalk_chain"]
+
+
+def test_every_declaration_a_run_rests_on_is_measured_on_the_run():
+    """The five that move a run's figures or its frozen lineage are run records; the
+    screening series, which no run computes, is measured live only."""
+    assert set(RUN_DECLARATIONS) <= set(RUN_RECORDS), set(RUN_DECLARATIONS) - set(RUN_RECORDS)
+    assert "activity_series_key" in RECORDS and "activity_series_key" not in RUN_RECORDS
 
 
 def test_every_measured_record_kind_has_an_endpoint_test():
@@ -501,45 +593,57 @@ def test_one_unattributed_judgement_among_named_ones_keeps_it_open(env):
     assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
 
 
-@pytest.mark.parametrize("declare", ["scope", "ghgp_category", "entity"])
-def test_a_declaration_nobody_can_attribute_keeps_the_run_open(declare, env):
-    """Made by a NAMED PERSON, and still OPEN: the platform records no actor for an
-    activity's declared scope, GHGP category or entity. The control half — the same
-    person's override alone — closes."""
+@pytest.mark.parametrize("kind", RUN_DECLARATIONS)
+def test_a_persons_declaration_closes_the_run_and_the_shared_keys_is_named(kind, env):
+    """Until attr-v3 this test pinned the opposite: the platform recorded no actor for an
+    activity's declarations, so a run carrying one stayed OPEN whoever made it. Now the
+    person's declaration closes the run it rests on; re-made by the shared key, the NEXT
+    run is OPEN and names it; and the first run, frozen, still says the person."""
     env.c.post(f"/mappings/{env.act}/override", headers=env.person,
                params={"factor_id": env.factor2})
-    assert _gap(_pack(env, _run(env)))["why_absent"].startswith("CLOSED")
-    if declare == "scope":
-        r = env.c.post("/activities/scope", headers=env.person,
-                       params={"scope": "2", "activity_ids": str(env.act)})
-    elif declare == "ghgp_category":
-        r = env.c.post("/activities/ghgp-categories", headers=env.person,
-                       params={"category": "electricity", "ghgp_category": 3})
-    else:
-        eid = _entity(env, env.person)[0].json()["id"]
-        r = env.c.post("/activities/entity", headers=env.person, params={"entity_id": eid})
-    assert r.status_code == 200
+    assert _gap(_pack(env, _run(env)))["why_absent"].startswith("CLOSED")   # control
+    assert JUDGEMENTS[kind](env, env.person)[0].status_code == 200
+    by_person = _run(env)
+    gap = _gap(_pack(env, by_person))
+    assert gap["why_absent"].startswith("CLOSED"), gap["why_absent"]
+    rec = {r["record"]: r for r in gap["judgements_by_record"]}[kind]
+    assert (rec["judgements"], rec["by_a_named_person"]) == (1, 1), rec
+
+    assert JUDGEMENTS[kind](env, env.admin)[0].status_code == 200
     gap = _gap(_pack(env, _run(env)))
     assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
-    assert "does not record who declares" in gap["why_absent"]
-    assert gap["activity_declarations_not_captured"] >= 1
+    rec = {r["record"]: r for r in gap["judgements_by_record"]}[kind]
+    assert (rec["judgements"], rec["by_an_impersonal_credential"]) == (1, 1), rec
+    assert (f"{RECORDS[kind][0]} — 1 of 1 name no person (1 by a credential naming no "
+            f"person)") in gap["why_absent"], gap["why_absent"]
+    assert "does not record who declares" not in gap["why_absent"]
+    assert gap["activity_declarations_not_captured"] == 0
+    assert _gap(_pack(env, by_person))["why_absent"].startswith("CLOSED")
 
 
-def test_a_run_resting_only_on_uncaptured_declarations_is_open_not_not_applicable(env):
-    """M2: no recorded judgement at all, one uncaptured declaration. `total == 0` alone
-    must not read NOT APPLICABLE — that is the fail-open this guard exists to refuse."""
-    env.c.post("/activities/scope", headers=env.person,
-               params={"scope": "2", "activity_ids": str(env.act)})
+def test_a_run_resting_only_on_an_unattributed_declaration_is_open_not_not_applicable(env):
+    """M2: the run's only judgement is a scope declared BEFORE deciders were recorded (the
+    actor column NULL, as on every pre-attr-v3 row). It is a judgement with no actor —
+    OPEN, named — never NOT APPLICABLE, and nothing back-fills a decider for it."""
+    s = env.Session()
+    s.get(ActivityRecord, env.act).scope = "2"
+    s.commit(); s.close()
     gap = _gap(_pack(env, _run(env)))
     assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
+    assert "name no actor at all" in gap["why_absent"]
+    assert ("activities' declared GHG Protocol scopes — 1 of 1 name no person (1 with no "
+            "actor recorded)") in gap["why_absent"], gap["why_absent"]
+    a = _row(env, ActivityRecord, env.act)
+    assert (a.scope_actor, a.scope_actor_user_id, a.scope_declared_at) == (None, None, None)
 
 
 def test_clearing_a_declaration_after_the_run_does_not_rewrite_the_run(env):
-    """probe_unset: the run froze an explicit scope; `unset` afterwards must leave THAT
-    run's verdict alone. A run computed after the unset sees no declaration."""
+    """probe_unset: the run froze an explicit scope declared by the shared key; `unset`
+    afterwards must leave THAT run's verdict alone. A run computed after the unset sees
+    no declaration."""
     env.c.post(f"/mappings/{env.act}/override", headers=env.person,
                params={"factor_id": env.factor2})
-    env.c.post("/activities/scope", headers=env.person,
+    env.c.post("/activities/scope", headers=env.admin,
                params={"scope": "2", "activity_ids": str(env.act)})
     r1 = _run(env)
     before = _gap(_pack(env, r1))

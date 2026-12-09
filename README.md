@@ -210,18 +210,23 @@ Stated plainly because a reader deciding whether to use this deserves them:
 - **Period-over-period screening covers declared series only.** `series_key` is
   preparer-supplied and never written by the engine; a row without one is not
   screened for year-on-year change, and the unenrolled share is reported by name.
-- **Reviewer identity is recorded going forward, not for history, and not for
-  every judgement.** Mapping approvals and overrides, misstatement dispositions,
-  Scope 3 screens, the consolidation approach, entity control assertions, and
-  assurance findings, their resolutions and the opinion record the authenticated
+- **Reviewer identity is recorded going forward, not for history.** Mapping
+  approvals and overrides, misstatement dispositions, Scope 3 screens, the
+  consolidation approach, entity control assertions, assurance findings, their
+  resolutions and the opinion, and an activity's declared scope, GHGP category,
+  entity, consumption window, classification chain and screening series
+  (including a window carried in an uploaded CSV) record the authenticated
   principal that made them. Each run freezes who made the judgements it rests
-  on, and its evidence pack reports that, not today's records. Records made
-  before this, including bindings approved before the journal existed, carry no
-  actor and are not back-filled. The shared organisation key, tokens issued to
-  no individual and the engine are recorded but never counted as a person, and
-  a person's judgement is disclosed when the shared key minted their token. An
-  activity's declared scope, GHGP category and entity still record no actor, so
-  a run that carries one keeps the gap open.
+  on, an activity's declarations onto its own lines, and its evidence pack
+  reports that, not today's records; a screening series is no part of a run, so
+  it is reported only as the records stand now. Records made before this,
+  including bindings approved before the journal existed and every activity
+  declaration made before this change, carry no actor and are not back-filled:
+  a run resting on one keeps the gap open and names the declaration, until it
+  is re-declared and the run recomputed. The shared organisation key, tokens
+  issued to no individual and the engine are recorded but never counted as a
+  person, and a person's judgement is disclosed when the shared key minted
+  their token.
 - **Hourly Scope 2 has no automatic data feed.** Interval load can be uploaded
   as CSV or as a utility's Green Button "Download My Data" file
   (`POST /hourly/loads/green_button`, NAESB ESPI XML), but nothing fetches it:
