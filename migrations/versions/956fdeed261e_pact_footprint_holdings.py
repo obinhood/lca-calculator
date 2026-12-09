@@ -1,7 +1,7 @@
 """PACT: record which partner has been handed which published footprint, and tell it once
 
 Revision ID: 956fdeed261e
-Revises: 431092e0db2e
+Revises: f5753cfb5075
 Create Date: 2026-12-09 18:00:00.000000
 
 PACT v3 section 5.8.4 sends a PublishedEvent "to relevant data recipients" when a
@@ -34,7 +34,7 @@ import sqlalchemy as sa
 
 
 revision: str = '956fdeed261e'
-down_revision: str = '431092e0db2e'
+down_revision: str = 'f5753cfb5075'
 branch_labels = None
 depends_on = None
 
