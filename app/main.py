@@ -17,6 +17,7 @@ from .database import SessionLocal
 from .models import (
     Organisation, ActivityRecord, EmissionFactor, ReportingPeriod, CalculationRun,
     MarketInstrument, FxRate, PriceIndex, factor_visible_to,
+    organisation_accepts_credentials,
 )
 from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
@@ -279,7 +280,7 @@ def _resolve_principal(x_api_key: Optional[str], db: Session) -> Principal:
                 status_code=401,
                 detail=f"this API token expired at {tok.expires_at} — request a new one")
         org = db.get(Organisation, tok.organisation_id)
-        if org is None or org.api_key_revoked:
+        if not organisation_accepts_credentials(org):
             raise HTTPException(status_code=401,
                                 detail="the organisation this token belongs to is revoked")
         user = db.get(_User, tok.user_id) if tok.user_id else None
@@ -307,7 +308,7 @@ def _resolve_principal(x_api_key: Optional[str], db: Session) -> Principal:
 
     org = db.query(Organisation).filter(
         Organisation.api_key_hash == hashed).first()
-    if org is None or org.api_key_revoked:
+    if not organisation_accepts_credentials(org):
         raise HTTPException(status_code=401, detail="invalid or revoked API key")
     _bind_tenant(org.id)
     # The organisation key is the tenant acting as itself: full scope, no named user.
@@ -748,6 +749,14 @@ def rotate_api_key(principal: "Principal" = Depends(require_tenant_admin),
     called this, was handed the org key, and created users with it. Reproduced before
     this fix, and pinned by `test_identity.py::
     test_a_write_token_cannot_obtain_the_organisation_key`.
+
+    ROTATION REPLACES THE ORG KEY AND NOTHING ELSE. Scoped API tokens, the assuror's
+    engagement token and PACT partner credentials all keep working across a rotation.
+    Rotating is NOT a way to undo `revoke_key` either: while the organisation is revoked
+    no credential resolves, this one included, so the call is a 401. The
+    `api_key_revoked = False` below therefore never un-revokes anything; by the time a
+    credential can reach this route, an operator has already cleared the flag. See
+    `models.organisation_accepts_credentials`.
     """
     org = principal.org
     from .services.calc import _utcnow_iso
@@ -766,7 +775,19 @@ def revoke_api_key(confirm_org_name: str = Query(...),
                    db: Session = Depends(get_db)):
     """Revoke the calling org's API key (self-service kill switch). Requires the
     org name as confirmation; the org's data is retained but its key is disabled
-    until an admin re-issues one via rotate on a restored key."""
+    until an admin re-issues one via rotate on a restored key.
+
+    EVERY CREDENTIAL THE TENANT ISSUED STOPS, not only the org key: every scoped API
+    token, the assuror's engagement token, and every PACT partner's client credentials
+    and bearer tokens. All of them read the flag through one predicate,
+    `models.organisation_accepts_credentials`. Before, the assuror token and the PACT
+    credentials outlived this call.
+
+    It is a SUSPENSION: nothing is deleted, and each credential checks the flag when it
+    is used. An operator who clears the flag brings back every credential that is still
+    otherwise valid. The tenant cannot clear it itself, because `rotate_key` needs a
+    live admin credential.
+    """
     org = principal.org
     if confirm_org_name != org.name:
         raise HTTPException(status_code=400, detail="confirm_org_name does not match")
@@ -2937,8 +2958,14 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     # id and an unauthorized one return the SAME 401, so a credential-less caller
     # cannot enumerate valid engagement ids (no existence oracle).
     if eng is not None:
+        # The assuror's token is a credential this tenant issued, so it dies with the
+        # tenant's kill switch like every other one (`organisation_accepts_credentials`).
+        # Refused, it falls through to the one 401 below: a dead assuror token must not
+        # tell a real engagement id from an unknown one.
         if x_assurance_token and eng.access_token_hash and \
-                hmac.compare_digest(_hash_key(x_assurance_token), eng.access_token_hash):
+                hmac.compare_digest(_hash_key(x_assurance_token), eng.access_token_hash) \
+                and organisation_accepts_credentials(
+                    db.get(Organisation, eng.organisation_id)):
             # Not current_org's path, so bind the tenant here too — otherwise the log
             # line for an external assuror's read says nothing about whose data it read.
             _bind_tenant(eng.organisation_id)
@@ -5074,18 +5101,21 @@ def _register_list_endpoints():
             return _list_page(db, principal.org, model, limit, offset)
         return handler
 
-    # Paths whose rows describe WHO MAY ACT rather than what was measured.
+    # Tables whose rows describe WHO MAY ACT rather than what was measured. Keyed by
+    # TABLE, and the same definition the tenant export withholds from a non-admin
+    # (`lifecycle.ADMIN_ONLY_TABLES`): when this was a set of paths here, the export
+    # served an auditor's read token exactly what these routes refused it.
     #
-    # `/pact/clients` is the PACT host's access list: which outside parties may read this
+    # `pact_clients` is the PACT host's access list: which outside parties may read this
     # tenant's published footprints, whether each grant is still live, and each one's
     # `client_id` — the public half of the credential pair `/auth/token` accepts. It is
     # `/tokens` for partners (label -> partner_name, revoked_at -> revoked), and every
     # route that acts on a row of it (mint, revoke, recipient) is already admin-only.
-    _ADMIN_ONLY = {"/users", "/tokens", "/pact/clients"}
+    _ADMIN_ONLY = _lifecycle.ADMIN_ONLY_TABLES
 
     for path, model, name in specs:
         app.add_api_route(
-            path, (_make_admin if path in _ADMIN_ONLY else _make)(model),
+            path, (_make_admin if model.__tablename__ in _ADMIN_ONLY else _make)(model),
             methods=["GET"], name=name,
             summary=f"List the calling organisation's {model.__tablename__}",
             description=(
@@ -5273,7 +5303,7 @@ def apply_retention(confirm: bool = Query(False),
 # --- portability ------------------------------------------------------------------------
 
 @app.get("/organisations/export")
-def export_own_data(org: Organisation = Depends(current_org),
+def export_own_data(principal: "Principal" = Depends(current_principal),
                     db: Session = Depends(get_db)):
     """Everything this organisation owns, as machine-readable JSON.
 
@@ -5285,8 +5315,17 @@ def export_own_data(org: Organisation = Depends(current_org),
     Rows are emitted column-for-column from the table metadata, so the export cannot
     drift as the schema grows. Credential columns are never included, and what is left
     out is stated in the payload rather than left for the reader to notice.
+
+    ANY CREDENTIAL MAY EXPORT, BUT ONLY AN ADMINISTRATOR GETS THE ACCESS-CONTROL STATE.
+    `GET /users`, `/tokens`, `/pact/clients` and `/pact/outbox` refuse a principal that
+    may not administer. Gated on `current_org`, this route handed that same principal
+    every user's email and role, every partner grant and the whole outbox. Those tables
+    (`lifecycle.ADMIN_ONLY_TABLES`, the definition the list routes also read) are now
+    withheld unless `may_administer`, and each one withheld is named under `excluded`.
+    The owner's and an admin's export is unchanged.
     """
-    return _lifecycle.export_tenant(db, org.id, _lc_now())
+    return _lifecycle.export_tenant(db, principal.org.id, _lc_now(),
+                                    may_administer=principal.may_administer)
 
 
 # --- tenant deletion --------------------------------------------------------------------
