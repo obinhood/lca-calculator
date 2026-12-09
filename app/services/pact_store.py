@@ -21,6 +21,8 @@ import hashlib
 import json
 from typing import Optional
 
+from sqlalchemy import func
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..models import ProductFootprint
@@ -38,6 +40,53 @@ def _row_document(row: ProductFootprint) -> dict:
         return json.loads(row.document)
     except (ValueError, TypeError):
         return {}
+
+
+def _norm(pf_id) -> str:
+    """A footprint id as compared: RFC 4122 UUIDs are case-insensitive on input."""
+    return str(pf_id).strip().lower()
+
+
+def _ids_of(text) -> set:
+    try:
+        vals = json.loads(text or "[]")
+    except (ValueError, TypeError):
+        return set()
+    return {str(v).strip().lower() for v in vals if str(v).strip()} \
+        if isinstance(vals, list) else set()
+
+
+def _same_source(a: ProductFootprint, b: ProductFootprint) -> bool:
+    """Supersession never crosses a source. A PUBLISHED footprint is this tenant's own
+    disclosure, and only another of its own can replace it. A RECEIVED one is a
+    supplier's, and only that supplier's — the same company, by overlapping
+    `companyIds` — can. Without this a supplier that is also a PACT partner, having
+    listed this tenant's footprint ids, could withdraw the tenant's own published
+    footprints by sending a document that names them."""
+    if a.direction != b.direction:
+        return False
+    if a.direction == "published":
+        return True
+    return bool(_ids_of(a.company_ids) & _ids_of(b.company_ids))
+
+
+def _notify_after_commit(db: Session, organisation_id: int, pf_id: str,
+                         source: Optional[str]) -> tuple:
+    """The import's look for partners to notify, AFTER its commit — see
+    services/pact_holdings.py, "WHY TWO LOOKS". (queued, None), or (0, why it failed):
+    the footprint is already stored, so a failure is reported, not raised."""
+    from . import pact_holdings as _H
+    try:
+        added = _H.notify_lineage(db, organisation_id=organisation_id, pf_id=pf_id,
+                                  source=source)
+        if added:
+            db.commit()
+        return added, None
+    except SQLAlchemyError as exc:
+        db.rollback()
+        return 0, (f"the footprint is stored, but the look for partners to notify after "
+                   f"it committed failed ({type(exc).__name__}); import the same document "
+                   f"again to look again")
 
 
 def import_footprint(db: Session, organisation_id: int, raw, *,
@@ -77,13 +126,22 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
 
     existing = db.query(ProductFootprint).filter(
         ProductFootprint.organisation_id == organisation_id,
-        ProductFootprint.pf_id == s["pf_id"]).first()
+        func.lower(ProductFootprint.pf_id) == _norm(s["pf_id"])).first()
     if existing is not None:
         if _canonical_hash(_row_document(existing)) == incoming_hash:
-            return {"stored": False, "idempotent": True, "id": existing.id,
-                    "pf_id": existing.pf_id, "errors": [],
-                    "warnings": verdict["warnings"],
-                    "reason": "already held, byte-identical content — nothing to do"}
+            out = {"stored": False, "idempotent": True, "id": existing.id,
+                   "pf_id": existing.pf_id, "errors": [],
+                   "warnings": verdict["warnings"],
+                   "reason": "already held, byte-identical content — nothing to do"}
+            if existing.direction == direction == "published" and s["preceding_pf_ids"]:
+                # Nothing to store, but the look for partners to notify runs again: it
+                # is idempotent, and it is the retry when the first look failed.
+                added, failed = _notify_after_commit(db, organisation_id, existing.pf_id,
+                                                     event_source)
+                out["published_events_queued"] = added
+                if failed:
+                    out["published_events_recheck_error"] = failed
+            return out
         return {
             "stored": False, "id": existing.id, "pf_id": existing.pf_id,
             "errors": [{"field": "id", "severity": "error",
@@ -125,15 +183,25 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
     db.add(row)
     db.flush()
 
-    # Supersession: deprecate every held footprint this one declares it replaces.
-    # The superseded rows are KEPT — a filed run that used the old figure must still
-    # be able to show what it used.
+    # Supersession: deprecate every held footprint this one declares it replaces, of
+    # the same source only (`_same_source`), ids matched case-insensitively. The
+    # superseded rows are KEPT — a filed run that used the old figure must still be able
+    # to show what it used.
+    me = _norm(row.pf_id)
+    wanted = list(dict.fromkeys(_norm(p) for p in s["preceding_pf_ids"]
+                                if _norm(p) and _norm(p) != me))
+    candidates = {}
+    if wanted:
+        for r in db.query(ProductFootprint).filter(
+                ProductFootprint.organisation_id == organisation_id,
+                ProductFootprint.id != row.id,
+                func.lower(ProductFootprint.pf_id).in_(wanted)).order_by(
+                ProductFootprint.id).all():
+            candidates.setdefault(_norm(r.pf_id), r)
     deprecated = []
-    for old_id in s["preceding_pf_ids"]:
-        old = db.query(ProductFootprint).filter(
-            ProductFootprint.organisation_id == organisation_id,
-            ProductFootprint.pf_id == old_id).first()
-        if old is not None and old.status != "Deprecated":
+    for key in wanted:
+        old = candidates.get(key)
+        if old is not None and _same_source(row, old) and old.status != "Deprecated":
             old.status = "Deprecated"
             deprecated.append(old.pf_id)
     # THE REVERSE QUESTION, which was never asked: does anything already held name THIS
@@ -142,29 +210,31 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
     # which is exactly what a backfill or a replayed feed does — left the superseded
     # footprint Active and materialisable as a best-pedigree supplier_specific factor.
     # A figure its own author has withdrawn would then price next year's inventory.
-    successors = [r for r in db.query(ProductFootprint).filter(
+    superseded_by = [r.pf_id for r in db.query(ProductFootprint).filter(
         ProductFootprint.organisation_id == organisation_id,
-        ProductFootprint.pf_id != row.pf_id).all()
-        if row.pf_id in _preceding_ids(r)]
-    superseded_by = [r.pf_id for r in successors]
+        ProductFootprint.id != row.id).order_by(ProductFootprint.id).all()
+        if me in _preceding_ids(r) and _same_source(row, r)]
     if superseded_by and row.status != "Deprecated":
         row.status = "Deprecated"
 
-    # PACT v3 section 5.8.4 / 6.2.2: a partner that was handed a footprint this one
-    # replaces is sent a PublishedEvent naming it (and, if it arrived already superseded,
-    # its PUBLISHED successors — a received one is not served, so a partner could not
-    # fetch it). Queued in THIS transaction, so the footprint and the notification commit
-    # together. See services/pact_holdings.py.
-    published_events = 0
-    if direction == "published" and s["preceding_pf_ids"]:
-        from .pact_holdings import enqueue_published
-        servable = [r.pf_id for r in successors if r.direction == "published"]
-        published_events = enqueue_published(
-            db, organisation_id=organisation_id, pf_ids=[row.pf_id] + servable,
-            superseded_pf_ids=s["preceding_pf_ids"], source=event_source)
+    # PACT v3 sections 5.8.4 / 6.2.2: every partner holding anything this footprint's
+    # chain replaces is told the chain's current head(s), once each. Looked for in THIS
+    # transaction — what is visible now commits with the footprint — and again AFTER the
+    # commit, for a hand-over committed meanwhile. See services/pact_holdings.py.
+    from . import pact_holdings as _H
+    notify = direction == "published" and bool(s["preceding_pf_ids"])
+    published_events = _H.notify_lineage(
+        db, organisation_id=organisation_id, pf_id=row.pf_id,
+        source=event_source) if notify else 0
 
     db.commit()
     db.refresh(row)
+    recheck_error = None
+    if notify:
+        added, recheck_error = _notify_after_commit(db, organisation_id, row.pf_id,
+                                                    event_source)
+        published_events += added
+        db.refresh(row)
 
     return {"stored": True, "id": row.id, "pf_id": row.pf_id,
             "spec_version": row.spec_version,
@@ -181,6 +251,7 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
             # A count, not names: which partners hold what is admin-only access state,
             # and this route takes any write credential.
             "published_events_queued": published_events,
+            **({"published_events_recheck_error": recheck_error} if recheck_error else {}),
             "errors": [], "warnings": verdict["warnings"],
             "reason": None}
 
@@ -192,7 +263,7 @@ def _preceding_ids(row: ProductFootprint) -> set:
     except (ValueError, TypeError):
         return set()
     raw = doc.get("precedingPfIds")
-    return {str(v).strip() for v in raw if str(v).strip()} if isinstance(raw, list) else set()
+    return {_norm(v) for v in raw if str(v).strip()} if isinstance(raw, list) else set()
 
 
 def footprint_view(row: ProductFootprint, *, include_document: bool = False) -> dict:

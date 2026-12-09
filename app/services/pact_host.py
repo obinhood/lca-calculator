@@ -261,6 +261,18 @@ def list_footprints(db: Session, organisation_id: int, *, limit: int = DEFAULT_L
             "next_offset": offset + limit}
 
 
+def served_document(row: ProductFootprint) -> dict:
+    """A published footprint as it is handed to a partner: the stored document, with its
+    `status` the row's. Section 7.2: after creation a footprint MUST NOT change "EXCEPT
+    for changing its status property to Deprecated", and 7.2.1: "The old PCF MUST have its
+    status set to Deprecated". The stored document is kept verbatim, as received; serving
+    it verbatim served a superseded footprint as Active — under `status=Deprecated` too."""
+    doc = json.loads(row.document)
+    if row.status in ("Active", "Deprecated"):
+        doc["status"] = row.status
+    return doc
+
+
 def link_header(base_url: str, path: str, params: dict, next_offset: int) -> str:
     """RFC 8288 next link, and ONLY next.
 

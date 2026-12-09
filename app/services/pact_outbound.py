@@ -55,7 +55,10 @@ are: it covers the asynchronous path only, and `GET /3/footprints` used to log n
 per-partner read, so notifying from it would have missed every partner that pulled
 synchronously. `pact_holdings` now records every hand-over — list, by-id, and the answer
 queued here, in this transaction — and queues the PublishedEvent as ordinary outbox rows
-(`request_event_id` NULL) when a held footprint is superseded. See that module.
+(`request_event_id` NULL, `published_pf_id` the one current footprint it names, unique
+per partner) when a held footprint is superseded or a superseded one is handed over. An
+accepted request's answer therefore commits first, and THEN the footprints it hands over
+are checked for supersession (`_tell_current`); see that module, "WHY TWO LOOKS".
 """
 import json
 from datetime import datetime, timedelta, timezone
@@ -199,7 +202,8 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
     outbox row has COMMITTED, or {"accepted": False, "code", "message"} with nothing
     written.
     """
-    from .pact_host import build_response_event, list_footprints, request_filters
+    from .pact_host import (build_response_event, list_footprints, request_filters,
+                            served_document)
     now_iso = iso(now or utcnow())
 
     client = _client(db, organisation_id, client_id)
@@ -227,10 +231,14 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
     if prior is not None:
         # Exactly one answer per request. A resend of the same request is acknowledged
         # again, and answered by the row already queued — never by a second one. If that
-        # row was given up on, the resend re-arms it: see the module docstring.
-        return {"accepted": True, "duplicate": True, "outbound_id": prior.id,
-                "answer": prior.event_type,
-                "rearmed": _rearm(db, prior, now or utcnow())}
+        # row was given up on, the resend re-arms it: see the module docstring. The look
+        # for anything it handed over that is superseded runs again (idempotent): this is
+        # the retry after that look failed.
+        out = {"accepted": True, "duplicate": True, "outbound_id": prior.id,
+               "answer": prior.event_type,
+               "rearmed": _rearm(db, prior, now or utcnow())}
+        return _tell_current(db, organisation_id, client.id, _answered_ids(prior),
+                             source) or out
 
     page = list_footprints(db, organisation_id, limit=MAX_CALLBACK_FOOTPRINTS, offset=0,
                            **request_filters(event.get("data") or {}))
@@ -241,7 +249,9 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
             f"{MAX_CALLBACK_FOOTPRINTS} one RequestFulfilledEvent carries. Narrow it (by "
             f"productId, companyId, geography, classification, status or validity) — a "
             f"partial answer would be indistinguishable from a complete one.")
-    docs = [json.loads(r.document) for r in page["rows"]]
+    # Served as the reads serve them: with the row's status (section 7.2.1).
+    docs = [served_document(r) for r in page["rows"]]
+    handed = [r.pf_id for r in page["rows"]]
     if docs:
         evt = build_response_event("fulfilled", request_event_id=rid, source=source,
                                    pfs=docs)
@@ -249,8 +259,7 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
         # models.PactFootprintHolding. A rejected answer hands nothing over.
         from .pact_holdings import record_served
         record_served(db, organisation_id=organisation_id, pact_client_id=client.id,
-                      pf_ids=[r.pf_id for r in page["rows"]], via="request",
-                      now=now or utcnow())
+                      pf_ids=handed, via="request", now=now or utcnow())
     else:
         evt = build_response_event("rejected", request_event_id=rid, source=source,
                                    err={"code": "NotFound",
@@ -270,11 +279,46 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
         prior = _existing()
         if prior is None:
             raise
-        return {"accepted": True, "duplicate": True, "outbound_id": prior.id,
-                "answer": prior.event_type,
-                "rearmed": _rearm(db, prior, now or utcnow())}
-    return {"accepted": True, "duplicate": False, "outbound_id": row.id,
-            "answer": row.event_type}
+        out = {"accepted": True, "duplicate": True, "outbound_id": prior.id,
+               "answer": prior.event_type,
+               "rearmed": _rearm(db, prior, now or utcnow())}
+        return _tell_current(db, organisation_id, client.id, _answered_ids(prior),
+                             source) or out
+    out = {"accepted": True, "duplicate": False, "outbound_id": row.id,
+           "answer": row.event_type}
+    return _tell_current(db, organisation_id, client.id, handed, source) or out
+
+
+def _answered_ids(row: PactOutboundEvent) -> list:
+    """The footprint ids a queued RequestFulfilledEvent hands over."""
+    try:
+        pfs = (json.loads(row.payload).get("data") or {}).get("pfs") or []
+    except (ValueError, TypeError, AttributeError):
+        return []
+    return [p.get("id") for p in pfs if isinstance(p, dict) and p.get("id")]
+
+
+def _tell_current(db: Session, organisation_id: int, client_pk: int, pf_ids: list,
+                  source: str) -> Optional[dict]:
+    """AFTER the answer has committed, tell this partner the current footprint of anything
+    it was handed that is superseded — services/pact_holdings.py, "WHY TWO LOOKS". None
+    on success; a refusal if that look failed, so the partner resends the request (a
+    duplicate, which looks again) instead of being left with a missed notice."""
+    if not pf_ids:
+        return None
+    from sqlalchemy.exc import SQLAlchemyError
+    from . import pact_holdings
+    try:
+        if pact_holdings.notify_handed_over(db, organisation_id=organisation_id,
+                                            pact_client_id=client_pk, pf_ids=pf_ids,
+                                            source=source):
+            db.commit()
+        return None
+    except SQLAlchemyError:
+        db.rollback()
+        return _refuse("InternalError", "the request's answer is queued, but checking "
+                       "whether anything it hands over is superseded failed; resend the "
+                       "same request to check again")
 
 
 # --- the outbox, as a tenant admin sees it ---------------------------------------------

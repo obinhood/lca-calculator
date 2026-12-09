@@ -3338,11 +3338,9 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
     compared case-insensitively. Deprecated footprints are included unless
     status=Active is explicitly requested.
     """
-    from .services.pact_holdings import record_served
     from .services.pact_host import (
-        error, link_header, list_footprints, resolve_token,
+        error, link_header, list_footprints, resolve_token, served_document,
     )
-    from .services.pact_store import footprint_view
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
         return JSONResponse(error(auth["code"], auth["message"]), status_code=401)
@@ -3374,46 +3372,66 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
         status=status, valid_on=q.get("validOn"),
         valid_after=q.get("validAfter"), valid_before=q.get("validBefore"))
 
-    body = {"data": [footprint_view(r, include_document=True)["document"]
-                     for r in page["rows"]]}
-    # Who now holds what, recorded BEFORE the page is returned: a footprint served without
-    # a record is a partner a PublishedEvent would later miss. One statement per page.
-    record_served(db, organisation_id=auth["organisation_id"],
-                  pact_client_id=auth["pact_client_id"],
-                  pf_ids=[r.pf_id for r in page["rows"]], via="list")
-    db.commit()
     headers = {}
     if page["has_more"]:
         keep = {k: q.getlist(k) for k in q.keys() if k not in ("offset",)}
         base = str(request.base_url).rstrip("/")
         headers["Link"] = link_header(base, "/3/footprints", keep,
                                       page["next_offset"])
-    return JSONResponse(body, headers=headers)
+    return _pact_hand_over(
+        request, db, auth, page["rows"], via="list",
+        render=lambda: JSONResponse(
+            {"data": [served_document(r) for r in page["rows"]]}, headers=headers))
+
+
+def _pact_hand_over(request: Request, db: Session, auth: dict, rows: list, *, via: str,
+                    render):
+    """Hand footprints to a PACT partner: RENDER, then record the hand-over and commit,
+    then return the rendered bytes — so nothing is recorded that was not served, and
+    nothing is served that was not recorded (services/pact_holdings.py). Either failure
+    refuses the read with a PACT error (section 4.13.1) and serves nothing."""
+    from sqlalchemy.exc import SQLAlchemyError
+    from .services import pact_holdings
+    from .services.pact_host import error
+    try:
+        response = render()
+    except (ValueError, TypeError):
+        return JSONResponse(error("InternalError", "a stored footprint could not be "
+                                  "rendered as JSON; nothing was served"), status_code=500)
+    try:
+        pact_holdings.hand_over(
+            db, organisation_id=auth["organisation_id"],
+            pact_client_id=auth["pact_client_id"], pf_ids=[r.pf_id for r in rows],
+            via=via, source=f"//{request.url.netloc}/3/events")
+    except SQLAlchemyError:
+        db.rollback()
+        return JSONResponse(error("InternalError", "the hand-over could not be recorded, "
+                                  "so nothing was served; retry"), status_code=500)
+    return response
 
 
 @app.get("/3/footprints/{footprint_id}")
 def pact_get_footprint(footprint_id: str, request: Request,
                        db: Session = Depends(get_db)):
-    """GetFootprint by PACT id. Records that this partner now holds it (see
-    services/pact_holdings.py), before answering."""
+    """GetFootprint by PACT id, compared case-insensitively (RFC 4122). Served with its
+    real status (section 7.2.1), and recorded as held by this partner before it is
+    returned (services/pact_holdings.py)."""
+    from sqlalchemy import func
     from .models import ProductFootprint
-    from .services.pact_holdings import record_served
-    from .services.pact_host import error, resolve_token
+    from .services.pact_host import error, resolve_token, served_document
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
         return JSONResponse(error(auth["code"], auth["message"]), status_code=401)
     row = db.query(ProductFootprint).filter(
         ProductFootprint.organisation_id == auth["organisation_id"],
         ProductFootprint.direction == "published",
-        ProductFootprint.pf_id == footprint_id).first()
+        func.lower(ProductFootprint.pf_id) == footprint_id.strip().lower()).order_by(
+        ProductFootprint.id).first()
     if row is None:
         return JSONResponse(error("NotFound", f"no footprint with id {footprint_id}"),
                             status_code=404)
-    body = {"data": _json.loads(row.document)}
-    record_served(db, organisation_id=auth["organisation_id"],
-                  pact_client_id=auth["pact_client_id"], pf_ids=[row.pf_id], via="get")
-    db.commit()
-    return JSONResponse(body)
+    return _pact_hand_over(request, db, auth, [row], via="get",
+                           render=lambda: JSONResponse({"data": served_document(row)}))
 
 
 @app.post("/3/events")
@@ -3463,13 +3481,25 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       `RequestRejectedEvent` sent to us — is validated and acknowledged with 200 and an
       empty body, and nothing further is done with it: no footprint is fetched or
       imported as a result.
-    * This host SENDS a `PublishedEvent` (section 5.8.4) to YOUR events endpoint when a
-      footprint you were handed — by `GET /3/footprints`, `GET /3/footprints/{id}` or in
-      a `RequestFulfilledEvent` — is superseded by a new one (section 7.2.1). Its
-      `data.pfIds` names the NEW footprint, which lists the old in `precedingPfIds`;
-      fetch it with GetFootprint. It is queued and delivered exactly as an answer is:
-      same retry schedule, at least once, abandoned after 72 hours. Nothing is sent
-      for a footprint you were never handed, nor once your credentials are revoked.
+    * A superseded footprint is served with `status` `Deprecated` (section 7.2.1) — by
+      `GET /3/footprints`, `GET /3/footprints/{id}` and in a `RequestFulfilledEvent` —
+      and is otherwise the document as published.
+    * This host QUEUES a `PublishedEvent` (section 5.8.4) for you when a footprint you
+      were handed by any of those three is superseded, or was already superseded when it
+      was handed to you. Each one names ONE footprint in `data.pfIds`: a CURRENT one,
+      reached through every later supersession, never one that is itself superseded. You
+      are told of each current footprint once, and not of one you were already handed.
+      Fetch it with GetFootprint. It is delivered exactly as an answer is — same retry
+      schedule, at least once, abandoned after 72 hours — to the events endpoint the data
+      owner configured for you. If none is configured it is NOT delivered: it stays in the
+      data owner's outbox as `undeliverable` until one is configured and it is requeued.
+      Nothing is queued for a footprint you were never handed, nor once your credentials
+      are revoked.
+    * Recording what you were handed is part of a read: if it cannot be recorded, the
+      read is refused with `500` and PACT error code `InternalError`, and nothing is
+      served; retry. Likewise a `RequestCreatedEvent` whose answer was queued but whose
+      check for superseded footprints failed is answered `500` `InternalError`; resend the
+      same event (it is not answered twice).
 
     Not yet verified against the official conformance tool.
     """
@@ -3503,7 +3533,8 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
             event=body, source=f"//{request.url.netloc}/3/events")
         if not out["accepted"]:
             return JSONResponse(error(out["code"], out["message"]),
-                                status_code=403 if out["code"] == "AccessDenied" else 400)
+                                status_code={"AccessDenied": 403,
+                                             "InternalError": 500}.get(out["code"], 400))
     # 200 with an EMPTY body: the spec's "SHOULD return an empty response body". The
     # answer to a request, if any, is already committed to the outbox.
     return Response(status_code=200)

@@ -178,12 +178,15 @@ Stated plainly because a reader deciding whether to use this deserves them:
   has not been run against the official conformance tool, which needs a hosted
   endpoint and a registered test account. Outbound delivery covers the request
   flow and update notices: the answer to a RequestCreatedEvent is queued with the
-  decision, and a PublishedEvent is queued for every partner that was handed a
-  footprint (by list, by id or in an answer) when that footprint is superseded. Both
-  are delivered, with retry and a dead-letter queue, by a cron worker
-  (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin configured for
-  that partner. A brand-new footprint is announced to no one, and footprints served
-  before the hand-over record existed have no recorded holders.
+  decision, and a partner that was handed a footprint (by list, by id or in an
+  answer) that is superseded — or already was when handed over — has a PublishedEvent
+  queued naming the current footprint of that chain, once. A superseded footprint is
+  served as `Deprecated`. Both are delivered, with retry and a dead-letter queue, by a
+  cron worker (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin
+  configured for that partner; a partner with none configured is not sent anything —
+  its notices are filed `undeliverable` in the outbox. A brand-new footprint is
+  announced to no one, and footprints served before the hand-over record existed have
+  no recorded holders.
 - **Nothing on the reduction side** — no abatement levers, no MACC, no scenario
   modelling.
 - **No AI-assisted mapping.** The resolver is rule-based plus fuzzy matching.

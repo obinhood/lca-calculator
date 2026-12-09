@@ -1982,6 +1982,11 @@ class PactOutboundEvent(Base):
             name="ck_pact_outbound_status"),
         CheckConstraint("attempt_count >= 0", name="ck_pact_outbound_attempts_nonneg"),
         Index("ix_pact_outbound_due", "status", "next_attempt_at"),
+        # Each partner is told of each current footprint ONCE: the import and the read
+        # each look again after their commits (services/pact_holdings.py), and both may
+        # see the same notice due. NULL for a request's answer, which this does not compare.
+        Index("uq_pact_outbound_published", "pact_client_id", "published_pf_id",
+              unique=True),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
@@ -1990,6 +1995,8 @@ class PactOutboundEvent(Base):
     event_id = Column(String, nullable=False)          # CloudEvents `id`, stable
     event_type = Column(String, nullable=False)
     request_event_id = Column(String, nullable=True)   # echoed byte-for-byte
+    # A PublishedEvent's one footprint (its data.pfIds); NULL for a request's answer.
+    published_pf_id = Column(String, nullable=True)
     payload = Column(Text, nullable=False)             # the exact bytes POSTed
     status = Column(String, nullable=False, default="pending")
     # Attempts in the CURRENT retry cycle; a requeue resets it. The full history, across
@@ -2048,13 +2055,15 @@ class PactFootprintHolding(Base):
     client and logged nothing, so no one could say who had to be told when a footprint
     was superseded. One row per (partner credential, pfId), written on EVERY path that
     hands a footprint over — the list, the by-id read, and the RequestFulfilledEvent
-    queued for an async request — by an insert that ignores a conflict on the unique
-    constraint, so a repeated or concurrent read can never make a second row.
+    queued for an async request. A read of footprints already held writes nothing; the
+    rest are inserted ignoring a conflict on the unique constraint, so a concurrent read
+    can never make a second row. A read records and COMMITS before it is returned, then
+    looks for supersession (services/pact_holdings.py).
 
     `first_served_via`: list | get | request. A `request` row is written when the answer
     is QUEUED, in the same transaction, not when it is delivered: a footprint superseded
-    while its answer is still in the outbox must still reach that partner as a
-    PublishedEvent, and an extra notification is harmless where a missing one is not.
+    while its answer is still in the outbox must still be queued a PublishedEvent for
+    that partner, and an extra notification is harmless where a missing one is not.
 
     Access-control state (who holds what), so it is in `lifecycle.ADMIN_ONLY_TABLES`.
     """

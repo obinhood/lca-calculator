@@ -230,23 +230,26 @@ def test_a_received_footprint_superseded_notifies_nobody(env):
     assert _published(env) == []
 
 
-def test_an_out_of_order_supersession_also_names_the_live_successor(env):
+def test_an_out_of_order_supersession_names_the_current_footprint_only(env):
     """W, naming N, arrives before N. N is then Deprecated on arrival, so the holders of
-    what N replaces are pointed at W as well as N — never at a superseded footprint alone."""
+    what N replaces are pointed at W, the current one — never at a superseded footprint.
+    (A longer chain, and a cycle: test_pact_published_chain.py.)"""
     d0 = env["docs"][0]["id"]
     _list(env, env["creds"])
     n = _doc(precedingPfIds=[d0])
     w = _supersede(env, n["id"])                           # nobody holds N yet: no event
     assert _published(env) == []
-    assert env["client"].post("/pact/footprints/import", headers=env["hdr"],
-                              params={"direction": "published"}, json=n).status_code == 200
+    r = env["client"].post("/pact/footprints/import", headers=env["hdr"],
+                           params={"direction": "published"}, json=n)
+    assert r.json()["deprecated_on_arrival_by"] == [w["id"]]
     (row,) = _published(env)
-    assert json.loads(row.payload)["data"]["pfIds"] == [n["id"], w["id"]]
+    assert json.loads(row.payload)["data"]["pfIds"] == [w["id"]]
+    assert row.published_pf_id == w["id"] and r.json()["published_events_queued"] == 1
 
 
-def test_an_out_of_order_successor_a_partner_cannot_fetch_is_not_named(env):
-    """The same, but W was RECEIVED from a supplier: it is never served on /3/footprints, so
-    naming it would send the partner to a 404."""
+def test_a_received_footprint_is_never_named_and_never_supersedes_a_published_one(env):
+    """W was RECEIVED from a supplier, naming the tenant's own N: supersession does not
+    cross sources (pact_store._same_source), so N stays current and is what is named."""
     d0 = env["docs"][0]["id"]
     _list(env, env["creds"])
     n = _doc(precedingPfIds=[d0])
@@ -255,9 +258,9 @@ def test_an_out_of_order_successor_a_partner_cannot_fetch_is_not_named(env):
                               params={"direction": "received"}, json=w).status_code == 200
     r = env["client"].post("/pact/footprints/import", headers=env["hdr"],
                            params={"direction": "published"}, json=n)
-    assert r.json()["deprecated_on_arrival_by"] == [w["id"]]      # W did supersede N ...
+    assert r.json()["deprecated_on_arrival_by"] == []
     (row,) = _published(env)
-    assert json.loads(row.payload)["data"]["pfIds"] == [n["id"]]  # ... but is not named
+    assert json.loads(row.payload)["data"]["pfIds"] == [n["id"]]
     assert r.json()["published_events_queued"] == 1
 
 

@@ -1,4 +1,4 @@
-"""PACT: record which partner has been handed which published footprint
+"""PACT: record which partner has been handed which published footprint, and tell it once
 
 Revision ID: 956fdeed261e
 Revises: 431092e0db2e
@@ -19,9 +19,15 @@ UNIQUE (pact_client_id, pf_id) is what an insert-or-ignore resolves against, so 
 and concurrent reads cannot make a second row. Indexed on (organisation_id, pf_id) for the
 lookup a supersession does. TENANT_DIRECT, exported, and admin-only (access state).
 
-Purely additive: one new table, nothing altered, nothing back-filled. Footprints served
-before this revision have no record, so their holders are not notified when they are
-superseded; the table fills as partners read.
+pact_outbound_events.published_pf_id
+------------------------------------
+The one footprint a PublishedEvent announces; NULL for a request's answer. UNIQUE with
+pact_client_id, so a partner is told of each current footprint once although the import
+and the read each look again after their commits (services/pact_holdings.py).
+
+Additive: one new table, one new nullable column and its unique index; nothing back-filled.
+Footprints served before this revision have no record, so their holders are not notified
+when they are superseded; the table fills as partners read.
 """
 from alembic import op
 import sqlalchemy as sa
@@ -51,8 +57,15 @@ def upgrade() -> None:
     )
     op.create_index('ix_pact_holding_org_pf', 'pact_footprint_holdings',
                     ['organisation_id', 'pf_id'], unique=False)
+    op.add_column('pact_outbound_events',
+                  sa.Column('published_pf_id', sa.String(), nullable=True))
+    op.create_index('uq_pact_outbound_published', 'pact_outbound_events',
+                    ['pact_client_id', 'published_pf_id'], unique=True)
 
 
 def downgrade() -> None:
+    op.drop_index('uq_pact_outbound_published', table_name='pact_outbound_events')
+    with op.batch_alter_table('pact_outbound_events') as batch:
+        batch.drop_column('published_pf_id')
     op.drop_index('ix_pact_holding_org_pf', table_name='pact_footprint_holdings')
     op.drop_table('pact_footprint_holdings')
