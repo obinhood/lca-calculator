@@ -1561,6 +1561,11 @@ def get_run_uncertainty(run_id: int,
     ``correlation`` defaults to ``by_factor`` — lines sharing an emission factor
     share that factor's error. The response also carries the ``independent`` and
     ``perfect`` bounds so the reader sees how much the answer rests on that choice.
+
+    By default the interval is pedigree only. ``include_crosswalk=true`` adds the
+    measured variance of each line's declared classification chain (crosswalk), and is
+    the interval to disclose when any line carries a quantified chain
+    (``crosswalk.lines_with_quantified_chain`` in this response).
     """
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                           CalculationRun.organisation_id == org.id).first()
@@ -3072,10 +3077,16 @@ def grant_assurance_access(engagement_id: int, request: Request,
     current one is left as it is: after the assembly period of a concluded engagement,
     a new token could not read anything, and minting it would still cut off the old one.
     A revocation is left in place the same way.
+
+    THE GRANT NAMES ITS PRINCIPAL (`actor_fields`), as the revocation and the opinion do:
+    issuing a credential to an outside party is the act the file most needs to attribute.
+    A re-grant replaces it with the time; a refused grant changes neither.
+    `assuror_access` serves it as `granted_by`.
     """
     import secrets
     from datetime import timedelta as _td
     from .services.assurance import FINAL_FILE_ASSEMBLY_DAYS, assuror_access
+    from .services.attribution import actor_fields
     from .services.calc import utcnow
     org = principal.org
     days = _assuror_valid_days(request)
@@ -3084,6 +3095,7 @@ def grant_assurance_access(engagement_id: int, request: Request,
     now = utcnow()
     eng.access_token_hash = _hash_key(token)
     eng.access_granted_at = now.isoformat()
+    eng.access_granted_actor, eng.access_granted_actor_user_id = actor_fields(principal)
     eng.access_token_expires_at = (now + _td(days=days)).isoformat()
     # The new token is not revoked: a revocation record left beside it would refuse it.
     eng.access_revoked_at = eng.access_revoked_actor = None
@@ -3099,7 +3111,8 @@ def grant_assurance_access(engagement_id: int, request: Request,
                     f"nothing"))
     db.commit()
     return {"engagement_id": eng.id, "assurance_token": token,
-            "granted_at": access["granted_at"], "expires_at": access["expires_at"],
+            "granted_at": access["granted_at"], "granted_by": access["granted_by"],
+            "expires_at": access["expires_at"],
             "effective_expires_at": access["effective_expires_at"],
             "note": ("Read-only. Provide as X-Assurance-Token. Shown once. Stops working "
                      "at effective_expires_at; grant again to replace it, or revoke "
@@ -4728,9 +4741,9 @@ def get_uncertainty_report(run_id: Optional[int] = None,
                            include_crosswalk: bool = False,
                            org: Organisation = Depends(current_org),
                            db: Session = Depends(get_db)):
-    """Run-scoped alias of /runs/{run_id}/uncertainty.
+    """Run-scoped alias of /runs/{run_id}/uncertainty, include_crosswalk included.
 
-    Same payload; `run_id` moves from the path to a query parameter so the
+    Same payload and parameters; `run_id` moves from the path to a query parameter so the
     registry-driven report UI can call it like every other report instead of
     special-casing one path shape.
     """

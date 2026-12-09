@@ -41,8 +41,27 @@ def crosswalk_status(xw: dict) -> str:
     return "none_declared"
 
 
-def _with_crosswalk(run_id: int) -> str:
+def _with_crosswalk(run_id: "int | str") -> str:
+    """A run's id, or the literal "{run_id}" for text that names no run."""
     return f"GET /runs/{run_id}/uncertainty?include_crosswalk=true"
+
+
+def _disclose_instead(run_id: "int | str") -> str:
+    return (f"Disclose instead the 'by_factor' interval of {_with_crosswalk(run_id)}, "
+            "which includes it.")
+
+
+# The same instruction for text that names no run: the framework guidance registry, whose
+# ISO 14064-1 and ESRS E1 entries pointed every reader at the endpoint's default interval
+# with no qualifier after the summary and the reports had stopped doing so. It names the
+# condition rather than a count, since there is no run to count.
+STATIC_INTERVAL_QUALIFIER = (
+    "That default 'by_factor' interval is pedigree only. When a run's lines declare a "
+    "classification chain (crosswalk) with a quantified variance (the run summary's "
+    "data_quality.crosswalk.status is 'quantified'), it leaves that variance out. "
+    + _disclose_instead("{run_id}")
+    + " A declared chain that could not be quantified is in neither interval: its error "
+    "is unknown, not zero.")
 
 
 def band_disclosure(db: Session, run_id: int) -> dict:
@@ -94,8 +113,7 @@ def relationship_note(disclosure: dict, run_id: int) -> str:
     return ("This band equals that endpoint's 'perfect' correlation bound drawn WITHOUT "
             "include_crosswalk. Neither it nor that endpoint's default 'by_factor' "
             f"interval includes the quantified classification-chain variance {q} line(s) "
-            "of this run carry. Disclose instead the 'by_factor' interval of "
-            f"{_with_crosswalk(run_id)}, which includes it.")
+            "of this run carry. " + _disclose_instead(run_id))
 
 
 def methodology_sentence(data_quality: dict) -> str:

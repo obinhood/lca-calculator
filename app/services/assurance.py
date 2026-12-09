@@ -41,6 +41,20 @@ ASSUROR_TOKEN_MAX_DAYS = 365
 # opinion was put on file here, which may be later than the date the report bears.
 FINAL_FILE_ASSEMBLY_DAYS = 60
 
+# Why `granted_by` is null. Only a grant made before grant_access recorded its principal
+# can lack one; none is back-filled, because nobody knows who made it.
+GRANTED_BY_UNKNOWN_REASON = (
+    "Not recorded: granted before the platform recorded who grants assuror access "
+    "(migration 834f66d3b500). Who granted it is unknown, not nobody; a new grant "
+    "records the principal that makes it.")
+
+
+def _granted_by(eng: AssuranceEngagement) -> dict:
+    """Who granted the token, or null WITH the reason: never left out, never guessed."""
+    actor = eng.access_granted_actor
+    return {"granted_by": actor,
+            "granted_by_unknown_reason": None if actor else GRANTED_BY_UNKNOWN_REASON}
+
 
 def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
     """The assuror token's state. None if no token was ever granted.
@@ -52,6 +66,11 @@ def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
       "live"     the token reads;
       "expired"  past its effective expiry (`expired` is True);
       "revoked"  the tenant ended it (`revoke_access`): when, and by whom.
+
+    EVERY STATE SAYS WHO GRANTED THE TOKEN (`granted_by`, the principal grant_access
+    recorded), a revoked one included: the revocation ends the grant, it does not erase
+    its record. A grant made before that was recorded reads `granted_by: None` with
+    `granted_by_unknown_reason`, never a guessed principal and never a missing key.
 
     A REVOKED BLOCK CARRIES NO `expired` AND NO EXPIRY. Revocation, not the clock, ended
     the token, and either value would mislead: `expired: False` reads as live, `expired:
@@ -68,6 +87,7 @@ def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
     """
     if eng.access_revoked_at is not None:
         return {"status": "revoked", "granted_at": eng.access_granted_at,
+                **_granted_by(eng),
                 "revoked_at": eng.access_revoked_at,
                 "revoked_by": eng.access_revoked_actor}
     if not eng.access_token_hash:
@@ -86,10 +106,25 @@ def assuror_access(eng: AssuranceEngagement) -> Optional[dict]:
     return {
         "status": "expired" if expired else "live",
         "granted_at": eng.access_granted_at,
+        **_granted_by(eng),
         "expires_at": eng.access_token_expires_at,
         "effective_expires_at": effective_at,
         "expired": expired,
     }
+
+
+def grants_with_unrecorded_granter(db: Session, organisation_id: int) -> int:
+    """This tenant's engagements whose assuror access was granted by nobody on record.
+
+    For the export, which serves the raw columns: there a NULL `access_granted_actor` is
+    also what a never-granted engagement carries, so the export says how many are the
+    unknown kind and why. Read through `assuror_access`, the one place "granted" and
+    `granted_by` are decided, never from the columns again.
+    """
+    engs = db.query(AssuranceEngagement).filter(
+        AssuranceEngagement.organisation_id == organisation_id)
+    states = (assuror_access(eng) for eng in engs)
+    return sum(1 for s in states if s is not None and s["granted_by"] is None)
 
 
 def readiness_assessment(db: Session, run: CalculationRun) -> dict:
@@ -218,9 +253,10 @@ def engagement_view(db: Session, eng: AssuranceEngagement,
             # too, who is the reader most entitled to know which tenant credential put an
             # opinion on the file in their name. NULL = concluded before attribution.
             "concluded_by": eng.concluded_actor,
-            # The assuror token's STATUS, never its hash: when it was granted, when it
-            # stops working and whether it already has, or who revoked it and when. Shown
-            # to the assuror too, who is owed notice of when their own access ends.
+            # The assuror token's STATUS, never its hash: when it was granted and by whom,
+            # when it stops working and whether it already has, or who revoked it and
+            # when. Shown to the assuror too, who is owed notice of when their own access
+            # ends and, as with `concluded_by`, of which tenant credential issued it.
             # None = never granted.
             "assuror_access": assuror_access(eng),
         },
