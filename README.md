@@ -216,8 +216,9 @@ Stated plainly because a reader deciding whether to use this deserves them:
   (`scripts/deliver_pact_events.py`) to the endpoint a tenant admin configured for that
   partner; a partner with none configured is not sent anything — its notices are filed
   `undeliverable` in the outbox. A notice abandoned after its retries is revived the
-  next time that partner is handed a footprint it concerns, an undeliverable one only
-  once that partner's endpoint has been configured since, and one the partner refused is
+  next time that partner is handed a footprint it concerns, an undeliverable one (no
+  endpoint, rejected credentials, or a redirect — never followed) only once that
+  partner's endpoint has been configured since, and one the partner refused (a 4xx) is
   never re-sent by a read: it waits in the dead-letter queue for an admin's requeue. A
   brand-new footprint is announced to no one; a
   chain that supersedes itself in a cycle has no current footprint, so its holders are
