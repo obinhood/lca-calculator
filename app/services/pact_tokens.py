@@ -1,13 +1,72 @@
 """The OAuth2 client-credentials pieces the PACT delivery worker (pact_delivery.py) uses at
-a RECIPIENT's token endpoint: the Basic credential it presents, and the bearer tokens it
-reuses within one run. Nothing here sends a request or touches the database.
+a RECIPIENT's token endpoint: the Basic credential it presents, how it reads the answer,
+and the bearer tokens it reuses within one run. Nothing here sends a request or touches
+the database.
 """
 import base64
+import json
+import re
 from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import quote_plus
 
 TOKEN_EXPIRY_MARGIN_SECONDS = 60
+# A token is held for one run only, so any lifetime past a run is the same as "for the
+# run"; capping it keeps the expiry arithmetic inside what a datetime can hold.
+MAX_TOKEN_LIFETIME_SECONDS = 365 * 24 * 3600
+MAX_TOKEN_TYPE_CHARS = 20           # "Bearer", "DPoP", "N_A": a token_type is a short word
+_TOKEN_TYPE = re.compile(r"[A-Za-z0-9._~+/-]+")
+
+
+class TokenResponseUnusable(Exception):
+    """A 2xx token answer that issued no usable bearer token. `missing` says what was
+    wrong in words of our own: nothing of the body but a short, plain token_type."""
+
+    def __init__(self, missing: str):
+        super().__init__(missing)
+        self.missing = missing
+
+
+def _shown_type(ttype) -> str:
+    if not isinstance(ttype, str) or not _TOKEN_TYPE.fullmatch(ttype):
+        return "a token_type that is not bearer (not recorded)"
+    if len(ttype) > MAX_TOKEN_TYPE_CHARS:
+        ttype = ttype[:MAX_TOKEN_TYPE_CHARS] + " [truncated]"
+    return f"token_type '{ttype}', not bearer"
+
+
+def read_token_response(resp) -> tuple:
+    """(access_token, expires_in or None) from a 2xx token answer whose body arrived, or
+    TokenResponseUnusable. RFC 6749 section 5.1: a JSON object with a non-empty
+    `access_token`; a `token_type` other than bearer (any case) is refused, an absent one
+    is read as bearer. An unreadable `expires_in` is None (NaN included), a negative one
+    (-Infinity included) 0, and one past MAX_TOKEN_LIFETIME_SECONDS (Infinity, or a
+    number too large to add to a datetime) is capped there: an answer the worker cannot
+    do arithmetic on must never raise out of the run and stop every partner's delivery."""
+    if resp.truncated:
+        raise TokenResponseUnusable("over the size cap")
+    try:
+        doc = json.loads(resp.body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise TokenResponseUnusable("not JSON") from None
+    if not isinstance(doc, dict) or "access_token" not in doc:
+        raise TokenResponseUnusable("JSON with no access_token")
+    token = doc["access_token"]
+    if not isinstance(token, str) or not token:
+        raise TokenResponseUnusable("an access_token that is empty or not a string")
+    ttype = doc.get("token_type")
+    if ttype is not None and str(ttype).lower() != "bearer":
+        raise TokenResponseUnusable(_shown_type(ttype))
+    expires_in = doc.get("expires_in")
+    try:
+        expires_in = int(expires_in) if expires_in is not None else None
+    except OverflowError:                               # +/-Infinity (1e400 reads as one)
+        expires_in = 0 if expires_in < 0 else MAX_TOKEN_LIFETIME_SECONDS
+    except (TypeError, ValueError):                     # NaN, or not a number at all
+        expires_in = None
+    if expires_in is not None:
+        expires_in = min(max(expires_in, 0), MAX_TOKEN_LIFETIME_SECONDS)
+    return token, expires_in
 
 
 def basic_credentials(client_id: str, secret: str) -> str:

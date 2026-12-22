@@ -3772,13 +3772,13 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       owner's outbox as `undeliverable` until one is configured and it is requeued. A
       notice abandoned after its retries is revived — queued again — the next time you
       are handed a footprint it concerns; one that was `undeliverable` — no endpoint,
-      rejected credentials, or a redirect — is revived that way only once your endpoint
-      has been configured since. A notice your endpoint refused — delivery ended by a
-      4xx, as above — is NOT sent again because you read the footprint again: the same
-      event would be refused again. It stays in the
-      data owner's outbox until the data owner requeues it. A newer footprint is a notice
-      of its own. Nothing is queued for a footprint you were never handed, nor once your
-      credentials are revoked.
+      rejected credentials, a redirect, or a token endpoint that issued no usable bearer
+      token — is revived that way only once your endpoint has been configured since. A
+      notice your endpoint refused — delivery ended by a 4xx, as above — is NOT sent
+      again because you read the footprint again: the same event would be refused again.
+      It stays in the data owner's outbox until the data owner requeues it. A newer
+      footprint is a notice of its own. Nothing is queued for a footprint you were never
+      handed, nor once your credentials are revoked.
     * Recording what you were handed is part of a read: if it cannot be recorded, the
       read is refused with `500` and PACT error code `InternalError`, and nothing is
       served; retry. Likewise a `RequestCreatedEvent` whose answer was queued but whose
@@ -3883,14 +3883,17 @@ def list_pact_outbox(status: Optional[str] = None,
     (blocked on configuration — no endpoint, no usable key, a secret that will not
     decrypt, a refused destination, credentials the recipient rejects, a redirect, which
     is never followed: `last_error` names the scheme and host it pointed to, never its
-    path or query). A row a redirect closed while a 3xx was still classed a refusal stays
-    `failed`, with `last_error_class` `redirect_not_followed`: fix the endpoint and
-    requeue it. A `pending` event with `held: true` is not being sent because this
-    organisation's access was revoked; `last_error` says so, and it goes once the
-    revocation is lifted (or is abandoned at 72 hours). `counts` and `dead_letter_count`
-    cover the whole outbox whatever the filter, so a dead letter is visible from any page.
-    Nothing in a dead-letter state is deleted; requeue one with
-    `POST /pact/outbox/{id}/requeue`. Admin only.
+    path or query; a token endpoint that answers 2xx without a usable bearer token:
+    `last_error` gives its status, media type, length and what was missing, never its
+    body — almost always a `token_url` that names a web page). A row a redirect closed
+    while a 3xx was still classed a refusal stays `failed`, with `last_error_class`
+    `redirect_not_followed`, as does one closed by such a token answer while that was
+    (`token_response_invalid`): fix the endpoint and requeue it. A `pending` event with
+    `held: true` is not being sent because this organisation's access was revoked;
+    `last_error` says so, and it goes once the revocation is lifted (or is abandoned at
+    72 hours). `counts` and `dead_letter_count` cover the whole outbox whatever the
+    filter, so a dead letter is visible from any page. Nothing in a dead-letter state is
+    deleted; requeue one with `POST /pact/outbox/{id}/requeue`. Admin only.
     """
     from .services.pact_outbound import outbox_page
     limit, offset = _page_args(limit, offset)
