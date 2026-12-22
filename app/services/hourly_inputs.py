@@ -146,6 +146,18 @@ def _load_by_hour(db: Session, organisation_id: int,
     return dict(by_hour), points, unreadable, quality, dict(ambiguous), dict(held_by_meter)
 
 
+def unplaced_meters(db: Session, organisation_id: int, unreadable: list) -> set:
+    """{(meter, entity id)} of the rows _load_by_hour could place in no hour. Read by id,
+    in chunks, so `malformed_load` keeps the shape it was published with."""
+    ids, out = [u["id"] for u in unreadable], set()
+    for i in range(0, len(ids), 500):
+        out.update((meter_of(p), e) for p, e in db.query(
+            HourlyLoad.metering_point, HourlyLoad.entity_id).filter(
+            HourlyLoad.organisation_id == organisation_id,
+            HourlyLoad.id.in_(ids[i:i + 500])))
+    return out
+
+
 def _one_meter_two_names(meter_hours: dict) -> dict:
     """{hour: [entries]} for each hour two metering points of one entity both hold, where
     one may be the other as pandas rewrites an id (csv_identifiers.could_be_misread).

@@ -94,7 +94,9 @@ def test_every_existing_key_of_an_unavailable_payload_is_unchanged(env, reason):
         assert set(body["hour_coverage"]["meter_register"]) == {
             "status", "registered_meters", "expected_in_period",
             "expected_without_load_data_count", "expected_without_load_data",
-            "with_load_not_in_register_count", "with_load_not_in_register", "note",
+            "with_load_not_in_register_count", "with_load_not_in_register",
+            "unreadable_load_not_in_register_count", "unreadable_load_not_in_register",
+            "note",
             "register_read_as", "register_last_changed_at", "register_read_note"}
 
 
