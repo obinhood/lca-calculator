@@ -224,7 +224,9 @@ def materialise(db: Session, row: ProductFootprint, *,
 
 def bind_activities(db: Session, organisation_id: int, factor_id: int,
                     activity_ids: list, *, actor=None, actor_user_id=None) -> dict:
-    """Bind activities to a materialised supplier factor.
+    """Bind activities to a materialised supplier factor: all of them, or none. Any
+    activity that is not this organisation's, or whose unit cannot convert to the
+    footprint's, is returned in `skipped` with why, and nothing is bound.
 
     An explicit, per-activity decision — never an automatic match on product name.
     The buyer knows which of their purchases the supplier's product actually is;
@@ -242,7 +244,11 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
         # a distinguishable response would be an existence oracle over the table.
         return {"bound": 0, "reason": "factor_id is not a materialised PACT factor"}
 
-    bound, skipped = [], []
+    # ALL OR NOTHING: every activity is checked before any is bound. The buyer named
+    # these purchases as this supplier's product; binding some leaves that decision half
+    # made under a 200, and each binding is a reviewer decision the evidence pack counts.
+    from .units import convert, UnitConversionError
+    chosen, skipped = [], []
     for aid in activity_ids:
         a = db.query(ActivityRecord).filter(
             ActivityRecord.id == aid,
@@ -252,7 +258,6 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
             continue
         # The unit must be convertible NOW, at bind time, rather than failing later
         # inside a run where it becomes an excluded row in a coverage counter.
-        from .units import convert, UnitConversionError
         try:
             convert(a.quantity if a.quantity is not None else 1.0, a.unit, factor.unit)
         except UnitConversionError as exc:
@@ -260,7 +265,16 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
                             "reason": f"unit {a.unit!r} cannot convert to the "
                                       f"footprint's {factor.unit!r}: {exc}"})
             continue
-        from .mapping_audit import record as _audit
+        chosen.append(a)
+    if skipped:
+        return {"bound": 0, "activity_ids": [], "skipped": skipped,
+                "reason": f"nothing was bound: {len(skipped)} of the "
+                          f"{len(activity_ids)} activities named cannot be bound to this "
+                          f"footprint (see skipped). Name only the others, or fix these "
+                          f"first."}
+    from .mapping_audit import record as _audit
+    bound = []
+    for a in chosen:
         prev_factor, prev_status = a.factor_id, a.mapping_status
         a.factor_id = factor.id
         a.mapping_status = "overridden"
