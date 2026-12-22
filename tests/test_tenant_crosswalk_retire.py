@@ -29,8 +29,8 @@ def _table(e, hdr, version, rows):
 
 
 def _retire(e, hdr, xw, reason=WHY, expect=200):
-    params = {} if reason is None else {"reason": reason}
-    r = e.c.post(f"/crosswalks/own/{xw}/retire", headers=hdr, params=params)
+    body = None if reason is None else {"reason": reason}
+    r = e.c.post(f"/crosswalks/own/{xw}/retire", headers=hdr, json=body)
     assert r.status_code == expect, r.text
     return r.json()
 
@@ -131,6 +131,20 @@ def test_a_reason_is_required_and_a_refused_retirement_changes_nothing(env):
         _retire(env, env.preparer, fy27, reason=reason, expect=400)
     assert _view(env, fy27)["crosswalk"].get("retired_at", "absent") is None
     assert _resolve(env, env.hdr_a)["candidates"] == ["U1"]
+
+
+def test_the_reason_is_narrative_so_the_url_never_carries_it(env):
+    """The access log keeps URLs verbatim. A `reason` in the query string is refused,
+    not read and not ignored, and a misspelt body key is refused too."""
+    fy27 = _table(env, env.preparer, "fy27", [("6100", "U1")])
+    url = f"/crosswalks/own/{fy27}/retire"
+    r = env.c.post(url, headers=env.preparer, params={"reason": WHY})
+    assert r.status_code == 400 and "request body" in r.json()["detail"], r.text
+    r = env.c.post(url, headers=env.preparer, params={"reason": WHY}, json={"reason": WHY})
+    assert r.status_code == 400, r.text
+    r = env.c.post(url, headers=env.preparer, json={"reasn": WHY})
+    assert r.status_code == 422, r.text
+    assert _view(env, fy27)["crosswalk"].get("retired_at", "absent") is None
 
 
 def test_a_retired_table_takes_no_rows_and_its_version_is_not_registered_again(env):

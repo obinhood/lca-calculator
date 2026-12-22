@@ -21,7 +21,8 @@ from .models import (
 from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
-    HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody, Iso140642Body,
+    CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
+    Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
@@ -3499,11 +3500,14 @@ async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
 
 
 @app.post("/crosswalks/own/{crosswalk_id}/retire")
-def retire_own_crosswalk(crosswalk_id: int, reason: Optional[str] = Query(None),
+def retire_own_crosswalk(crosswalk_id: int, request: Request,
+                         body: Optional[CrosswalkRetirementBody] = None,
                          principal: "Principal" = Depends(current_principal),
                          db: Session = Depends(get_db)):
-    """Withdraw one of this organisation's own tables from resolution. `reason` is
-    required and recorded with who retired it and when.
+    """Withdraw one of this organisation's own tables from resolution. JSON body: a
+    REQUIRED non-blank `reason`, recorded with who retired it and when. It is narrative,
+    so a `reason` in the query string is refused rather than read (the access log keeps
+    URLs verbatim).
 
     An unpinned hop then resolves against the newest LIVE version for the pair; a hop
     pinned to this version is unresolved, naming the retirement; if every version is
@@ -3517,9 +3521,11 @@ def retire_own_crosswalk(crosswalk_id: int, reason: Optional[str] = Query(None),
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, retire_own
+    _reject_narrative_query_params(request, "reason")
     actor, actor_user_id = actor_fields(principal)
     try:
-        return JSONResponse(retire_own(db, principal.org.id, crosswalk_id, reason=reason,
+        return JSONResponse(retire_own(db, principal.org.id, crosswalk_id,
+                                       reason=body.reason if body is not None else None,
                                        actor=actor, actor_user_id=actor_user_id,
                                        now=_utcnow_iso()))
     except CrosswalkRefused as exc:

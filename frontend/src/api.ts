@@ -147,6 +147,10 @@ export class ApiError extends Error {
 }
 
 export const isAuthError = (e: any) => e?.status === 401 || e?.status === 403;
+// After a WRITE, only a 401 means the session is gone (an unknown, expired, revoked or
+// suspended credential). A 403 is a credential that works but may not write — read-only,
+// or an auditor's — so the page shows the server's reason and keeps the user signed in.
+export const isSessionGone = (e: any) => e?.status === 401;
 
 export const api = {
   register: (s: Settings, name: string, sector?: string) =>
