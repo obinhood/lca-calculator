@@ -3366,8 +3366,10 @@ def register_crosswalk(from_scheme: str = Query(...), to_scheme: str = Query(...
     tenant's unversioned lookups to a table of their own. Same gate as FX, CPI,
     residual mix and the CBAM tables, for the same reason.
 
-    A tenant's OWN crosswalk (chart-of-accounts -> UNSPSC) is a different object and
-    needs a tenant column before it can be offered; it is not this endpoint.
+    A tenant's OWN crosswalk (chart-of-accounts -> UNSPSC) is a different object: the
+    tenant registers it with POST /crosswalks/own, it is visible to that organisation
+    only, and it never answers another organisation's lookup. This endpoint registers
+    platform tables only.
     """
     from .services.crosswalk import register
     out = register(db, from_scheme=from_scheme, to_scheme=to_scheme, source=source,
@@ -3388,18 +3390,101 @@ async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
     it: any tenant key could add rows to any tenant's table. Adding candidates widens
     the measured dispersion of every hop through it, so one POST moved another
     tenant's next published uncertainty band by a factor of six.
+
+    Platform tables only: a tenant's own table is 404 here. The batch is all or
+    nothing — one malformed row is a 400 naming every bad row, and nothing is added —
+    and a row already in the table is reported under `already_present`, not a 500.
     """
     from .services.crosswalk import add_mappings
+    from .services.crosswalk_tenant import CrosswalkRefused
     try:
-        body = _json.loads(await request.body())
-    except ValueError:
-        raise HTTPException(status_code=400, detail="body must be a JSON array")
-    if not isinstance(body, list):
-        raise HTTPException(status_code=400, detail="body must be a JSON array")
-    out = add_mappings(db, crosswalk_id, body)
+        out = add_mappings(db, crosswalk_id, await _json_body(request))
+    except CrosswalkRefused as exc:
+        _refuse(exc.status, exc.message, **exc.context)
     if out.get("reason"):
         raise HTTPException(status_code=404, detail=out["reason"])
     return JSONResponse(out)
+
+
+async def _json_body(request: Request):
+    """The parsed JSON body, or a 400."""
+    try:
+        return _json.loads(await request.body())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="body must be a JSON array")
+
+
+@app.post("/crosswalks/own")
+def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
+                           to_scheme: Optional[str] = Query(None),
+                           source: Optional[str] = Query(None),
+                           table_version: Optional[str] = Query(None),
+                           licence: Optional[str] = None, url: Optional[str] = None,
+                           principal: "Principal" = Depends(current_principal),
+                           db: Session = Depends(get_db)):
+    """Register a version of this organisation's OWN chart of accounts mapped to another
+    scheme (GL 6100 -> UNSPSC 44121600): the first hop of a spend line's chain.
+
+    A preparer judgement, not reference data. `from_scheme` must be CHART_OF_ACCOUNTS;
+    any other pair is 400 (platform concordances: POST /crosswalks, operator only). The
+    table is visible to this organisation only and records who registered it. Once the
+    organisation has a table for a pair, a CHART_OF_ACCOUNTS hop for that pair resolves
+    against its own tables only, and a pinned version it lacks is unresolved rather than
+    answered by a platform table. Re-registering a version it has is idempotent.
+    Same write gate as every POST: a read-only token or an auditor is 403.
+    """
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    from .services.crosswalk_tenant import CrosswalkRefused, register_own
+    actor, actor_user_id = actor_fields(principal)
+    try:
+        return JSONResponse(register_own(
+            db, principal.org.id, from_scheme=from_scheme, to_scheme=to_scheme,
+            source=source, table_version=table_version, licence=licence, url=url,
+            actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso()))
+    except CrosswalkRefused as exc:
+        _refuse(exc.status, exc.message, **exc.context)
+
+
+@app.post("/crosswalks/own/{crosswalk_id}/mappings")
+async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
+                                     principal: "Principal" = Depends(current_principal),
+                                     db: Session = Depends(get_db)):
+    """Add rows to one of this organisation's own tables. Body is a JSON array of
+    {from_code, to_code, partial?, note?}, at most 5,000 rows.
+
+    All or nothing: one malformed row is a 400 naming every bad row, and nothing is
+    added. A row already in the table (same from_code and to_code) is reported under
+    `already_present` and left as stored: rows are add-only, so a changed mapping is a
+    new table version. Each row records who added it and when. Another organisation's
+    table, or a platform table, is 404.
+    """
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    from .services.crosswalk_tenant import CrosswalkRefused, add_own_mappings
+    actor, actor_user_id = actor_fields(principal)
+    try:
+        return JSONResponse(add_own_mappings(
+            db, principal.org.id, crosswalk_id, await _json_body(request), actor=actor,
+            actor_user_id=actor_user_id, now=_utcnow_iso()))
+    except CrosswalkRefused as exc:
+        _refuse(exc.status, exc.message, **exc.context)
+
+
+@app.get("/crosswalks/own/{crosswalk_id}")
+def read_own_crosswalk(crosswalk_id: int, limit: Optional[int] = None,
+                       offset: Optional[int] = None,
+                       org: Organisation = Depends(current_org),
+                       db: Session = Depends(get_db)):
+    """One of this organisation's own tables with a page of its rows, each naming who
+    added it. Another organisation's table, or a platform table, is 404. The list of
+    this organisation's tables is GET /crosswalks/own."""
+    from .services.crosswalk_tenant import CrosswalkRefused, own_table
+    limit, offset = _page_args(limit, offset)
+    try:
+        return JSONResponse(own_table(db, org.id, crosswalk_id, limit, offset))
+    except CrosswalkRefused as exc:
+        _refuse(exc.status, exc.message, **exc.context)
 
 
 @app.post("/activities/crosswalk_chain")
@@ -3414,6 +3499,9 @@ async def declare_crosswalk_chain(request: Request,
     Body is a JSON array of hops: {from_scheme, from_code, to_scheme,
     table_version?}. PREPARER-DECLARED and never written by the engine — an
     inferred chain would be indistinguishable from one the preparer stood behind.
+    A CHART_OF_ACCOUNTS hop resolves against this organisation's own table
+    (POST /crosswalks/own) when it has one for the pair, and each frozen hop names the
+    table that answered it.
     Being a judgement, it records the authenticated principal that declared it
     (`crosswalk_chain_actor`, services/attribution.py).
 
@@ -3479,6 +3567,11 @@ def resolve_crosswalk(from_scheme: str, from_code: str, to_scheme: str,
     Uncertainty is the dispersion of the candidate set's own factor values, not a
     pedigree score: a one-to-one hop is exactly zero, which no fixed 1-5 score can
     express.
+
+    A CHART_OF_ACCOUNTS hop resolves against this organisation's own table when it has
+    one for the pair (POST /crosswalks/own), and then only against its own; every other
+    hop against platform tables. `table_owner`, `table_id` and `table_version` say which
+    table answered.
     """
     from .services.crosswalk import hop_uncertainty
     return JSONResponse(hop_uncertainty(
@@ -5640,6 +5733,7 @@ def _register_list_endpoints():
         NatureSite as _NSite, NatureTarget as _NTgt, PactClient as _PClient,
         RemovalRecord as _Rem, ReportingEntity as _Ent, ReportingPeriod as _Per,
         Scope3CategoryDeclaration as _S3Decl, TaxonomyActivity as _Tax, User as _User,
+        Crosswalk as _Xw,
     )
     specs = (
         ("/activities", _Act, "list_activities"),
@@ -5667,6 +5761,9 @@ def _register_list_endpoints():
         ("/credits", _Cred, "list_carbon_credits"),
         ("/taxonomy/activities", _Tax, "list_taxonomy_activities"),
         ("/cbam/goods", _Cbam, "list_cbam_goods"),
+        # The organisation's OWN chart-of-accounts crosswalks; `crosswalks` is mixed
+        # tenancy, and the organisation filter leaves the platform's tables out.
+        ("/crosswalks/own", _Xw, "list_own_crosswalks"),
     )
 
     def _assuror_access_of(eng):

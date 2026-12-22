@@ -46,6 +46,12 @@ THREE THINGS THE SOURCES GET WRONG, each of which this module refuses to repeat:
 Everything is version-pinned. A frozen report must freeze its crosswalk versions
 exactly as it freezes its FX rates, or a concordance revision silently moves a
 filed figure.
+
+WHOSE TABLE. Tables here are platform reference data, registered by the platform
+operator. A tenant's OWN chart of accounts mapped to another scheme is a preparer
+judgement held per organisation (services/crosswalk_tenant.py); a CHART_OF_ACCOUNTS
+hop resolves against it when the organisation has one, and each resolution says
+which table answered.
 """
 import math
 import statistics
@@ -56,7 +62,9 @@ from sqlalchemy.orm import Session
 
 from ..models import Crosswalk, CrosswalkMapping, EmissionFactor, factor_visible_to
 
-CROSSWALK_VERSION = "xw-v1"
+# xw-v2: a CHART_OF_ACCOUNTS hop may resolve against the organisation's own table, and
+# every hop names the table that answered it (owner, id, version).
+CROSSWALK_VERSION = "xw-v2"
 
 SCHEMES = ("UNSPSC", "CPC", "CPA", "ISIC", "NAICS", "NACE", "BEA", "USEEIO",
            "CHART_OF_ACCOUNTS")
@@ -114,7 +122,11 @@ def hop_family_verdict(from_scheme: str, to_scheme: str) -> dict:
 def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
              table_version: str, licence: Optional[str] = None,
              url: Optional[str] = None) -> dict:
-    """Register a versioned concordance table."""
+    """Register a versioned PLATFORM concordance table (organisation_id NULL).
+
+    A tenant's own table of the same schemes and version is a different row and does
+    not make this one idempotent: only platform rows are compared.
+    """
     from .calc import _utcnow_iso
     a, b = _norm(from_scheme), _norm(to_scheme)
     if a not in SCHEMES or b not in SCHEMES:
@@ -123,6 +135,7 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
     if a == b:
         return {"registered": False, "reason": "a crosswalk needs two schemes"}
     existing = db.query(Crosswalk).filter(
+        Crosswalk.organisation_id.is_(None),
         Crosswalk.from_scheme == a, Crosswalk.to_scheme == b,
         Crosswalk.table_version == table_version).first()
     if existing is not None:
@@ -141,65 +154,68 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
 
 
 def add_mappings(db: Session, crosswalk_id: int, mappings: list) -> dict:
-    """Add rows to a registered table.
+    """Add rows to a registered PLATFORM table.
 
     `partial` marks a row the source table flagged with an asterisk or a free-text
     qualifier — 93.7% of ISIC Rev.4 to NAICS 2017 rows are partial and 56.3% carry
     a note like "except kale, mangold wurzel, and pepper farming". Such a row is
     NOT resolvable by lookup alone and is recorded as such rather than treated as
     a clean correspondence.
+
+    The batch is validated whole (crosswalk_tenant.validate_rows raises
+    CrosswalkRefused naming every bad row, and nothing is added) — it used to skip a
+    row missing a code in silence. A row already in the table is reported under
+    `already_present`; it used to fail the unique constraint as a 500. A tenant's own
+    table is not reachable here: it is the tenant's judgement, not the operator's.
     """
-    xw = db.get(Crosswalk, crosswalk_id)
+    from .calc import _utcnow_iso
+    from .crosswalk_tenant import insert_rows, validate_rows
+    xw = db.query(Crosswalk).filter(Crosswalk.id == crosswalk_id,
+                                    Crosswalk.organisation_id.is_(None)).first()
     if xw is None:
         return {"added": 0, "reason": "crosswalk not found"}
-    added = 0
-    for m in mappings:
-        src, tgt = _norm(m.get("from_code")), _norm(m.get("to_code"))
-        if not src or not tgt:
-            continue
-        db.add(CrosswalkMapping(
-            crosswalk_id=crosswalk_id, from_code=src, to_code=tgt,
-            partial=bool(m.get("partial")), note=m.get("note")))
-        added += 1
-    db.commit()
-    return {"added": added, "crosswalk_id": crosswalk_id}
+    return insert_rows(db, xw, validate_rows(mappings), now=_utcnow_iso())
 
 
 def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
-            table_version: Optional[str] = None) -> dict:
+            table_version: Optional[str] = None,
+            org_id: Optional[int] = None) -> dict:
     """Resolve one code to its candidate set, with the cardinality kept.
 
     A hop with one candidate and a hop with twenty-five must be distinguishable
     downstream — collapsing them to "the mapping" is what makes crosswalk error
     invisible.
+
+    WHICH TABLE (crosswalk_tenant.select_table). A CHART_OF_ACCOUNTS hop resolves
+    against `org_id`'s own tables when it has any for the pair, and then ONLY against
+    them: a pinned version it lacks is unresolved, never answered by a platform table.
+    Every other hop, and every call without `org_id`, reads platform tables only.
+    Every outcome names the hop and the table that answered (`table_owner`
+    'organisation' | 'platform' | None, `table_id`, `table_version`).
     """
-    a, b = _norm(from_scheme), _norm(to_scheme)
-    q = db.query(Crosswalk).filter(Crosswalk.from_scheme == a,
-                                   Crosswalk.to_scheme == b)
-    if table_version:
-        q = q.filter(Crosswalk.table_version == table_version)
-    xw = q.order_by(Crosswalk.id.desc()).first()
+    from .crosswalk_tenant import select_table
+    a, b, code = _norm(from_scheme), _norm(to_scheme), _norm(from_code)
+    xw, owner, why = select_table(db, a, b, table_version, org_id)
+    head = {"from_scheme": a, "from_code": code, "to_scheme": b,
+            "requested_table_version": table_version or None, "table_owner": owner,
+            "table_id": xw.id if xw is not None else None,
+            "table_version": xw.table_version if xw is not None else None}
     if xw is None:
-        return {"resolved": False,
-                "reason": f"no registered {a} -> {b} crosswalk"
-                          f"{f' at version {table_version}' if table_version else ''}",
+        return {"resolved": False, **head, "reason": why,
                 "candidates": [], "cardinality": 0}
 
     rows = db.query(CrosswalkMapping).filter(
         CrosswalkMapping.crosswalk_id == xw.id,
-        CrosswalkMapping.from_code == _norm(from_code)).all()
+        CrosswalkMapping.from_code == code).all()
     if not rows:
-        return {"resolved": False,
+        return {"resolved": False, **head,
                 "reason": f"{from_code!r} has no entry in {a} -> {b} "
-                          f"{xw.table_version}",
-                "candidates": [], "cardinality": 0,
-                "table_version": xw.table_version}
+                          f"{xw.table_version} ({owner} table {xw.id})",
+                "candidates": [], "cardinality": 0}
 
     partial = [r for r in rows if r.partial or r.note]
     return {
-        "resolved": True,
-        "from_scheme": a, "from_code": _norm(from_code), "to_scheme": b,
-        "table_version": xw.table_version, "source": xw.source,
+        "resolved": True, **head, "source": xw.source,
         "licence": xw.licence,
         "uncitable": xw.uncitable,
         "candidates": sorted(r.to_code for r in rows),
@@ -289,7 +305,7 @@ def hop_uncertainty(db: Session, *, from_scheme: str, from_code: str,
                     org_id: Optional[int] = None) -> dict:
     """The full uncertainty statement for one crosswalk hop."""
     r = resolve(db, from_scheme=from_scheme, from_code=from_code,
-                to_scheme=to_scheme, table_version=table_version)
+                to_scheme=to_scheme, table_version=table_version, org_id=org_id)
     if not r["resolved"]:
         return {**r, "sigma": None,
                 "sigma_note": "an unresolvable hop has UNKNOWN, not zero, "
@@ -445,10 +461,15 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
         "total_sigma": out["total_sigma"],
         "unresolved_hops": out["unresolved_hops"],
         "uncitable_hops": out["uncitable_hops"],
+        # Each hop names the table that answered it, owner included, so a filed line
+        # says whether the preparer's own chart-of-accounts table or a platform
+        # concordance carried it. An unresolved hop keeps why.
         "hops": [{
             "from_scheme": h.get("from_scheme"), "from_code": h.get("from_code"),
             "to_scheme": h.get("to_scheme"), "table_version": h.get("table_version"),
+            "table_owner": h.get("table_owner"), "table_id": h.get("table_id"),
             "cardinality": h.get("cardinality"), "sigma": h.get("sigma"),
             "uncitable": h.get("uncitable"),
+            "unresolved_reason": None if h.get("resolved") else h.get("reason"),
         } for h in out["hops"]],
     }

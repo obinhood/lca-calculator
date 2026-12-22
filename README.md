@@ -96,7 +96,9 @@ produced.
 - **Versioned classification crosswalks** whose uncertainty is *measured* —
   σ = ln(GSD) of the candidate set's own factors, so a one-to-one hop is exactly
   zero. A direct UNSPSC→NAICS hop is flagged uncitable, because UNSPSC classifies
-  the product and NAICS the establishment.
+  the product and NAICS the establishment. A tenant maps its own chart of accounts
+  to UNSPSC, CPC or NAICS (`POST /crosswalks/own`): the table answers that
+  organisation's lookups only, and every frozen line names the table each hop used.
 - **Spend-based** normalisation with inflation and price-basis adjustment.
 
 ### Data quality and uncertainty
@@ -276,14 +278,15 @@ Stated plainly because a reader deciding whether to use this deserves them:
   reconciliation, MPAN check, read quality, supersession — is built; character
   recognition sits behind a pluggable protocol and the library is the operator's
   choice (pdfplumber is MIT; PyMuPDF is AGPL; OCRmyPDF needs AGPL Ghostscript).
-- **Crosswalks cover published concordances only.** Versioned tables, a
-  declared chain per activity frozen onto each line, and its measured variance in
-  the Monte Carlo band are built — but the variance enters the uncertainty
-  endpoint's band only when `include_crosswalk=true` is requested (the evidence
-  pack gives both bands and says which includes it), the summary's closed-form
-  `approx_ci95` band never includes it, and a tenant cannot register its own
-  chart-of-accounts → UNSPSC table: concordances are platform-admin reference data
-  with no tenant column.
+- **Crosswalk variance is opt-in.** Versioned tables, a tenant's own
+  chart-of-accounts table, a declared chain per activity frozen onto each line, and
+  its measured variance in the Monte Carlo band are built — but the variance enters
+  the uncertainty endpoint's band only when `include_crosswalk=true` is requested
+  (the evidence pack gives both bands and says which includes it), and the
+  summary's closed-form `approx_ci95` band never includes it. A tenant registers
+  tables FROM its chart of accounts only; every other concordance is platform-admin
+  reference data, and a tenant's mapping is not yet counted among the judgements
+  the evidence pack attributes.
 
 ## Conventions
 

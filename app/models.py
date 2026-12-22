@@ -2240,13 +2240,35 @@ class Crosswalk(Base):
     UNSPSC-to-industry mapping is the case: UNSPSC classifies the PRODUCT bought
     while NAICS/NACE/ISIC classify the ESTABLISHMENT that produced it, and every
     table on offer is commercial or machine-generated.
+
+    MIXED TENANCY, like `emission_factors`. `organisation_id IS NULL` is a platform
+    concordance (admin-registered reference data, shared). A non-NULL row is ONE
+    tenant's own chart of accounts mapped to another scheme: a preparer judgement,
+    visible to that organisation only, and only ever FROM CHART_OF_ACCOUNTS (the CHECK
+    below). `actor`/`actor_user_id` name who registered a tenant table
+    (`attribution.actor_fields`); a platform row carries NULL, as the platform
+    operator's credential names no tenant principal.
+
+    One version per (organisation, from, to), as two partial unique indexes: one
+    constraint over a nullable `organisation_id` would let any number of platform rows
+    share a version, because unique indexes treat NULLs as distinct on SQLite and
+    PostgreSQL alike.
     """
     __tablename__ = "crosswalks"
     __table_args__ = (
-        UniqueConstraint("from_scheme", "to_scheme", "table_version",
-                         name="uq_crosswalk_scheme_version"),
+        Index("uq_crosswalk_platform_version", "from_scheme", "to_scheme",
+              "table_version", unique=True,
+              sqlite_where=text("organisation_id IS NULL"),
+              postgresql_where=text("organisation_id IS NULL")),
+        Index("uq_crosswalk_org_version", "organisation_id", "from_scheme", "to_scheme",
+              "table_version", unique=True,
+              sqlite_where=text("organisation_id IS NOT NULL"),
+              postgresql_where=text("organisation_id IS NOT NULL")),
+        CheckConstraint("organisation_id IS NULL OR from_scheme = 'CHART_OF_ACCOUNTS'",
+                        name="ck_crosswalk_tenant_from_coa"),
     )
     id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=True)
     from_scheme = Column(String, nullable=False)
     to_scheme = Column(String, nullable=False)
     source = Column(String, nullable=False)          # publisher
@@ -2255,6 +2277,8 @@ class Crosswalk(Base):
     url = Column(String, nullable=True)
     uncitable = Column(Boolean, nullable=False, default=False)
     created_at = Column(String)
+    actor = Column(String, nullable=True)
+    actor_user_id = Column(Integer, nullable=True)
 
 
 class CrosswalkMapping(Base):
@@ -2264,6 +2288,12 @@ class CrosswalkMapping(Base):
     93.7% of ISIC Rev.4 to NAICS 2017 rows are flagged partial and 56.3% carry a
     note. Such a row is NOT resolvable by lookup alone, and recording it as a clean
     correspondence is how crosswalk error becomes invisible.
+
+    Add-only. A row of a tenant's own table records who added it and when (`actor`,
+    `actor_user_id`, `created_at`); a mapping is changed by registering a new table
+    version, never by editing a row a frozen run may rest on. NULL `actor` on a platform
+    row: the operator's credential names no tenant principal. NULL `created_at`: added
+    before this column existed, never back-filled.
     """
     __tablename__ = "crosswalk_mappings"
     __table_args__ = (
@@ -2276,6 +2306,9 @@ class CrosswalkMapping(Base):
     to_code = Column(String, nullable=False)
     partial = Column(Boolean, nullable=False, default=False)
     note = Column(Text, nullable=True)
+    actor = Column(String, nullable=True)
+    actor_user_id = Column(Integer, nullable=True)
+    created_at = Column(String, nullable=True)
 
 
 # --- Mapping audit trail -----------------------------------------------------
