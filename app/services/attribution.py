@@ -49,6 +49,9 @@ under `not_captured` and kept the gap open whoever made them; a declaration made
 then still carries NULL and counts as NO_ACTOR, never back-filled. A run freezes the
 decider of each declaration a line rests on onto that line (`line_declarers`), read from
 the same row in the same moment as the value, and its statement reads them from there.
+
+A ROW OF THE ORGANISATION'S OWN CHART-OF-ACCOUNTS CROSSWALK is one judgement (attr-v4): see
+`attribution_crosswalk`. Credential issuance is in `attribution_issuance`.
 """
 import json
 from typing import Iterable, Optional, Tuple
@@ -56,9 +59,13 @@ from typing import Iterable, Optional, Tuple
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
+from . import attribution_crosswalk as _xw
+
 # attr-v3: activity declarations are judgements with a recorded decider, counted under
 # by_record (one per activity per declaration) instead of under `not_captured`.
-ATTRIBUTION_VERSION = "attr-v3"
+# attr-v4: the rows of the organisation's own chart-of-accounts crosswalks are judgements
+# (`crosswalk_mapping`), counted on a run from the authors frozen onto its lines' hops.
+ATTRIBUTION_VERSION = "attr-v4"
 
 NAMED_PERSON = "named_person"
 IMPERSONAL = "impersonal_credential"
@@ -144,6 +151,8 @@ RECORDS = {
     "activity_entity": ("activities' attributions to a reporting entity", "activities"),
     "activity_coverage_window": ("activities' declared consumption windows", "activities"),
     "activity_crosswalk_chain": ("activities' declared classification chains", "activities"),
+    # One judgement per row of the organisation's own tables (attribution_crosswalk).
+    "crosswalk_mapping": (_xw.LABEL, _xw.TABLE),
     "activity_series_key": ("activities' declared screening series", "activities"),
 }
 # What a RUN rests on. The rest are measured live only, and the frozen statement names
@@ -151,7 +160,7 @@ RECORDS = {
 RUN_RECORDS = ("binding_decision", "misstatement_disposition", "scope3_screen",
                "consolidation_approach", "boundary_entity", "activity_scope",
                "activity_ghgp_category", "activity_entity", "activity_coverage_window",
-               "activity_crosswalk_chain")
+               "activity_crosswalk_chain", "crosswalk_mapping")
 LIVE_RECORDS = tuple(RECORDS)
 _LIVE_ONLY_WHY = {
     "assurance_finding_raised": "made only after a run",
@@ -226,6 +235,8 @@ def _live_rows(db: Session, organisation_id: int, record: str) -> list:
     )
     if record == "binding_decision":
         return _binding_rows(db, organisation_id)
+    if record == _xw.RECORD:
+        return _xw.live_rows(db, organisation_id)
     if record in ACTIVITY_RECORDS:
         d = ACTIVITY_RECORDS[record]
         return db.query(getattr(ActivityRecord, f"{d}_actor"),
@@ -278,12 +289,16 @@ def _live_rows(db: Session, organisation_id: int, record: str) -> list:
     raise ValueError(f"unknown judgement record {record!r}")
 
 
-def _run_rows(db: Session, run, record: str, declarations: Optional[dict] = None) -> list:
+def _run_rows(db: Session, run, record: str, declarations: Optional[dict] = None,
+              crosswalk: Optional[tuple] = None) -> list:
     """The judgements a RUN rests on, read where possible from what the run froze.
-    `declarations` is `_run_declaration_rows(db, run)`, passed to read the lines once."""
+    `declarations` is `_run_declaration_rows(db, run)` and `crosswalk` is
+    `attribution_crosswalk.run_rows(db, run)`, passed to read the lines once."""
     from ..models import Organisation, ReportingEntity, RunEntityBoundary, RunScope3Declaration
     if record == "binding_decision":
         return _binding_rows(db, run.organisation_id, _run_activity_ids(db, run))
+    if record == _xw.RECORD:
+        return list((crosswalk or _xw.run_rows(db, run))[0])
     if record in ACTIVITY_RECORDS and record in RUN_RECORDS:
         if declarations is None:
             declarations = _run_declaration_rows(db, run)
@@ -397,94 +412,6 @@ def _run_declaration_rows(db: Session, run) -> dict:
     return out
 
 
-# --- who minted the credential a named person acted with ---------------------------------
-
-def _vouchers(db: Session, organisation_id: int, user_id: int) -> list:
-    """Every recorded edge saying who could act as this user, or who made them one: the
-    minter of each of their tokens, and the creator of their account. (actor, user_id)."""
-    from ..models import ApiToken, User
-    edges = [(t.issued_by, t.issued_by_user_id) for t in db.query(ApiToken).filter(
-        ApiToken.organisation_id == organisation_id, ApiToken.user_id == user_id)]
-    u = db.get(User, user_id)
-    if u is None or u.organisation_id != organisation_id:
-        # The user row is gone or belongs elsewhere: nothing about who vouched for them
-        # can be read, which is unknown — never clean.
-        edges.append((None, None))
-    else:
-        edges.append((u.created_by, u.created_by_user_id))
-    return edges
-
-
-def trace_to_root(db: Session, organisation_id: int, user_id: Optional[int]) -> dict:
-    """Follow who minted a person's credentials — and who minted THEIR minter's — back to
-    the first link that is not a person.
-
-    One hop is not enough. The shared key creates an owner and mints the owner's token
-    (and so holds its secret); with that token it mints a token for a second user; acting
-    as that second user, the first version of this check saw a token minted by a PERSON
-    and disclosed nothing. Every tenant is bootstrapped by the shared key, so the chain
-    always ends there eventually — which is why the result is the number of HOPS, not a
-    yes/no: one hop is "the shared key minted this person's own credential", more hops is
-    the normal bootstrap with people in between.
-
-    Breadth-first, so `hops_to_no_person` is the SHORTEST chain. An edge with no recorded
-    minter, or one naming a person who cannot be joined, is UNRECORDED at that hop — never
-    clean. A chain that only ever leads back into people already visited (a cycle) has no
-    root anyone can name, and is reported as unrecorded too.
-    """
-    out = {"hops_to_no_person": None, "unrecorded_at_hop": None}
-    if user_id is None:
-        out["unrecorded_at_hop"] = 1
-        return out
-    seen, frontier, hop = {user_id}, [user_id], 1
-    while frontier and (out["hops_to_no_person"] is None or out["unrecorded_at_hop"] is None):
-        nxt = []
-        for uid in frontier:
-            for actor, actor_uid in _vouchers(db, organisation_id, uid):
-                kind = actor_kind(actor)
-                if kind == NAMED_PERSON and actor_uid is not None:
-                    if actor_uid not in seen:
-                        seen.add(actor_uid)
-                        nxt.append(actor_uid)
-                elif kind in (IMPERSONAL, ENGINE):
-                    if out["hops_to_no_person"] is None:
-                        out["hops_to_no_person"] = hop
-                elif out["unrecorded_at_hop"] is None:
-                    out["unrecorded_at_hop"] = hop
-        frontier, hop = nxt, hop + 1
-    if out["hops_to_no_person"] is None and out["unrecorded_at_hop"] is None:
-        out["unrecorded_at_hop"] = hop          # a closed cycle: no nameable root
-    return out
-
-
-def credential_issuance(db: Session, organisation_id: int, rows: list) -> dict:
-    """Of the named-person judgements, how many trace — through any number of people — to
-    a credential naming no person, and at how many hops; and how many pass through a
-    minter that was never recorded.
-
-    DISCLOSED, NOT A VERDICT. The shared key bootstrapping the first owner is the designed
-    path, so nearly every chain ends there; the hop count is what separates "the shared
-    key minted this person's own token" (1) from the ordinary bootstrap (2 and more). A
-    judgement records the person, not which of their tokens, so every credential the
-    person holds is followed — an upper bound, the conservative direction.
-    """
-    named = [uid for actor, _at, uid in rows if actor_kind(actor) == NAMED_PERSON]
-    traces = {u: trace_to_root(db, organisation_id, u) for u in set(named)}
-    by_hops, unrecorded = {}, 0
-    for u in named:
-        t = traces[u]
-        if t["hops_to_no_person"] is not None:
-            k = str(t["hops_to_no_person"])
-            by_hops[k] = by_hops.get(k, 0) + 1
-        if t["unrecorded_at_hop"] is not None:
-            unrecorded += 1
-    return {"named_person_judgements": len(named),
-            "traced_to_a_credential_naming_no_person": sum(by_hops.values()),
-            "by_hops_to_a_credential_naming_no_person": dict(sorted(by_hops.items(),
-                                                                    key=lambda kv: int(kv[0]))),
-            "passing_through_an_unrecorded_minter": unrecorded}
-
-
 # --- the two measurements ----------------------------------------------------------------
 
 def _assemble(by_record: list, not_captured: dict, issuance: dict) -> dict:
@@ -515,6 +442,7 @@ def _records(rows_for, keys) -> Tuple[list, list]:
 
 def judgement_attribution(db: Session, organisation_id: int) -> dict:
     """Every judgement record this organisation holds, AS IT STANDS NOW."""
+    from .attribution_issuance import credential_issuance
     by_record, rows = _records(lambda k: _live_rows(db, organisation_id, k), LIVE_RECORDS)
     out = _assemble(by_record, _not_captured(),
                     credential_issuance(db, organisation_id, rows))
@@ -537,8 +465,13 @@ def journal_coverage_of_run(db: Session, run) -> dict:
 
 def freeze_statement(db: Session, run, now: str) -> dict:
     """Who made each judgement this run rests on, as they stood at computation."""
+    from .attribution_issuance import credential_issuance
     declarations = _run_declaration_rows(db, run)
-    by_record, rows = _records(lambda k: _run_rows(db, run, k, declarations), RUN_RECORDS)
+    crosswalk = _xw.run_rows(db, run)
+    by_record, rows = _records(lambda k: _run_rows(db, run, k, declarations, crosswalk),
+                               RUN_RECORDS)
+    for r in (r for r in by_record if r["record"] == _xw.RECORD):
+        r.update(crosswalk[1])
     out = _assemble(by_record, _not_captured(),
                     credential_issuance(db, run.organisation_id, rows))
     out.update({
