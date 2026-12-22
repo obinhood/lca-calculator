@@ -27,6 +27,7 @@ from app.database import Base
 from app.models import PactOutboundEvent
 from app.services import pact_outbound as O
 from app.services.outbound_http import TransportResponse
+from app.services.pact_tokens import MAX_TOKEN_LIFETIME_SECONDS, read_token_response
 from tests.pact_outbound_util import (  # noqa: F401  (env is a fixture)
     EVENTS_URL, ISSUED_TOKEN, NOW, SECRET, TOKEN_URL, FakeTransport, env, _attempts,
     _configure, _deliver, _public, _queued, _rows,
@@ -307,6 +308,26 @@ def test_a_usable_token_is_still_used(env, doc):
     assert t.calls[1]["headers"]["Authorization"] == f"Bearer {ISSUED_TOKEN}"
     (row,) = _rows(env)
     assert (row.status, row.last_error_class) == ("delivered", None)
+
+
+@pytest.mark.parametrize("expires_in,held_for", [
+    ("Infinity", MAX_TOKEN_LIFETIME_SECONDS), ("1e400", MAX_TOKEN_LIFETIME_SECONDS),
+    ("100000000000000000000", MAX_TOKEN_LIFETIME_SECONDS), ("-Infinity", 0),
+    ("-5", 0), ("NaN", None), ("3600", 3600),
+])
+def test_an_expires_in_past_any_datetime_never_stops_the_run(env, expires_in, held_for):
+    """An `expires_in` of Infinity, or a number too large to add to a datetime, raised
+    OverflowError out of the run: every other partner's due notice went unsent, and the
+    next run hit the same partner and stopped again. It is a usable token; past a year
+    is the same as "for the run", since a token is held for one run only."""
+    _queued(env)
+    t = FakeTransport(token_body=('{"access_token": "%s", "token_type": "Bearer", '
+                                  '"expires_in": %s}' % (ISSUED_TOKEN, expires_in)).encode())
+    assert _deliver(env, t)["delivered"] == 1
+    (row,) = _rows(env)
+    assert (row.status, row.last_error_class) == ("delivered", None)
+    r = TransportResponse(200, t.token_body, False)
+    assert read_token_response(r) == (ISSUED_TOKEN, held_for)
 
 
 @pytest.mark.parametrize("code,status", [(400, "undeliverable"), (401, "undeliverable"),

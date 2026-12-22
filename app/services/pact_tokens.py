@@ -11,6 +11,9 @@ from typing import Optional
 from urllib.parse import quote_plus
 
 TOKEN_EXPIRY_MARGIN_SECONDS = 60
+# A token is held for one run only, so any lifetime past a run is the same as "for the
+# run"; capping it keeps the expiry arithmetic inside what a datetime can hold.
+MAX_TOKEN_LIFETIME_SECONDS = 365 * 24 * 3600
 MAX_TOKEN_TYPE_CHARS = 20           # "Bearer", "DPoP", "N_A": a token_type is a short word
 _TOKEN_TYPE = re.compile(r"[A-Za-z0-9._~+/-]+")
 
@@ -36,7 +39,10 @@ def read_token_response(resp) -> tuple:
     """(access_token, expires_in or None) from a 2xx token answer whose body arrived, or
     TokenResponseUnusable. RFC 6749 section 5.1: a JSON object with a non-empty
     `access_token`; a `token_type` other than bearer (any case) is refused, an absent one
-    is read as bearer. An unreadable `expires_in` is None, a negative one 0."""
+    is read as bearer. An unreadable `expires_in` is None (NaN included), a negative one
+    (-Infinity included) 0, and one past MAX_TOKEN_LIFETIME_SECONDS (Infinity, or a
+    number too large to add to a datetime) is capped there: an answer the worker cannot
+    do arithmetic on must never raise out of the run and stop every partner's delivery."""
     if resp.truncated:
         raise TokenResponseUnusable("over the size cap")
     try:
@@ -54,10 +60,12 @@ def read_token_response(resp) -> tuple:
     expires_in = doc.get("expires_in")
     try:
         expires_in = int(expires_in) if expires_in is not None else None
-    except (TypeError, ValueError):
+    except OverflowError:                               # +/-Infinity (1e400 reads as one)
+        expires_in = 0 if expires_in < 0 else MAX_TOKEN_LIFETIME_SECONDS
+    except (TypeError, ValueError):                     # NaN, or not a number at all
         expires_in = None
-    if expires_in is not None and expires_in < 0:
-        expires_in = 0
+    if expires_in is not None:
+        expires_in = min(max(expires_in, 0), MAX_TOKEN_LIFETIME_SECONDS)
     return token, expires_in
 
 
