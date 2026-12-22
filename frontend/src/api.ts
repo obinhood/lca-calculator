@@ -43,17 +43,57 @@ export type ReportingPeriod = {
   start_date: string | null; end_date: string | null; frozen: boolean;
 };
 
+/** One version of this organisation's OWN chart-of-accounts crosswalk. Add-only: there is
+ *  no edit or delete, so a changed mapping is a new `table_version`. `actor` names who
+ *  registered it, as the API records it (`user:<email>`, `token:<id>` or `org_key`). */
+export type OwnCrosswalk = {
+  id: number; organisation_id: number; from_scheme: string; to_scheme: string;
+  source: string; table_version: string; licence: string | null; url: string | null;
+  uncitable: boolean; created_at: string | null;
+  actor: string | null; actor_user_id: number | null;
+};
+export type CrosswalkRow = {
+  id: number; crosswalk_id: number; from_code: string; to_code: string;
+  partial: boolean; note: string | null;
+  actor: string | null; actor_user_id: number | null; created_at: string | null;
+};
+/** GET /crosswalks/own/{id}: the table and one page of its rows, oldest first. */
+export type OwnCrosswalkView = {
+  crosswalk: OwnCrosswalk & { owner: string };
+  mappings: CrosswalkRow[];
+  total_matched: number; limit: number; offset: number;
+  has_more: boolean; next_offset: number | null;
+};
+/** `registered: false` with `idempotent: true` means the organisation already had this
+ *  version; the body is then that table, unchanged. */
+export type RegisterCrosswalkResult = OwnCrosswalk & {
+  owner: string; registered: boolean; idempotent?: boolean; reason?: string;
+};
+/** A row as POSTed. `partial` is left a string when the preparer typed a word the client
+ *  does not recognise, so the server's refusal names that row with the rest. */
+export type CrosswalkRowInput = {
+  from_code: string; to_code: string; partial?: boolean | string; note?: string;
+};
+export type CodePair = { from_code: string; to_code: string };
+export type AddCrosswalkRowsResult = {
+  crosswalk_id: number; table_version: string; added: number;
+  already_present: CodePair[]; repeated_in_batch: CodePair[]; note: string | null;
+};
+export type WriteAccess = { access: "write" | "read-only" | "unknown"; why?: string };
+
 async function request<T = any>(s: Settings, method: string, path: string,
                        opts: { params?: Record<string, string | number | undefined>,
-                               body?: FormData } = {}): Promise<T> {
+                               body?: FormData, json?: unknown } = {}): Promise<T> {
   const url = new URL(s.baseUrl + path);
   for (const [k, v] of Object.entries(opts.params || {})) {
     if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
   }
+  const headers: Record<string, string> = s.apiKey ? { "X-API-Key": s.apiKey } : {};
+  if (opts.json !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(url.toString(), {
     method,
-    headers: s.apiKey ? { "X-API-Key": s.apiKey } : {},
-    body: opts.body,
+    headers,
+    body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body,
   });
   const text = await res.text();
   let json: any = null;
@@ -65,17 +105,23 @@ async function request<T = any>(s: Settings, method: string, path: string,
     const detail = json?.detail;
     const msg = typeof detail === "string" ? detail
       : detail ? JSON.stringify(detail) : `${res.status}: ${text.slice(0, 200)}`;
-    throw new ApiError(msg, res.status);
+    const ctx = json?.error?.context;
+    throw new ApiError(msg, res.status,
+                       ctx && typeof ctx === "object" && !Array.isArray(ctx) ? ctx : undefined);
   }
   return json as T;
 }
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** `error.context` from the error envelope: the structure behind `detail`, such as
+   *  every bad row of a refused batch. Absent when the refusal has nothing more to say. */
+  context?: Record<string, any>;
+  constructor(message: string, status: number, context?: Record<string, any>) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.context = context;
   }
 }
 
@@ -152,6 +198,37 @@ export const api = {
   compliance: (s: Settings, key: string,
                params: Record<string, string | number | undefined>) =>
     request(s, "GET", `/compliance/${key}`, { params }),
+  // This organisation's OWN chart-of-accounts crosswalks. The list is the generic
+  // `items` envelope (newest first, at most 500 a page) and carries no row counts.
+  ownCrosswalks: (s: Settings, limit = 50, offset = 0): Promise<ItemsPage<OwnCrosswalk>> =>
+    request<ItemsPage<OwnCrosswalk>>(s, "GET", "/crosswalks/own", { params: { limit, offset } }),
+  ownCrosswalk: (s: Settings, id: number, limit = 100,
+                 offset = 0): Promise<OwnCrosswalkView> =>
+    request<OwnCrosswalkView>(s, "GET", `/crosswalks/own/${id}`, { params: { limit, offset } }),
+  // from_scheme is not a choice: an organisation registers only its chart of accounts.
+  registerOwnCrosswalk: (s: Settings, p: { to_scheme: string; source: string;
+                         table_version: string; licence?: string; url?: string }) =>
+    request<RegisterCrosswalkResult>(s, "POST", "/crosswalks/own",
+                                     { params: { from_scheme: "CHART_OF_ACCOUNTS", ...p } }),
+  // All or nothing: a 400 names every bad row in `error.context.bad_rows`.
+  addOwnCrosswalkRows: (s: Settings, id: number, rows: CrosswalkRowInput[]) =>
+    request<AddCrosswalkRowsResult>(s, "POST", `/crosswalks/own/${id}/mappings`,
+                                    { json: rows }),
+  // Whether this credential may write, asked WITHOUT writing: no endpoint reports a
+  // credential's scope or role. POST /crosswalks/own with no parameters is refused 403
+  // by the central write gate (`current_principal`) for a read-only token or an auditor,
+  // before the handler runs; a writable credential reaches the handler, which refuses
+  // the empty from_scheme with 400 before anything is stored. A 401 is rethrown.
+  crosswalkWriteAccess: async (s: Settings): Promise<WriteAccess> => {
+    try {
+      await request(s, "POST", "/crosswalks/own");
+    } catch (e: any) {
+      if (e?.status === 403) return { access: "read-only", why: e.message };
+      if (e?.status === 400 && e.context?.from_scheme === "") return { access: "write" };
+      if (e?.status === 401) throw e;
+    }
+    return { access: "unknown" };
+  },
   // Server-rendered CSV/PDF download. Returns a Blob (not JSON), so it bypasses `request`.
   exportReport: async (s: Settings, key: string,
                        params: Record<string, string | number | undefined>): Promise<Blob> => {
