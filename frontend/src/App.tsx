@@ -144,21 +144,31 @@ export default function App() {
     setHasRun(false);
     setReviewCount(0);
     if (!settings.apiKey) return;
-    api.me(settings).then((me) => setAccess(accessFrom(me))).catch((e) => {
-      if (isSessionGone(e)) signOut(SESSION_GONE);
+    // An answer that lands after the credential changed is the PREVIOUS credential's: it
+    // must neither set this one's access nor sign this one out. Without the guard, a slow
+    // /me for a read-only key answered after switching to a write key marked the new
+    // session read-only, under the old credential's name.
+    let live = true;
+    api.me(settings).then((me) => { if (live) setAccess(accessFrom(me)); }).catch((e) => {
+      if (live && isSessionGone(e)) signOut(SESSION_GONE);
     });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl]);
 
   // Drives the sidebar badge + the Get-started checklist, and validates the key.
+  // Same guard as above: a late answer for a previous credential (or an older refetch)
+  // must not set this credential's checklist and badge, nor sign it out.
   useEffect(() => {
     if (!settings.apiKey) return;
+    let live = true;
     api.runs(settings)
       .then((r) => {
+        if (!live) return;
         setHasRun(r.runs.length > 0);
         if (r.runs.length > 0) setHasData(true);
       })
       .catch((e) => {
-        if (isAuthError(e)) {
+        if (live && isAuthError(e)) {
           signOut(SESSION_GONE);
         }
       });
@@ -166,10 +176,12 @@ export default function App() {
       // total_matched, not the page length: the badge counts the whole queue, so it no
       // longer under-reports once the queue is larger than one page.
       .then((q) => {
+        if (!live) return;
         setReviewCount(q.page.total_matched);
         if (q.page.total_matched) setHasData(true);
       })
       .catch(() => {});
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
 
   if (!settings.apiKey) {
