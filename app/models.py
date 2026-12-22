@@ -1727,10 +1727,13 @@ class HourlyMeter(Base):
     meter (`withdrawn_at` set) is in no period's register, and its row stays, with its
     history in `hourly_meter_revisions`. Withdrawal is terminal.
 
-    One LIVE registration per (organisation, entity, metering point): the unique index
-    covers only rows not withdrawn, so a point withdrawn in error can be registered
-    again. With no entity the index cannot see two NULLs as equal, so the service checks
-    that case itself (hourly_meter_register.register and the correction).
+    One LIVE registration per (organisation, entity, metering point), refused by the
+    database itself: both unique indexes cover only rows not withdrawn, so a point
+    withdrawn in error can be registered again. A unique index sees two NULLs as
+    distinct, so the first cannot refuse a second registration with NO entity; the
+    second, on (organisation, metering point) where entity_id IS NULL, does. The
+    service's check before a write only names the registration in its 409; two requests
+    can both pass it, and every writer turns the database's refusal into an answer.
     """
     __tablename__ = "hourly_meters"
     __table_args__ = (
@@ -1738,6 +1741,10 @@ class HourlyMeter(Base):
               "metering_point", unique=True,
               sqlite_where=text("withdrawn_at IS NULL"),
               postgresql_where=text("withdrawn_at IS NULL")),
+        Index("uq_hourly_meter_live_point_no_entity", "organisation_id",
+              "metering_point", unique=True,
+              sqlite_where=text("entity_id IS NULL AND withdrawn_at IS NULL"),
+              postgresql_where=text("entity_id IS NULL AND withdrawn_at IS NULL")),
         CheckConstraint("active_from IS NULL OR active_to IS NULL "
                         "OR active_to >= active_from", name="ck_hourly_meter_window"),
     )

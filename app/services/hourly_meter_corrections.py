@@ -17,8 +17,9 @@ A field present is set, present as null is cleared, and absent is untouched: `ac
 null` un-retires the meter (and clears retired_at), `entity_id: null` means no entity.
 Every value is validated by the same functions `register` uses. Refused, changing
 nothing: nothing would change (400), the window inverts (400), the new (point, entity) is
-another live registration (409), an entity not of this organisation (404), a meter not of
-this organisation (404), a withdrawn meter (409).
+another live registration (409, also when another request registered it after the check:
+the database refuses it, entity or none), an entity not of this organisation (404), a
+meter not of this organisation (404), a withdrawn meter (409).
 
 WITHDRAW (POST /hourly/meters/{id}/withdraw)
 For a meter that was never the organisation's, or was registered in error (a duplicate
@@ -41,7 +42,8 @@ from sqlalchemy.orm import Session
 from ..models import HourlyMeter, HourlyMeterRevision
 from .hourly_meter_register import (
     RegisterRefused, _name, live_duplicate, own_meter, parse_day, record,
-    refuse_if_withdrawn, valid_entity, valid_label, valid_point, valid_window, view,
+    refuse_if_withdrawn, registered_meanwhile, valid_entity, valid_label, valid_point,
+    valid_window, view,
 )
 
 log = logging.getLogger("app.hourly_meters")
@@ -126,8 +128,10 @@ def correct(db: Session, organisation_id: int, meter_id: int, *, fields: dict,
     try:
         db.commit()
     except IntegrityError:
+        # Another request registered (point, entity) after the check above read it.
         db.rollback()
-        raise RegisterRefused(409, f"{_name(point, entity)} is already registered")
+        raise registered_meanwhile(db, organisation_id, point, entity, other_than=meter_id) \
+            or RegisterRefused(409, f"{_name(point, entity)} is already registered")
     db.refresh(m)
     log.info("hourly meter corrected", extra={"fields": {
         "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor,
