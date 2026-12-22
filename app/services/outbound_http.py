@@ -23,10 +23,10 @@ hardening, they are the condition for having the feature at all:
      authentication.
   4. NO REDIRECTS. `http.client` never follows one, and nothing here adds that. A 3xx is
      reported to the caller as a status like any other, with its raw `Location` header
-     (`TransportResponse.location`) — the ONE response header this transport hands back,
-     and only for a 3xx — which `redirect_target` reduces to a scheme and host a caller
-     may record. Interim 1xx responses (103 Early Hints) are skipped to reach the final
-     status.
+     (`TransportResponse.location`, only for a 3xx), which `redirect_target` reduces to a
+     scheme and host a caller may record. The only other response header handed back is
+     `Content-Type`, which `media_type` reduces to a bare type/subtype. Interim 1xx
+     responses (103 Early Hints) are skipped to reach the final status.
   5. ONE DEADLINE FOR THE WHOLE EXCHANGE — connect, TLS handshake, request, status line,
      headers and body — enforced by a watchdog that shuts the socket when it passes, because
      a per-recv timeout alone never trips on a partner that trickles a byte every few
@@ -90,6 +90,9 @@ class TransportResponse(NamedTuple):
     # when the 3xx carried none. UNTRUSTED partner text: its path and query can carry a
     # token, so a caller records only what `redirect_target` keeps — scheme and host.
     location: Optional[str] = None
+    # The raw `Content-Type` header, None when there was none. UNTRUSTED partner text: a
+    # caller records only what `media_type` keeps — type/subtype, no parameters.
+    content_type: Optional[str] = None
 
 
 class Destination(NamedTuple):
@@ -240,6 +243,29 @@ def redirect_target(location, request_url: str) -> str:
     return f"redirecting to {target} (path and query not recorded)"
 
 
+# A recorded media type is at most this long; real ones are far shorter.
+MAX_MEDIA_TYPE_CHARS = 60
+_MEDIA_TYPE = re.compile(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+")   # RFC 9110 tokens
+
+
+def media_type(content_type) -> str:
+    """A response's Content-Type as an admin may read it: "text/html", or says there was
+    none or that it did not parse. Only type/subtype, lowercased, are returned — never a
+    parameter (charset, boundary or anything a partner chose to put there) — and only when
+    both are plain RFC 9110 tokens, truncated past MAX_MEDIA_TYPE_CHARS."""
+    if content_type is None or (isinstance(content_type, str)
+                                and not content_type.strip()):
+        return "no Content-Type"
+    if not isinstance(content_type, str):
+        return "a Content-Type that does not parse (not recorded)"
+    shown = content_type.split(";", 1)[0].strip().lower()
+    if not shown.isascii() or not _MEDIA_TYPE.fullmatch(shown):
+        return "a Content-Type that does not parse (not recorded)"
+    if len(shown) > MAX_MEDIA_TYPE_CHARS:
+        shown = shown[:MAX_MEDIA_TYPE_CHARS] + " [truncated]"
+    return shown
+
+
 # --- the production transport --------------------------------------------------------
 
 class _FinalResponse(http.client.HTTPResponse):
@@ -379,12 +405,14 @@ class HttpsTransport:
             # The status line is in: from here on it is the answer, whatever the body does.
             location = (resp.getheader("Location")
                         if 300 <= resp.status <= 399 else None)
+            ctype = resp.getheader("Content-Type")
             try:
                 data, truncated = read_capped(resp, self.max_response_bytes, deadline)
-                return TransportResponse(resp.status, data, truncated, None, location)
+                return TransportResponse(resp.status, data, truncated, None, location,
+                                         ctype)
             except Exception as exc:
                 return TransportResponse(resp.status, b"", False, _body_failure(exc, fired),
-                                         location)
+                                         location, ctype)
         finally:
             watchdog.cancel()
             conn.close()

@@ -28,6 +28,12 @@ CLASSIFICATION (an HTTP status at the token or event stage)
                               partner accepted the event, and sending it again would be
                               the duplicate. (At the token stage a body that fails is
                               retried — there is no token without it.)
+  2xx at the token stage      configuration -> `undeliverable`: not JSON, no access_token, a
+  with no usable token        token_type other than bearer, or over the size cap. The
+                              partner refused nothing (a token is per recipient, not per
+                              event); almost always the token_url names a web page.
+                              Recorded: status, media type, length and what was missing,
+                              NEVER the body or a token (pact_tokens.read_token_response).
   408, 429, 5xx               retry, on BACKOFF_SECONDS
   401 at the event stage      fresh token, one more send; 401 again -> `undeliverable`
   400/401 at the token stage  `undeliverable`. The recipient refuses the credentials it
@@ -56,6 +62,8 @@ none is deleted, and `POST /pact/outbox/{id}/requeue` gives one a fresh retry bu
 
 A row a redirect closed while a 3xx was `permanent` stays `failed`: its attempts say so,
 and no migration rewrites a status under them. GET /pact/outbox?status=failed; requeue.
+So does a row an unusable 2xx token answer closed while that was `permanent`
+(`token_response_invalid`): fix the token_url, then requeue it.
 
 A REVOKED ORGANISATION'S ROWS ARE HELD, NOT FAILED AND NOT RETRIED
 ------------------------------------------------------------------
@@ -93,9 +101,9 @@ when the lease lapses, and it is sent a second time with the SAME `id` and the s
 which is what the stable CloudEvents id is for.
 
 NOTHING SECRET LEAVES THIS MODULE: no secret, token, header or response body is logged
-or written to an attempt. `detail` is text composed here, with at most a redirect's host.
+or written to an attempt. `detail` is text composed here, with at most a redirect's host,
+or a token answer's media type and a short token_type.
 """
-import json
 import logging
 import time
 from datetime import datetime, timedelta
@@ -106,8 +114,10 @@ from sqlalchemy.orm import Session
 from ..models import (Organisation, PactClient, PactDeliveryAttempt, PactOutboundEvent,
                       PactRecipientEndpoint, organisation_accepts_credentials)
 from .outbound_http import (DestinationRefused, ResolutionFailed, TransportError,
-                            default_resolver, redirect_target, vet_destination)
-from .pact_tokens import Tokens, basic_credentials
+                            default_resolver, media_type, redirect_target,
+                            vet_destination)
+from .pact_tokens import (TokenResponseUnusable, Tokens, basic_credentials,
+                          read_token_response)
 from .pact_outbound import (ABANDON_AFTER_SECONDS, ABANDONED_ERROR_CLASS,
                             HELD_ERROR_CLASS, iso)
 from .secret_box import (SecretKeyUnavailable, SecretUndecryptable,
@@ -205,28 +215,16 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tupl
         raise _Stop("token", "retry", "token_response_incomplete",
                     f"token endpoint answered {resp.status} but its body failed "
                     f"({resp.body_error})", resp.status)
-    if resp.truncated:
-        raise _Stop("token", "permanent", "token_response_invalid",
-                    "token endpoint response exceeded the size cap", resp.status)
     try:
-        doc = json.loads(resp.body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        doc = None
-    token = doc.get("access_token") if isinstance(doc, dict) else None
-    ttype = doc.get("token_type") if isinstance(doc, dict) else None
-    if not isinstance(token, str) or not token or (
-            ttype is not None and str(ttype).lower() != "bearer"):
-        raise _Stop("token", "permanent", "token_response_invalid",
-                    "token endpoint answered 2xx without a usable bearer access_token",
-                    resp.status)
-    expires_in = doc.get("expires_in")
-    try:
-        expires_in = int(expires_in) if expires_in is not None else None
-    except (TypeError, ValueError):
-        expires_in = None
-    if expires_in is not None and expires_in < 0:
-        expires_in = 0
-    return token, expires_in
+        return read_token_response(resp)
+    except TokenResponseUnusable as bad:       # the body and any token stay unrecorded
+        size = f"{'more than ' if resp.truncated else ''}{len(resp.body)} bytes"
+        ctype = media_type(getattr(resp, "content_type", None))
+        raise _Stop("token", "configuration", "token_response_invalid",
+                    f"token endpoint answered {resp.status} with {ctype} and {size}, "
+                    f"{bad.missing}; it issued no bearer token, so the event was not sent: "
+                    f"correct this partner's token_url "
+                    f"(PUT /pact/clients/{{client_id}}/recipient)", resp.status) from None
 
 
 def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
