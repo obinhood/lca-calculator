@@ -59,8 +59,8 @@ export default function CrosswalkRegister({ settings, onRegistered, onReadOnly, 
         <b>A registered table cannot be edited or deleted, and neither can its rows.</b>{" "}
         To change a mapping later, register a new version of the table (for example
         {" "}<code>2025-02</code>) and add the corrected rows to it. A declared chain that does
-        not pin a version uses the version registered most recently; runs already
-        calculated keep the table they froze.
+        not pin a version uses the most recently registered version that is not retired;
+        runs already calculated keep the table they froze.
       </div>
 
       <div className="row" style={{ marginTop: 14, alignItems: "flex-end", gap: 12 }}>
@@ -109,7 +109,7 @@ export default function CrosswalkRegister({ settings, onRegistered, onReadOnly, 
       </div>
 
       {err && (
-        <RefusalNotice error={err} lead={
+        <RefusalNotice error={err} omit={["crosswalk"]} lead={
           err.status && err.status < 500 ? "Not registered."
             // No answer: it may have been stored. Re-registering a version this
             // organisation has is idempotent, so trying again is safe.

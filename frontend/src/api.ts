@@ -43,14 +43,27 @@ export type ReportingPeriod = {
   start_date: string | null; end_date: string | null; frozen: boolean;
 };
 
+/** GET /me: the principal behind the stored credential and what it may do. `may_write`
+ *  and `may_administer` are the properties the API's own gates read. */
+export type Me = {
+  organisation: { id: number; name: string };
+  credential: { kind: string; token_id: number | null };   // "org_key" or "token"
+  user: { id: number; email: string; role: string } | null;
+  scopes: string; may_write: boolean; may_administer: boolean; actor: string;
+};
+
 /** One version of this organisation's OWN chart-of-accounts crosswalk. Add-only: there is
  *  no edit or delete, so a changed mapping is a new `table_version`. `actor` names who
- *  registered it, as the API records it (`user:<email>`, `token:<id>` or `org_key`). */
+ *  registered it, as the API records it (`user:<email>`, `token:<id>` or `org_key`).
+ *  A RETIRED version (`retired_at` set) answers no new lookup and takes no more rows, but
+ *  is kept, because frozen runs name it; it is never reinstated. */
 export type OwnCrosswalk = {
   id: number; organisation_id: number; from_scheme: string; to_scheme: string;
   source: string; table_version: string; licence: string | null; url: string | null;
   uncitable: boolean; created_at: string | null;
   actor: string | null; actor_user_id: number | null;
+  retired_at: string | null; retired_actor: string | null;
+  retired_actor_user_id: number | null; retirement_reason: string | null;
 };
 export type CrosswalkRow = {
   id: number; crosswalk_id: number; from_code: string; to_code: string;
@@ -79,7 +92,15 @@ export type AddCrosswalkRowsResult = {
   crosswalk_id: number; table_version: string; added: number;
   already_present: CodePair[]; repeated_in_batch: CodePair[]; note: string | null;
 };
-export type WriteAccess = { access: "write" | "read-only" | "unknown"; why?: string };
+/** POST /crosswalks/own/{id}/retire. `retired: false` with `idempotent: true` means it
+ *  was already retired; `crosswalk` then carries the first retirement's when, who and why.
+ *  Exactly one of the two `unpinned_hops_now_*` fields is non-null. */
+export type RetireCrosswalkResult = {
+  retired: boolean; idempotent?: boolean; crosswalk: OwnCrosswalk & { owner: string };
+  unpinned_hops_now_resolve_against: { id: number; table_version: string } | null;
+  unpinned_hops_now_unresolved_because: string | null;
+  frozen_runs: string;
+};
 
 async function request<T = any>(s: Settings, method: string, path: string,
                        opts: { params?: Record<string, string | number | undefined>,
@@ -198,10 +219,21 @@ export const api = {
   compliance: (s: Settings, key: string,
                params: Record<string, string | number | undefined>) =>
     request(s, "GET", `/compliance/${key}`, { params }),
-  // This organisation's OWN chart-of-accounts crosswalks. The list is the generic
-  // `items` envelope (newest first, at most 500 a page) and carries no row counts.
-  ownCrosswalks: (s: Settings, limit = 50, offset = 0): Promise<ItemsPage<OwnCrosswalk>> =>
-    request<ItemsPage<OwnCrosswalk>>(s, "GET", "/crosswalks/own", { params: { limit, offset } }),
+  // This organisation's OWN chart-of-accounts crosswalks: EVERY version, following
+  // next_offset through the generic `items` envelope (newest first by id, at most 500 a
+  // page, no row counts). Which version answers an unpinned hop is decided over the whole
+  // set, so one page is not enough, and an organisation holds few versions.
+  allOwnCrosswalks: async (s: Settings): Promise<OwnCrosswalk[]> => {
+    const out: OwnCrosswalk[] = [];
+    let offset = 0;
+    for (;;) {
+      const p = await request<ItemsPage<OwnCrosswalk>>(s, "GET", "/crosswalks/own",
+                                                       { params: { limit: 500, offset } });
+      out.push(...p.items);
+      if (!p.has_more || p.next_offset == null || p.next_offset <= offset) return out;
+      offset = p.next_offset;
+    }
+  },
   ownCrosswalk: (s: Settings, id: number, limit = 100,
                  offset = 0): Promise<OwnCrosswalkView> =>
     request<OwnCrosswalkView>(s, "GET", `/crosswalks/own/${id}`, { params: { limit, offset } }),
@@ -214,21 +246,12 @@ export const api = {
   addOwnCrosswalkRows: (s: Settings, id: number, rows: CrosswalkRowInput[]) =>
     request<AddCrosswalkRowsResult>(s, "POST", `/crosswalks/own/${id}/mappings`,
                                     { json: rows }),
-  // Whether this credential may write, asked WITHOUT writing: no endpoint reports a
-  // credential's scope or role. POST /crosswalks/own with no parameters is refused 403
-  // by the central write gate (`current_principal`) for a read-only token or an auditor,
-  // before the handler runs; a writable credential reaches the handler, which refuses
-  // the empty from_scheme with 400 before anything is stored. A 401 is rethrown.
-  crosswalkWriteAccess: async (s: Settings): Promise<WriteAccess> => {
-    try {
-      await request(s, "POST", "/crosswalks/own");
-    } catch (e: any) {
-      if (e?.status === 403) return { access: "read-only", why: e.message };
-      if (e?.status === 400 && e.context?.from_scheme === "") return { access: "write" };
-      if (e?.status === 401) throw e;
-    }
-    return { access: "unknown" };
-  },
+  // `reason` is required by the API and recorded with who retired it and when.
+  retireOwnCrosswalk: (s: Settings, id: number, reason: string) =>
+    request<RetireCrosswalkResult>(s, "POST", `/crosswalks/own/${id}/retire`,
+                                   { params: { reason } }),
+  // Who this credential is and whether it may write: a READ, callable by any credential.
+  me: (s: Settings): Promise<Me> => request<Me>(s, "GET", "/me"),
   // Server-rendered CSV/PDF download. Returns a Blob (not JSON), so it bypasses `request`.
   exportReport: async (s: Settings, key: string,
                        params: Record<string, string | number | undefined>): Promise<Blob> => {

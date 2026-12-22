@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, OwnCrosswalkView, Settings } from "../api";
+import { api, OwnCrosswalk, OwnCrosswalkView, RetireCrosswalkResult, Settings } from "../api";
 import CrosswalkAddRows from "./CrosswalkAddRows";
+import CrosswalkRetire, { RetireOutcome } from "./CrosswalkRetire";
 import { SESSION_GONE } from "./Home";
 import RefusalNotice from "./RefusalNotice";
 
@@ -16,6 +17,17 @@ export function Actor({ actor }: { actor: string | null }) {
   return actor ? <code>{actor}</code> : <span className="muted">not recorded</span>;
 }
 
+/** When, by whom and why a version was retired; nothing for a live one. */
+export function Retirement({ t }: { t: OwnCrosswalk }) {
+  if (!t.retired_at) return null;
+  return (
+    <div className="muted" style={{ marginTop: 4 }}>
+      Retired <When iso={t.retired_at} /> by <Actor actor={t.retired_actor} />:{" "}
+      {t.retirement_reason}
+    </div>
+  );
+}
+
 // A preparer-supplied URL is only made a link when it is http(s): the API stores the
 // string as given, and an href of any other scheme can run script on click.
 function Url({ url }: { url: string | null }) {
@@ -25,8 +37,9 @@ function Url({ url }: { url: string | null }) {
 }
 
 // One of this organisation's tables: what it is, who registered it, a page of its rows
-// (oldest first, each naming who added it), and — for a credential that may write — the
-// batch form. There is no edit or delete here because the API has none.
+// (oldest first, each naming who added it), and, for a credential that may write and a
+// version not retired, the batch form and the retire action. There is no edit or delete
+// here because the API has none.
 export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, onReadOnly,
                                          onAuthError }:
     { settings: Settings; id: number; canWrite: boolean; flash?: string;
@@ -37,6 +50,7 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
   const [err, setErr] = useState<any>(null);
   const [reload, setReload] = useState(0);
   const [showFlash, setShowFlash] = useState(true);   // "add its rows" goes stale once added
+  const [retired, setRetired] = useState<RetireCrosswalkResult | null>(null);
 
   useEffect(() => {
     setErr(null);
@@ -54,6 +68,7 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
         <button onClick={onBack}>← All tables</button>
       </div>
       {flash && showFlash && <div className="callout info" style={{ marginBottom: 16 }}>{flash}</div>}
+      {retired && <RetireOutcome r={retired} />}
       {err && <RefusalNotice error={err} lead="Could not load this table." />}
 
       {xw && view && (
@@ -61,7 +76,16 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
           <div className="card-head">
             <h2>{xw.from_scheme} → {xw.to_scheme}</h2>
             <span className="badge brand">version {xw.table_version}</span>
+            {xw.retired_at && <span className="badge bad">Retired</span>}
           </div>
+          {xw.retired_at && (
+            <div className="callout bad" style={{ marginBottom: 12 }}>
+              <b>This version is retired.</b> It answers no new lookup and takes no more
+              rows (the API refuses them with 409), so there is nothing to add here: add rows
+              to a live version, or register a new one. Runs already calculated keep it.
+              <Retirement t={xw} />
+            </div>
+          )}
           <table>
             <tbody>
               <tr><td style={{ width: 170 }}><b>Source</b></td><td>{xw.source}</td></tr>
@@ -79,7 +103,9 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
 
           <h3 style={{ margin: "16px 0 6px" }}>Rows</h3>
           {view.total_matched === 0 ? (
-            <p className="muted">No rows yet.{canWrite ? " Add them below." : ""}</p>
+            <p className="muted">
+              No rows yet.{canWrite && !xw.retired_at ? " Add them below." : ""}
+            </p>
           ) : (
             <>
               <div className="row" style={{ marginBottom: 6 }}>
@@ -119,10 +145,18 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
         </div>
       )}
 
-      {xw && canWrite && (
-        <CrosswalkAddRows settings={settings} crosswalkId={xw.id} toScheme={xw.to_scheme}
-                          onAdded={() => { setShowFlash(false); setReload((r) => r + 1); }}
-                          onReadOnly={onReadOnly} onAuthError={onAuthError} />
+      {xw && canWrite && !xw.retired_at && (
+        <>
+          <CrosswalkAddRows settings={settings} crosswalkId={xw.id} toScheme={xw.to_scheme}
+                            onAdded={() => { setShowFlash(false); setReload((r) => r + 1); }}
+                            onReadOnly={onReadOnly} onAuthError={onAuthError} />
+          <CrosswalkRetire settings={settings} table={xw} onReadOnly={onReadOnly}
+                           onAuthError={onAuthError}
+                           onRetired={(r) => {
+                             setRetired(r); setShowFlash(false); setReload((n) => n + 1);
+                             window.scrollTo(0, 0);
+                           }} />
+        </>
       )}
     </>
   );

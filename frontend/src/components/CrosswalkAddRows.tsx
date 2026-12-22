@@ -168,7 +168,8 @@ function OutcomeView({ outcome }: { outcome: Outcome }) {
   const count: number = error.context?.bad_row_count ?? bad.length;
   return (
     <RefusalNotice error={error} omit={["bad_rows", "bad_row_count"]}
-                   lead="Nothing was added: a batch is all or nothing.">
+                   lead={bad.length ? "Nothing was added: a batch is all or nothing."
+                                    : "Nothing was added."}>
       {bad.length > 0 && (
         <>
           <LineTable items={bad.map((b) => ({
