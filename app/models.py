@@ -2287,6 +2287,12 @@ class Crosswalk(Base):
     created_at = Column(String)
     actor = Column(String, nullable=True)
     actor_user_id = Column(Integer, nullable=True)
+    # A tenant table withdrawn from resolution (crosswalk_tenant.retire_own): when, by
+    # whom and why. NULL = live. Retired, never deleted, because frozen lines name it.
+    retired_at = Column(String, nullable=True)
+    retired_actor = Column(String, nullable=True)
+    retired_actor_user_id = Column(Integer, nullable=True)
+    retirement_reason = Column(Text, nullable=True)
 
 
 class CrosswalkMapping(Base):

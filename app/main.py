@@ -3471,6 +3471,34 @@ async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
         _refuse(exc.status, exc.message, **exc.context)
 
 
+@app.post("/crosswalks/own/{crosswalk_id}/retire")
+def retire_own_crosswalk(crosswalk_id: int, reason: Optional[str] = Query(None),
+                         principal: "Principal" = Depends(current_principal),
+                         db: Session = Depends(get_db)):
+    """Withdraw one of this organisation's own tables from resolution. `reason` is
+    required and recorded with who retired it and when.
+
+    An unpinned hop then resolves against the newest LIVE version for the pair; a hop
+    pinned to this version is unresolved, naming the retirement; if every version is
+    retired, such hops are unresolved, never answered by a platform table. The response
+    names which version unpinned hops resolve against now. The table keeps its id and
+    rows, because frozen lines name it, so no frozen run changes; it takes no more rows
+    and is not reinstated (register a new version). Retiring it again changes nothing.
+    Another organisation's table, or a platform table, is 404. Same write gate as every
+    POST.
+    """
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    from .services.crosswalk_tenant import CrosswalkRefused, retire_own
+    actor, actor_user_id = actor_fields(principal)
+    try:
+        return JSONResponse(retire_own(db, principal.org.id, crosswalk_id, reason=reason,
+                                       actor=actor, actor_user_id=actor_user_id,
+                                       now=_utcnow_iso()))
+    except CrosswalkRefused as exc:
+        _refuse(exc.status, exc.message, **exc.context)
+
+
 @app.get("/crosswalks/own/{crosswalk_id}")
 def read_own_crosswalk(crosswalk_id: int, limit: Optional[int] = None,
                        offset: Optional[int] = None,
