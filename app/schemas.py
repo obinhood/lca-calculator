@@ -136,6 +136,10 @@ class HourlyMeterWithdrawalBody(NarrativeBody):
     reason: Optional[str] = None             # why it was never a meter; REQUIRED
 
 
+class CrosswalkRetirementBody(NarrativeBody):
+    reason: Optional[str] = None             # why the version was withdrawn; REQUIRED
+
+
 class PactClientBody(NarrativeBody):
     partner_name: Optional[str] = None       # names a counterparty
 
