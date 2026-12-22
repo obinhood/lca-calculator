@@ -98,7 +98,8 @@ produced.
   zero. A direct UNSPSC→NAICS hop is flagged uncitable, because UNSPSC classifies
   the product and NAICS the establishment. A tenant maps its own chart of accounts
   to UNSPSC, CPC or NAICS (`POST /crosswalks/own`): the table answers that
-  organisation's lookups only, and every frozen line names the table each hop used.
+  organisation's lookups only, and every frozen line names the table each hop used
+  and, for the organisation's own table, who added each row that answered it.
 - **Spend-based** normalisation with inflation and price-basis adjustment.
 
 ### Data quality and uncertainty
@@ -253,17 +254,23 @@ Stated plainly because a reader deciding whether to use this deserves them:
 - **Reviewer identity is recorded going forward, not for history.** Mapping
   approvals and overrides, misstatement dispositions, Scope 3 screens, the
   consolidation approach, entity control assertions, assurance findings, their
-  resolutions and the opinion, and an activity's declared scope, GHGP category,
+  resolutions and the opinion, an activity's declared scope, GHGP category,
   entity, consumption window, classification chain and screening series
-  (including a window carried in an uploaded CSV) record the authenticated
+  (including a window carried in an uploaded CSV), and each row of an
+  organisation's own chart-of-accounts crosswalk record the authenticated
   principal that made them. Each run freezes who made the judgements it rests
-  on, an activity's declarations onto its own lines, and its evidence pack
-  reports that, not today's records; a screening series is no part of a run, so
-  it is reported only as the records stand now. Records made before this,
-  including bindings approved before the journal existed and every activity
-  declaration made before this change, carry no actor and are not back-filled:
-  a run resting on one keeps the gap open and names the declaration, until it
-  is re-declared and the run recomputed. The shared organisation key, tokens
+  on — an activity's declarations onto its own lines, and who added each
+  crosswalk row a line's hop resolved through onto that hop — and its evidence
+  pack reports that, not today's records; a screening series is no part of a
+  run, so it is reported only as the records stand now. Platform concordance
+  tables are reference data, not a tenant's judgement, and are never counted.
+  Records made before this, including bindings approved before the journal
+  existed and every activity declaration made before this change, carry no
+  actor and are not back-filled: a run resting on one keeps the gap open and
+  names the declaration, until it is re-declared and the run recomputed. A run
+  computed before crosswalk rows were counted cannot say who added the rows
+  its lines rested on: its pack reports them not measured for that run, never
+  as a person's, until it is recomputed. The shared organisation key, tokens
   issued to no individual and the engine are recorded but never counted as a
   person, and a person's judgement is disclosed when the shared key minted
   their token.
@@ -286,8 +293,8 @@ Stated plainly because a reader deciding whether to use this deserves them:
   (the evidence pack gives both bands and says which includes it), and the
   summary's closed-form `approx_ci95` band never includes it. A tenant registers
   tables FROM its chart of accounts only; every other concordance is platform-admin
-  reference data, and a tenant's mapping is not yet counted among the judgements
-  the evidence pack attributes.
+  reference data. Each row of a tenant's own table is counted among the judgements
+  the evidence pack attributes; a platform table's rows are not.
 
 ## Conventions
 

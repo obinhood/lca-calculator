@@ -4485,7 +4485,10 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
                      _p: "Principal" = Depends(current_principal),
                      db: Session = Depends(get_db)):
     """Bind activities to a materialised supplier factor. `activity_ids` is a
-    comma-separated list.
+    comma-separated list, bound ALL OR NOTHING like every explicit `activity_ids`:
+    400 for anything but decimal integers (a typo like "1_0" is not read as 10), 404
+    when one is not this organisation's activity, 400 naming each whose unit cannot
+    convert to the footprint's — and in each case nothing is bound.
 
     An explicit per-activity decision, never an automatic name match: the buyer
     knows which purchase the supplier's product is, and a fuzzy match would put
@@ -4493,18 +4496,15 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
     """
     from .services.pact_factor import bind_activities
     org = _p.org
-    try:
-        ids = [int(x) for x in activity_ids.split(",") if x.strip()]
-    except ValueError:
-        raise HTTPException(status_code=400,
-                            detail="activity_ids must be a comma-separated list of integers")
-    if not ids:
-        raise HTTPException(status_code=400, detail="activity_ids must not be empty")
+    ids = _named_activity_ids(db, org.id, activity_ids)
     result = bind_activities(db, org.id, factor_id, ids,
                              actor=_p.actor,
                              actor_user_id=_p.user.id if _p.user else None)
     if result.get("reason") and result["bound"] == 0 and "not a materialised" in result["reason"]:
         raise HTTPException(status_code=404, detail=result["reason"])
+    if result["skipped"]:
+        _refuse(400, result["reason"], skipped=result["skipped"][:50],
+                not_bound=len(result["skipped"]))
     return JSONResponse(result)
 
 
