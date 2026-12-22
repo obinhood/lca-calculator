@@ -1,6 +1,6 @@
 from typing import Optional
 
-from sqlalchemy import Column, Integer, String, Float, Date, ForeignKey, Boolean, Text, UniqueConstraint, CheckConstraint, Index, or_
+from sqlalchemy import Column, Integer, String, Float, Date, ForeignKey, Boolean, Text, UniqueConstraint, CheckConstraint, Index, or_, text
 from sqlalchemy.orm import relationship
 from .database import Base
 
@@ -1721,11 +1721,23 @@ class HourlyMeter(Base):
     dates. NULL `active_from` = no start recorded: expected in every period up to
     `active_to`. Retiring sets `active_to`; a row is never deleted, because a past period
     is still judged against the meters it had.
+
+    A registration can be corrected (its point, entity, label or days) and WITHDRAWN: a
+    meter that was never the organisation's, or was registered in error. A withdrawn
+    meter (`withdrawn_at` set) is in no period's register, and its row stays, with its
+    history in `hourly_meter_revisions`. Withdrawal is terminal.
+
+    One LIVE registration per (organisation, entity, metering point): the unique index
+    covers only rows not withdrawn, so a point withdrawn in error can be registered
+    again. With no entity the index cannot see two NULLs as equal, so the service checks
+    that case itself (hourly_meter_register.register and the correction).
     """
     __tablename__ = "hourly_meters"
     __table_args__ = (
-        UniqueConstraint("organisation_id", "entity_id", "metering_point",
-                         name="uq_hourly_meter_point"),
+        Index("uq_hourly_meter_live_point", "organisation_id", "entity_id",
+              "metering_point", unique=True,
+              sqlite_where=text("withdrawn_at IS NULL"),
+              postgresql_where=text("withdrawn_at IS NULL")),
         CheckConstraint("active_from IS NULL OR active_to IS NULL "
                         "OR active_to >= active_from", name="ck_hourly_meter_window"),
     )
@@ -1738,6 +1750,44 @@ class HourlyMeter(Base):
     active_to = Column(String, nullable=True)
     created_at = Column(String)
     retired_at = Column(String, nullable=True)
+    # When, and why, the registration was withdrawn; NULL = in the register.
+    withdrawn_at = Column(String, nullable=True)
+    withdrawal_reason = Column(Text, nullable=True)
+
+
+class HourlyMeterRevision(Base):
+    """One change to one meter registration, append-only: who made it, when, why, and
+    each changed field's value before and after.
+
+    The register decides whether an hourly total is published, and the report is
+    computed live, so a correction changes past periods' reports. Without this table
+    only a registration's current state was kept: who registered a meter, and every
+    earlier value of a corrected field, was lost.
+
+    `action` is registered | retired | corrected | withdrawn. `changes` is JSON
+    {field: {"before": v, "after": v}}. `actor` / `actor_user_id` come from
+    `attribution.actor_fields`, as every attributed write's do. A meter registered
+    before this table existed has no `registered` row: its history is incomplete, and
+    GET /hourly/meters/{id}/history says so. Nothing is back-filled.
+    """
+    __tablename__ = "hourly_meter_revisions"
+    __table_args__ = (
+        CheckConstraint("action IN ('registered','retired','corrected','withdrawn')",
+                        name="ck_hourly_meter_revision_action"),
+    )
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    hourly_meter_id = Column(Integer, ForeignKey("hourly_meters.id"), nullable=False,
+                             index=True)
+    action = Column(String, nullable=False)
+    changes = Column(Text, nullable=False)
+    reason = Column(Text, nullable=True)
+    actor = Column(String, nullable=False)
+    # No ForeignKey, as on every other `*_actor_user_id`: `actor` is the evidence and
+    # stays readable after the user row is gone; the id is a reporting convenience.
+    actor_user_id = Column(Integer, nullable=True)
+    at = Column(String, nullable=False)                  # ISO-8601 UTC
 
 
 class HourlyGridIntensity(Base):

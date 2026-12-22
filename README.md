@@ -67,7 +67,17 @@ produced.
   with no rows in the period is seen only through the meter register
   (`POST /hourly/meters`): every registered meter active in the period is
   expected too, and with no register every statement of completeness says
-  `meter_set: "not_verified"`.
+  `meter_set: "not_verified"`. A registration is corrected with
+  `POST /hourly/meters/{id}/correct` (a mistyped point, the wrong entity, wrong
+  active days; `active_to: null` un-retires) and one made in error is withdrawn
+  with `POST /hourly/meters/{id}/withdraw` (in no period's register, its row
+  kept, its point free to register again); both need a reason. Every change,
+  registration and retirement included, is an append-only revision naming who
+  made it and each field before and after (`GET /hourly/meters/{id}/history`;
+  a meter registered before revisions were kept says its history is
+  incomplete). The report reads the register as it stands now, so a correction
+  changes past periods too, and `hour_coverage.meter_register` says when the
+  register last changed.
 - **PACT Pathfinder v3, both sides** — import and validate a supplier's product
   carbon footprint and materialise it as a `supplier_specific` factor (which on
   a real portfolio moved the uncertainty band from ±195.6% to ±10.3%), and serve

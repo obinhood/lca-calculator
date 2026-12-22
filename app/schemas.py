@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt
 from typing import Optional, List, Any
 
 class UploadResponse(BaseModel):
@@ -114,6 +114,26 @@ class DeliverabilityLinkBody(NarrativeBody):
 
 class HourlyMeterBody(NarrativeBody):
     label: Optional[str] = None              # a site's name; may name a household
+
+
+class HourlyMeterCorrectionBody(NarrativeBody):
+    """A correction of one meter registration (POST /hourly/meters/{id}/correct).
+
+    Which keys are PRESENT is the request: a key present is set, present as null is
+    cleared, absent is untouched (read from pydantic's `model_fields_set`). So the codes
+    and dates travel here with the reason, unlike the registration's: a query string
+    cannot say null. `reason` is checked by the service, so a missing, null and blank
+    reason are one refusal."""
+    reason: Optional[str] = None             # why the registration is wrong; REQUIRED
+    metering_point: Optional[str] = None
+    entity_id: Optional[StrictInt] = None
+    label: Optional[str] = None
+    active_from: Optional[str] = None        # YYYY-MM-DD, inclusive
+    active_to: Optional[str] = None          # YYYY-MM-DD, inclusive; null un-retires
+
+
+class HourlyMeterWithdrawalBody(NarrativeBody):
+    reason: Optional[str] = None             # why it was never a meter; REQUIRED
 
 
 class PactClientBody(NarrativeBody):
