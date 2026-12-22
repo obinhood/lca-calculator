@@ -66,6 +66,12 @@ def _pinned(reason, period):
     }[reason]
 
 
+# Added after the pin, by the meter register (tests/test_hourly_unavailable_register): the
+# meter set's label, and with a period window the register block. Only ever ADDED, after
+# the pinned keys; with no register every pinned value, the reason included, is unchanged.
+REGISTER_KEYS = {"meter_set", "meter_set_note", "hour_coverage"}
+
+
 @pytest.mark.parametrize("reason", WINDOW + NO_WINDOW)
 def test_every_existing_key_of_an_unavailable_payload_is_unchanged(env, reason):
     """Passes on main and on the fix alike: the block is only added."""
@@ -73,9 +79,10 @@ def test_every_existing_key_of_an_unavailable_payload_is_unchanged(env, reason):
     _register_two(client, hdr)
     asked = _scenario(client, hdr, period, reason)
     body = _report(client, hdr, asked)
-    assert {k: v for k, v in body.items() if k != "certificates"} == _pinned(
-        reason, asked)
+    assert {k: v for k, v in body.items()
+            if k != "certificates" and k not in REGISTER_KEYS} == _pinned(reason, asked)
     assert list(body)[:len(_pinned(reason, asked))] == list(_pinned(reason, asked))
+    assert set(body) - set(_pinned(reason, asked)) - {"certificates"} <= REGISTER_KEYS
 
 
 def _available(db):

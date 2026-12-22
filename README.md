@@ -67,7 +67,13 @@ produced.
   with no rows in the period is seen only through the meter register
   (`POST /hourly/meters`): every registered meter active in the period is
   expected too, and with no register every statement of completeness says
-  `meter_set: "not_verified"`.
+  `meter_set: "not_verified"`. A report with no load to score still names
+  every registered meter it expected; a period with no hours (not found, no
+  usable dates) says `meter_set: null`, which cannot be judged. A Green Button
+  import reports where each metering point it stored stands in the register
+  (registered, registered for other dates, or not registered), names an
+  unregistered one exactly as stored, and with `register_meters=true` (and
+  `active_from`) registers it in the same transaction as the load.
 - **PACT Pathfinder v3, both sides** — import and validate a supplier's product
   carbon footprint and materialise it as a `supplier_specific` factor (which on
   a real portfolio moved the uncertainty band from ±195.6% to ±10.3%), and serve
@@ -250,6 +256,10 @@ Stated plainly because a reader deciding whether to use this deserves them:
   as CSV or as a utility's Green Button "Download My Data" file
   (`POST /hourly/loads/green_button`, NAESB ESPI XML), but nothing fetches it:
   Green Button "Connect My Data" needs an OAuth registration with each utility.
+  The import can register the metering points it stores (`register_meters=true`),
+  but only those: a meter that sent no file is registered with
+  `POST /hourly/meters`, and with no `active_from` a registered meter is expected
+  in every earlier period too.
 - **Bill extraction has no OCR.** The validation layer — triage, arithmetic
   reconciliation, MPAN check, read quality, supersession — is built; character
   recognition sits behind a pluggable protocol and the library is the operator's

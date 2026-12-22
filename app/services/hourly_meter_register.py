@@ -27,6 +27,16 @@ completeness is checked only against the meters that reported.
 
 Matched by (metering point, entity), exactly as coverage counts meters (hourly_inputs.
 meter_of): load stored as "7" is not registered meter "007", and is flagged as such.
+
+A REPORT THAT IS NOT AVAILABLE
+With no load scored in a period, the register is still checked for it: the reason names
+every registered meter it expected, and `meter_set` is labelled as it is elsewhere. A
+period with no hours (not found, no usable dates) cannot be scoped, so `meter_set` is
+null: unknown, never verified.
+
+Every read of the register is `registered_rows`. A Green Button import reports and can
+register the points it stored (green_button_register), through `add`, which commits
+nothing.
 """
 import logging
 import re
@@ -107,10 +117,37 @@ def _name(point: str, entity: Optional[int]) -> str:
     return f"meter {point!r}" + ("" if entity is None else f" (entity {entity})")
 
 
+def registered_rows(db: Session, organisation_id: int) -> list:
+    """The organisation's register, in id order. Every read of it goes through here."""
+    return db.query(HourlyMeter).filter(
+        HourlyMeter.organisation_id == organisation_id).order_by(HourlyMeter.id).all()
+
+
 def register(db: Session, organisation_id: int, *, metering_point: Optional[str],
              entity_id: Optional[int], label: Optional[str], active_from: Optional[str],
              active_to: Optional[str], actor: str, now: str) -> dict:
     """Add a meter to the organisation's register. RegisterRefused on bad input."""
+    try:
+        m = add(db, organisation_id, metering_point=metering_point, entity_id=entity_id,
+                label=label, active_from=active_from, active_to=active_to, now=now)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise RegisterRefused(409, f"{_name(text_cell(metering_point), entity_id)} is "
+                                   f"already registered")
+    db.refresh(m)
+    log.info("hourly meter registered", extra={"fields": {
+        "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor}})
+    return view(m)
+
+
+def add(db: Session, organisation_id: int, *, metering_point: Optional[str],
+        entity_id: Optional[int], label: Optional[str], active_from: Optional[str],
+        active_to: Optional[str], now: str) -> HourlyMeter:
+    """Validate and add a meter in the caller's transaction, WITHOUT committing, so a
+    write that registers meters as part of something else (a Green Button import) keeps
+    both or neither. Flushed, so it has its id. RegisterRefused on bad input; the caller
+    commits, and logs who registered it."""
     point = text_cell(metering_point)
     if not point:
         raise RegisterRefused(400, (
@@ -143,15 +180,8 @@ def register(db: Session, organisation_id: int, *, metering_point: Optional[str]
                     metering_point=point, label=label, active_from=start,
                     active_to=stop, created_at=now)
     db.add(m)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise RegisterRefused(409, f"{_name(point, entity_id)} is already registered")
-    db.refresh(m)
-    log.info("hourly meter registered", extra={"fields": {
-        "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor}})
-    return view(m)
+    db.flush()
+    return m
 
 
 def retire(db: Session, organisation_id: int, meter_id: int, *,
@@ -206,8 +236,7 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
     Returns `held` with every expected meter that sent nothing added at 0 hours (so
     coverage lists it as short and the total is withheld), the status, each meter's
     standing in the register, and the wording for the payload."""
-    rows = db.query(HourlyMeter).filter(
-        HourlyMeter.organisation_id == organisation_id).order_by(HourlyMeter.id).all()
+    rows = registered_rows(db, organisation_id)
     if not rows:
         return {"held": held, "status": NOT_VERIFIED, "standing": None,
                 "block": _block(NOT_VERIFIED, rows, {}, [], []),
@@ -235,6 +264,28 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
 def labels(reg: dict) -> dict:
     """Spliced beside every statement of completeness in the hourly payload."""
     return {"meter_set": reg["status"], "meter_set_note": _SET_NOTE[reg["status"]]}
+
+
+def unavailable_coverage(reg: dict) -> dict:
+    """`hour_coverage` of a report that is not available: no hour is scored, but the
+    register is still checked for the period, so the meters it expected are named."""
+    return {**labels(reg), "meter_register": reg["block"], "warning": reg["warning"]}
+
+
+_UNSCOPED = {
+    "not_found": "there is no such reporting period for this organisation",
+    "no_dates": "the reporting period has no usable start/end date",
+}
+
+
+def unscoped_labels(why: str) -> dict:
+    """`meter_set` of a report whose period has no hours: which registered meters were
+    active in it cannot be determined, so the meter set is not judged at all. NULL, never
+    `verified_against_register` and never `not_verified`: it is unknown, not checked."""
+    return {"meter_set": None, "meter_set_note": (
+        f"cannot be judged: {_UNSCOPED[why]}, so which meters were expected in it, "
+        f"registered or not, cannot be determined; nothing here is checked against the "
+        f"meter register")}
 
 
 def annotate(meters: list, reg: dict) -> None:
