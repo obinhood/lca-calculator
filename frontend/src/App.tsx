@@ -12,17 +12,19 @@ import Lineage from "./components/Lineage";
 import Reports from "./components/Reports";
 import Obligations from "./components/Obligations";
 import SettingsPage from "./components/SettingsPage";
+import Crosswalks from "./components/Crosswalks";
 
 export type Page =
-  | "home" | "data" | "review" | "footprint" | "audit" | "reports" | "obligations"
-  | "settings";
+  | "home" | "data" | "review" | "crosswalks" | "footprint" | "audit" | "reports"
+  | "obligations" | "settings";
 
 const NAV: { group: string; items: { key: Page; label: string; ico: string }[] }[] = [
   { group: "Overview", items: [
       { key: "home", label: "Get started", ico: "🏠" } ] },
   { group: "Your data", items: [
       { key: "data", label: "Activity data", ico: "📥" },
-      { key: "review", label: "Review queue", ico: "🔍" } ] },
+      { key: "review", label: "Review queue", ico: "🔍" },
+      { key: "crosswalks", label: "Account crosswalks", ico: "🔀" } ] },
   { group: "Carbon footprint", items: [
       { key: "footprint", label: "Footprint", ico: "📊" },
       { key: "audit", label: "Audit trail", ico: "🧾" } ] },
@@ -35,6 +37,7 @@ const TITLES: Record<Page, { title: string; sub: string }> = {
   home: { title: "Get started", sub: "Your setup progress and what to do next" },
   data: { title: "Activity data", sub: "Upload the energy, travel and waste data behind your footprint" },
   review: { title: "Review queue", sub: "Approve factor matches that need a human decision" },
+  crosswalks: { title: "Chart-of-accounts crosswalks", sub: "Map your own ledger codes to UNSPSC, CPC, NAICS and other schemes" },
   footprint: { title: "Carbon footprint", sub: "Your emissions inventory by scope, with coverage and data quality" },
   audit: { title: "Audit trail", sub: "Trace every number back to its source record and emission factor" },
   obligations: { title: "What applies to you", sub: "Which disclosure regimes compel a filing from your entity, and which merely apply" },
@@ -218,6 +221,9 @@ export default function App() {
                     onChanged={() => { setHasData(true); bump(); }} />
           )}
           {page === "review" && <Review settings={settings} version={version} onChanged={bump} />}
+          {page === "crosswalks" && (
+            <Crosswalks settings={settings} version={version} onAuthError={signOut} />
+          )}
           {page === "footprint" && (
             <Dashboard settings={settings} runId={runId} onSelectRun={setRunId} version={version}
                        onChanged={() => { setHasRun(true); bump(); }} go={setPage}

@@ -989,6 +989,33 @@ def revoke_token(token_id: int,
             "already_revoked": already, "revoked_at": tok.revoked_at}
 
 
+@app.get("/me")
+def who_am_i(principal: "Principal" = Depends(current_principal)):
+    """The principal behind this credential: its organisation, what kind of credential it
+    is, the person it belongs to (if any), and what it may do.
+
+    A READ, so any valid credential may ask, read-only included. Before this a client
+    could learn whether it may write only by writing and reading the refusal. Every
+    answer is the `Principal`'s own: `may_write`, `may_administer` and `actor` are the
+    properties the write gate (`current_principal`), the admin gate
+    (`require_tenant_admin`) and attribution (`attribution.actor_fields`) read, so this
+    cannot disagree with what the next request is allowed to do.
+
+    Names no other credential and returns no secret: the token's id, not its value.
+    """
+    user = principal.user
+    return {
+        "organisation": {"id": principal.org.id, "name": principal.org.name},
+        "credential": {"kind": principal.source, "token_id": principal.token_id},
+        "user": ({"id": user.id, "email": user.email, "role": user.role}
+                 if user is not None else None),
+        "scopes": principal.scopes,
+        "may_write": principal.may_write,
+        "may_administer": principal.may_administer,
+        "actor": principal.actor,
+    }
+
+
 @app.post("/activities/upload_csv")
 async def upload_activities(file: UploadFile = File(...),
                             principal: "Principal" = Depends(current_principal),
