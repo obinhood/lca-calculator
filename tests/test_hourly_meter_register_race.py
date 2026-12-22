@@ -349,8 +349,9 @@ def test_the_migration_withdraws_later_duplicates_keeps_the_oldest_and_deletes_n
                                        "withdrawal_reason": {"before": None, "after": why}}
     assert _ddl(db, INDEX) is not None
 
-    # The downgrade drops the index and un-withdraws nothing.
-    _alembic(db, "downgrade", "-1")
+    # The downgrade drops the index and un-withdraws nothing. Named, not "-1": a later
+    # migration on top would make "-1" undo that one instead of this.
+    _alembic(db, "downgrade", PREVIOUS)
     assert _ddl(db, INDEX) is None
     with sqlite3.connect(db) as c:
         assert [r[0] for r in c.execute(
