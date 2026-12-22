@@ -250,10 +250,11 @@ export const api = {
   addOwnCrosswalkRows: (s: Settings, id: number, rows: CrosswalkRowInput[]) =>
     request<AddCrosswalkRowsResult>(s, "POST", `/crosswalks/own/${id}/mappings`,
                                     { json: rows }),
-  // `reason` is required by the API and recorded with who retired it and when.
+  // `reason` is required and recorded with who retired it and when. It is narrative, so
+  // it goes in the JSON body: the API refuses it in the URL, which access logs keep.
   retireOwnCrosswalk: (s: Settings, id: number, reason: string) =>
     request<RetireCrosswalkResult>(s, "POST", `/crosswalks/own/${id}/retire`,
-                                   { params: { reason } }),
+                                   { json: { reason } }),
   // Who this credential is and whether it may write: a READ, callable by any credential.
   me: (s: Settings): Promise<Me> => request<Me>(s, "GET", "/me"),
   // Server-rendered CSV/PDF download. Returns a Blob (not JSON), so it bypasses `request`.
