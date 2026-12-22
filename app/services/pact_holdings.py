@@ -257,14 +257,15 @@ def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
 
       dead           retries exhausted, or abandoned 72 hours after acceptance: every
                      failure was transient, so it is REVIVED.
-      undeliverable  blocked on configuration. Sent again unchanged it fails again, so it
-                     is revived only if the partner's recipient endpoint was configured
+      undeliverable  blocked on configuration (no endpoint, rejected credentials, a
+                     redirect). Sent again unchanged it fails again, so it is revived
+                     only if the partner's recipient endpoint was configured
                      (`PactRecipientEndpoint.updated_at`, written by every PUT) AFTER the
                      row closed. A fix this database cannot see — the encryption key set
                      in the worker's environment, the partner re-authorising our
                      credentials on its side — is an admin's requeue.
-      failed         the partner refused THIS event (a 4xx or a redirect), or its
-                     credentials were revoked. The same bytes would be refused again, so it
+      failed         the partner refused THIS event (a 4xx), or its credentials were
+                     revoked. The same bytes would be refused again, so it
                      is NOT revived; it stays in the dead-letter queue with its evidence
                      until an admin requeues it. A newer head is a different notice, with
                      a row of its own.

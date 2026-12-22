@@ -3740,8 +3740,11 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       (1 min, 5 min, 30 min, 2 h, 6 h, 12 h, 24 h — eight attempts, the last about 44.6
       hours after the first) when your endpoint answers 408, 429 or 5xx or cannot be
       reached; a 401 is answered with one resend under a freshly issued token; any other
-      4xx, or a redirect, ends delivery. Redirects are not followed. An answer not
-      delivered within 72 hours of acceptance is abandoned (section 5.8), not sent late.
+      4xx ends delivery. A redirect (3xx) is NOT followed: it is filed as a configuration
+      for the data owner to correct — the data owner sees only the scheme and host of
+      your `Location`, never its path or query — and delivery resumes once the data owner
+      has configured your new URL. An answer not delivered within 72 hours of acceptance
+      is abandoned (section 5.8), not sent late.
     * If the data owner revokes its own access (`POST /organisations/revoke_key`), answers
       already queued for you are HELD, not sent, until that is lifted — and abandoned if
       it is not lifted within the same 72 hours.
@@ -3768,10 +3771,11 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       configured for you. If none is configured it is NOT delivered: it stays in the data
       owner's outbox as `undeliverable` until one is configured and it is requeued. A
       notice abandoned after its retries is revived — queued again — the next time you
-      are handed a footprint it concerns; one that was `undeliverable` is revived that way
-      only once your endpoint has been configured since. A notice your endpoint refused
-      — delivery ended by a 4xx or a redirect, as above — is NOT sent again because you
-      read the footprint again: the same event would be refused again. It stays in the
+      are handed a footprint it concerns; one that was `undeliverable` — no endpoint,
+      rejected credentials, or a redirect — is revived that way only once your endpoint
+      has been configured since. A notice your endpoint refused — delivery ended by a
+      4xx, as above — is NOT sent again because you read the footprint again: the same
+      event would be refused again. It stays in the
       data owner's outbox until the data owner requeues it. A newer footprint is a notice
       of its own. Nothing is queued for a footprint you were never handed, nor once your
       credentials are revoked.
@@ -3877,12 +3881,15 @@ def list_pact_outbox(status: Optional[str] = None,
     permanently, or its credentials were revoked), `dead` (retries exhausted, or —
     `abandoned: true` — not delivered within 72 hours of acceptance) and `undeliverable`
     (blocked on configuration — no endpoint, no usable key, a secret that will not
-    decrypt, a refused destination, credentials the recipient rejects). A `pending` event
-    with `held: true` is not being sent because this organisation's access was revoked;
-    `last_error` says so, and it goes once the revocation is lifted (or is abandoned at
-    72 hours). `counts` and `dead_letter_count` cover the
-    whole outbox whatever the filter, so a dead letter is visible from any page. Nothing
-    in a dead-letter state is deleted; requeue one with
+    decrypt, a refused destination, credentials the recipient rejects, a redirect, which
+    is never followed: `last_error` names the scheme and host it pointed to, never its
+    path or query). A row a redirect closed while a 3xx was still classed a refusal stays
+    `failed`, with `last_error_class` `redirect_not_followed`: fix the endpoint and
+    requeue it. A `pending` event with `held: true` is not being sent because this
+    organisation's access was revoked; `last_error` says so, and it goes once the
+    revocation is lifted (or is abandoned at 72 hours). `counts` and `dead_letter_count`
+    cover the whole outbox whatever the filter, so a dead letter is visible from any page.
+    Nothing in a dead-letter state is deleted; requeue one with
     `POST /pact/outbox/{id}/requeue`. Admin only.
     """
     from .services.pact_outbound import outbox_page
