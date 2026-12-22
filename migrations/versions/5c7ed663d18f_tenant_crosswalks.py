@@ -1,7 +1,7 @@
 """a tenant's own chart-of-accounts crosswalk: crosswalks become mixed tenancy
 
 Revision ID: 5c7ed663d18f
-Revises: 22339abf9505
+Revises: cc97d4bc7cfb
 Create Date: 2026-12-22 18:00:00.000000
 
 A preparer could not declare how its own ledger codes (GL 6100 "Office supplies") map to
@@ -52,7 +52,7 @@ import sqlalchemy as sa
 
 
 revision: str = '5c7ed663d18f'
-down_revision: str = '22339abf9505'
+down_revision: str = 'cc97d4bc7cfb'
 branch_labels = None
 depends_on = None
 

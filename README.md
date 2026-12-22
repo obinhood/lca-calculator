@@ -16,7 +16,7 @@ refused with a reason instead of estimated.
 | Framework registry | 42 entries — 24 `built`, 16 `partial`, 2 `reference` |
 | API | 177 endpoints over 53 ORM models |
 | Engine | 40,000+ lines of Python across 100+ modules |
-| Tests | 2,800+, including property-based (Hypothesis) and calculation oracles |
+| Tests | 2,900+, including property-based (Hypothesis) and calculation oracles |
 
 `GET /frameworks` is the authoritative inventory and each entry states its own
 `platform_support` level. `partial` means partial — the guidance says what is not
