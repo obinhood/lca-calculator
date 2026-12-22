@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
-import { api, isAuthError, isSessionGone, ReportingPeriod, Settings } from "../api";
+import {
+  Access, api, isAuthError, isSessionGone, readOnly, ReportingPeriod, Settings,
+} from "../api";
 import type { Page } from "../App";
 import { SESSION_GONE } from "./Home";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 const fmt = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : v.toLocaleString(undefined, { maximumFractionDigits: d });
@@ -18,11 +21,12 @@ const periodLabel = (p: ReportingPeriod) =>
 
 
 export default function Dashboard({ settings, runId, onSelectRun, version, onChanged, go,
-                                   onAuthError }: {
+                                   onAuthError, access }: {
   settings: Settings; runId?: number; onSelectRun: (id?: number) => void;
   version: number; onChanged: () => void; go: (p: Page) => void;
-  onAuthError: (why: string) => void;
+  onAuthError: (why: string) => void; access: Access | null;
 }) {
+  const ro = readOnly(access);
   const [runs, setRuns] = useState<any[]>([]);
   const [summary, setSummary] = useState<any>(null);
   const [gwpSet, setGwpSet] = useState("AR6");
@@ -102,6 +106,12 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
     <>
       <div className="panel">
         <div className="row">
+          {ro ? (
+            <span className="muted">
+              Read-only: you can view every run; a new calculation run or reporting period
+              needs a credential with write access.
+            </span>
+          ) : (<>
           <label className="muted">Reporting period</label>
           <select value={periodChoice} onChange={(e) => setPeriodChoice(e.target.value)}>
             <option value="">— choose —</option>
@@ -124,6 +134,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             {busy ? "Computing…" : "New calculation run"}
           </button>
           <span className="muted">|</span>
+          </>)}
           <label className="muted">Run</label>
           <select value={runId ?? ""} onChange={(e) => onSelectRun(e.target.value ? Number(e.target.value) : undefined)}>
             <option value="">latest</option>
@@ -137,7 +148,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
           </select>
           <span className="muted">runs are immutable — recomputing creates a new one</span>
         </div>
-        {newPeriod && (
+        {newPeriod && !ro && (
           <div className="row" style={{ alignItems: "flex-end", gap: 10, marginTop: 10 }}>
             <label className="field">Label
               <input style={{ width: 120 }} placeholder="FY2025" value={newPeriod.label}
@@ -278,6 +289,11 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
         <div className="panel">
           <div className="empty">
             <h3>No emissions inventory yet</h3>
+            {ro ? (
+              <ReadOnlyNote access={ro} cannot={"Nothing has been calculated in this " +
+                "workspace yet, and loading data or calculating needs a credential with " +
+                "write access."} />
+            ) : (<>
             <p>
               Load the sample dataset to see a complete inventory and reports in one click, or add
               your own activity data and run a calculation.
@@ -288,6 +304,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
               </button>
               <button className="big" onClick={() => go("data")}>Add my own data →</button>
             </div>
+            </>)}
           </div>
         </div>
       )}

@@ -1,11 +1,9 @@
 import { Fragment, useEffect, useState } from "react";
-import { api, OwnCrosswalk, RegisterCrosswalkResult, Settings } from "../api";
+import { Access, accessFrom, api, OwnCrosswalk, RegisterCrosswalkResult, Settings } from "../api";
 import CrosswalkRegister, { FROM_SCHEME } from "./CrosswalkRegister";
 import CrosswalkTable, { Actor, Retirement, When } from "./CrosswalkTable";
 import { SESSION_GONE } from "./Home";
-import RefusalNotice from "./RefusalNotice";
-
-type Access = { mayWrite: boolean; why?: string };
+import RefusalNotice, { ReadOnlyNote } from "./RefusalNotice";
 
 // Which version an UNPINNED hop for each pair resolves against: the newest (highest id)
 // version that is not retired, the rule `select_table` applies. null: every version of
@@ -37,11 +35,7 @@ export default function Crosswalks({ settings, version, onAuthError }:
 
   useEffect(() => {
     setAccess(null);
-    api.me(settings).then((me) => setAccess(me.may_write ? { mayWrite: true } : {
-      mayWrite: false,
-      why: `Signed in as ${me.actor} (scope '${me.scopes}'` +
-           (me.user ? `, role '${me.user.role}'` : "") + ").",
-    })).catch((e) => {
+    api.me(settings).then((me) => setAccess(accessFrom(me))).catch((e) => {
       if (e?.status === 401) onAuthError(SESSION_GONE);
       // Not known: show the controls and let the API's write gate decide.
       else setAccess({ mayWrite: true });
@@ -70,11 +64,8 @@ export default function Crosswalks({ settings, version, onAuthError }:
   };
 
   const readOnlyNotice = access && !access.mayWrite && (
-    <div className="callout warn" style={{ marginBottom: 16 }}>
-      <b>This credential is read-only.</b> You can view these tables, but registering,
-      adding rows and retiring need a credential with write access.
-      {access.why && <div className="muted" style={{ marginTop: 4 }}>{access.why}</div>}
-    </div>
+    <ReadOnlyNote access={access} cannot={"You can view these tables, but registering, " +
+      "adding rows and retiring need a credential with write access."} />
   );
 
   if (open) {

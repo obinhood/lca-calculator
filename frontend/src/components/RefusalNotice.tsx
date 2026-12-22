@@ -1,4 +1,5 @@
 import { ReactNode } from "react";
+import { Access } from "../api";
 
 // A refusal as the API sends it: `detail`, the human sentence (ApiError.message), and
 // `error.context`, the structure behind it. The sentence is shown as sent; each context
@@ -20,6 +21,17 @@ export default function RefusalNotice({ error, lead, omit = [], children }:
         </ul>
       )}
       {children}
+    </div>
+  );
+}
+
+// In place of controls a read-only credential may not use: that it is read-only, what it
+// cannot do here, and the credential the API resolved (from GET /me).
+export function ReadOnlyNote({ access, cannot }: { access: Access; cannot: string }) {
+  return (
+    <div className="callout warn" style={{ marginBottom: 16 }}>
+      <b>This credential is read-only.</b> {cannot}
+      {access.why && <div className="muted" style={{ marginTop: 4 }}>{access.why}</div>}
     </div>
   );
 }

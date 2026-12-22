@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, Settings } from "../api";
+import { Access, api, readOnly, Settings } from "../api";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 type Sector = {
   key: string; label: string; note: string;
@@ -21,8 +22,9 @@ const CAT: Record<number, string> = {
   13: "Downstream leased assets", 14: "Franchises", 15: "Investments (financed)",
 };
 
-export default function SectorCard({ settings, onSaved }:
-    { settings: Settings; onSaved?: () => void }) {
+export default function SectorCard({ settings, onSaved, access }:
+    { settings: Settings; onSaved?: () => void; access: Access | null }) {
+  const ro = readOnly(access);
   const [cat, setCat] = useState<Catalogue | null>(null);
   const [chosen, setChosen] = useState("");
   const [saved, setSaved] = useState<string | null>(null);
@@ -194,11 +196,18 @@ export default function SectorCard({ settings, onSaved }:
         </>
       )}
 
-      <div className="row" style={{ marginTop: 16 }}>
-        <button className="primary" onClick={save} disabled={busy}>
-          {busy ? "Saving…" : "Save profile"}
-        </button>
-      </div>
+      {ro ? (
+        <div style={{ marginTop: 16 }}>
+          <ReadOnlyNote access={ro} cannot={"Saving the industry and entity profile needs " +
+            "a credential with write access."} />
+        </div>
+      ) : (
+        <div className="row" style={{ marginTop: 16 }}>
+          <button className="primary" onClick={save} disabled={busy}>
+            {busy ? "Saving…" : "Save profile"}
+          </button>
+        </div>
+      )}
 
       {saved && (
         <div className="notice ok" style={{ marginTop: 10 }}>

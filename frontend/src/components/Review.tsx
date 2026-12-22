@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { api, Page, Settings } from "../api";
+import { Access, api, Page, readOnly, Settings } from "../api";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 // The review gate's human half: approve the resolver's suggestion or override
 // with an explicitly chosen factor. Unreviewed rows stay OUT of totals.
-export default function Review({ settings, version, onChanged }:
-    { settings: Settings; version: number; onChanged: () => void }) {
+export default function Review({ settings, version, onChanged, access }:
+    { settings: Settings; version: number; onChanged: () => void; access: Access | null }) {
+  const ro = readOnly(access);
   const [queue, setQueue] = useState<any[]>([]);
   const [page, setPage] = useState<Page | null>(null);
   const [factors, setFactors] = useState<any[]>([]);
@@ -33,6 +35,10 @@ export default function Review({ settings, version, onChanged }:
   return (
     <div className="panel">
       <h2>Mapping review queue</h2>
+      {ro && queue.length > 0 && (
+        <ReadOnlyNote access={ro} cannot={"You can see what awaits review, but approving or " +
+          "overriding a match needs a credential with write access."} />
+      )}
       {error && <p className="bad">{error}</p>}
       {page && page.has_more && (
         <p className="muted">
@@ -48,7 +54,7 @@ export default function Review({ settings, version, onChanged }:
           <thead>
             <tr>
               <th>Activity</th><th>Qty</th><th>Suggestion</th>
-              <th>Basis / confidence</th><th>Decision</th>
+              <th>Basis / confidence</th>{!ro && <th>Decision</th>}
             </tr>
           </thead>
           <tbody>
@@ -74,7 +80,7 @@ export default function Review({ settings, version, onChanged }:
                     {q.mapping_basis}<br />
                     <span className="muted">confidence {q.mapping_confidence}</span>
                   </td>
-                  <td>
+                  {!ro && <td>
                     <div className="row">
                       <button className="primary" disabled={!sf}
                               onClick={() => act(() => api.approve(settings, q.activity_id))}>
@@ -97,7 +103,7 @@ export default function Review({ settings, version, onChanged }:
                         Override
                       </button>
                     </div>
-                  </td>
+                  </td>}
                 </tr>
               );
             })}

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, isSessionGone, Settings } from "../api";
+import { Access, api, isSessionGone, readOnly, Settings } from "../api";
 import type { Page } from "../App";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 export const SESSION_GONE =
   "Your session is no longer valid — the workspace it belonged to no longer exists (this demo " +
@@ -12,12 +13,13 @@ const fmt = (v: number | null | undefined, d = 1) =>
 // The guided landing INSIDE the app: a 4-step checklist that always says what to do next,
 // plus a snapshot once there is a footprint.
 export default function Home({ settings, go, version, hasData, hasRun, reviewCount,
-                              onChanged, onSelectRun, onAuthError }: {
+                              onChanged, onSelectRun, onAuthError, access }: {
   settings: Settings; go: (p: Page) => void; version: number;
   hasData: boolean; hasRun: boolean; reviewCount: number;
   onChanged: () => void; onSelectRun: (id?: number) => void;
-  onAuthError: (why: string) => void;
+  onAuthError: (why: string) => void; access: Access | null;
 }) {
+  const ro = readOnly(access);
   const [summary, setSummary] = useState<any>(null);
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,16 +39,21 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
     setSeeding(false);
   };
 
+  // A read-only credential can see where setup stands but cannot do the next step, so
+  // the steps that WRITE say so instead of offering a button that would be refused.
+  const needsWrite = <span className="muted">Needs a credential with write access</span>;
   // step state: done | next (the first incomplete one) | todo
   const steps = [
     { done: true, title: "Create your workspace",
       body: "Your organisation is set up and your API key is active.", action: null as any },
     { done: hasData, title: "Add your activity data",
       body: "Upload a CSV of energy, travel, fuel and waste — or load our sample dataset.",
-      action: <button className="primary" onClick={() => go("data")}>Add data →</button> },
+      action: ro ? needsWrite
+        : <button className="primary" onClick={() => go("data")}>Add data →</button> },
     { done: hasRun, title: "Calculate your footprint",
       body: "We match every line to an emission factor and produce an immutable run.",
-      action: <button className="primary" onClick={() => go("footprint")}>Go to footprint →</button> },
+      action: ro ? needsWrite
+        : <button className="primary" onClick={() => go("footprint")}>Go to footprint →</button> },
     { done: false, title: "Generate a disclosure",
       body: "Pick a framework — SECR, CSRD, ISSB, CDP and 23 more — and generate the report.",
       action: <button className="primary" onClick={() => go("reports")}>Browse reports →</button> },
@@ -55,7 +62,12 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
 
   return (
     <>
-      {!hasRun && (
+      {!hasRun && ro && (
+        <ReadOnlyNote access={ro} cannot={"You can see this workspace's setup and anything " +
+          "it has calculated, but loading data and calculating need a credential with " +
+          "write access."} />
+      )}
+      {!hasRun && !ro && (
         <div className="card" style={{ background: "var(--brand-soft)", borderColor: "transparent" }}>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <div>
@@ -96,7 +108,7 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
 
       {reviewCount > 0 && (
         <div className="callout warn" style={{ marginBottom: 16 }}>
-          <b>{reviewCount} item{reviewCount === 1 ? "" : "s"} need your review.</b>{" "}
+          <b>{reviewCount} {reviewCount === 1 ? "item needs" : "items need"} review.</b>{" "}
           They are excluded from your totals until you approve a factor match.{" "}
           <button className="link" onClick={() => go("review")}>Open the review queue →</button>
         </div>

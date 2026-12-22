@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, isAuthError, loadSettings, saveSettings, Settings } from "./api";
+import {
+  Access, accessFrom, api, isAuthError, isSessionGone, loadSettings, saveSettings, Settings,
+} from "./api";
 import Landing from "./components/Landing";
 import SignIn from "./components/SignIn";
 import Homepage from "./components/Homepage";
@@ -68,6 +70,9 @@ export default function App() {
   const [version, setVersion] = useState(0);            // bump -> siblings refetch
   const [reviewCount, setReviewCount] = useState(0);
   const [hasData, setHasData] = useState(false);
+  // What this credential may do, from GET /me. null until asked, and when /me cannot be
+  // read: pages then show their controls and the API's write gate decides.
+  const [access, setAccess] = useState<Access | null>(null);
   const [hasRun, setHasRun] = useState(false);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -125,6 +130,24 @@ export default function App() {
     setSettings({ ...settings, apiKey: "" });
     setNotice(why || null);
   };
+
+  // Asked once per credential, and forgotten the moment the credential changes, so a
+  // previous user's access never governs the next one's controls. The same goes for what
+  // the previous credential's WORKSPACE had: its selected run (another tenant's id, which
+  // this one cannot read), whether it had data or a run, and its review count. hasData was
+  // only ever set, never cleared, so an empty workspace showed "Add your activity data"
+  // as done after signing in over one that had data.
+  useEffect(() => {
+    setAccess(null);
+    setRunId(undefined);
+    setHasData(false);
+    setHasRun(false);
+    setReviewCount(0);
+    if (!settings.apiKey) return;
+    api.me(settings).then((me) => setAccess(accessFrom(me))).catch((e) => {
+      if (isSessionGone(e)) signOut(SESSION_GONE);
+    });
+  }, [settings.apiKey, settings.baseUrl]);
 
   // Drives the sidebar badge + the Get-started checklist, and validates the key.
   useEffect(() => {
@@ -207,6 +230,11 @@ export default function App() {
           {hasRun && page !== "home" && (
             <span className="badge brand">{runId ? `Run #${runId}` : "Latest run"}</span>
           )}
+          {access && !access.mayWrite && (
+            <span className="badge warn" title={access.why} style={{ marginLeft: 8 }}>
+              Read-only
+            </span>
+          )}
         </header>
 
         <div className="content">
@@ -214,25 +242,29 @@ export default function App() {
             <Home settings={settings} go={setPage} version={version}
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
                   onChanged={() => { setHasData(true); setHasRun(true); bump(); }}
-                  onSelectRun={setRunId} onAuthError={signOut} />
+                  onSelectRun={setRunId} onAuthError={signOut} access={access} />
           )}
           {page === "data" && (
-            <Upload settings={settings} go={setPage} onAuthError={signOut}
+            <Upload settings={settings} go={setPage} onAuthError={signOut} access={access}
                     onChanged={() => { setHasData(true); bump(); }} />
           )}
-          {page === "review" && <Review settings={settings} version={version} onChanged={bump} />}
+          {page === "review" && (
+            <Review settings={settings} version={version} onChanged={bump} access={access} />
+          )}
           {page === "crosswalks" && (
             <Crosswalks settings={settings} version={version} onAuthError={signOut} />
           )}
           {page === "footprint" && (
             <Dashboard settings={settings} runId={runId} onSelectRun={setRunId} version={version}
                        onChanged={() => { setHasRun(true); bump(); }} go={setPage}
-                       onAuthError={signOut} />
+                       onAuthError={signOut} access={access} />
           )}
           {page === "audit" && <Lineage settings={settings} runId={runId} version={version} />}
           {page === "obligations" && <Obligations settings={settings} go={setPage} version={version} />}
           {page === "reports" && <Reports settings={settings} runId={runId} go={setPage} hasRun={hasRun} />}
-          {page === "settings" && <SettingsPage settings={settings} onChange={update} onSaved={bump} />}
+          {page === "settings" && (
+            <SettingsPage settings={settings} onChange={update} onSaved={bump} access={access} />
+          )}
         </div>
       </div>
     </div>

@@ -52,6 +52,20 @@ export type Me = {
   scopes: string; may_write: boolean; may_administer: boolean; actor: string;
 };
 
+/** What a page needs from GET /me: whether to offer write controls and, when not, which
+ *  credential the API resolved. Decided HERE and nowhere else, so every page tells a
+ *  read-only user the same thing. A page given `null` (not asked yet, or /me could not be
+ *  read) shows its controls and lets the API's write gate decide: a refused write is a
+ *  403 that says why and leaves the user signed in. */
+export type Access = { mayWrite: boolean; why?: string };
+export const accessFrom = (me: Me): Access => me.may_write ? { mayWrite: true } : {
+  mayWrite: false,
+  why: `Signed in as ${me.actor} (scope '${me.scopes}'` +
+       (me.user ? `, role '${me.user.role}'` : "") + ").",
+};
+/** The access to act on when it is read-only, else null: `if (ro)` reads as intended. */
+export const readOnly = (a: Access | null): Access | null => (a && !a.mayWrite ? a : null);
+
 /** One version of this organisation's OWN chart-of-accounts crosswalk. Add-only: there is
  *  no edit or delete, so a changed mapping is a new `table_version`. `actor` names who
  *  registered it, as the API records it (`user:<email>`, `token:<id>` or `org_key`).

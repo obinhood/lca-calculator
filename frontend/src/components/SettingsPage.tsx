@@ -1,11 +1,12 @@
-import { Settings } from "../api";
+import { Access, Settings } from "../api";
 import SectorCard from "./SectorCard";
 
-export default function SettingsPage({ settings, onChange, onSaved }:
-    { settings: Settings; onChange: (s: Settings) => void; onSaved?: () => void }) {
+export default function SettingsPage({ settings, onChange, onSaved, access }:
+    { settings: Settings; onChange: (s: Settings) => void; onSaved?: () => void;
+      access: Access | null }) {
   return (
     <>
-      <SectorCard settings={settings} onSaved={onSaved} />
+      <SectorCard settings={settings} onSaved={onSaved} access={access} />
 
       <div className="card">
         <h2>Your workspace</h2>
@@ -15,8 +16,13 @@ export default function SettingsPage({ settings, onChange, onSaved }:
               <td style={{ width: 200 }}><b>API key</b></td>
               <td><code>••••••••{settings.apiKey.slice(-6)}</code>
                 <div className="muted" style={{ marginTop: 4 }}>
-                  This key is your login and grants full access to your organisation's data and
-                  every report. Keep it secret; anyone with it can read your inventory.
+                  {access && !access.mayWrite
+                    ? <>This credential is your login. It can read your organisation's data
+                        and every report, but not change them. {access.why} Keep it secret;
+                        anyone with it can read your inventory.</>
+                    : <>This key is your login and grants full access to your organisation's
+                        data and every report. Keep it secret; anyone with it can read your
+                        inventory.</>}
                 </div>
               </td>
             </tr>
