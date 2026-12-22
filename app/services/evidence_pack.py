@@ -718,7 +718,8 @@ def _activity_declarations(attribution: dict):
     return bool(rows), named
 
 
-def _identity_gap(attribution: Optional[dict]) -> dict:
+def _identity_gap(attribution: Optional[dict],
+                  crosswalk_not_measured: Optional[dict] = None) -> dict:
     """Reviewer identity, MEASURED on the judgements THIS RUN rests on, as frozen.
 
     History, because each step corrected the one before. Hard-coded OPEN while there was
@@ -738,7 +739,14 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
     statement counts each as a judgement with its frozen decider and names, by
     declaration, those made by no person. A statement frozen before that carries no such
     record and renders exactly as it always did, so a filed run's content_hash holds.
+
+    attr-v4 counts the rows of the organisation's own chart-of-accounts crosswalks the
+    run's lines rested on (services/attribution_crosswalk.py), and names those added by
+    no person. A statement frozen before that renders as it always did unless the run's
+    own lines show a hop the organisation's table answered: `crosswalk_not_measured` then
+    says so, and the gap cannot read CLOSED or NOT APPLICABLE over rows nobody counted.
     """
+    from .attribution_crosswalk import gap_clauses, without_frozen_author
     item = "Reviewer identity"
     expected_by = "ISSA 5000 / ISAE 3410 — who made each judgement"
     why_not = _attribution_unusable(attribution)
@@ -752,6 +760,10 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
     impersonal = attribution["by_an_impersonal_credential"]
     engine = attribution["by_the_engine"]
     unknown = attribution["no_actor_recorded"]
+    xw = gap_clauses(attribution, crosswalk_not_measured)
+    # Rows the run's lines do not name the author of are worded by `xw`, not as records
+    # made before the platform captured who made them: the table did capture it.
+    unknown_other = max(0, unknown - without_frozen_author(attribution))
     nc = attribution["not_captured"]
     uncaptured = nc["activities"]
     by_record = [{k: r.get(k) for k in ("record", "label", "judgements", "by_a_named_person",
@@ -764,6 +776,7 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
              "Scope 3 screens and entity assertions from the run's own frozen copies"
              + (" and activity declarations from its own lines" if counts_declarations
                 else "")
+             + xw["basis"]
              + ", which carry their decider; bindings, dispositions and the consolidation "
              "approach have no per-row frozen copy, so their decider was captured into this "
              "statement at computation.")
@@ -781,22 +794,24 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
     common = {"judgements_by_record": by_record,
               "credential_issuance": attribution.get("credential_issuance"),
               "frozen_at": attribution.get("frozen_at")}
+    if crosswalk_not_measured:
+        common["not_measured_for_this_run"] = [crosswalk_not_measured]
 
-    if total == 0 and uncaptured == 0:
+    if total == 0 and uncaptured == 0 and not crosswalk_not_measured:
         return {"item": item, "expected_by": expected_by,
                 "why_absent": "NOT APPLICABLE to this run: it rests on no human judgement "
                               "— no binding by a person, disposition, Scope 3 screen or "
                               "boundary declaration — so there is none to attribute." + basis,
                 "what_would_close_it": "Not applicable.", **common}
 
-    if impersonal or engine or unknown or uncaptured:
+    if impersonal or engine or unknown or uncaptured or crosswalk_not_measured:
         why = (f"OPEN on this run, and measured: {named} of {total} judgements it rests on "
                f"name the individual who made them.")
-        if unknown:
-            why += (f" {unknown} name no actor at all — made before the platform captured "
-                    f"who made them (a binding a person made before the journal existed "
-                    f"counts here), and not back-filled: inventing a decider for a filed "
-                    f"run is the answer this gap exists to refuse.")
+        if unknown_other:
+            why += (f" {unknown_other} name no actor at all — made before the platform "
+                    f"captured who made them (a binding a person made before the journal "
+                    f"existed counts here), and not back-filled: inventing a decider for a "
+                    f"filed run is the answer this gap exists to refuse.")
         if impersonal:
             why += (f" {impersonal} were made with a credential that names no person — "
                     f"the tenant's shared organisation key, or a token issued to a firm "
@@ -809,12 +824,13 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
         if declarations_naming_no_person:
             why += (" By declaration, the activity declarations naming no person: "
                     + "; ".join(declarations_naming_no_person) + ".")
+        why += xw["why"]
         if uncaptured:
             why += (f" {uncaptured} activities in this run carry a preparer-declared scope, "
                     f"GHGP category or entity attribution, and the platform does not "
                     f"record who declares those at all.")
         remedy = []
-        if unknown:
+        if unknown_other:
             remedy.append("Nothing, for judgements already recorded without an actor: "
                           "the information was never captured.")
         if impersonal:
@@ -830,6 +846,7 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
         if uncaptured:
             remedy.append("An append-only declaration journal recording who declares an "
                           "activity's scope, GHGP category and entity — not built.")
+        remedy.extend(xw["remedy"])
         return {"item": item, "expected_by": expected_by,
                 "why_absent": why + disclosure + basis,
                 "closed_from": attribution.get("earliest_attributed_at"),
@@ -851,7 +868,8 @@ def _identity_gap(attribution: Optional[dict]) -> dict:
 
 
 def _evidence_gaps(coverage: Optional[dict] = None,
-                   attribution: Optional[dict] = None) -> list:
+                   attribution: Optional[dict] = None,
+                   crosswalk_not_measured: Optional[dict] = None) -> list:
     """What an ISAE 3410 / ISSA 5000 file expects that this platform cannot produce.
 
     Named explicitly, with the reason and the change that would close each. A pack
@@ -865,7 +883,7 @@ def _evidence_gaps(coverage: Optional[dict] = None,
     list was built to prevent, and the list was committing it.
     """
     return [
-        _identity_gap(attribution),
+        _identity_gap(attribution, crosswalk_not_measured),
         _journal_gap(
             coverage, "Override log with before/after values",
             "Audit trail of changes to the mapping",
@@ -999,7 +1017,11 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # run that had not changed. They now read `attribution_statement`, frozen when the run
     # was computed; a run that predates it reads NOT MEASURED.
     statement = run_statement(run)
-    gaps = _evidence_gaps((statement or {}).get("journal_coverage"), statement)
+    # A statement frozen before crosswalk rows were counted cannot say who added the rows
+    # its lines rested on; read from the run's own frozen lines, never from the tables.
+    from .attribution_crosswalk import not_measured_for_statement
+    gaps = _evidence_gaps((statement or {}).get("journal_coverage"), statement,
+                          not_measured_for_statement(db, run, statement))
 
     # What the pack MEASURES NOW: the same questions, against the records as they stand.
     # Shown, because an assuror needs to see what has changed since the run — and stamped

@@ -19,8 +19,8 @@ import pytest
 
 from app.models import (
     ActivityFinding, ActivityRecord, ApiToken, AssuranceEngagement, AssuranceFinding,
-    EmissionFactor, Organisation, ReportingEntity, ReportingPeriod, RunEntityBoundary,
-    RunScope3Declaration, Scope3CategoryDeclaration, User,
+    CrosswalkMapping, EmissionFactor, Organisation, ReportingEntity, ReportingPeriod,
+    RunEntityBoundary, RunScope3Declaration, Scope3CategoryDeclaration, User,
 )
 from app.services.attribution import (
     ENGINE, IMPERSONAL, NAMED_PERSON, NO_ACTOR, RECORDS, RUN_RECORDS, actor_kind,
@@ -419,6 +419,27 @@ def _declare_series(e, who):
     return r, ActivityRecord, e.act, "series_key_actor"
 
 
+def _crosswalk_row(e, who):
+    """One row of the tenant's own chart-of-accounts table, added by `who`, which the FY25
+    activity's chain resolves through. Registering the table is setup (a table is not a
+    row), so the organisation key does it; the chain is declared by `who` as well, so an
+    org meant to hold only `who`'s judgements still does (as `_attribute_entity` does)."""
+    xw = e.c.post("/crosswalks/own", headers=e.admin, params={
+        "from_scheme": "CHART_OF_ACCOUNTS", "to_scheme": "UNSPSC", "source": "our ledger",
+        "table_version": "fy25"}).json()["id"]
+    r = e.c.post(f"/crosswalks/own/{xw}/mappings", headers=who,
+                 json=[{"from_code": "6100", "to_code": "44121600"}])
+    e.c.post("/activities/crosswalk_chain", headers=who, params={"activity_ids": str(e.act)},
+             json=[{"from_scheme": "CHART_OF_ACCOUNTS", "from_code": "6100",
+                    "to_scheme": "UNSPSC"}])
+    s = e.Session()
+    try:
+        row = s.query(CrosswalkMapping).filter(CrosswalkMapping.crosswalk_id == xw).first()
+        return r, CrosswalkMapping, row.id if row is not None else None, "actor"
+    finally:
+        s.close()
+
+
 JUDGEMENTS = {
     "misstatement_disposition": _dispose,
     "scope3_screen": _scope3,
@@ -433,6 +454,7 @@ JUDGEMENTS = {
     "activity_coverage_window": _declare_window,
     "activity_crosswalk_chain": _declare_chain,
     "activity_series_key": _declare_series,
+    "crosswalk_mapping": _crosswalk_row,
 }
 PRE_RUN = [k for k in JUDGEMENTS if k in RUN_RECORDS]
 # Written out, not derived from RUN_RECORDS: derived, a kind dropped from RUN_RECORDS
@@ -804,7 +826,7 @@ def test_two_people_between_the_shared_key_and_the_judge_is_three_hops(env):
 def test_an_unrecorded_minter_at_hop_two_is_unknown_not_clean(env):
     """The member's own credentials are recorded; their minter's are not. Unknown at ANY
     hop is disclosed — and with the creator also unrecorded, there is no root at all."""
-    from app.services.attribution import trace_to_root
+    from app.services.attribution_issuance import trace_to_root
     owner, o_uid, o_tid = _minted(env, env.admin, "owner@a.test")
     member, m_uid, _ = _minted(env, owner, "m@a.test", role="member", scopes="write")
     s = env.Session()
@@ -825,7 +847,7 @@ def test_an_unrecorded_minter_at_hop_two_is_unknown_not_clean(env):
 def test_people_vouching_only_for_each_other_end_unknown_not_in_a_loop(env):
     """A cycle — A's credentials minted by C, C's by A — terminates, and with no root
     anyone can name it is disclosed as unknown rather than read as clean."""
-    from app.services.attribution import trace_to_root
+    from app.services.attribution_issuance import trace_to_root
     a_tok, a_uid, a_tid = _minted(env, env.admin, "a@a.test")
     c_tok, c_uid, _ = _minted(env, a_tok, "c@a.test", role="admin", scopes="admin")
     s = env.Session()

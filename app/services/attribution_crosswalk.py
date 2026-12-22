@@ -1,0 +1,254 @@
+"""The rows of an organisation's own chart-of-accounts crosswalks, measured as judgements.
+
+#145 let a tenant register its own CHART_OF_ACCOUNTS -> <scheme> tables. Each row is a
+PREPARER JUDGEMENT ("GL 6100 maps to UNSPSC 44121600") and records who added it
+(crosswalk_tenant.insert_rows, through attribution.actor_fields). A declared chain's
+chart-of-accounts hop resolves through those rows, and the line freezes which TABLE
+answered. The reviewer-identity measure counted none of the rows, so a run whose lines
+rested on rows added with the shared organisation key reported a complete picture while
+leaving a whole class of judgement out. Record `crosswalk_mapping`: ONE ROW IS ONE
+JUDGEMENT, its decider classified by `attribution.actor_kind` like every other.
+
+  * LIVE: every row of every table the organisation owns. Platform tables
+    (organisation_id NULL) are published reference data, not this tenant's judgement,
+    and are never counted.
+  * A RUN: the rows that ANSWERED its lines' organisation-owned hops, as they stood at
+    calculation. `resolve` freezes them onto the hop (`answering_rows`: id, to_code,
+    actor, actor_user_id, at) from the same query that produced the hop's candidates, and
+    the run's statement reads them from its own lines — never re-joined to the table, so
+    a row added afterwards never enters an already-frozen statement. A row that answers
+    many lines is one judgement, counted once per run by its id.
+  * BOUNDED: at most MAX_FROZEN_ROWS_PER_HOP rows are frozen per hop. A hop cut there
+    says so, and the rows it did not freeze count as no actor recorded, never a person's.
+  * A LINE FROZEN BEFORE THIS — an organisation-owned hop that answered but carries no
+    `answering_rows` — cannot say who added its rows. They count, by the hop's frozen
+    cardinality, as no actor recorded, with the reason: never as zero, never as a
+    person's, and never back-filled by reading the table today (the line-level rule
+    `attribution._run_declaration_rows` already applies to a declaration's decider).
+  * A STATEMENT FROZEN BEFORE THIS carries no `crosswalk_mapping` record at all, so it
+    renders as it always did — unless the run's own lines show a hop the organisation's
+    table answered. Then it could read CLOSED over rows nobody attributed, so the class
+    is reported NOT MEASURED for that run (`not_measured_for_statement`).
+  * A platform-owned hop, and an unresolved hop, rest on no row of this tenant's and
+    add nothing here. An unresolved chart-of-accounts hop is not "no judgement needed":
+    the chain declaring it is still counted (activity_crosswalk_chain), its error is
+    reported unquantified, and how many activities carry one is disclosed here.
+"""
+from typing import Optional
+
+from sqlalchemy.orm import Session
+
+from .crosswalk_tenant import OWNER_ORGANISATION, TENANT_FROM_SCHEME
+
+RECORD = "crosswalk_mapping"
+SHORT_LABEL = "rows of the organisation's own chart-of-accounts crosswalks"
+LABEL = (f"{SHORT_LABEL} (platform concordances are published reference data, not this "
+         f"organisation's judgement, and are never counted)")
+TABLE = "crosswalk_mappings"
+MAX_FROZEN_ROWS_PER_HOP = 100
+
+_NOT_FROZEN_WHY = {
+    "before": "{n} row(s) answered {k} hop(s) on lines frozen before a run recorded who "
+              "added the rows its hops rested on",
+    "cut": "{n} row(s) answered {k} hop(s) beyond the {cap} rows frozen per hop",
+}
+_NOT_FROZEN_COUNTED = (
+    "; they count with no actor recorded: never as a person's, never as zero, and not "
+    "read back from the table today, which would describe today rather than the run")
+_UNRESOLVED_WHY = (
+    "a chart-of-accounts hop that resolved to no row applied no mapping of the "
+    "organisation's, so it adds no row here. It is not a hop that needed no judgement: "
+    "the chain that declares it is counted under the activities' declared classification "
+    "chains, and the hop's error is reported unquantified, not zero")
+
+
+def answering_rows(rows) -> dict:
+    """The rows that answered one hop through the organisation's own table, and who added
+    each — frozen onto the hop. Called by `crosswalk.resolve` with the rows it read the
+    candidates from, so a candidate and its author cannot come from two moments. Every
+    key it returns is in crosswalk.FROZEN_ROW_KEYS, which activity_verdict copies."""
+    ordered = sorted(rows, key=lambda r: r.id)
+    kept = ordered[:MAX_FROZEN_ROWS_PER_HOP]
+    out = {"answering_rows": [{"id": r.id, "to_code": r.to_code, "actor": r.actor,
+                               "actor_user_id": r.actor_user_id, "at": r.created_at}
+                              for r in kept],
+           "answering_rows_cut": len(kept) < len(ordered)}
+    if out["answering_rows_cut"]:
+        out["answering_rows_note"] = (
+            f"{len(kept)} of the {len(ordered)} rows that answered this hop are frozen "
+            f"with who added them; the other {len(ordered) - len(kept)} count as no actor "
+            f"recorded in the run's reviewer-identity statement, never as a person's")
+    return out
+
+
+def live_rows(db: Session, organisation_id: int) -> list:
+    """(actor, at, user_id) for every row of every table this organisation owns, now."""
+    from ..models import Crosswalk, CrosswalkMapping
+    return db.query(CrosswalkMapping.actor, CrosswalkMapping.created_at,
+                    CrosswalkMapping.actor_user_id).join(
+        Crosswalk, Crosswalk.id == CrosswalkMapping.crosswalk_id).filter(
+        Crosswalk.organisation_id == organisation_id).all()
+
+
+def _is_count(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _answered_by_own_table(hop) -> bool:
+    return (isinstance(hop, dict) and hop.get("table_owner") == OWNER_ORGANISATION
+            and _is_count(hop.get("table_id")) and hop.get("unresolved_reason") is None)
+
+
+def _line_hops(db: Session, run):
+    """(activity id, hop) for every hop frozen on the run's lines."""
+    from ..models import EmissionLineItem
+    from .frozen import parse_detail
+    for aid, details in db.query(EmissionLineItem.activity_id, EmissionLineItem.details)\
+            .filter(EmissionLineItem.run_id == run.id):
+        xw = parse_detail(details).get("crosswalk")
+        hops = xw.get("hops") if isinstance(xw, dict) else None
+        for hop in hops if isinstance(hops, list) else ():
+            if isinstance(hop, dict):
+                yield aid, hop
+
+
+def _answered(hop) -> int:
+    """How many rows answered a hop, from its frozen cardinality — at least one, since a
+    hop only resolves through a row."""
+    n = hop.get("cardinality")
+    return n if _is_count(n) and n > 0 else 1
+
+
+def run_rows(db: Session, run) -> tuple:
+    """(rows, detail) for the rows this run's lines rest on, read from what the lines
+    FROZE. `rows` is one (actor, at, user_id) per row; `detail` is merged into the run
+    statement's `crosswalk_mapping` record.
+
+    Keyed by (table id, from code): every line resting on that pair was answered by the
+    same rows. A row frozen on any of them counts once by id; rows a key answered beyond
+    those frozen (the hop predates the freeze, or was cut at the cap) count with no actor.
+    """
+    frozen, answered, listed, unresolved = {}, {}, set(), set()
+    for aid, hop in _line_hops(db, run):
+        if hop.get("from_scheme") == TENANT_FROM_SCHEME and \
+                hop.get("unresolved_reason") is not None:
+            unresolved.add(aid)
+        if not _answered_by_own_table(hop):
+            continue
+        key = (hop["table_id"], hop.get("from_code"))
+        answered[key] = max(answered.get(key, 0), _answered(hop))
+        known = frozen.setdefault(key, {})
+        rows = hop.get("answering_rows")
+        if isinstance(rows, list):
+            listed.add(key)
+        for r in rows if isinstance(rows, list) else ():
+            if isinstance(r, dict) and _is_count(r.get("id")):
+                known[r["id"]] = (r.get("actor"), r.get("at"), r.get("actor_user_id"))
+    out, short = [], {"before": [0, 0], "cut": [0, 0]}      # why: [rows, hops]
+    for key, n in answered.items():
+        out.extend(frozen[key].values())
+        gap = max(0, n - len(frozen[key]))
+        out.extend([(None, None, None)] * gap)
+        if gap:
+            why = short["cut" if key in listed else "before"]
+            why[0], why[1] = why[0] + gap, why[1] + 1
+    missing = short["before"][0] + short["cut"][0]
+    detail = {"hops_answered_by_own_table": len(answered),
+              "rows_without_a_frozen_author": missing,
+              "rows_beyond_the_frozen_cap": short["cut"][0],
+              "activities_with_an_unresolved_chart_of_accounts_hop": len(unresolved)}
+    if missing:
+        detail["rows_without_a_frozen_author_why"] = "; ".join(
+            _NOT_FROZEN_WHY[w].format(n=n, k=k, cap=MAX_FROZEN_ROWS_PER_HOP)
+            for w, (n, k) in short.items() if n) + _NOT_FROZEN_COUNTED
+    if unresolved:
+        detail["unresolved_chart_of_accounts_hops_why"] = _UNRESOLVED_WHY
+    return out, detail
+
+
+def not_measured_for_statement(db: Session, run, statement) -> Optional[dict]:
+    """For a statement frozen BEFORE this record class existed: the hops on the run's own
+    lines that the organisation's table answered, which that statement could not count.
+    None when the statement already measures the class, is unreadable (the pack already
+    reports it NOT MEASURED), or the run rests on no such hop — then it renders as it was
+    frozen, and its content_hash holds."""
+    if not isinstance(statement, dict) or any(
+            isinstance(r, dict) and r.get("record") == RECORD
+            for r in statement.get("by_record") or []):
+        return None
+    answered = {}
+    for _aid, hop in _line_hops(db, run):
+        if _answered_by_own_table(hop):
+            key = (hop["table_id"], hop.get("from_code"))
+            answered[key] = max(answered.get(key, 0), _answered(hop))
+    if not answered:
+        return None
+    rows = sum(answered.values())
+    return {"record": RECORD, "label": LABEL, "hops": len(answered), "rows": rows,
+            "why": (f"{rows} row(s) of the organisation's own chart-of-accounts "
+                    f"crosswalks answered {len(answered)} hop(s) on this run's lines, and "
+                    f"its statement ({statement.get('version')}) was frozen before such "
+                    f"rows were counted as judgements. Its lines do not record who added "
+                    f"them, and reading the table today would describe today, not the "
+                    f"run, so they are NOT MEASURED for this run: counted neither as a "
+                    f"person's nor as nobody's.")}
+
+
+# --- how the pack's reviewer-identity gap words the class ---------------------------------
+
+def record_of(attribution: dict) -> Optional[dict]:
+    for r in attribution.get("by_record") or []:
+        if isinstance(r, dict) and r.get("record") == RECORD:
+            return r
+    return None
+
+
+def without_frozen_author(attribution: dict) -> int:
+    rec = record_of(attribution) or {}
+    n = rec.get("rows_without_a_frozen_author")
+    return n if _is_count(n) and n > 0 else 0
+
+
+def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
+    """The sentences and remedies the crosswalk class adds to the reviewer-identity gap.
+    Empty strings and an empty list when the statement neither counts the class nor
+    misses it, so every other statement renders exactly as before."""
+    rec = record_of(attribution)
+    out = {"basis": "", "why": "", "remedy": []}
+    if rec is not None:
+        out["basis"] = (", and the rows of its own chart-of-accounts crosswalks from the "
+                        "hops of its own lines")
+        nobody = (rec.get("judgements") or 0) - (rec.get("by_a_named_person") or 0)
+        parts = [f"{rec.get(k)} {phrase}" for k, phrase in (
+            ("no_actor_recorded", "with no actor recorded"),
+            ("by_an_impersonal_credential", "by a credential naming no person"),
+            ("by_the_engine", "by the engine")) if rec.get(k)]
+        if parts:
+            out["why"] += (f" By table row, the {SHORT_LABEL} — {nobody} of "
+                           f"{rec.get('judgements')} name no person ({', '.join(parts)}).")
+        missing = without_frozen_author(attribution)
+        cut = rec.get("rows_beyond_the_frozen_cap")
+        cut = cut if _is_count(cut) and cut > 0 else 0
+        if missing:
+            out["why"] += (" " + str(rec.get("rows_without_a_frozen_author_why")
+                                     or f"{missing} row(s) carry no frozen author.")
+                           .rstrip(".") + ".")
+        if missing > cut:
+            out["remedy"].append("Recompute the run: it freezes who added each "
+                                 "crosswalk row its lines rest on.")
+        if cut:
+            out["remedy"].append(
+                f"Nothing short of mapping each account code to at most "
+                f"{MAX_FROZEN_ROWS_PER_HOP} codes: a run freezes who added that many "
+                f"rows per hop, and recomputing freezes no more.")
+        if (rec.get("by_an_impersonal_credential") or rec.get("by_the_engine")
+                or (rec.get("no_actor_recorded") or 0) > missing):
+            out["remedy"].append(
+                "Add those chart-of-accounts mappings again under a person's own "
+                "credential, as a new version of the table (rows are add-only), and "
+                "recompute: the next run freezes who added each row it rests on.")
+    if not_measured:
+        out["why"] += " " + not_measured["why"]
+        out["remedy"].append("Recompute the run: it freezes who added each crosswalk row "
+                             "its lines rest on.")
+    return out

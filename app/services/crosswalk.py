@@ -64,7 +64,11 @@ from ..models import Crosswalk, CrosswalkMapping, EmissionFactor, factor_visible
 
 # xw-v2: a CHART_OF_ACCOUNTS hop may resolve against the organisation's own table, and
 # every hop names the table that answered it (owner, id, version).
-CROSSWALK_VERSION = "xw-v2"
+# xw-v3: a hop the organisation's own table answered freezes who added each answering row.
+CROSSWALK_VERSION = "xw-v3"
+# The keys that freeze them: what attribution_crosswalk.answering_rows returns, named here
+# so that importing this module does not import that one.
+FROZEN_ROW_KEYS = ("answering_rows", "answering_rows_cut", "answering_rows_note")
 
 SCHEMES = ("UNSPSC", "CPC", "CPA", "ISIC", "NAICS", "NACE", "BEA", "USEEIO",
            "CHART_OF_ACCOUNTS")
@@ -179,7 +183,7 @@ def add_mappings(db: Session, crosswalk_id: int, mappings: list) -> dict:
 
 def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
             table_version: Optional[str] = None,
-            org_id: Optional[int] = None) -> dict:
+            org_id: Optional[int] = None, row_authors: bool = False) -> dict:
     """Resolve one code to its candidate set, with the cardinality kept.
 
     A hop with one candidate and a hop with twenty-five must be distinguishable
@@ -191,9 +195,11 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
     them: a pinned version it lacks is unresolved, never answered by a platform table.
     Every other hop, and every call without `org_id`, reads platform tables only.
     Every outcome names the hop and the table that answered (`table_owner`
-    'organisation' | 'platform' | None, `table_id`, `table_version`).
+    'organisation' | 'platform' | None, `table_id`, `table_version`). With
+    `row_authors`, a hop the organisation's own table answered also carries who added
+    each answering row (attribution_crosswalk.answering_rows), read from these rows.
     """
-    from .crosswalk_tenant import select_table
+    from .crosswalk_tenant import OWNER_ORGANISATION, select_table
     a, b, code = _norm(from_scheme), _norm(to_scheme), _norm(from_code)
     xw, owner, why = select_table(db, a, b, table_version, org_id)
     head = {"from_scheme": a, "from_code": code, "to_scheme": b,
@@ -214,6 +220,10 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
                 "candidates": [], "cardinality": 0}
 
     partial = [r for r in rows if r.partial or r.note]
+    authors = {}
+    if row_authors and owner == OWNER_ORGANISATION:
+        from .attribution_crosswalk import answering_rows
+        authors = answering_rows(rows)
     return {
         "resolved": True, **head, "source": xw.source,
         "licence": xw.licence,
@@ -226,6 +236,7 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
             f"{len(partial)} of {len(rows)} candidate rows are flagged partial or "
             f"carry a text qualifier and are NOT resolvable by lookup alone"
         ) if partial else None,
+        **authors,
     }
 
 
@@ -302,10 +313,10 @@ def dispersion_sigma(values: list, *, cardinality: Optional[int] = None) -> dict
 def hop_uncertainty(db: Session, *, from_scheme: str, from_code: str,
                     to_scheme: str, table_version: Optional[str] = None,
                     factor_source: Optional[str] = None,
-                    org_id: Optional[int] = None) -> dict:
+                    org_id: Optional[int] = None, row_authors: bool = False) -> dict:
     """The full uncertainty statement for one crosswalk hop."""
-    r = resolve(db, from_scheme=from_scheme, from_code=from_code,
-                to_scheme=to_scheme, table_version=table_version, org_id=org_id)
+    r = resolve(db, from_scheme=from_scheme, from_code=from_code, to_scheme=to_scheme,
+                table_version=table_version, org_id=org_id, row_authors=row_authors)
     if not r["resolved"]:
         return {**r, "sigma": None,
                 "sigma_note": "an unresolvable hop has UNKNOWN, not zero, "
@@ -346,7 +357,7 @@ def hop_uncertainty(db: Session, *, from_scheme: str, from_code: str,
 
 
 def chain_uncertainty(db: Session, hops: list,
-                      org_id: Optional[int] = None) -> dict:
+                      org_id: Optional[int] = None, row_authors: bool = False) -> dict:
     """Combine a chain of hops, e.g. chart of accounts -> UNSPSC -> CPC -> ISIC.
 
     Variances add on the log scale. An UNRESOLVABLE hop makes the whole chain
@@ -360,7 +371,7 @@ def chain_uncertainty(db: Session, hops: list,
                             from_code=h["from_code"], to_scheme=h["to_scheme"],
                             table_version=h.get("table_version"),
                             factor_source=h.get("factor_source"),
-                            org_id=org_id)
+                            org_id=org_id, row_authors=row_authors)
         results.append(r)
         if not r["resolved"]:
             unresolved.append(f"{h['from_scheme']}->{h['to_scheme']}")
@@ -448,7 +459,8 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
     try:
         # The activity names its own tenant, so the frozen verdict is scoped
         # without activity_verdict's callers having to pass anything.
-        out = chain_uncertainty(db, hops, getattr(activity, "organisation_id", None))
+        out = chain_uncertainty(db, hops, getattr(activity, "organisation_id", None),
+                                row_authors=True)
     except (KeyError, TypeError) as exc:
         return {"declared": True, "quantifiable": False,
                 "reason": f"malformed hop: {exc}"}
@@ -463,7 +475,8 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
         "uncitable_hops": out["uncitable_hops"],
         # Each hop names the table that answered it, owner included, so a filed line
         # says whether the preparer's own chart-of-accounts table or a platform
-        # concordance carried it. An unresolved hop keeps why.
+        # concordance carried it. An unresolved hop keeps why. A hop the organisation's
+        # own table answered also freezes who added each row that answered it.
         "hops": [{
             "from_scheme": h.get("from_scheme"), "from_code": h.get("from_code"),
             "to_scheme": h.get("to_scheme"), "table_version": h.get("table_version"),
@@ -471,5 +484,6 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
             "cardinality": h.get("cardinality"), "sigma": h.get("sigma"),
             "uncitable": h.get("uncitable"),
             "unresolved_reason": None if h.get("resolved") else h.get("reason"),
+            **{k: h[k] for k in FROZEN_ROW_KEYS if k in h},
         } for h in out["hops"]],
     }
