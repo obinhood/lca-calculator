@@ -33,6 +33,13 @@ response says so. An `active_from` after a day the file stores for a point it wo
 register would make the meter inactive for load it holds, so it is refused, and nothing
 is stored or registered.
 
+A point another request registers while the import runs is reported the same way,
+whether the check in `add` saw it (409) or only the database did: its unique indexes
+refuse a second live registration, with or without an entity. Each point is registered
+under its own savepoint, so that refusal undoes that point alone: the loads and the
+other points stand, the point reads as the register now holds it, and
+`registration_refused` says why this import did not register it.
+
 The register is read through `registered_rows`, so a WITHDRAWN meter is absent: its point
 reads not_registered, and with register_meters=true it is registered again as a new row.
 Each registration writes the meter's `registered` revision (who imported it, from
@@ -43,9 +50,13 @@ import logging
 from datetime import timedelta
 from typing import Optional
 
+from sqlalchemy.exc import IntegrityError
+
+from ..database import savepoint
 from .hourly_inputs import meter_of
 from .hourly_meter_register import (
-    NOT_REGISTERED, OTHER_DATES, RegisterRefused, _active_in, add, registered_rows, view,
+    NOT_REGISTERED, OTHER_DATES, RegisterRefused, _active_in, add, registered_meanwhile,
+    registered_rows, view,
 )
 from .hourly_time import _parse_hour
 
@@ -77,29 +88,44 @@ def after_import(db, organisation_id: int, stored: list,
         _refuse_a_start_after_the_load(todo, hours, registration["active_from"])
         for p in todo:
             try:
-                m = add(db, organisation_id, metering_point=p, entity_id=None, label=None,
-                        active_from=registration["active_from"], active_to=None,
-                        reason=_revision_reason(registration["source_file"]),
-                        actor=registration["actor"],
-                        actor_user_id=registration["actor_user_id"],
-                        now=registration["now"])
+                # One savepoint per point: a registration the database refuses is undone
+                # alone, and the import's loads and its other points stand.
+                with savepoint(db):
+                    m = add(db, organisation_id, metering_point=p, entity_id=None,
+                            label=None, active_from=registration["active_from"],
+                            active_to=None,
+                            reason=_revision_reason(registration["source_file"]),
+                            actor=registration["actor"],
+                            actor_user_id=registration["actor_user_id"],
+                            now=registration["now"])
             except RegisterRefused as exc:
                 if exc.status != 409:
                     raise
                 refused[p] = exc.detail     # a live row registered since it was read
                 continue
+            except IntegrityError:
+                # Registered by a concurrent request after the check in `add` read the
+                # register: the database refused a second live registration.
+                meanwhile = registered_meanwhile(db, organisation_id, p, None)
+                if meanwhile is None:
+                    raise                   # refused for something else: not this case
+                refused[p] = meanwhile.detail
+                continue
             new.append(p)
             log.info("hourly meter registered", extra={"fields": {
                 "organisation_id": organisation_id, "hourly_meter_id": m.id,
                 "actor": registration["actor"], "via": "green_button_import"}})
-        if new:
+        if new or refused:
+            # Read again, so a point registered meanwhile reads as it now stands.
             rows = registered_rows(db, organisation_id)
     known = _by_key(rows)
+    # Only an import that registered a meter itself created the register.
+    created = bool(new) and not had_register
     points = [_point(p, hours[p], known.get((meter_of(p), None)), p in new, refused.get(p))
               for p in sorted(hours)]
     outside = [e for e in points if e["register"] != REGISTERED]
     warning = " ".join(filter(None, (
-        _created_text() if rows and not had_register else None,
+        _created_text() if created else None,
         _not_registered_text([e for e in outside if e["register"] == NOT_REGISTERED]),
         _other_dates_text([e for e in outside if e["register"] == OTHER_DATES]),
         _no_start_text([e for e in points if e["registered_by_this_import"]])
@@ -107,7 +133,7 @@ def after_import(db, organisation_id: int, stored: list,
     ))) if rows else None
     return {
         "organisation_has_register": bool(rows),
-        "register_created_by_this_import": bool(rows) and not had_register,
+        "register_created_by_this_import": created,
         "registered_meters": len(rows),
         "points": points,
         "points_not_registered_for_every_hour_stored": len(outside),

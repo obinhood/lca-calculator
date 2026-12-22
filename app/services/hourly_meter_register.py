@@ -44,6 +44,14 @@ every registered meter it expected, and `meter_set` is labelled as it is elsewhe
 period with no hours (not found, no usable dates) cannot be scoped, so `meter_set` is
 null: unknown, never verified.
 
+ONE LIVE REGISTRATION PER POINT
+The database refuses a second live registration of a (metering point, entity), with an
+entity or without one (models.HourlyMeter's two partial unique indexes). The check before
+a write (`live_duplicate`) only lets the 409 name the registration already there: two
+requests can both pass it, and every writer turns the database's refusal into an answer,
+never a 500: register and the correction a 409, a Green Button import a point reported
+as already registered (`registered_meanwhile` names the registration where it can).
+
 REGISTERED AS PART OF SOMETHING ELSE
 `add` registers a meter, with its `registered` revision, WITHOUT committing: a Green
 Button import (green_button_register) registers the points it stored in the import's own
@@ -62,6 +70,7 @@ from sqlalchemy.orm import Session
 from ..models import HourlyMeter, HourlyMeterRevision, ReportingEntity
 from .csv_identifiers import DEFAULT_METER, text_cell
 from .hourly_inputs import meter_of
+from .hourly_meter_wording import _name, _outside_text, _silent_text
 
 log = logging.getLogger("app.hourly_meters")
 
@@ -77,7 +86,6 @@ OTHER_DATES = "registered_for_other_dates"
 MAX_POINT_CHARS = 1024
 MAX_LABEL_CHARS = 200
 _LISTED = 50
-_NAMED = 3
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 _SET_NOTE = {
@@ -126,10 +134,6 @@ def view(m: HourlyMeter) -> dict:
             "created_at": m.created_at, "retired_at": m.retired_at}
 
 
-def _name(point: str, entity: Optional[int]) -> str:
-    return f"meter {point!r}" + ("" if entity is None else f" (entity {entity})")
-
-
 # --- validation, shared by register and the correction (hourly_meter_corrections) ------
 
 def valid_point(metering_point: Optional[str]) -> str:
@@ -168,8 +172,10 @@ def valid_entity(db: Session, organisation_id: int, entity_id: Optional[int]) ->
 
 def live_duplicate(db: Session, organisation_id: int, point: str,
                    entity_id: Optional[int], *, other_than: Optional[int] = None):
-    """The live registration of (point, entity), if any. Checked here because the unique
-    index cannot see two NULL entities as equal; a withdrawn meter holds no key."""
+    """The live registration of (point, entity), if any; a withdrawn meter holds no key.
+    Checked before a write so the 409 can name it. Two requests can both pass the check;
+    the database then refuses the second (models.HourlyMeter's unique indexes, with and
+    without an entity), and `registered_meanwhile` names what the first registered."""
     q = db.query(HourlyMeter).filter(
         HourlyMeter.organisation_id == organisation_id,
         HourlyMeter.withdrawn_at.is_(None),
@@ -179,6 +185,17 @@ def live_duplicate(db: Session, organisation_id: int, point: str,
     if other_than is not None:
         q = q.filter(HourlyMeter.id != other_than)
     return q.order_by(HourlyMeter.id).first()
+
+
+def registered_meanwhile(db: Session, organisation_id: int, point: str,
+                         entity_id: Optional[int], *, other_than: Optional[int] = None):
+    """After the database refused a write of (point, entity): the 409 naming the live
+    registration another request made since the check, or None if there is none."""
+    same = live_duplicate(db, organisation_id, point, entity_id, other_than=other_than)
+    return None if same is None else RegisterRefused(409, (
+        f"{_name(point, entity_id)} is already registered (id {same.id}): another "
+        f"request registered it while this one ran, and the database refuses a second "
+        f"live registration"))
 
 
 def own_meter(db: Session, organisation_id: int, meter_id: int) -> HourlyMeter:
@@ -242,8 +259,9 @@ def register(db: Session, organisation_id: int, *, metering_point: Optional[str]
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise RegisterRefused(409, f"{_name(text_cell(metering_point), entity_id)} is "
-                                   f"already registered")
+        point = text_cell(metering_point)
+        raise registered_meanwhile(db, organisation_id, point, entity_id) or \
+            RegisterRefused(409, f"{_name(point, entity_id)} is already registered")
     db.refresh(m)
     log.info("hourly meter registered", extra={"fields": {
         "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor}})
@@ -257,8 +275,9 @@ def add(db: Session, organisation_id: int, *, metering_point: Optional[str],
     """Validate and add a meter with its `registered` revision, in the caller's
     transaction and WITHOUT committing, so a write that registers meters as part of
     something else (a Green Button import) keeps both or neither. Flushed, so it has its
-    id. RegisterRefused on bad input; IntegrityError if the live-point index refuses it
-    at flush. The caller commits, and logs who registered it."""
+    id. RegisterRefused on bad input; IntegrityError if a live-point index refuses it at
+    flush (registered by another request since the check). The caller commits, and logs
+    who registered it."""
     point = valid_point(metering_point)
     label = valid_label(label)
     start, stop = parse_day(active_from, "active_from"), parse_day(active_to, "active_to")
@@ -457,36 +476,3 @@ _NOTE = {
         "it has; a meter left out of it is not seen."),
 }
 
-
-def _silent_text(silent: list, expected: int) -> str:
-    named = "; ".join(
-        f"{_name(m.metering_point, m.entity_id)} (register id {m.id}"
-        + (f", {m.label!r}" if m.label else "")
-        + f", active {m.active_from or 'from no recorded start'} to "
-          f"{m.active_to or 'no end'})" for m in silent[:_NAMED])
-    more = (f"; and {len(silent) - _NAMED} more" if len(silent) > _NAMED else "")
-    return (f"{len(silent)} of the {expected} registered meter(s) active during the "
-            f"period have no load data in it at all: {named}{more}; see "
-            f"hour_coverage.meter_register. A registered meter is expected in every hour "
-            f"of a period it was active in. If it was not active in this one, record its "
-            f"last active day (POST /hourly/meters/{{id}}/retire) or correct the day it "
-            f"started (POST /hourly/meters/{{id}}/correct); if its load is stored under "
-            f"another metering point or entity (\"7\" is not \"007\"), correct the "
-            f"registration to match (POST /hourly/meters/{{id}}/correct); if it was never "
-            f"this organisation's meter, withdraw it (POST /hourly/meters/{{id}}/"
-            f"withdraw); if it was active and drew nothing, upload 0 kWh rows for its "
-            f"hours.")
-
-
-def _outside_text(unregistered: list) -> Optional[str]:
-    if not unregistered:
-        return None
-    named = "; ".join(f"{_name(u['metering_point'], u['entity_id'])} ({u['register']})"
-                      for u in unregistered[:_NAMED])
-    more = (f"; and {len(unregistered) - _NAMED} more"
-            if len(unregistered) > _NAMED else "")
-    return (f"{len(unregistered)} meter(s) with load in this period are not in the meter "
-            f"register for it: {named}{more}; see hour_coverage.meter_register. Their "
-            f"load is counted, but which meters exist is not verified. Register each "
-            f"(POST /hourly/meters), or correct the registration meant to match it (POST "
-            f"/hourly/meters/{{id}}/correct).")

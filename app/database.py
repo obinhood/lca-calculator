@@ -65,6 +65,23 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
+def savepoint(session):
+    """`session.begin_nested()`, nested INSIDE the session's transaction on SQLite too.
+
+    The sqlite3 module's default (legacy) transaction control, which every SQLite engine
+    here uses, opens a transaction only before an INSERT, UPDATE, DELETE or REPLACE. A
+    SAVEPOINT issued before any of them therefore opens the transaction itself, and
+    releasing it COMMITS: what was written under it is committed at once, and a later
+    rollback of the session does not undo it. So on SQLite a connection not yet in a
+    transaction is put in one first, and the savepoint nests as it does on Postgres.
+    """
+    conn = session.connection()
+    raw = conn.connection.dbapi_connection
+    if isinstance(raw, sqlite3.Connection) and not raw.in_transaction:
+        conn.exec_driver_sql("BEGIN")
+    return session.begin_nested()
+
+
 @event.listens_for(Engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, connection_record):
     """Enforce foreign keys on every SQLite connection.
