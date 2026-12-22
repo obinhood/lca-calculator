@@ -69,8 +69,8 @@ from sqlalchemy.orm import Session
 
 from ..models import HourlyMeter, HourlyMeterRevision, ReportingEntity
 from .csv_identifiers import DEFAULT_METER, text_cell
-from .hourly_inputs import meter_of
-from .hourly_meter_wording import _name, _outside_text, _silent_text
+from .hourly_inputs import meter_of, unplaced_meters
+from .hourly_meter_wording import _name, _outside_text, _silent_text, _unplaced_text
 
 log = logging.getLogger("app.hourly_meters")
 
@@ -360,36 +360,49 @@ def registered_rows(db: Session, organisation_id: int) -> list:
 
 
 def check(db: Session, organisation_id: int, start: datetime, end: datetime,
-          held: dict) -> dict:
+          held: dict, unreadable: list = ()) -> dict:
     """Judge the meters with load (`held`: {(meter, entity): hours}) against the register.
 
     Returns `held` with every expected meter that sent nothing added at 0 hours (so
     coverage lists it as short and the total is withheld), the status, each meter's
-    standing in the register, and the wording for the payload."""
+    standing in the register, and the wording for the payload. A row in `unreadable`
+    (hourly_inputs: its hour cannot be read) may be this period's, so its meter is judged
+    too: one outside the register for the period leaves the register unverified, and a
+    silent registered meter holding such rows is not said to have sent nothing."""
     rows = registered_rows(db, organisation_id)
     changed = last_changed_at(db, organisation_id)
     if not rows:
         return {"held": held, "status": NOT_VERIFIED, "standing": None,
-                "block": _block(NOT_VERIFIED, rows, {}, [], [], changed),
+                "block": _block(NOT_VERIFIED, rows, {}, [], [], [], changed),
                 "reason": None, "warning": None}
+    order = lambda k: (k[0], k[1] is not None, k[1] or 0)  # noqa: E731
     registered = {(meter_of(m.metering_point), m.entity_id): m for m in rows}
     expected = {k: m for k, m in registered.items() if _active_in(m, start, end)}
+    unplaced = unplaced_meters(db, organisation_id, unreadable)
     silent = [m for k, m in expected.items() if k not in held]
+    unread = sum(1 for k in expected if k not in held and k in unplaced)
     held = {**held, **{k: set() for k in expected if k not in held}}
     standing = {k: EXPECTED if k in expected
                 else OTHER_DATES if k in registered else NOT_REGISTERED for k in held}
-    outside = sorted((k for k, s in standing.items() if s != EXPECTED),
-                     key=lambda k: (k[0], k[1] is not None, k[1] or 0))
-    status = REGISTER_INCOMPLETE if outside else VERIFIED
-    unregistered = [{"metering_point": p, "entity_id": e, "register": standing[(p, e)],
-                     **({"registered_as": view(registered[(p, e)])}
-                        if (p, e) in registered else {})} for p, e in outside]
+    outside = sorted((k for k, s in standing.items() if s != EXPECTED), key=order)
+    doubtful = sorted((k for k in unplaced if k not in held), key=order)
+
+    def listed(keys, of):
+        return [{"metering_point": p, "entity_id": e, "register": of(p, e),
+                 **({"registered_as": view(registered[(p, e)])}
+                    if (p, e) in registered else {})} for p, e in keys]
+    unregistered = listed(outside, lambda p, e: standing[(p, e)])
+    unplaced_out = listed(doubtful, lambda p, e: OTHER_DATES if (p, e) in registered
+                          else NOT_REGISTERED)
+    status = REGISTER_INCOMPLETE if outside or doubtful else VERIFIED
+    reason = _silent_text(silent, len(expected), unread) if silent else None
     return {"held": held, "status": status, "standing": standing,
-            "block": _block(status, rows, expected, silent, unregistered, changed),
-            "reason": _silent_text(silent, len(expected)) if silent else None,
+            "block": _block(status, rows, expected, silent, unregistered, unplaced_out,
+                            changed),
+            "reason": reason,
             "warning": " ".join(filter(None, (
-                _silent_text(silent, len(expected)) if silent else None,
-                _outside_text(unregistered)))) or None}
+                reason, _outside_text(unregistered), _unplaced_text(unplaced_out))))
+            or None}
 
 
 def labels(reg: dict) -> dict:
@@ -427,7 +440,7 @@ def annotate(meters: list, reg: dict) -> None:
         m["register"] = reg["standing"][(m["metering_point"], m["entity_id"])]
 
 
-def _block(status, rows, expected, silent, unregistered, changed) -> dict:
+def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> dict:
     return {
         "status": status,
         "registered_meters": len(rows),
@@ -436,7 +449,9 @@ def _block(status, rows, expected, silent, unregistered, changed) -> dict:
         "expected_without_load_data": [view(m) for m in silent[:_LISTED]],
         "with_load_not_in_register_count": len(unregistered),
         "with_load_not_in_register": unregistered[:_LISTED],
-        "note": _NOTE[status](len(unregistered)),
+        "unreadable_load_not_in_register_count": len(unplaced),
+        "unreadable_load_not_in_register": unplaced[:_LISTED],
+        "note": _NOTE[status](len(unregistered), len(unplaced)),
         # The report is live: say which register it read, and when that last changed.
         "register_read_as": "as_it_stands_now",
         "register_last_changed_at": changed,
@@ -454,22 +469,27 @@ _READ_NOTE = (
     "/hourly/meters/{id}/history.")
 
 _NOTE = {
-    NOT_VERIFIED: lambda _n: (
+    NOT_VERIFIED: lambda _n, _u: (
         "This organisation has no meter register. Completeness is checked only against "
         "the meters that reported: a meter with no load row in this period cannot be "
         "detected, so every figure here, the total included, would leave its "
         "consumption out without any sign. Registering every metering point (POST "
         "/hourly/meters) enables the check: each registered meter active during the "
         "period is then expected in every hour of it."),
-    REGISTER_INCOMPLETE: lambda n: (
+    REGISTER_INCOMPLETE: lambda n, u: " ".join(filter(None, (
         f"{n} meter(s) with load in this period are not in the meter register for it "
-        f"(see with_load_not_in_register). Their load is real and is counted. But a "
+        f"(see with_load_not_in_register). Their load is real and is counted." if n
+        else None,
+        f"{u} meter(s) not in the register for this period have stored load rows whose "
+        f"hour cannot be read (see unreadable_load_not_in_register): their load may be "
+        f"this period's." if u else None))) + (
+        f" But a "
         f"register that lacks a meter that reported may lack one that did not, so which "
         f"meters exist is not verified: register each (POST /hourly/meters); or, where "
         f"a registration was meant to match it, correct that registration's metering "
         f"point or entity as the load stores them, or its active days (POST "
         f"/hourly/meters/{{id}}/correct)."),
-    VERIFIED: lambda _n: (
+    VERIFIED: lambda _n, _u: (
         "Every meter with load in the period is in the meter register, and every "
         "registered meter active during any part of it is expected in every hour of it "
         "(see meters). The register is the organisation's own statement of which meters "
