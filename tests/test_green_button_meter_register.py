@@ -193,8 +193,9 @@ def test_an_already_registered_point_is_reported_never_a_409(env):
 
 
 def test_a_409_from_the_register_is_reported_on_the_point_not_raised(env, monkeypatch):
-    """A row the register's reader does not return (as a withdrawn meter may not) but its
-    writer still refuses as a duplicate: the import succeeds and says so per point."""
+    """A live row registered between the import's read of the register and its write
+    (simulated by hiding the row from the reader), which the writer refuses as a
+    duplicate: the import succeeds and says so per point."""
     import app.services.green_button_register as gbr
     register(env, "HQ")
     register(env, RESIDENTIAL_METER)
@@ -331,3 +332,65 @@ def test_the_import_keeps_its_write_gate_and_logs_who_registered(env, caplog):
               if r.name == "app.hourly_meters" and r.message == "hourly meter registered"]
     assert logged == [("user:mem@acme.test", "green_button_import")]
     assert [r[1] for r in _register_rows(env)] == [RESIDENTIAL_METER]
+
+
+# --- with the register's history and withdrawal (hourly_meter_corrections) -----------------
+
+def _history(env, meter_id):
+    r = env["client"].get(f"/hourly/meters/{meter_id}/history", headers=env["hdr"])
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_meter_registered_by_an_import_has_a_complete_history_naming_who_and_how(env):
+    """One `registered` revision, with the actor AND the user id, and a reason that says a
+    Green Button import registered it. POST /hourly/meters writes exactly one too."""
+    member = _credential(env, "mem", scopes="write", role="member")
+    body = _import(env, read_fixture(RESIDENTIAL), hdr=member, register_meters="true",
+                   active_from="2027-01-01")
+    [point] = _block(body).get("points", [{}])
+    h = _history(env, point["registered_as"]["id"])
+    assert (h["history_complete"], h["history_incomplete_reason"]) == (True, None)
+    [rev] = h["revisions"]
+    with env["Session"]() as s:
+        uid = s.execute(text("SELECT id FROM users WHERE email = 'mem@acme.test'")).scalar()
+    assert (rev["action"], rev["actor"], rev["actor_user_id"]) == (
+        "registered", "user:mem@acme.test", uid)
+    assert rev["reason"].startswith("registered by a Green Button import")
+    assert "file 'gb.xml'" in rev["reason"]
+    assert rev["changes"] == {
+        "metering_point": {"before": None, "after": RESIDENTIAL_METER},
+        "active_from": {"before": None, "after": "2027-01-01"}}
+
+    by_hand = register(env, "HQ")
+    [rev] = _history(env, by_hand["id"])["revisions"]
+    assert (rev["action"], rev["actor"], rev["reason"]) == ("registered", "org_key", None)
+
+
+def test_a_withdrawn_meter_is_absent_and_its_point_is_registered_again_as_a_new_meter(env):
+    hq = register(env, "HQ")
+    old = register(env, RESIDENTIAL_METER)
+    r = env["client"].post(f"/hourly/meters/{old['id']}/withdraw", headers=env["hdr"],
+                           json={"reason": "registered against the wrong site"})
+    assert r.status_code == 200, r.text
+
+    body = _import(env, read_fixture(RESIDENTIAL))
+    reg = _block(body)
+    assert _standing(body) == {RESIDENTIAL_METER: NOT_REGISTERED}
+    assert "registered_as" not in reg["points"][0] and reg["registered_meters"] == 1
+    assert f"'{RESIDENTIAL_METER}'" in reg["warning"]
+    assert report(env, env["d1"])["hour_coverage"]["meter_set"] == INCOMPLETE
+
+    body = _import(env, read_fixture(RESIDENTIAL), register_meters="true")
+    [point] = _block(body)["points"]
+    assert (point["register"], point["registered_by_this_import"]) == (REGISTERED, True)
+    new = point["registered_as"]["id"]
+    assert new not in (hq["id"], old["id"])
+    with env["Session"]() as s:
+        rows = [tuple(r) for r in s.execute(text(
+            "SELECT id, metering_point, withdrawn_at IS NOT NULL FROM hourly_meters "
+            "ORDER BY id"))]
+    assert rows == [(hq["id"], "HQ", 0), (old["id"], RESIDENTIAL_METER, 1),
+                    (new, RESIDENTIAL_METER, 0)]
+    assert _history(env, new)["history_complete"] is True
+    assert report(env, env["d1"])["hour_coverage"]["meter_set"] == VERIFIED

@@ -21,7 +21,7 @@ from .models import (
 from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
-    Iso140642Body,
+    HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody, Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
@@ -4603,9 +4603,14 @@ def upload_green_button_load(file: UploadFile = File(...),
     register expects the meter in every earlier period too, so an earlier period with no
     load for it has its total withheld; the response says so. `active_from` without
     `register_meters=true`, or after a day the file stores for a point it would register,
-    is refused and nothing is stored. Same write gate as the other hourly writes.
+    is refused and nothing is stored. A withdrawn meter is not in the register: its point
+    reads `not_registered`, and `register_meters=true` registers it again as a new meter.
+    Each meter registered here gets its `registered` revision (GET /hourly/meters/{id}/
+    history) naming who imported it and that a Green Button import registered it. Same
+    write gate as the other hourly writes.
     """
     from .services import hourly_meter_register as register
+    from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.green_button import MAX_BYTES, GreenButtonError
     from .services.green_button_import import import_green_button
@@ -4628,11 +4633,13 @@ def upload_green_button_load(file: UploadFile = File(...),
     if len(raw) > MAX_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_BYTES} bytes; "
                             "download a shorter date range from the utility")
+    actor, actor_user_id = actor_fields(principal)
     try:
         report = import_green_button(
             db, principal.org.id, raw, filename=file.filename, grid_region=region,
             metering_point=(metering_point or "").strip() or None,
-            registration=({"active_from": start, "actor": principal.actor,
+            registration=({"active_from": start, "actor": actor,
+                           "actor_user_id": actor_user_id, "source_file": file.filename,
                            "now": _utcnow_iso()} if register_meters else None))
     except GreenButtonError as exc:
         db.rollback()
@@ -4758,15 +4765,24 @@ def register_hourly_meter(request: Request, metering_point: Optional[str] = Quer
     `active_from` / `active_to` are inclusive days, YYYY-MM-DD; with no `active_from`
     the meter is expected in every period up to `active_to`. `label` travels in the JSON
     body. Same write gate as the other hourly configuration writes.
+
+    Who registered it is recorded as the meter's first revision (GET
+    /hourly/meters/{id}/history). A registration that is wrong is corrected (POST
+    /hourly/meters/{id}/correct) or, if it was never the organisation's meter, withdrawn
+    (POST /hourly/meters/{id}/withdraw); a withdrawn meter holds no point, so the same
+    point and entity can be registered again.
     """
     from .services import hourly_meter_register as register
+    from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     _reject_narrative_query_params(request, "label")
+    actor, actor_user_id = actor_fields(principal)
     try:
         return register.register(
             db, principal.org.id, metering_point=metering_point, entity_id=entity_id,
             label=body.label if body else None, active_from=active_from,
-            active_to=active_to, actor=principal.actor, now=_utcnow_iso())
+            active_to=active_to, actor=actor, actor_user_id=actor_user_id,
+            now=_utcnow_iso())
     except register.RegisterRefused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
@@ -4777,12 +4793,121 @@ def retire_hourly_meter(meter_id: int, active_to: Optional[str] = Query(None),
                         db: Session = Depends(get_db)):
     """Record a meter's last active day (inclusive, YYYY-MM-DD). Never deletes: a period
     the meter was active in still expects it, and a later one does not. Calling it again
-    moves the day and returns the one it replaced (`previous_active_to`)."""
+    moves the day and returns the one it replaced (`previous_active_to`). Each call is a
+    `retired` revision naming who made it. To un-retire, correct `active_to` to null
+    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409."""
     from .services import hourly_meter_register as register
+    from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
+    actor, actor_user_id = actor_fields(principal)
     try:
         return register.retire(db, principal.org.id, meter_id, active_to=active_to,
-                               actor=principal.actor, now=_utcnow_iso())
+                               actor=actor, actor_user_id=actor_user_id,
+                               now=_utcnow_iso())
+    except register.RegisterRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+def _meter_body_only(request: Request, fields) -> None:
+    """A correction reads its fields from the JSON body alone, where absent, null and a
+    value mean three different things. One sent in the query string would be ignored
+    while the write reported success, so it is refused."""
+    stray = sorted(f for f in fields if f in request.query_params)
+    if stray:
+        raise HTTPException(status_code=400, detail=(
+            f"send {', '.join(stray)} in the JSON body, not the query string: this "
+            f"endpoint reads only its body, where a field absent is untouched and a field "
+            f"sent as null is cleared"))
+
+
+@app.post("/hourly/meters/{meter_id}/correct")
+def correct_hourly_meter(meter_id: int, request: Request,
+                         body: Optional[HourlyMeterCorrectionBody] = None,
+                         principal: "Principal" = Depends(current_principal),
+                         db: Session = Depends(get_db)):
+    """Correct a meter registration: a mistyped metering point, the wrong entity, a
+    wrong first or last active day, or a label.
+
+    JSON body: any of `metering_point`, `entity_id`, `label`, `active_from`,
+    `active_to`, and a REQUIRED non-blank `reason`. A field present is set; present as
+    null it is cleared (`active_to: null` un-retires the meter and clears `retired_at`;
+    `entity_id: null` means no entity; `metering_point` cannot be cleared); a field
+    absent is untouched. Values are validated as registration validates them.
+
+    Refused, changing nothing: nothing would change (400); the window inverts (400); the
+    corrected point and entity are another live registration (409); the entity is not
+    this organisation's (404); the meter is not this organisation's (404); the meter was
+    withdrawn (409).
+
+    The hourly report is computed live, so a correction changes the report for every
+    period the meter's days touch, past ones included. Each correction is a revision
+    with who made it, why, and every changed field before and after (GET
+    /hourly/meters/{id}/history); the response carries the meter, `changes` and
+    `revision_id`. Same write gate as the other hourly configuration writes.
+    """
+    from .services import hourly_meter_corrections as corrections
+    from .services import hourly_meter_register as register
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    _reject_narrative_query_params(request, "reason", "label")
+    _meter_body_only(request, corrections.CORRECTABLE)
+    actor, actor_user_id = actor_fields(principal)
+    fields = ({k: getattr(body, k) for k in body.model_fields_set if k != "reason"}
+              if body is not None else {})
+    try:
+        return corrections.correct(
+            db, principal.org.id, meter_id, fields=fields,
+            reason=body.reason if body is not None else None, actor=actor,
+            actor_user_id=actor_user_id, now=_utcnow_iso())
+    except register.RegisterRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+@app.post("/hourly/meters/{meter_id}/withdraw")
+def withdraw_hourly_meter(meter_id: int, request: Request,
+                          body: Optional[HourlyMeterWithdrawalBody] = None,
+                          principal: "Principal" = Depends(current_principal),
+                          db: Session = Depends(get_db)):
+    """Withdraw a registration made in error: a meter that was never this organisation's,
+    or a duplicate under another spelling. JSON body: a REQUIRED non-blank `reason`.
+
+    A withdrawn meter is in no period's register: no period expects it, and load under
+    its point is judged as if it had never been registered. Its row stays, listed by GET
+    /hourly/meters with `withdrawn_at` and `withdrawal_reason`, and so does its history.
+    Withdrawal is final (a second one, a correction or a retirement is 409), and the
+    meter holds no point: the same point and entity can be registered again. A meter
+    that existed and stopped is retired, not withdrawn. Same write gate as the other
+    hourly configuration writes.
+    """
+    from .services import hourly_meter_corrections as corrections
+    from .services import hourly_meter_register as register
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    _reject_narrative_query_params(request, "reason")
+    actor, actor_user_id = actor_fields(principal)
+    try:
+        return corrections.withdraw(
+            db, principal.org.id, meter_id,
+            reason=body.reason if body is not None else None, actor=actor,
+            actor_user_id=actor_user_id, now=_utcnow_iso())
+    except register.RegisterRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+@app.get("/hourly/meters/{meter_id}/history")
+def hourly_meter_history(meter_id: int, org: Organisation = Depends(current_org),
+                         db: Session = Depends(get_db)):
+    """Every recorded change to one meter registration, oldest first: registered,
+    retired, corrected, withdrawn, each with who made it (`actor`, `actor_user_id`),
+    when, why, and each changed field before and after.
+
+    A meter registered before the register kept a history has no `registered` revision:
+    `history_complete` is false and `history_incomplete_reason` says what is missing,
+    rather than the history appearing to start at its first correction."""
+    from .services import hourly_meter_corrections as corrections
+    from .services import hourly_meter_register as register
+    try:
+        return corrections.history(db, org.id, meter_id)
     except register.RegisterRefused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 

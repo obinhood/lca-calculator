@@ -66,14 +66,13 @@ def test_a_period_with_no_load_names_every_registered_meter_it_expected(env):
     a, b = _three(env)
     body = report(env, env["d1"])
     assert body["available"] is False
-    assert body["reason"] == (
+    # The meter register's own wording follows (what to do about a silent meter).
+    assert body["reason"].startswith(
         f"{NO_LOAD} 2 of the 2 registered meter(s) active during the period have no load "
         f"data in it at all: meter 'A' (register id {a['id']}, active from no recorded "
         f"start to no end); meter 'B' (register id {b['id']}, 'Warehouse 3', active from "
         f"no recorded start to no end); see hour_coverage.meter_register. A registered "
-        f"meter is expected in every hour of a period it was active in. If it was not "
-        f"active in this one, record its last active day (POST /hourly/meters/{{id}}/"
-        f"retire); if it was active and drew nothing, upload 0 kWh rows for its hours.")
+        f"meter is expected in every hour of a period it was active in.")
     assert "'C'" not in body["reason"]
     # The meter set is labelled as an available report labels it, in both places.
     assert body.get("meter_set") == _coverage(body).get("meter_set") == VERIFIED
@@ -82,9 +81,25 @@ def test_a_period_with_no_load_names_every_registered_meter_it_expected(env):
     assert (reg["status"], reg["registered_meters"], reg["expected_in_period"],
             reg["expected_without_load_data_count"]) == (VERIFIED, 3, 2, 2)
     assert [m["metering_point"] for m in reg["expected_without_load_data"]] == ["A", "B"]
+    assert reg.get("register_read_as") == "as_it_stands_now"
+    assert reg.get("register_last_changed_at") is not None
     assert _coverage(body)["warning"].startswith("2 of the 2 registered meter(s)")
     # The certificates block is still there, unchanged in kind.
     assert "cannot_match" in body["certificates"]
+
+
+def test_a_withdrawn_meter_is_not_expected_in_a_period_with_no_load(env):
+    a, b = _three(env)
+    r = env["client"].post(f"/hourly/meters/{b['id']}/withdraw", headers=env["hdr"],
+                           json={"reason": "never this organisation's meter"})
+    assert r.status_code == 200, r.text
+    body = report(env, env["d1"])
+    assert body["reason"].startswith(
+        f"{NO_LOAD} 1 of the 1 registered meter(s) active during the period have no load "
+        f"data in it at all: meter 'A' (register id {a['id']}")
+    assert "'B'" not in body["reason"]
+    reg = _coverage(body).get("meter_register") or {}
+    assert (reg.get("registered_meters"), reg.get("expected_in_period")) == (2, 1)
 
 
 def test_with_no_register_the_no_load_report_says_not_verified_and_its_reason_is_unchanged(env):

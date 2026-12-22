@@ -82,7 +82,20 @@ def test_every_existing_key_of_an_unavailable_payload_is_unchanged(env, reason):
     assert {k: v for k, v in body.items()
             if k != "certificates" and k not in REGISTER_KEYS} == _pinned(reason, asked)
     assert list(body)[:len(_pinned(reason, asked))] == list(_pinned(reason, asked))
-    assert set(body) - set(_pinned(reason, asked)) - {"certificates"} <= REGISTER_KEYS
+    added = set(body) - set(_pinned(reason, asked)) - {"certificates"}
+    if reason in NO_WINDOW:
+        # No hours to scope: the label alone, null (tests/test_hourly_unavailable_register).
+        assert added == {"meter_set", "meter_set_note"} and body["meter_set"] is None
+    else:
+        assert added == REGISTER_KEYS
+        assert set(body["hour_coverage"]) == {
+            "meter_set", "meter_set_note", "meter_register", "warning"}
+        # The register block is the available report's, as hourly_meter_register builds it.
+        assert set(body["hour_coverage"]["meter_register"]) == {
+            "status", "registered_meters", "expected_in_period",
+            "expected_without_load_data_count", "expected_without_load_data",
+            "with_load_not_in_register_count", "with_load_not_in_register", "note",
+            "register_read_as", "register_last_changed_at", "register_read_note"}
 
 
 def _available(db):

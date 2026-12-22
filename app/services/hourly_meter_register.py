@@ -7,7 +7,7 @@ load rows. A meter with no row in the period was invisible: the report counted t
 it saw, read the period complete and published a total that left that site's whole
 consumption out. Nothing recorded which meters exist, so nothing could say one was silent.
 
-WITH A REGISTER (any row in hourly_meters)
+WITH A REGISTER (any row in hourly_meters not withdrawn)
 Every registered meter active during any part of the period is expected, under the rule a
 meter with load already meets: a row in every hour of the period. One that sent nothing is
 listed in coverage as short with 0 hours, so the total is withheld and the reason names
@@ -28,25 +28,38 @@ completeness is checked only against the meters that reported.
 Matched by (metering point, entity), exactly as coverage counts meters (hourly_inputs.
 meter_of): load stored as "7" is not registered meter "007", and is flagged as such.
 
+CORRECTED, WITHDRAWN, AND READ AS IT STANDS NOW
+A registration is corrected or withdrawn by hourly_meter_corrections. A withdrawn meter
+was never the organisation's, or was registered in error: it is in no period's register.
+Every read of the register goes through `registered_rows`, which leaves it out. Every
+change (register, retire, correct, withdraw) writes an append-only revision naming who
+made it and each changed field's value before and after. The hourly report is computed
+live, not frozen into a run, so a change to the register changes the report for every
+period it touches, past periods included; the report says when the register last
+changed.
+
 A REPORT THAT IS NOT AVAILABLE
 With no load scored in a period, the register is still checked for it: the reason names
 every registered meter it expected, and `meter_set` is labelled as it is elsewhere. A
 period with no hours (not found, no usable dates) cannot be scoped, so `meter_set` is
 null: unknown, never verified.
 
-Every read of the register is `registered_rows`. A Green Button import reports and can
-register the points it stored (green_button_register), through `add`, which commits
-nothing.
+REGISTERED AS PART OF SOMETHING ELSE
+`add` registers a meter, with its `registered` revision, WITHOUT committing: a Green
+Button import (green_button_register) registers the points it stored in the import's own
+transaction, so a refused file registers nothing. `register` is `add` and a commit.
 """
+import json
 import logging
 import re
 from datetime import date, datetime, timedelta
 from typing import Optional
 
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models import HourlyMeter, ReportingEntity
+from ..models import HourlyMeter, HourlyMeterRevision, ReportingEntity
 from .csv_identifiers import DEFAULT_METER, text_cell
 from .hourly_inputs import meter_of
 
@@ -117,19 +130,115 @@ def _name(point: str, entity: Optional[int]) -> str:
     return f"meter {point!r}" + ("" if entity is None else f" (entity {entity})")
 
 
-def registered_rows(db: Session, organisation_id: int) -> list:
-    """The organisation's register, in id order. Every read of it goes through here."""
-    return db.query(HourlyMeter).filter(
-        HourlyMeter.organisation_id == organisation_id).order_by(HourlyMeter.id).all()
+# --- validation, shared by register and the correction (hourly_meter_corrections) ------
+
+def valid_point(metering_point: Optional[str]) -> str:
+    """The metering point as the load rows store it: stripped, as the CSV upload strips
+    the cell. Required, bounded, no control characters."""
+    point = text_cell(metering_point)
+    if not point:
+        raise RegisterRefused(400, (
+            f"metering_point is required: name the meter as its load rows store it "
+            f"(the meter a CSV row with a blank metering_point cell goes to is "
+            f"{DEFAULT_METER!r})"))
+    if len(point) > MAX_POINT_CHARS or any(ord(c) < 32 for c in point):
+        raise RegisterRefused(400, f"metering_point must be at most {MAX_POINT_CHARS} "
+                                   f"characters with no control characters")
+    return point
+
+
+def valid_label(label: Optional[str]) -> Optional[str]:
+    label = (label or "").strip() or None
+    if label is not None and len(label) > MAX_LABEL_CHARS:
+        raise RegisterRefused(400, f"label must be at most {MAX_LABEL_CHARS} characters")
+    return label
+
+
+def valid_window(start: Optional[str], stop: Optional[str]) -> None:
+    if start and stop and stop < start:
+        raise RegisterRefused(400, "active_to is before active_from")
+
+
+def valid_entity(db: Session, organisation_id: int, entity_id: Optional[int]) -> None:
+    if entity_id is not None and db.query(ReportingEntity).filter(
+            ReportingEntity.id == entity_id,
+            ReportingEntity.organisation_id == organisation_id).first() is None:
+        raise RegisterRefused(404, "entity not found for this organisation")
+
+
+def live_duplicate(db: Session, organisation_id: int, point: str,
+                   entity_id: Optional[int], *, other_than: Optional[int] = None):
+    """The live registration of (point, entity), if any. Checked here because the unique
+    index cannot see two NULL entities as equal; a withdrawn meter holds no key."""
+    q = db.query(HourlyMeter).filter(
+        HourlyMeter.organisation_id == organisation_id,
+        HourlyMeter.withdrawn_at.is_(None),
+        HourlyMeter.metering_point == point,
+        HourlyMeter.entity_id.is_(None) if entity_id is None
+        else HourlyMeter.entity_id == entity_id)
+    if other_than is not None:
+        q = q.filter(HourlyMeter.id != other_than)
+    return q.order_by(HourlyMeter.id).first()
+
+
+def own_meter(db: Session, organisation_id: int, meter_id: int) -> HourlyMeter:
+    """This organisation's meter, or 404: another organisation's id is the same 404 as an
+    id that does not exist."""
+    m = db.query(HourlyMeter).filter(HourlyMeter.id == meter_id,
+                                     HourlyMeter.organisation_id == organisation_id).first()
+    if m is None:
+        raise RegisterRefused(404, "meter not found for this organisation")
+    return m
+
+
+def refuse_if_withdrawn(m: HourlyMeter) -> None:
+    if m.withdrawn_at is not None:
+        raise RegisterRefused(409, (
+            f"{_name(m.metering_point, m.entity_id)} (id {m.id}) was withdrawn on "
+            f"{m.withdrawn_at} and is in no period's register; withdrawal is final. "
+            f"Register the meter again (POST /hourly/meters) if it is the "
+            f"organisation's."))
+
+
+# --- the history -----------------------------------------------------------------------
+
+def record(db: Session, m: HourlyMeter, action: str, changes: dict, *,
+           reason: Optional[str], actor: str, actor_user_id: Optional[int],
+           now: str) -> HourlyMeterRevision:
+    """Append one revision, in the caller's transaction. `changes` is {field: {"before":
+    v, "after": v}} for every column the change set."""
+    rev = HourlyMeterRevision(
+        organisation_id=m.organisation_id, hourly_meter_id=m.id, action=action,
+        changes=json.dumps(changes, sort_keys=True), reason=reason, actor=actor,
+        actor_user_id=actor_user_id, at=now)
+    db.add(rev)
+    return rev
+
+
+def last_changed_at(db: Session, organisation_id: int) -> Optional[str]:
+    """When the register last changed: the latest revision, or for a meter registered
+    before revisions were kept, its registration or retirement (the only changes there
+    were then, each stamped on the row). Withdrawn meters count: withdrawing one changed
+    the register. None only when nothing was ever registered."""
+    stamps = [db.query(func.max(HourlyMeterRevision.at)).filter(
+        HourlyMeterRevision.organisation_id == organisation_id).scalar()]
+    stamps += db.query(func.max(HourlyMeter.created_at), func.max(HourlyMeter.retired_at),
+                       func.max(HourlyMeter.withdrawn_at)).filter(
+        HourlyMeter.organisation_id == organisation_id).one()
+    stamps = [s for s in stamps if s]
+    return max(stamps) if stamps else None
 
 
 def register(db: Session, organisation_id: int, *, metering_point: Optional[str],
              entity_id: Optional[int], label: Optional[str], active_from: Optional[str],
-             active_to: Optional[str], actor: str, now: str) -> dict:
-    """Add a meter to the organisation's register. RegisterRefused on bad input."""
+             active_to: Optional[str], actor: str, actor_user_id: Optional[int],
+             now: str) -> dict:
+    """Add a meter to the organisation's register, with a `registered` revision naming
+    who did. RegisterRefused on bad input."""
     try:
         m = add(db, organisation_id, metering_point=metering_point, entity_id=entity_id,
-                label=label, active_from=active_from, active_to=active_to, now=now)
+                label=label, active_from=active_from, active_to=active_to, reason=None,
+                actor=actor, actor_user_id=actor_user_id, now=now)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -143,72 +252,66 @@ def register(db: Session, organisation_id: int, *, metering_point: Optional[str]
 
 def add(db: Session, organisation_id: int, *, metering_point: Optional[str],
         entity_id: Optional[int], label: Optional[str], active_from: Optional[str],
-        active_to: Optional[str], now: str) -> HourlyMeter:
-    """Validate and add a meter in the caller's transaction, WITHOUT committing, so a
-    write that registers meters as part of something else (a Green Button import) keeps
-    both or neither. Flushed, so it has its id. RegisterRefused on bad input; the caller
-    commits, and logs who registered it."""
-    point = text_cell(metering_point)
-    if not point:
-        raise RegisterRefused(400, (
-            f"metering_point is required: name the meter as its load rows store it "
-            f"(the meter a CSV row with a blank metering_point cell goes to is "
-            f"{DEFAULT_METER!r})"))
-    if len(point) > MAX_POINT_CHARS or any(ord(c) < 32 for c in point):
-        raise RegisterRefused(400, f"metering_point must be at most {MAX_POINT_CHARS} "
-                                   f"characters with no control characters")
-    label = (label or "").strip() or None
-    if label is not None and len(label) > MAX_LABEL_CHARS:
-        raise RegisterRefused(400, f"label must be at most {MAX_LABEL_CHARS} characters")
+        active_to: Optional[str], reason: Optional[str], actor: str,
+        actor_user_id: Optional[int], now: str) -> HourlyMeter:
+    """Validate and add a meter with its `registered` revision, in the caller's
+    transaction and WITHOUT committing, so a write that registers meters as part of
+    something else (a Green Button import) keeps both or neither. Flushed, so it has its
+    id. RegisterRefused on bad input; IntegrityError if the live-point index refuses it
+    at flush. The caller commits, and logs who registered it."""
+    point = valid_point(metering_point)
+    label = valid_label(label)
     start, stop = parse_day(active_from, "active_from"), parse_day(active_to, "active_to")
-    if start and stop and stop < start:
-        raise RegisterRefused(400, "active_to is before active_from")
-    if entity_id is not None and db.query(ReportingEntity).filter(
-            ReportingEntity.id == entity_id,
-            ReportingEntity.organisation_id == organisation_id).first() is None:
-        raise RegisterRefused(404, "entity not found for this organisation")
-    same = db.query(HourlyMeter).filter(
-        HourlyMeter.organisation_id == organisation_id,
-        HourlyMeter.metering_point == point,
-        HourlyMeter.entity_id.is_(None) if entity_id is None
-        else HourlyMeter.entity_id == entity_id).first()
+    valid_window(start, stop)
+    valid_entity(db, organisation_id, entity_id)
+    same = live_duplicate(db, organisation_id, point, entity_id)
     if same is not None:
         raise RegisterRefused(409, (
             f"{_name(point, entity_id)} is already registered (id {same.id}); retire it "
-            f"with POST /hourly/meters/{same.id}/retire to change when it stopped"))
+            f"with POST /hourly/meters/{same.id}/retire to change when it stopped, or "
+            f"correct it with POST /hourly/meters/{same.id}/correct"))
     m = HourlyMeter(organisation_id=organisation_id, entity_id=entity_id,
                     metering_point=point, label=label, active_from=start,
                     active_to=stop, created_at=now)
     db.add(m)
     db.flush()
+    record(db, m, "registered", {
+        k: {"before": None, "after": v} for k, v in (
+            ("metering_point", point), ("entity_id", entity_id), ("label", label),
+            ("active_from", start), ("active_to", stop)) if v is not None},
+        reason=reason, actor=actor, actor_user_id=actor_user_id, now=now)
+    db.flush()
     return m
 
 
 def retire(db: Session, organisation_id: int, meter_id: int, *,
-           active_to: Optional[str], actor: str, now: str) -> dict:
+           active_to: Optional[str], actor: str, actor_user_id: Optional[int],
+           now: str) -> dict:
     """Set a meter's last active day. The row stays: earlier periods still expect it.
 
-    Calling it again moves the day (a correction) and returns the day it replaced, which
-    is also logged with who moved it."""
+    Calling it again moves the day (a correction) and returns the day it replaced. Each
+    call writes a `retired` revision with who moved it, and is logged."""
     stop = parse_day(active_to, "active_to")
     if stop is None:
         raise RegisterRefused(400, "active_to is required: the last day the meter was "
                                    "active, YYYY-MM-DD")
-    m = db.query(HourlyMeter).filter(HourlyMeter.id == meter_id,
-                                     HourlyMeter.organisation_id == organisation_id).first()
-    if m is None:
-        raise RegisterRefused(404, "meter not found for this organisation")
+    m = own_meter(db, organisation_id, meter_id)
+    refuse_if_withdrawn(m)
     if m.active_from and stop < m.active_from:
         raise RegisterRefused(400, f"active_to {stop} is before the meter's active_from "
                                    f"{m.active_from}")
-    previous = m.active_to
+    previous, previous_at = m.active_to, m.retired_at
     m.active_to, m.retired_at = stop, now
+    rev = record(db, m, "retired", {
+        k: {"before": b, "after": a} for k, b, a in (
+            ("active_to", previous, stop), ("retired_at", previous_at, now)) if b != a},
+        reason=None, actor=actor, actor_user_id=actor_user_id, now=now)
     db.commit()
     db.refresh(m)
     log.info("hourly meter retired", extra={"fields": {
         "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor,
         "active_to": stop, "previous_active_to": previous}})
-    return {**view(m), "previous_active_to": previous}
+    return {**view(m), "previous_active_to": previous, "revision_id": rev.id}
 
 
 # --- what the hourly report expects ---------------------------------------------------
@@ -229,6 +332,14 @@ def _parse_stored(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def registered_rows(db: Session, organisation_id: int) -> list:
+    """The organisation's register: every meter registered and not withdrawn, in id
+    order. THE one read of the register; a withdrawn meter is in no period's."""
+    return db.query(HourlyMeter).filter(
+        HourlyMeter.organisation_id == organisation_id,
+        HourlyMeter.withdrawn_at.is_(None)).order_by(HourlyMeter.id).all()
+
+
 def check(db: Session, organisation_id: int, start: datetime, end: datetime,
           held: dict) -> dict:
     """Judge the meters with load (`held`: {(meter, entity): hours}) against the register.
@@ -237,9 +348,10 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
     coverage lists it as short and the total is withheld), the status, each meter's
     standing in the register, and the wording for the payload."""
     rows = registered_rows(db, organisation_id)
+    changed = last_changed_at(db, organisation_id)
     if not rows:
         return {"held": held, "status": NOT_VERIFIED, "standing": None,
-                "block": _block(NOT_VERIFIED, rows, {}, [], []),
+                "block": _block(NOT_VERIFIED, rows, {}, [], [], changed),
                 "reason": None, "warning": None}
     registered = {(meter_of(m.metering_point), m.entity_id): m for m in rows}
     expected = {k: m for k, m in registered.items() if _active_in(m, start, end)}
@@ -254,7 +366,7 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
                      **({"registered_as": view(registered[(p, e)])}
                         if (p, e) in registered else {})} for p, e in outside]
     return {"held": held, "status": status, "standing": standing,
-            "block": _block(status, rows, expected, silent, unregistered),
+            "block": _block(status, rows, expected, silent, unregistered, changed),
             "reason": _silent_text(silent, len(expected)) if silent else None,
             "warning": " ".join(filter(None, (
                 _silent_text(silent, len(expected)) if silent else None,
@@ -296,7 +408,7 @@ def annotate(meters: list, reg: dict) -> None:
         m["register"] = reg["standing"][(m["metering_point"], m["entity_id"])]
 
 
-def _block(status, rows, expected, silent, unregistered) -> dict:
+def _block(status, rows, expected, silent, unregistered, changed) -> dict:
     return {
         "status": status,
         "registered_meters": len(rows),
@@ -306,8 +418,21 @@ def _block(status, rows, expected, silent, unregistered) -> dict:
         "with_load_not_in_register_count": len(unregistered),
         "with_load_not_in_register": unregistered[:_LISTED],
         "note": _NOTE[status](len(unregistered)),
+        # The report is live: say which register it read, and when that last changed.
+        "register_read_as": "as_it_stands_now",
+        "register_last_changed_at": changed,
+        "register_read_note": _READ_NOTE,
     }
 
+
+_READ_NOTE = (
+    "The register is read as it stands now, not as it stood when the period ended or "
+    "when this report was last read: the hourly report is computed live, not frozen into "
+    "a run, so registering, retiring, correcting or withdrawing a meter changes this "
+    "report for every period that meter's days touch, past periods included. "
+    "register_last_changed_at is the latest such change (null: nothing was ever "
+    "registered); each meter's changes, with who made them, are at GET "
+    "/hourly/meters/{id}/history.")
 
 _NOTE = {
     NOT_VERIFIED: lambda _n: (
@@ -321,8 +446,10 @@ _NOTE = {
         f"{n} meter(s) with load in this period are not in the meter register for it "
         f"(see with_load_not_in_register). Their load is real and is counted. But a "
         f"register that lacks a meter that reported may lack one that did not, so which "
-        f"meters exist is not verified: register each (POST /hourly/meters), or correct "
-        f"its last active day (POST /hourly/meters/{{id}}/retire)."),
+        f"meters exist is not verified: register each (POST /hourly/meters); or, where "
+        f"a registration was meant to match it, correct that registration's metering "
+        f"point or entity as the load stores them, or its active days (POST "
+        f"/hourly/meters/{{id}}/correct)."),
     VERIFIED: lambda _n: (
         "Every meter with load in the period is in the meter register, and every "
         "registered meter active during any part of it is expected in every hour of it "
@@ -342,8 +469,13 @@ def _silent_text(silent: list, expected: int) -> str:
             f"period have no load data in it at all: {named}{more}; see "
             f"hour_coverage.meter_register. A registered meter is expected in every hour "
             f"of a period it was active in. If it was not active in this one, record its "
-            f"last active day (POST /hourly/meters/{{id}}/retire); if it was active and "
-            f"drew nothing, upload 0 kWh rows for its hours.")
+            f"last active day (POST /hourly/meters/{{id}}/retire) or correct the day it "
+            f"started (POST /hourly/meters/{{id}}/correct); if its load is stored under "
+            f"another metering point or entity (\"7\" is not \"007\"), correct the "
+            f"registration to match (POST /hourly/meters/{{id}}/correct); if it was never "
+            f"this organisation's meter, withdraw it (POST /hourly/meters/{{id}}/"
+            f"withdraw); if it was active and drew nothing, upload 0 kWh rows for its "
+            f"hours.")
 
 
 def _outside_text(unregistered: list) -> Optional[str]:
@@ -355,4 +487,6 @@ def _outside_text(unregistered: list) -> Optional[str]:
             if len(unregistered) > _NAMED else "")
     return (f"{len(unregistered)} meter(s) with load in this period are not in the meter "
             f"register for it: {named}{more}; see hour_coverage.meter_register. Their "
-            f"load is counted, but which meters exist is not verified.")
+            f"load is counted, but which meters exist is not verified. Register each "
+            f"(POST /hourly/meters), or correct the registration meant to match it (POST "
+            f"/hourly/meters/{{id}}/correct).")

@@ -32,6 +32,12 @@ period too, so an earlier period with no load for it has its total withheld, and
 response says so. An `active_from` after a day the file stores for a point it would
 register would make the meter inactive for load it holds, so it is refused, and nothing
 is stored or registered.
+
+The register is read through `registered_rows`, so a WITHDRAWN meter is absent: its point
+reads not_registered, and with register_meters=true it is registered again as a new row.
+Each registration writes the meter's `registered` revision (who imported it, from
+`attribution.actor_fields`, and a reason saying a Green Button import registered it), so
+its history is complete from the start.
 """
 import logging
 from datetime import timedelta
@@ -54,8 +60,10 @@ def after_import(db, organisation_id: int, stored: list,
                  registration: Optional[dict] = None) -> dict:
     """The `meter_register` block for the rows an import stored ({"metering_point",
     "hour_start"}, no entity). With `registration` ({"active_from": YYYY-MM-DD or None,
-    "actor", "now"}), every stored point not yet registered is registered first, without
-    committing. RegisterRefused if one cannot be: the caller then stores nothing."""
+    "actor", "actor_user_id", "source_file", "now"}), every stored point not yet
+    registered (a withdrawn meter is not) is registered first, with its `registered`
+    revision, without committing. RegisterRefused if one cannot be: the caller then
+    stores nothing."""
     hours = {}
     for r in stored:
         hours.setdefault(r["metering_point"], []).append(r["hour_start"])
@@ -71,11 +79,14 @@ def after_import(db, organisation_id: int, stored: list,
             try:
                 m = add(db, organisation_id, metering_point=p, entity_id=None, label=None,
                         active_from=registration["active_from"], active_to=None,
+                        reason=_revision_reason(registration["source_file"]),
+                        actor=registration["actor"],
+                        actor_user_id=registration["actor_user_id"],
                         now=registration["now"])
             except RegisterRefused as exc:
                 if exc.status != 409:
                     raise
-                refused[p] = exc.detail     # held by a row the register does not read
+                refused[p] = exc.detail     # a live row registered since it was read
                 continue
             new.append(p)
             log.info("hourly meter registered", extra={"fields": {
@@ -110,6 +121,14 @@ def after_import(db, organisation_id: int, stored: list,
 
 def _by_key(rows: list) -> dict:
     return {(meter_of(m.metering_point), m.entity_id): m for m in rows}
+
+
+def _revision_reason(source_file: Optional[str]) -> str:
+    """The `registered` revision's reason: where the registration came from."""
+    named = f"file {source_file!r}" if source_file else "a file with no name"
+    return (f"registered by a Green Button import (POST /hourly/loads/green_button "
+            f"register_meters=true) of {named}, under the metering point the import "
+            f"stored the usage point's hours as")
 
 
 def _refuse_a_start_after_the_load(todo: list, hours: dict, start: Optional[str]) -> None:

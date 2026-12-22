@@ -67,13 +67,24 @@ produced.
   with no rows in the period is seen only through the meter register
   (`POST /hourly/meters`): every registered meter active in the period is
   expected too, and with no register every statement of completeness says
-  `meter_set: "not_verified"`. A report with no load to score still names
-  every registered meter it expected; a period with no hours (not found, no
-  usable dates) says `meter_set: null`, which cannot be judged. A Green Button
-  import reports where each metering point it stored stands in the register
-  (registered, registered for other dates, or not registered), names an
-  unregistered one exactly as stored, and with `register_meters=true` (and
-  `active_from`) registers it in the same transaction as the load.
+  `meter_set: "not_verified"`. A registration is corrected with
+  `POST /hourly/meters/{id}/correct` (a mistyped point, the wrong entity, wrong
+  active days; `active_to: null` un-retires) and one made in error is withdrawn
+  with `POST /hourly/meters/{id}/withdraw` (in no period's register, its row
+  kept, its point free to register again); both need a reason. Every change,
+  registration and retirement included, is an append-only revision naming who
+  made it and each field before and after (`GET /hourly/meters/{id}/history`;
+  a meter registered before revisions were kept says its history is
+  incomplete). The report reads the register as it stands now, so a correction
+  changes past periods too, and `hour_coverage.meter_register` says when the
+  register last changed. A report with no load to score still names every
+  registered meter it expected; a period with no hours (not found, no usable
+  dates) says `meter_set: null`, which cannot be judged. A Green Button import
+  reports where each metering point it stored stands in the register
+  (registered, registered for other dates, or not registered; a withdrawn
+  meter is not registered), names an unregistered one exactly as stored, and
+  with `register_meters=true` (and `active_from`) registers it in the same
+  transaction as the load, as a `registered` revision naming who imported it.
 - **PACT Pathfinder v3, both sides** — import and validate a supplier's product
   carbon footprint and materialise it as a `supplier_specific` factor (which on
   a real portfolio moved the uncertainty band from ±195.6% to ±10.3%), and serve
