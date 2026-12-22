@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, isAuthError, Settings } from "../api";
+import { api, isSessionGone, Settings } from "../api";
 import type { Page } from "../App";
 import { SESSION_GONE } from "./Home";
 
@@ -46,7 +46,7 @@ export default function Upload({ settings, onChanged, go, onAuthError }:
     setBusy("upload"); setError(null); setResult(null);
     try { setResult(await api.upload(settings, f)); onChanged(); }
     catch (e: any) {
-      if (isAuthError(e)) { onAuthError(SESSION_GONE); return; }
+      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
       setError(e.message);
     }
     setBusy(null);
@@ -56,7 +56,7 @@ export default function Upload({ settings, onChanged, go, onAuthError }:
     setBusy("demo"); setError(null);
     try { await api.seedDemo(settings); onChanged(); go("footprint"); }
     catch (e: any) {
-      if (isAuthError(e)) { onAuthError(SESSION_GONE); return; }
+      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
       setError(e.message);
     }
     setBusy(null);

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, isAuthError, Settings } from "../api";
+import { api, isSessionGone, Settings } from "../api";
 import type { Page } from "../App";
 
 export const SESSION_GONE =
@@ -31,7 +31,7 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
     setSeeding(true); setError(null);
     try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
     catch (e: any) {
-      if (isAuthError(e)) { onAuthError(SESSION_GONE); return; }
+      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
       setError(e.message);
     }
     setSeeding(false);
