@@ -16,15 +16,36 @@ TOKEN_EXPIRY_MARGIN_SECONDS = 60
 MAX_TOKEN_LIFETIME_SECONDS = 365 * 24 * 3600
 MAX_TOKEN_TYPE_CHARS = 20           # "Bearer", "DPoP", "N_A": a token_type is a short word
 _TOKEN_TYPE = re.compile(r"[A-Za-z0-9._~+/-]+")
+# What `Authorization: Bearer <token>` can carry: one header line of visible ASCII. RFC
+# 6750 section 2.1's b64token is narrower; anything visible is let through, so a partner
+# whose tokens hold, say, '!' is not refused for a token its own server accepts.
+_SENDABLE = re.compile(r"[\x21-\x7e]+")
 
 
 class TokenResponseUnusable(Exception):
     """A 2xx token answer that issued no usable bearer token. `missing` says what was
-    wrong in words of our own: nothing of the body but a short, plain token_type."""
+    wrong in words of our own: nothing of the body but a short, plain token_type.
+    `unsendable` marks a token that WAS issued but cannot be put in a header."""
 
-    def __init__(self, missing: str):
+    def __init__(self, missing: str, unsendable: bool = False):
         super().__init__(missing)
         self.missing = missing
+        self.unsendable = unsendable
+
+
+def _unsendable(token: str) -> Optional[str]:
+    """What in `token` no Authorization header can carry, in words, or None. A line break
+    ends the header line (or, before a space, folds it into an obsolete continuation the
+    partner must reject or unfold into a different credential); a space splits it; a character outside ASCII is
+    not one a bearer token may hold, and past Latin-1 cannot even be written. Nothing of
+    the token itself is said."""
+    if _SENDABLE.fullmatch(token):
+        return None
+    kinds = (("a line break", lambda c: c in "\r\n"),
+             ("a control character", lambda c: (c < " " and c not in "\r\n") or c == "\x7f"),
+             ("a space", lambda c: c == " "),
+             ("a character outside ASCII", lambda c: c > "\x7f"))
+    return " and ".join(name for name, hit in kinds if any(map(hit, token)))
 
 
 def _shown_type(ttype) -> str:
@@ -39,7 +60,10 @@ def read_token_response(resp) -> tuple:
     """(access_token, expires_in or None) from a 2xx token answer whose body arrived, or
     TokenResponseUnusable. RFC 6749 section 5.1: a JSON object with a non-empty
     `access_token`; a `token_type` other than bearer (any case) is refused, an absent one
-    is read as bearer. An unreadable `expires_in` is None (NaN included), a negative one
+    is read as bearer. A token the Authorization header cannot carry is refused HERE, at
+    the boundary: sent on, a line break made the request raise and the event retry for
+    ever as a transport error, a folded one went out malformed, and one outside Latin-1
+    was blamed on the event URL. An unreadable `expires_in` is None (NaN included), a negative one
     (-Infinity included) 0, and one past MAX_TOKEN_LIFETIME_SECONDS (Infinity, or a
     number too large to add to a datetime) is capped there: an answer the worker cannot
     do arithmetic on must never raise out of the run and stop every partner's delivery."""
@@ -57,6 +81,10 @@ def read_token_response(resp) -> tuple:
     ttype = doc.get("token_type")
     if ttype is not None and str(ttype).lower() != "bearer":
         raise TokenResponseUnusable(_shown_type(ttype))
+    bad = _unsendable(token)
+    if bad:
+        raise TokenResponseUnusable(f"an access_token holding {bad}, which no "
+                                    f"Authorization header can carry", unsendable=True)
     expires_in = doc.get("expires_in")
     try:
         expires_in = int(expires_in) if expires_in is not None else None

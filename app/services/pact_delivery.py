@@ -220,11 +220,16 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tupl
     except TokenResponseUnusable as bad:       # the body and any token stay unrecorded
         size = f"{'more than ' if resp.truncated else ''}{len(resp.body)} bytes"
         ctype = media_type(getattr(resp, "content_type", None))
+        fix = (("it issued a token that cannot be sent, so the event was not sent: the "
+                "partner's token endpoint must issue visible-ASCII tokens (RFC 6750 "
+                "section 2.1); once it does, or token_url is corrected, PUT "
+                "/pact/clients/{client_id}/recipient again to release what it held")
+               if bad.unsendable else
+               ("it issued no bearer token, so the event was not sent: correct this "
+                "partner's token_url (PUT /pact/clients/{client_id}/recipient)"))
         raise _Stop("token", "configuration", "token_response_invalid",
                     f"token endpoint answered {resp.status} with {ctype} and {size}, "
-                    f"{bad.missing}; it issued no bearer token, so the event was not sent: "
-                    f"correct this partner's token_url "
-                    f"(PUT /pact/clients/{{client_id}}/recipient)", resp.status) from None
+                    f"{bad.missing}; {fix}", resp.status) from None
 
 
 def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
