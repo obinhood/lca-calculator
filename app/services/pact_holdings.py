@@ -258,7 +258,8 @@ def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
       dead           retries exhausted, or abandoned 72 hours after acceptance: every
                      failure was transient, so it is REVIVED.
       undeliverable  blocked on configuration (no endpoint, rejected credentials, a
-                     redirect). Sent again unchanged it fails again, so it is revived
+                     redirect, a token endpoint that issued no usable token). Sent
+                     again unchanged it fails again, so it is revived
                      only if the partner's recipient endpoint was configured
                      (`PactRecipientEndpoint.updated_at`, written by every PUT) AFTER the
                      row closed. A fix this database cannot see — the encryption key set
