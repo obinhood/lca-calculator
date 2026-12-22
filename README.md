@@ -99,7 +99,9 @@ produced.
   the product and NAICS the establishment. A tenant maps its own chart of accounts
   to UNSPSC, CPC or NAICS (`POST /crosswalks/own`): the table answers that
   organisation's lookups only, and every frozen line names the table each hop used
-  and, for the organisation's own table, who added each row that answered it.
+  and, for the organisation's own table, who added each row that answered it. A
+  version registered by mistake is retired (`POST /crosswalks/own/{id}/retire`,
+  with a reason): unpinned hops take the newest live version, and no frozen run moves.
 - **Spend-based** normalisation with inflation and price-basis adjustment.
 
 ### Data quality and uncertainty
