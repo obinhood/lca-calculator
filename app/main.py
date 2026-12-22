@@ -4580,7 +4580,9 @@ def upload_hourly_load(file: UploadFile = File(...),
 def upload_green_button_load(file: UploadFile = File(...),
                              grid_region: Optional[str] = Query(None),
                              metering_point: Optional[str] = Query(None),
-                             org: Organisation = Depends(current_org),
+                             register_meters: bool = Query(False),
+                             active_from: Optional[str] = Query(None),
+                             principal: "Principal" = Depends(current_principal),
                              db: Session = Depends(get_db)):
     """Import a utility's Green Button "Download My Data" file (NAESB ESPI Atom XML).
 
@@ -4594,7 +4596,29 @@ def upload_green_button_load(file: UploadFile = File(...),
     row rule as the CSV upload. Everything else — export, net, demand, cumulative
     registers, partial or overlapping hours — is reported, never stored as zero. A file
     that yields no storable hour is refused (422) with the reasons, and stores nothing.
+
+    THE METER REGISTER. `meter_register` says whether the organisation has one and, for
+    each metering point stored, its standing relative to the hours stored there:
+    `registered`, `registered_for_other_dates` or `not_registered`. The hourly report
+    matches load to registered meters exactly by metering point (and entity, which
+    Green Button load never carries), so with a register a point that is not registered
+    is named in `warning` exactly as stored. `register_meters=true` registers every
+    stored point not yet registered, with no entity and `active_from` (YYYY-MM-DD,
+    validated as POST /hourly/meters validates it) if given, in the import's own
+    transaction: a refused file registers nothing, a refused source is never registered,
+    and a point already registered is reported, never a 409. With no `active_from` the
+    register expects the meter in every earlier period too, so an earlier period with no
+    load for it has its total withheld; the response says so. `active_from` without
+    `register_meters=true`, or after a day the file stores for a point it would register,
+    is refused and nothing is stored. A withdrawn meter is not in the register: its point
+    reads `not_registered`, and `register_meters=true` registers it again as a new meter.
+    Each meter registered here gets its `registered` revision (GET /hourly/meters/{id}/
+    history) naming who imported it and that a Green Button import registered it. Same
+    write gate as the other hourly writes.
     """
+    from .services import hourly_meter_register as register
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
     from .services.green_button import MAX_BYTES, GreenButtonError
     from .services.green_button_import import import_green_button
     region = (grid_region or "").strip()
@@ -4604,17 +4628,33 @@ def upload_green_button_load(file: UploadFile = File(...),
             detail="grid_region is required: the Green Button (ESPI) format does not carry "
                    "the grid region, and load without one can never be matched to a "
                    "certificate")
+    if active_from is not None and not register_meters:
+        raise HTTPException(status_code=400, detail=(
+            "active_from applies only to meters this import registers: pass "
+            "register_meters=true with it, or leave it out"))
+    try:
+        start = register.parse_day(active_from, "active_from")
+    except register.RegisterRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
     raw = file.file.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_BYTES} bytes; "
                             "download a shorter date range from the utility")
+    actor, actor_user_id = actor_fields(principal)
     try:
-        report = import_green_button(db, org.id, raw, filename=file.filename,
-                                     grid_region=region,
-                                     metering_point=(metering_point or "").strip() or None)
+        report = import_green_button(
+            db, principal.org.id, raw, filename=file.filename, grid_region=region,
+            metering_point=(metering_point or "").strip() or None,
+            registration=({"active_from": start, "actor": actor,
+                           "actor_user_id": actor_user_id, "source_file": file.filename,
+                           "now": _utcnow_iso()} if register_meters else None))
     except GreenButtonError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Green Button file refused: {exc}")
+    except register.RegisterRefused as exc:
+        db.rollback()
+        raise HTTPException(status_code=exc.status,
+                            detail=f"nothing imported or registered: {exc.detail}")
     if not report["accepted"]:
         db.rollback()
         _refuse(422, "nothing imported: " + report["nothing_imported_reason"], **report)
@@ -4725,7 +4765,10 @@ def register_hourly_meter(request: Request, metering_point: Optional[str] = Quer
     says `meter_set: "not_verified"`.
 
     `metering_point` is the id as the load rows store it, entity as they store it (CSV
-    and Green Button uploads store no entity, so leave `entity_id` out to match them).
+    and Green Button uploads store no entity, so leave `entity_id` out to match them). A
+    Green Button import names each point it stored and registers them exactly as stored
+    with `register_meters=true` (POST /hourly/loads/green_button), so its long derived
+    href need not be copied here by hand.
     `active_from` / `active_to` are inclusive days, YYYY-MM-DD; with no `active_from`
     the meter is expected in every period up to `active_to`. `label` travels in the JSON
     body. Same write gate as the other hourly configuration writes.
@@ -4887,7 +4930,9 @@ def get_hourly_scope2(reporting_period_id: int, include_hours: bool = False,
     the period has a row in every hour of it, and every hour is priced; a meter that
     drew nothing in an hour is completed with an explicit 0 kWh row), hour coverage
     per meter, and every reason a certificate did not count. A PARALLEL method: the
-    annual location and market figures on the run are untouched.
+    annual location and market figures on the run are untouched. A report with no load
+    to score still checks the meter register for the period and names each registered
+    meter it expected; a period that cannot be scoped says `meter_set: null`.
     """
     from .services.hourly_scope2 import match
     result = match(db, org.id, reporting_period_id)

@@ -37,6 +37,17 @@ made it and each changed field's value before and after. The hourly report is co
 live, not frozen into a run, so a change to the register changes the report for every
 period it touches, past periods included; the report says when the register last
 changed.
+
+A REPORT THAT IS NOT AVAILABLE
+With no load scored in a period, the register is still checked for it: the reason names
+every registered meter it expected, and `meter_set` is labelled as it is elsewhere. A
+period with no hours (not found, no usable dates) cannot be scoped, so `meter_set` is
+null: unknown, never verified.
+
+REGISTERED AS PART OF SOMETHING ELSE
+`add` registers a meter, with its `registered` revision, WITHOUT committing: a Green
+Button import (green_button_register) registers the points it stored in the import's own
+transaction, so a refused file registers nothing. `register` is `add` and a commit.
 """
 import json
 import logging
@@ -224,6 +235,30 @@ def register(db: Session, organisation_id: int, *, metering_point: Optional[str]
              now: str) -> dict:
     """Add a meter to the organisation's register, with a `registered` revision naming
     who did. RegisterRefused on bad input."""
+    try:
+        m = add(db, organisation_id, metering_point=metering_point, entity_id=entity_id,
+                label=label, active_from=active_from, active_to=active_to, reason=None,
+                actor=actor, actor_user_id=actor_user_id, now=now)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise RegisterRefused(409, f"{_name(text_cell(metering_point), entity_id)} is "
+                                   f"already registered")
+    db.refresh(m)
+    log.info("hourly meter registered", extra={"fields": {
+        "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor}})
+    return view(m)
+
+
+def add(db: Session, organisation_id: int, *, metering_point: Optional[str],
+        entity_id: Optional[int], label: Optional[str], active_from: Optional[str],
+        active_to: Optional[str], reason: Optional[str], actor: str,
+        actor_user_id: Optional[int], now: str) -> HourlyMeter:
+    """Validate and add a meter with its `registered` revision, in the caller's
+    transaction and WITHOUT committing, so a write that registers meters as part of
+    something else (a Green Button import) keeps both or neither. Flushed, so it has its
+    id. RegisterRefused on bad input; IntegrityError if the live-point index refuses it
+    at flush. The caller commits, and logs who registered it."""
     point = valid_point(metering_point)
     label = valid_label(label)
     start, stop = parse_day(active_from, "active_from"), parse_day(active_to, "active_to")
@@ -239,21 +274,14 @@ def register(db: Session, organisation_id: int, *, metering_point: Optional[str]
                     metering_point=point, label=label, active_from=start,
                     active_to=stop, created_at=now)
     db.add(m)
-    try:
-        db.flush()
-        record(db, m, "registered", {
-            k: {"before": None, "after": v} for k, v in (
-                ("metering_point", point), ("entity_id", entity_id), ("label", label),
-                ("active_from", start), ("active_to", stop)) if v is not None},
-            reason=None, actor=actor, actor_user_id=actor_user_id, now=now)
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise RegisterRefused(409, f"{_name(point, entity_id)} is already registered")
-    db.refresh(m)
-    log.info("hourly meter registered", extra={"fields": {
-        "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor}})
-    return view(m)
+    db.flush()
+    record(db, m, "registered", {
+        k: {"before": None, "after": v} for k, v in (
+            ("metering_point", point), ("entity_id", entity_id), ("label", label),
+            ("active_from", start), ("active_to", stop)) if v is not None},
+        reason=reason, actor=actor, actor_user_id=actor_user_id, now=now)
+    db.flush()
+    return m
 
 
 def retire(db: Session, organisation_id: int, meter_id: int, *,
@@ -348,6 +376,28 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
 def labels(reg: dict) -> dict:
     """Spliced beside every statement of completeness in the hourly payload."""
     return {"meter_set": reg["status"], "meter_set_note": _SET_NOTE[reg["status"]]}
+
+
+def unavailable_coverage(reg: dict) -> dict:
+    """`hour_coverage` of a report that is not available: no hour is scored, but the
+    register is still checked for the period, so the meters it expected are named."""
+    return {**labels(reg), "meter_register": reg["block"], "warning": reg["warning"]}
+
+
+_UNSCOPED = {
+    "not_found": "there is no such reporting period for this organisation",
+    "no_dates": "the reporting period has no usable start/end date",
+}
+
+
+def unscoped_labels(why: str) -> dict:
+    """`meter_set` of a report whose period has no hours: which registered meters were
+    active in it cannot be determined, so the meter set is not judged at all. NULL, never
+    `verified_against_register` and never `not_verified`: it is unknown, not checked."""
+    return {"meter_set": None, "meter_set_note": (
+        f"cannot be judged: {_UNSCOPED[why]}, so which meters were expected in it, "
+        f"registered or not, cannot be determined; nothing here is checked against the "
+        f"meter register")}
 
 
 def annotate(meters: list, reg: dict) -> None:

@@ -32,6 +32,7 @@ from typing import Optional
 
 from ..models import HourlyLoad
 from .green_button import SOURCE_FORMAT, parse_green_button
+from .green_button_register import after_import
 from .hourly_load_store import hours_not_stored_once, store_load_row
 
 SAME, AMBIGUOUS, DIFFERENT = "same", "ambiguous", "different"
@@ -126,9 +127,14 @@ def nothing_imported_reason(parsed: dict) -> str:
 
 
 def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optional[str],
-                        grid_region: str, metering_point: Optional[str] = None) -> dict:
+                        grid_region: str, metering_point: Optional[str] = None,
+                        registration: Optional[dict] = None) -> dict:
     """Parse, decide per source, then store every complete hour. Does not commit: the
-    caller commits only when something was accepted, so a refused file leaves nothing."""
+    caller commits only when something was accepted, so a refused file leaves nothing.
+
+    `meter_register` is each stored point's standing in the meter register; with
+    `registration` the points not yet registered are registered in the same transaction
+    (green_button_register). RegisterRefused if one cannot be."""
     parsed = parse_green_button(raw, metering_point)
     named = metering_point is not None
     stored_sources = _stored_sources(db, organisation_id)
@@ -189,6 +195,8 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
         "grid_region": grid_region,
         "metering_points": sorted({r["metering_point"] for r in stored}),
         "metering_point_named_by_caller": named,
+        "meter_register": (after_import(db, organisation_id, stored, registration)
+                           if stored else None),
         "first_hour": hours[0] if hours else None,
         "last_hour": hours[-1] if hours else None,
         "kwh_imported": float(sum(Decimal(repr(r["kwh"])) for r in stored)),

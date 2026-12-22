@@ -72,7 +72,9 @@ from .hourly_certificates import (
     held as certificates_held, in_unscored_hours, reconcile, unavailable,
 )
 # Which meters the organisation HAS, so a meter that sent nothing is still expected.
-from .hourly_meter_register import annotate, check as check_register, labels
+from .hourly_meter_register import (
+    annotate, check as check_register, labels, unavailable_coverage, unscoped_labels,
+)
 
 HOURLY_SCOPE2_VERSION = "s2h-v1"
 
@@ -100,6 +102,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     if period is None:
         return {"available": False,
                 "reason": f"reporting period {period_id} not found for this organisation",
+                **unscoped_labels("not_found"),
                 "certificates": unavailable(db, organisation_id, period_id,
                                             unscoped="not_found")}
 
@@ -109,6 +112,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         return {"available": False, "period_id": period_id,
                 "reason": "the reporting period has no usable start/end date; hourly "
                           "matching cannot be scoped without one",
+                **unscoped_labels("no_dates"),
                 "certificates": unavailable(db, organisation_id, period_id,
                                             unscoped="no_dates")}
     # ReportingPeriod.end_date is an INCLUSIVE day; the hour window runs to the end
@@ -119,22 +123,29 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         db, organisation_id, start, end)
     ambiguous_rows = [a for h in sorted(ambiguous) for a in ambiguous[h]]
     if not loads:
+        # No hour is scored, but the period has hours: the register still says which
+        # meters were expected in it, and the reason names each one that sent nothing.
+        reg = check_register(db, organisation_id, start, end, held)
         return {"available": False, "period_id": period_id,
-                "reason": ("every hour of load data in this period is withheld as "
-                           "ambiguous (see ambiguous_load); nothing can be scored until "
-                           "each meter-hour is stored once, on the hour, under one "
-                           "id — and two different meters whose ids may be rewrites "
-                           "of each other are renamed apart") if ambiguous
-                          else (f"no readable hourly load data for this period; "
-                                f"{len(unreadable)} stored load row(s) have an hour_start "
-                                f"that cannot be read and may belong to it (see "
-                                f"malformed_load).") if unreadable
-                          else ("no hourly load data for this period; an hourly Scope 2 "
-                                "figure cannot be derived from annual consumption."),
+                "reason": " ".join(filter(None, (
+                    ("every hour of load data in this period is withheld as "
+                     "ambiguous (see ambiguous_load); nothing can be scored until "
+                     "each meter-hour is stored once, on the hour, under one "
+                     "id — and two different meters whose ids may be rewrites "
+                     "of each other are renamed apart") if ambiguous
+                    else (f"no readable hourly load data for this period; "
+                          f"{len(unreadable)} stored load row(s) have an hour_start "
+                          f"that cannot be read and may belong to it (see "
+                          f"malformed_load).") if unreadable
+                    else ("no hourly load data for this period; an hourly Scope 2 "
+                          "figure cannot be derived from annual consumption."),
+                    reg["reason"]))),
                 "malformed_load_rows": len(unreadable),
                 "malformed_load": unreadable[:50],
                 "ambiguous_hours": len(ambiguous),
                 "ambiguous_load": ambiguous_rows[:50],
+                **labels(reg),
+                "hour_coverage": unavailable_coverage(reg),
                 "certificates": unavailable(db, organisation_id, period_id, start, end,
                                             ambiguous)}
 
