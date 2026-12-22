@@ -117,7 +117,11 @@ def test_the_target_is_recorded_as_scheme_and_host_never_path_or_query(env, stag
             f"https://moved.partner.example:8443 (path and query not recorded)")
     recorded = _recorded(env, row.id)
     assert recorded[0].startswith(want), recorded[0]
-    for text in recorded + [caplog.text]:
+    # Every log record WHOLE: caplog.text renders the message alone, not the
+    # extra={"fields": ...} this app logs with, so a target logged there would not show.
+    logged = "\n".join(repr(vars(r)) for r in caplog.records)
+    assert "'last_error_class': 'redirect_not_followed'" in logged      # sees the fields
+    for text in recorded + [logged]:
         for needle in (IN_QUERY, IN_PATH, "access_token", "frag", SECRET):
             assert needle not in (text or ""), (needle, text)
 
