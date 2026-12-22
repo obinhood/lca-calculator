@@ -95,13 +95,11 @@ which is what the stable CloudEvents id is for.
 NOTHING SECRET LEAVES THIS MODULE: no secret, token, header or response body is logged
 or written to an attempt. `detail` is text composed here, with at most a redirect's host.
 """
-import base64
 import json
 import logging
 import time
 from datetime import datetime, timedelta
 from typing import Callable, List, Optional
-from urllib.parse import quote_plus
 
 from sqlalchemy.orm import Session
 
@@ -109,6 +107,7 @@ from ..models import (Organisation, PactClient, PactDeliveryAttempt, PactOutboun
                       PactRecipientEndpoint, organisation_accepts_credentials)
 from .outbound_http import (DestinationRefused, ResolutionFailed, TransportError,
                             default_resolver, redirect_target, vet_destination)
+from .pact_tokens import Tokens, basic_credentials
 from .pact_outbound import (ABANDON_AFTER_SECONDS, ABANDONED_ERROR_CLASS,
                             HELD_ERROR_CLASS, iso)
 from .secret_box import (SecretKeyUnavailable, SecretUndecryptable,
@@ -120,7 +119,6 @@ BACKOFF_SECONDS = (60, 300, 1800, 7200, 21600, 43200, 86400)
 MAX_ATTEMPTS = len(BACKOFF_SECONDS) + 1
 LEASE_SECONDS = 300
 HOLD_RECHECK_SECONDS = 900          # a held row (organisation revoked) is re-checked after
-TOKEN_EXPIRY_MARGIN_SECONDS = 60
 HELD_REASON = ("held, nothing sent: this organisation's access is revoked (POST "
                "/organisations/revoke_key). It goes once that is lifted, or is abandoned "
                "72 hours after acceptance.")
@@ -194,42 +192,6 @@ def _vet(stage: str, url: str, resolver):
         raise _Stop("preflight", "retry", "dns", f"{stage} URL: {exc}") from None
 
 
-def basic_credentials(client_id: str, secret: str) -> str:
-    """The Authorization value for the client-credentials grant. RFC 6749 section 2.3.1:
-    each half is form-urlencoded BEFORE being joined with ':' and base64-encoded, so a
-    secret holding '+', '%' or ':' arrives intact at a conforming server."""
-    raw = f"{quote_plus(client_id, safe='')}:{quote_plus(secret, safe='')}"
-    return "Basic " + base64.b64encode(raw.encode("utf-8")).decode("ascii")
-
-
-class _Tokens:
-    """Per-run bearer tokens, keyed by endpoint, each valid until its `expires_in` (less a
-    margin) runs out. A token without `expires_in` lives for the run; a 401 drops it."""
-
-    def __init__(self):
-        self._held = {}
-
-    def get(self, key, at: datetime) -> Optional[str]:
-        held = self._held.get(key)
-        if held is None:
-            return None
-        token, until = held
-        if until is not None and at >= until:
-            del self._held[key]
-            return None
-        return token
-
-    def put(self, key, token: str, expires_in: Optional[int], at: datetime) -> None:
-        until = None
-        if expires_in is not None:
-            margin = min(TOKEN_EXPIRY_MARGIN_SECONDS, expires_in // 2)
-            until = at + timedelta(seconds=max(0, expires_in - margin))
-        self._held[key] = (token, until)
-
-    def drop(self, key) -> None:
-        self._held.pop(key, None)
-
-
 def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tuple:
     """(access_token, expires_in or None), or _Stop."""
     resp = _post(transport, "token", dest,
@@ -268,7 +230,7 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tupl
 
 
 def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
-             tokens: _Tokens, clock) -> tuple:
+             tokens: Tokens, clock) -> tuple:
     """Run one attempt. Returns (status_code, body_error) on delivery; raises _Stop."""
     client = db.get(PactClient, row.pact_client_id)
     if client is None or client.revoked:
@@ -465,7 +427,7 @@ def deliver_due(db: Session, now: datetime, transport, *,
     summary = {"attempted": 0, "delivered": 0, "retry_scheduled": 0, "failed": 0,
                "dead": 0, "undeliverable": 0, "abandoned": 0, "held": 0, "lease_lost": 0,
                "skipped_claimed_elsewhere": 0}
-    tokens = _Tokens()
+    tokens = Tokens()
     for row_id, seen_next in due:
         started = clock()
         lease = iso(started + timedelta(seconds=LEASE_SECONDS))
