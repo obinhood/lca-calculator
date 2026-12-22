@@ -1,0 +1,296 @@
+"""A tenant's OWN crosswalk: its chart of accounts mapped to UNSPSC, CPC, NAICS and the rest.
+
+Concordances between published schemes are platform reference data (services/crosswalk.py,
+admin-gated). The first hop of a spend line's chain is a different object. GL 6100
+"Office supplies" -> UNSPSC 44121600 is the PREPARER's judgement about its own ledger, and
+no publisher can supply it. Until this module a tenant had nowhere to record it, so a
+declared chain starting at CHART_OF_ACCOUNTS had no table to resolve against and its line
+was reported as carrying unquantified crosswalk error.
+
+THE RULES, each enforced here or by the schema:
+
+  * FROM CHART_OF_ACCOUNTS ONLY, to any other scheme. Every other pair stays platform
+    reference data: a tenant registering CPA -> CPC would be publishing a concordance
+    (and the CHECK `ck_crosswalk_tenant_from_coa` refuses such a row outright).
+  * VISIBLE TO ITS ORGANISATION ONLY. Every read and write here filters on the caller's
+    organisation, and another tenant's table id is 404, never 403, so a table's existence
+    is not disclosed.
+  * OWN SHADOWS PLATFORM, ENTIRELY (`select_table`). When an organisation has any table for
+    a pair, a hop for that pair resolves against its own tables only. A pinned version it
+    does not have is UNRESOLVED, never answered by a platform table: the preparer named
+    the table, and a different one silently answering is the failure version pinning
+    exists to stop. With none of its own, the platform tables answer, as before. Every
+    other hop, and every caller that passes no organisation, reads platform tables only,
+    so no input reaches another organisation's table.
+  * ATTRIBUTED, ADD-ONLY. The table records who registered it, each row who added it and
+    when (`attribution.actor_fields`). There is no edit or delete: a frozen run may rest
+    on a row, so a changed mapping is a new table version.
+  * A BATCH IS ALL OR NOTHING (`validate_rows`). One malformed row refuses the batch with
+    every bad row named, and nothing is added. A row already in the table is reported as
+    already present and left unchanged. The platform's own row endpoint applies the same
+    rules.
+"""
+from typing import Optional
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ..models import Crosswalk, CrosswalkMapping
+from .crosswalk import SCHEMES, _norm, hop_family_verdict
+from .lifecycle import paginate, safe_row
+
+TENANT_FROM_SCHEME = "CHART_OF_ACCOUNTS"
+OWNER_PLATFORM = "platform"
+OWNER_ORGANISATION = "organisation"
+
+MAX_ROWS_PER_BATCH = 5000
+MAX_CODE_LENGTH = 64
+MAX_NOTE_LENGTH = 2000
+MAX_LABEL_LENGTH = 200       # source, licence, table_version
+MAX_URL_LENGTH = 2000
+ROW_KEYS = frozenset(("from_code", "to_code", "partial", "note"))
+
+
+class CrosswalkRefused(Exception):
+    """A refusal with its HTTP status and the context a caller acts on."""
+
+    def __init__(self, status: int, message: str, **context):
+        super().__init__(message)
+        self.status, self.message, self.context = status, message, context
+
+
+# --- which table a hop resolves against -------------------------------------------------
+
+def select_table(db: Session, from_scheme: str, to_scheme: str,
+                 table_version: Optional[str], org_id: Optional[int]):
+    """(table or None, owner or None, reason when None). Schemes arrive normalised.
+
+    The ONE place resolution decides whose table answers. Platform reads always carry
+    `organisation_id IS NULL`, so a caller with no organisation, or a hop not from the
+    chart of accounts, can never reach a tenant's table.
+    """
+    if from_scheme == TENANT_FROM_SCHEME and org_id is not None:
+        own = db.query(Crosswalk).filter(Crosswalk.organisation_id == org_id,
+                                         Crosswalk.from_scheme == from_scheme,
+                                         Crosswalk.to_scheme == to_scheme)
+        if own.first() is not None:
+            if table_version:
+                own = own.filter(Crosswalk.table_version == table_version)
+            xw = own.order_by(Crosswalk.id.desc()).first()
+            if xw is None:
+                return None, OWNER_ORGANISATION, (
+                    f"this organisation's own {from_scheme} -> {to_scheme} table has no "
+                    f"version {table_version!r}. A platform table is never substituted "
+                    f"for an organisation's own: register that version, or pin one it has")
+            return xw, OWNER_ORGANISATION, None
+    q = db.query(Crosswalk).filter(Crosswalk.organisation_id.is_(None),
+                                   Crosswalk.from_scheme == from_scheme,
+                                   Crosswalk.to_scheme == to_scheme)
+    if table_version:
+        q = q.filter(Crosswalk.table_version == table_version)
+    xw = q.order_by(Crosswalk.id.desc()).first()
+    if xw is None:
+        return None, None, (f"no registered {from_scheme} -> {to_scheme} crosswalk"
+                            f"{f' at version {table_version}' if table_version else ''}")
+    return xw, OWNER_PLATFORM, None
+
+
+# --- rows: validated as a batch, added once ---------------------------------------------
+
+def _code_problem(key: str, value) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return f"{key} must be a non-empty string"
+    if len(value.strip()) > MAX_CODE_LENGTH:
+        return f"{key} is longer than {MAX_CODE_LENGTH} characters"
+    if not value.strip().isprintable():
+        return f"{key} contains a control character"
+    return None
+
+
+def validate_rows(rows) -> list:
+    """The batch, normalised, or CrosswalkRefused(400) naming EVERY bad row.
+
+    Refused whole: skipping a bad row (as the platform endpoint once did) adds a table
+    the preparer believes complete with a hole in it. An unknown key is refused too, so
+    a misspelt `partial` cannot turn a qualified row into a clean correspondence.
+    """
+    shape = "a JSON array of {from_code, to_code, partial?, note?} objects"
+    if not isinstance(rows, list) or not rows:
+        raise CrosswalkRefused(400, f"body must be {shape}, with at least one row")
+    if len(rows) > MAX_ROWS_PER_BATCH:
+        raise CrosswalkRefused(400, f"at most {MAX_ROWS_PER_BATCH} rows per request; "
+                                    f"this one has {len(rows)} — send them in batches",
+                               max_rows=MAX_ROWS_PER_BATCH, rows=len(rows))
+    bad, out = [], []
+    for i, m in enumerate(rows):
+        if not isinstance(m, dict):
+            bad.append({"index": i, "problems": ["row must be a JSON object"]})
+            continue
+        problems = [p for p in (_code_problem("from_code", m.get("from_code")),
+                                _code_problem("to_code", m.get("to_code"))) if p]
+        partial = m.get("partial")
+        if partial is not None and not isinstance(partial, bool):
+            problems.append("partial must be true or false")
+        note = m.get("note")
+        if note is not None and (not isinstance(note, str) or len(note) > MAX_NOTE_LENGTH):
+            problems.append(f"note must be a string of at most {MAX_NOTE_LENGTH} characters")
+        unknown = sorted(str(k) for k in set(m) - ROW_KEYS)
+        if unknown:
+            problems.append(f"unknown keys {unknown}; a row carries only "
+                            f"{sorted(ROW_KEYS)}")
+        if problems:
+            bad.append({"index": i, "problems": problems})
+            continue
+        out.append({"from_code": _norm(m["from_code"]), "to_code": _norm(m["to_code"]),
+                    "partial": bool(partial), "note": note})
+    if bad:
+        raise CrosswalkRefused(
+            400, f"{len(bad)} of {len(rows)} rows are malformed (first at index "
+                 f"{bad[0]['index']}: {'; '.join(bad[0]['problems'])}); nothing was added",
+            bad_rows=bad[:100], bad_row_count=len(bad))
+    return out
+
+
+def insert_rows(db: Session, xw: Crosswalk, rows: list, *, now: str,
+                actor: Optional[str] = None, actor_user_id: Optional[int] = None) -> dict:
+    """Add the validated rows the table does not already hold; report the rest. Commits.
+
+    A row with the same (from_code, to_code) as one in the table is ALREADY PRESENT and the
+    stored row is left as it is, `partial` and `note` included: rows are add-only.
+    """
+    codes = sorted({r["from_code"] for r in rows})
+    held = set()
+    for i in range(0, len(codes), 500):          # SQLite's variable limit
+        held |= set(db.query(CrosswalkMapping.from_code, CrosswalkMapping.to_code).filter(
+            CrosswalkMapping.crosswalk_id == xw.id,
+            CrosswalkMapping.from_code.in_(codes[i:i + 500])).all())
+    added, present, repeated, seen = 0, [], [], set()
+    for r in rows:
+        key = (r["from_code"], r["to_code"])
+        pair = {"from_code": key[0], "to_code": key[1]}
+        if key in held:
+            present.append(pair)
+        elif key in seen:
+            repeated.append(pair)
+        else:
+            seen.add(key)
+            db.add(CrosswalkMapping(crosswalk_id=xw.id, from_code=key[0], to_code=key[1],
+                                    partial=r["partial"], note=r["note"], actor=actor,
+                                    actor_user_id=actor_user_id, created_at=now))
+            added += 1
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise CrosswalkRefused(
+            409, "another request added some of these rows at the same moment; nothing "
+                 "from this batch was added. Send it again: rows now in the table are "
+                 "reported as already present")
+    return {
+        "crosswalk_id": xw.id, "table_version": xw.table_version,
+        "added": added, "already_present": present, "repeated_in_batch": repeated,
+        "note": ("Rows are add-only: one already present was left exactly as stored. To "
+                 "change a mapping, register a new table version.")
+        if present or repeated else None,
+    }
+
+
+# --- the tenant's own tables ------------------------------------------------------------
+
+def _text(value, name: str, limit: int, required: bool) -> Optional[str]:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise CrosswalkRefused(400, f"{name} is required")
+        return None
+    if not isinstance(value, str) or len(value.strip()) > limit:
+        raise CrosswalkRefused(400, f"{name} must be at most {limit} characters")
+    return value.strip()
+
+
+def _own(db: Session, org_id: int, crosswalk_id: int) -> Crosswalk:
+    """This organisation's table, or 404 — the same 404 whether the id is unknown, a
+    platform table or another tenant's, so no table's existence is disclosed."""
+    xw = db.query(Crosswalk).filter(Crosswalk.id == crosswalk_id,
+                                    Crosswalk.organisation_id == org_id).first()
+    if xw is None:
+        raise CrosswalkRefused(404, "crosswalk not found for this organisation")
+    return xw
+
+
+def _table_view(xw: Crosswalk) -> dict:
+    return {**safe_row({c.name: getattr(xw, c.name) for c in Crosswalk.__table__.columns}),
+            "owner": OWNER_ORGANISATION if xw.organisation_id is not None
+            else OWNER_PLATFORM}
+
+
+def register_own(db: Session, org_id: int, *, from_scheme, to_scheme, source,
+                 table_version, licence=None, url=None, actor: str,
+                 actor_user_id: Optional[int], now: str) -> dict:
+    """Register a version of this organisation's chart-of-accounts table."""
+    a, b = _norm(from_scheme), _norm(to_scheme)
+    if a != TENANT_FROM_SCHEME:
+        raise CrosswalkRefused(
+            400, f"an organisation registers only its own chart of accounts: from_scheme "
+                 f"must be {TENANT_FROM_SCHEME}, not {a or 'empty'}. A concordance between "
+                 f"published schemes is platform reference data (POST /crosswalks, "
+                 f"platform operator only)", from_scheme=a)
+    if b not in SCHEMES or b == a:
+        raise CrosswalkRefused(400, f"to_scheme must be one of "
+                                    f"{[s for s in SCHEMES if s != a]}", to_scheme=b)
+    source = _text(source, "source", MAX_LABEL_LENGTH, True)
+    version = _text(table_version, "table_version", MAX_LABEL_LENGTH, True)
+    licence = _text(licence, "licence", MAX_LABEL_LENGTH, False)
+    url = _text(url, "url", MAX_URL_LENGTH, False)
+
+    def _existing():
+        return db.query(Crosswalk).filter(
+            Crosswalk.organisation_id == org_id, Crosswalk.from_scheme == a,
+            Crosswalk.to_scheme == b, Crosswalk.table_version == version).first()
+    held = _existing()
+    if held is None:
+        verdict = hop_family_verdict(a, b)
+        db.add(Crosswalk(organisation_id=org_id, from_scheme=a, to_scheme=b,
+                         source=source, table_version=version, licence=licence, url=url,
+                         uncitable=bool(verdict["uncitable"]), created_at=now,
+                         actor=actor, actor_user_id=actor_user_id))
+        try:
+            db.commit()
+        except IntegrityError:                  # registered concurrently: same answer
+            db.rollback()
+            held = _existing()
+            if held is None:
+                raise
+        else:
+            return {"registered": True, **_table_view(_existing()),
+                    "uncitable_reason": verdict["reason"],
+                    "known_quality": verdict["known_quality"]}
+    return {"registered": False, "idempotent": True, **_table_view(held),
+            "reason": "this organisation already has this table version; rows are added "
+                      "to it with POST /crosswalks/own/{id}/mappings"}
+
+
+def add_own_mappings(db: Session, org_id: int, crosswalk_id: int, rows, *, actor: str,
+                     actor_user_id: Optional[int], now: str) -> dict:
+    """Add rows to one of this organisation's tables. 404 before any validation, so a
+    malformed body cannot be used to probe for another tenant's table id."""
+    xw = _own(db, org_id, crosswalk_id)
+    return insert_rows(db, xw, validate_rows(rows), now=now, actor=actor,
+                       actor_user_id=actor_user_id)
+
+
+def own_table(db: Session, org_id: int, crosswalk_id: int, limit: int,
+              offset: int) -> dict:
+    """One of this organisation's tables with a page of its rows, oldest first."""
+    xw = _own(db, org_id, crosswalk_id)
+    q = db.query(CrosswalkMapping).filter(CrosswalkMapping.crosswalk_id == xw.id) \
+        .order_by(CrosswalkMapping.id)
+    page = paginate(q, limit, offset)
+    cols = CrosswalkMapping.__table__.columns
+    return {
+        "crosswalk": _table_view(xw),
+        "mappings": [safe_row({c.name: getattr(m, c.name) for c in cols})
+                     for m in page["rows"]],
+        "total_matched": page["total_matched"], "limit": limit, "offset": offset,
+        "has_more": page["has_more"],
+        "next_offset": page["next_offset"] if page["has_more"] else None,
+    }

@@ -673,6 +673,10 @@ TENANT_VIA = {
     # the parent itself, so the two cannot disagree. Delete order is derived from the
     # FK graph, so these children go before their factors without a hand-kept list.
     "factor_gas_masses": ("factor_id", "emission_factors", "id"),
+    # Rows of a crosswalk follow their TABLE's tenancy, by the same split: the join to
+    # crosswalks.organisation_id reaches the rows of this tenant's own chart-of-accounts
+    # tables and never a platform concordance's.
+    "crosswalk_mappings": ("crosswalk_id", "crosswalks", "id"),
     "lca_items": ("assessment_id", "lca_assessments", "id"),
     "nature_impacts_dependencies": ("site_id", "nature_sites", "id"),
     "pact_delivery_attempts": ("outbound_event_id", "pact_outbound_events", "id"),
@@ -687,15 +691,17 @@ TENANT_VIA = {
 # GLOBAL_REFERENCE: platform data shared by every tenant, or the tenant row itself.
 # Deleting any of these as part of a tenant wipe would damage other tenants.
 #
-# emission_factors is the subtle one: it is MOSTLY global, but a non-NULL
-# organisation_id row is a factor that tenant contributed (see models.factor_visible_to).
-# Those rows ARE tenant data and are handled explicitly in delete_tenant rather than by
-# this classification, because the table is a mix.
+# The MIXED_TENANCY tables are the subtle ones: MOSTLY global, but a non-NULL
+# organisation_id row is that tenant's own — a factor it contributed (see
+# models.factor_visible_to), or its own chart-of-accounts crosswalk (models.Crosswalk).
+# Those rows ARE tenant data and are handled explicitly in delete_tenant, orphan_scan and
+# export_tenant rather than by this classification, because the table is a mix.
 GLOBAL_REFERENCE = (
-    "cbam_benchmarks", "cbam_default_values", "crosswalks", "crosswalk_mappings",
+    "cbam_benchmarks", "cbam_default_values", "crosswalks",
     "emission_factors", "fx_rates", "hourly_grid_intensities", "organisations",
     "price_indices", "residual_mix_rates",
 )
+MIXED_TENANCY = ("emission_factors", "crosswalks")
 
 
 def assert_tables_classified(metadata) -> None:
@@ -818,12 +824,12 @@ def orphan_scan(db: Session, organisation_id: int,
             n = _count_where(db, md, name, organisation_id)
         if n:
             remaining[name] = n
-    ef = md.tables["emission_factors"]
-    own_factors = db.execute(
-        select(func.count()).select_from(ef).where(
-            ef.c.organisation_id == organisation_id)).scalar() or 0
-    if own_factors:
-        remaining["emission_factors"] = int(own_factors)
+    for name in MIXED_TENANCY:
+        t = md.tables[name]
+        own = db.execute(select(func.count()).select_from(t).where(
+            t.c.organisation_id == organisation_id)).scalar() or 0
+        if own:
+            remaining[name] = int(own)
     org_rows = db.query(func.count(Organisation.id)).filter(
         Organisation.id == organisation_id).scalar() or 0
     scanned = _org_scoped_tables(md)
@@ -832,8 +838,10 @@ def orphan_scan(db: Session, organisation_id: int,
         "organisation_row_present": bool(org_rows),
         "clean": not remaining and not org_rows,
         "coverage": {
-            "tables_scanned": len(scanned) + 1,          # + emission_factors
-            "tables_verified_directly": len(scanned) + 1 - len(unverifiable),
+            # + the tenant's own rows of each MIXED_TENANCY table
+            "tables_scanned": len(scanned) + len(MIXED_TENANCY),
+            "tables_verified_directly": (len(scanned) + len(MIXED_TENANCY)
+                                         - len(unverifiable)),
             # Named, not just counted: a reader must be able to see WHICH tables the
             # verdict could not speak for, rather than trusting a bare number.
             "tables_not_verifiable": sorted(unverifiable),
@@ -900,16 +908,19 @@ def delete_tenant(db: Session, organisation_id: int, org_name: str, now: str) ->
         if res.rowcount:
             deleted[name] = int(res.rowcount)
 
-    # Factors this tenant contributed are theirs and go with them. The global rows
-    # (organisation_id IS NULL) are platform reference data and must survive — deleting
-    # them would break every other tenant's calculations.
-    ef = md.tables["emission_factors"]
-    # No need to unbind activities first: they are already deleted above, so nothing
-    # references these factor rows any more. Another tenant's rows cannot reference them
-    # either — a contributed factor is only visible to its owner (factor_visible_to).
-    res = db.execute(delete(ef).where(ef.c.organisation_id == organisation_id))
-    if res.rowcount:
-        deleted["emission_factors"] = int(res.rowcount)
+    # Factors this tenant contributed, and its own chart-of-accounts crosswalks, are
+    # theirs and go with them. The global rows (organisation_id IS NULL) are platform
+    # reference data and must survive — deleting them would break every other tenant.
+    # No need to unbind anything first: the children (activities, factor_gas_masses,
+    # crosswalk_mappings) are already deleted above, and another tenant's rows cannot
+    # reference these — a contributed factor is visible only to its owner
+    # (factor_visible_to), and a tenant crosswalk is resolved only for its owner
+    # (crosswalk_tenant.select_table).
+    for name in MIXED_TENANCY:
+        t = md.tables[name]
+        res = db.execute(delete(t).where(t.c.organisation_id == organisation_id))
+        if res.rowcount:
+            deleted[name] = int(res.rowcount)
 
     org = db.get(Organisation, organisation_id)
     if org is not None:
@@ -969,6 +980,10 @@ EXPORT_TABLES = (
     # reproduced. The TENANT_VIA join scopes this to their own factors; the platform
     # catalogue's gas rows are reference data and stay out, exactly as its factors do.
     "factor_gas_masses",
+    # The rows of the tenant's OWN chart-of-accounts crosswalks (the tables themselves are
+    # under own_crosswalks), each naming who added it. Scoped by the TENANT_VIA join, so a
+    # platform concordance's rows stay out, as the platform tables do.
+    "crosswalk_mappings",
     # The tenant's own people. A churning customer must be able to see who had access and
     # with what role, and a data subject asking under Art. 15 is answered from here as
     # well as from `activities` — `users.email` and `users.name` are the only columns in
@@ -997,6 +1012,9 @@ EXPORT_EXCLUDED = {
     "emission_factors": ("factors this tenant contributed are included under "
                          "own_emission_factors; the platform's global catalogue is "
                          "reference data, not tenant data"),
+    "crosswalks": ("this tenant's own chart-of-accounts crosswalks are included under "
+                   "own_crosswalks; platform concordances are reference data, not "
+                   "tenant data"),
 }
 
 
@@ -1078,11 +1096,12 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         data[name] = rows
         counts[name] = len(rows)
 
-    ef = md.tables["emission_factors"]
-    own = [safe_row(r._mapping) for r in db.execute(
-        select(ef).where(ef.c.organisation_id == organisation_id).order_by(ef.c.id))]
-    data["own_emission_factors"] = own
-    counts["own_emission_factors"] = len(own)
+    for name in MIXED_TENANCY:
+        t = md.tables[name]
+        own = [safe_row(r._mapping) for r in db.execute(
+            select(t).where(t.c.organisation_id == organisation_id).order_by(t.c.id))]
+        data[f"own_{name}"] = own
+        counts[f"own_{name}"] = len(own)
 
     org = db.get(Organisation, organisation_id)
     org_row = safe_row(
@@ -1103,6 +1122,9 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         "The platform's global emission factor catalogue is NOT included: it is "
         "reference data shared by every tenant. Figures already computed are "
         "reproducible from the frozen `details` on each emission line item.",
+        "Platform classification concordances are NOT included either; the tenant's "
+        "own chart-of-accounts crosswalks are, under own_crosswalks, with their rows "
+        "in crosswalk_mappings.",
     ]
     # The columns are served as recorded, so a grant whose granter was never recorded and
     # an engagement never granted both carry a NULL `access_granted_actor`. Say which.

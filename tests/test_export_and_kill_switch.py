@@ -194,7 +194,8 @@ def test_an_administrators_export_is_unchanged(env, who):
     """The positive control. `users` in the export is a deliberate GDPR Art. 15/20
     decision, and the owner's and an admin's export must still carry all of it."""
     body = _export(env, getattr(env, who)).json()
-    assert set(body["data"]) == set(L.EXPORT_TABLES) | {"own_emission_factors"}
+    assert set(body["data"]) == set(L.EXPORT_TABLES) | {"own_emission_factors",
+                                                         "own_crosswalks"}
     assert body["excluded"] == L.EXPORT_EXCLUDED
     assert not any("PARTIAL" in n for n in body["notes"])
     assert {u["email"] for u in body["data"]["users"]} == {

@@ -808,15 +808,18 @@ _FILL_OVERRIDES = {
     # factor_gas_masses.gas must be a gas services/gwp.py knows, or the factor it
     # belongs to could not be calculated with.
     ("factor_gas_masses", "gas"): "SF6",
+    # ck_crosswalk_tenant_from_coa: a tenant's own crosswalk maps FROM its chart of
+    # accounts, and nothing else.
+    ("crosswalks", "from_scheme"): "CHART_OF_ACCOUNTS",
 }
 
 # Tables that are MIXED tenancy: classified GLOBAL_REFERENCE because most of their rows
 # are platform data, but carrying an `organisation_id` so a tenant can contribute rows
-# of their own (emission_factors — see lifecycle.GLOBAL_REFERENCE). They are not in the
-# org-scoped walk, so a tenant child of one has no parent to point at. The filler seeds
-# a tenant-OWNED row in each before the walk, which is also the only parent a child's
-# rows are expected to be deleted with.
-_MIXED_TENANCY_PARENTS = ("emission_factors",)
+# of their own (emission_factors, crosswalks — see lifecycle.MIXED_TENANCY). They are not
+# in the org-scoped walk, so a tenant child of one has no parent to point at. The filler
+# seeds a tenant-OWNED row in each before the walk, which is also the only parent a
+# child's rows are expected to be deleted with.
+_MIXED_TENANCY_PARENTS = ("emission_factors", "crosswalks")
 
 
 def _fill_every_tenant_table(db, org_id: int) -> dict:
@@ -1419,7 +1422,9 @@ def test_tenant_deletion_verdict_declares_full_coverage(env):
     cov = r.json()["verification_coverage"]
     assert cov["tables_not_verifiable"] == []
     assert cov["tables_verified_directly"] == cov["tables_scanned"]
-    assert cov["tables_scanned"] == len(L._org_scoped_tables(Base.metadata)) + 1
+    # + the tenant's own rows of each mixed-tenancy table (emission_factors, crosswalks)
+    assert cov["tables_scanned"] == (len(L._org_scoped_tables(Base.metadata))
+                                     + len(_MIXED_TENANCY_PARENTS))
 
 
 def test_erasure_and_retention_declare_what_they_do_not_cover(env):
