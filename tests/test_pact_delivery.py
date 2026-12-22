@@ -92,13 +92,15 @@ def test_other_4xx_is_a_permanent_failure(env, code):
 
 
 @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
-def test_a_redirect_is_not_followed_and_ends_delivery(env, code):
+def test_a_redirect_is_not_followed_and_ends_delivery_as_configuration(env, code):
+    """Not `failed`: the partner refused nothing, its URL moved. The rest of the redirect
+    contract is in test_pact_redirect_is_configuration.py."""
     _queued(env)
     t = FakeTransport(events=(code,))
     _deliver(env, t)
     assert len(t.event_calls()) == 1
     (row,) = _rows(env)
-    assert row.status == "failed"
+    assert row.status == "undeliverable"
     assert row.last_error_class == "redirect_not_followed"
 
 
@@ -377,7 +379,9 @@ def test_no_secret_or_token_reaches_an_attempt_a_log_or_the_outbox_view(env, cap
     (200, "delivered"), (201, "delivered"), (202, "delivered"), (204, "delivered"),
     (299, "delivered"), (408, "retry"), (429, "retry"), (500, "retry"), (503, "retry"),
     (599, "retry"), (400, "permanent"), (401, "permanent"), (404, "permanent"),
-    (499, "permanent"), (301, "permanent"), (302, "permanent"), (100, "retry"),
+    (499, "permanent"), (300, "configuration"), (301, "configuration"),
+    (302, "configuration"), (303, "configuration"), (307, "configuration"),
+    (308, "configuration"), (399, "configuration"), (100, "retry"),
     (199, "retry"), (600, "retry"), (None, "retry"),
 ])
 def test_status_classification(code, expected):

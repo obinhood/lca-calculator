@@ -22,8 +22,11 @@ hardening, they are the condition for having the feature at all:
      certificate against the HOSTNAME (SNI and hostname check), so pinning does not weaken
      authentication.
   4. NO REDIRECTS. `http.client` never follows one, and nothing here adds that. A 3xx is
-     reported to the caller as a status like any other. Interim 1xx responses (103 Early
-     Hints) are skipped to reach the final status.
+     reported to the caller as a status like any other, with its raw `Location` header
+     (`TransportResponse.location`) — the ONE response header this transport hands back,
+     and only for a 3xx — which `redirect_target` reduces to a scheme and host a caller
+     may record. Interim 1xx responses (103 Early Hints) are skipped to reach the final
+     status.
   5. ONE DEADLINE FOR THE WHOLE EXCHANGE — connect, TLS handshake, request, status line,
      headers and body — enforced by a watchdog that shuts the socket when it passes, because
      a per-recv timeout alone never trips on a partner that trickles a byte every few
@@ -43,12 +46,13 @@ injected so the test can permit exactly 127.0.0.1 without weakening the default.
 """
 import http.client
 import ipaddress
+import re
 import socket
 import ssl
 import threading
 import time
 from typing import Callable, List, NamedTuple, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 CONNECT_TIMEOUT_SECONDS = 5.0
 READ_TIMEOUT_SECONDS = 10.0
@@ -82,6 +86,10 @@ class TransportResponse(NamedTuple):
     # Set when the status line arrived but reading the body then failed ("timeout",
     # "connection", "tls"). The status stands; the body is whatever arrived.
     body_error: Optional[str] = None
+    # The raw `Location` header of a 3xx, never followed; None for any other status or
+    # when the 3xx carried none. UNTRUSTED partner text: its path and query can carry a
+    # token, so a caller records only what `redirect_target` keeps — scheme and host.
+    location: Optional[str] = None
 
 
 class Destination(NamedTuple):
@@ -181,6 +189,55 @@ def vet_destination(url: str,
                                  f"not connect to; only globally routable addresses are "
                                  f"permitted")
     return Destination(url=url.strip(), host=host, port=port, ip=addrs[0])
+
+
+# --- describing a redirect, which is never followed ----------------------------------
+
+# A recorded redirect target is at most this long; DNS caps a name at 253 characters, and
+# nothing longer helps an admin.
+MAX_REDIRECT_TARGET_CHARS = 120
+_HOSTNAME = re.compile(r"[a-z0-9_-]+(\.[a-z0-9_-]+)*\.?")
+_UNPARSED = "with a Location header that does not parse as an http(s) URL (not recorded)"
+
+
+def redirect_target(location, request_url: str) -> str:
+    """Where a redirect pointed, as an admin may read it: the end of "answered 3xx ...".
+
+    Only the SCHEME and HOST of the Location (and its port, if not the scheme's default)
+    are ever returned — never its path, query, fragment or userinfo, any of which can carry
+    a token. A relative Location is resolved against the URL that was requested, so it
+    names that host. Anything that is not an http(s) URL with a plain ASCII hostname or IP
+    literal is reported as not parsing, and none of it is recorded. Nothing is resolved or
+    fetched: this only reads the header.
+    """
+    if location is None or (isinstance(location, str) and not location.strip()):
+        return "with no Location header"
+    if not isinstance(location, str):
+        return _UNPARSED
+    loc = location.strip()
+    if not loc.isascii() or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F
+                                for c in loc):
+        return _UNPARSED
+    try:
+        parts = urlsplit(urljoin(request_url, loc))
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return _UNPARSED
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("https", "http") or not host:
+        return _UNPARSED
+    try:
+        shown = f"[{host}]" if ipaddress.ip_address(host).version == 6 else host
+    except ValueError:
+        if not _HOSTNAME.fullmatch(host):
+            return _UNPARSED
+        shown = host
+    target = f"{scheme}://{shown}"
+    if port is not None and port != (443 if scheme == "https" else 80):
+        target += f":{port}"
+    if len(target) > MAX_REDIRECT_TARGET_CHARS:
+        target = target[:MAX_REDIRECT_TARGET_CHARS] + " [truncated]"
+    return f"redirecting to {target} (path and query not recorded)"
 
 
 # --- the production transport --------------------------------------------------------
@@ -320,11 +377,14 @@ class HttpsTransport:
                 raise TransportError("transport_error",
                                      f"request raised {type(exc).__name__}") from None
             # The status line is in: from here on it is the answer, whatever the body does.
+            location = (resp.getheader("Location")
+                        if 300 <= resp.status <= 399 else None)
             try:
                 data, truncated = read_capped(resp, self.max_response_bytes, deadline)
-                return TransportResponse(resp.status, data, truncated, None)
+                return TransportResponse(resp.status, data, truncated, None, location)
             except Exception as exc:
-                return TransportResponse(resp.status, b"", False, _body_failure(exc, fired))
+                return TransportResponse(resp.status, b"", False, _body_failure(exc, fired),
+                                         location)
         finally:
             watchdog.cancel()
             conn.close()

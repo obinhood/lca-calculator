@@ -33,9 +33,12 @@ CLASSIFICATION (an HTTP status at the token or event stage)
   400/401 at the token stage  `undeliverable`. The recipient refuses the credentials it
                               issued, or a token it just issued: both are configuration —
                               no retry will change them, and a requeue after the fix will.
-  any other 4xx               permanent -> `failed`
-  3xx                         permanent -> `failed`. Redirects are never followed; a
-                              recipient that redirects has a configuration to fix.
+  any other 4xx               permanent -> `failed`: the partner refused this event
+  3xx, at either stage        configuration -> `undeliverable`: the partner refused nothing,
+                              its URL moved. Never followed (it would take the secret or
+                              token to an unvetted address); once the URL is fixed, a read
+                              revives it. Recorded: the Location's scheme and host, NEVER
+                              its path or query (outbound_http.redirect_target).
   anything else               retry. An unrecognised status is never read as delivered.
   timeout, connection, TLS,
   DNS failure                 retry
@@ -50,6 +53,9 @@ CLASSIFICATION (an HTTP status at the token or event stage)
 A retryable failure on attempt MAX_ATTEMPTS makes the row `dead`. `failed`, `dead` and
 `undeliverable` are the dead-letter queue, read by a tenant admin at GET /pact/outbox;
 none is deleted, and `POST /pact/outbox/{id}/requeue` gives one a fresh retry budget.
+
+A row a redirect closed while a 3xx was `permanent` stays `failed`: its attempts say so,
+and no migration rewrites a status under them. GET /pact/outbox?status=failed; requeue.
 
 A REVOKED ORGANISATION'S ROWS ARE HELD, NOT FAILED AND NOT RETRIED
 ------------------------------------------------------------------
@@ -87,22 +93,21 @@ when the lease lapses, and it is sent a second time with the SAME `id` and the s
 which is what the stable CloudEvents id is for.
 
 NOTHING SECRET LEAVES THIS MODULE: no secret, token, header or response body is logged
-or written to an attempt. `detail` is text composed here.
+or written to an attempt. `detail` is text composed here, with at most a redirect's host.
 """
-import base64
 import json
 import logging
 import time
 from datetime import datetime, timedelta
 from typing import Callable, List, Optional
-from urllib.parse import quote_plus
 
 from sqlalchemy.orm import Session
 
 from ..models import (Organisation, PactClient, PactDeliveryAttempt, PactOutboundEvent,
                       PactRecipientEndpoint, organisation_accepts_credentials)
 from .outbound_http import (DestinationRefused, ResolutionFailed, TransportError,
-                            default_resolver, vet_destination)
+                            default_resolver, redirect_target, vet_destination)
+from .pact_tokens import Tokens, basic_credentials
 from .pact_outbound import (ABANDON_AFTER_SECONDS, ABANDONED_ERROR_CLASS,
                             HELD_ERROR_CLASS, iso)
 from .secret_box import (SecretKeyUnavailable, SecretUndecryptable,
@@ -114,7 +119,6 @@ BACKOFF_SECONDS = (60, 300, 1800, 7200, 21600, 43200, 86400)
 MAX_ATTEMPTS = len(BACKOFF_SECONDS) + 1
 LEASE_SECONDS = 300
 HOLD_RECHECK_SECONDS = 900          # a held row (organisation revoked) is re-checked after
-TOKEN_EXPIRY_MARGIN_SECONDS = 60
 HELD_REASON = ("held, nothing sent: this organisation's access is revoked (POST "
                "/organisations/revoke_key). It goes once that is lifted, or is abandoned "
                "72 hours after acceptance.")
@@ -122,7 +126,7 @@ EVENT_CONTENT_TYPE = "application/cloudevents+json; charset=UTF-8"
 
 
 def classify_status(code: Optional[int]) -> str:
-    """'delivered' | 'retry' | 'permanent' for an HTTP status. See the module docstring."""
+    """'delivered' | 'retry' | 'permanent' | 'configuration'. See the module docstring."""
     if not isinstance(code, int):
         return "retry"
     if 200 <= code <= 299:
@@ -132,7 +136,7 @@ def classify_status(code: Optional[int]) -> str:
     if 400 <= code <= 499:
         return "permanent"
     if 300 <= code <= 399:
-        return "permanent"
+        return "configuration"           # a redirect: the configured URL needs fixing
     return "retry"
 
 
@@ -146,16 +150,20 @@ class _Stop(Exception):
         self.detail, self.status_code = detail, status_code
 
 
-def _http_stop(stage: str, code: int) -> _Stop:
+def _http_stop(stage: str, resp, request_url: str) -> _Stop:
+    code = resp.status
     if stage == "token" and code in (400, 401):
         return _Stop(stage, "configuration", "credentials_rejected",
                      f"token endpoint answered {code}: it refuses the client credentials "
                      f"configured for it", code)
     outcome = classify_status(code)
-    if 300 <= code <= 399:
+    if isinstance(code, int) and 300 <= code <= 399:   # a non-int is a retry, not a crash
+        field = "token_url" if stage == "token" else "events_url"
+        where = redirect_target(getattr(resp, "location", None), request_url)
         return _Stop(stage, outcome, "redirect_not_followed",
-                     f"{stage} endpoint answered {code}; redirects are never followed",
-                     code)
+                     f"{stage} endpoint answered {code} {where}; redirects are never "
+                     f"followed: correct this partner's {field} "
+                     f"(PUT /pact/clients/{{client_id}}/recipient)", code)
     return _Stop(stage, outcome, "http_status", f"{stage} endpoint answered {code}", code)
 
 
@@ -184,42 +192,6 @@ def _vet(stage: str, url: str, resolver):
         raise _Stop("preflight", "retry", "dns", f"{stage} URL: {exc}") from None
 
 
-def basic_credentials(client_id: str, secret: str) -> str:
-    """The Authorization value for the client-credentials grant. RFC 6749 section 2.3.1:
-    each half is form-urlencoded BEFORE being joined with ':' and base64-encoded, so a
-    secret holding '+', '%' or ':' arrives intact at a conforming server."""
-    raw = f"{quote_plus(client_id, safe='')}:{quote_plus(secret, safe='')}"
-    return "Basic " + base64.b64encode(raw.encode("utf-8")).decode("ascii")
-
-
-class _Tokens:
-    """Per-run bearer tokens, keyed by endpoint, each valid until its `expires_in` (less a
-    margin) runs out. A token without `expires_in` lives for the run; a 401 drops it."""
-
-    def __init__(self):
-        self._held = {}
-
-    def get(self, key, at: datetime) -> Optional[str]:
-        held = self._held.get(key)
-        if held is None:
-            return None
-        token, until = held
-        if until is not None and at >= until:
-            del self._held[key]
-            return None
-        return token
-
-    def put(self, key, token: str, expires_in: Optional[int], at: datetime) -> None:
-        until = None
-        if expires_in is not None:
-            margin = min(TOKEN_EXPIRY_MARGIN_SECONDS, expires_in // 2)
-            until = at + timedelta(seconds=max(0, expires_in - margin))
-        self._held[key] = (token, until)
-
-    def drop(self, key) -> None:
-        self._held.pop(key, None)
-
-
 def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tuple:
     """(access_token, expires_in or None), or _Stop."""
     resp = _post(transport, "token", dest,
@@ -228,7 +200,7 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tupl
                   "Accept": "application/json"},
                  b"grant_type=client_credentials")
     if classify_status(resp.status) != "delivered":
-        raise _http_stop("token", resp.status)
+        raise _http_stop("token", resp, dest.url)
     if getattr(resp, "body_error", None):
         raise _Stop("token", "retry", "token_response_incomplete",
                     f"token endpoint answered {resp.status} but its body failed "
@@ -258,7 +230,7 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tupl
 
 
 def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
-             tokens: _Tokens, clock) -> tuple:
+             tokens: Tokens, clock) -> tuple:
     """Run one attempt. Returns (status_code, body_error) on delivery; raises _Stop."""
     client = db.get(PactClient, row.pact_client_id)
     if client is None or client.revoked:
@@ -311,7 +283,7 @@ def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
                         "had just issued: the credentials, or the recipient's "
                         "authorisation of them, need fixing", 401)
     if classify_status(resp.status) != "delivered":
-        raise _http_stop("event", resp.status)
+        raise _http_stop("event", resp, event_dest.url)
     return resp.status, getattr(resp, "body_error", None)
 
 
@@ -455,7 +427,7 @@ def deliver_due(db: Session, now: datetime, transport, *,
     summary = {"attempted": 0, "delivered": 0, "retry_scheduled": 0, "failed": 0,
                "dead": 0, "undeliverable": 0, "abandoned": 0, "held": 0, "lease_lost": 0,
                "skipped_claimed_elsewhere": 0}
-    tokens = _Tokens()
+    tokens = Tokens()
     for row_id, seen_next in due:
         started = clock()
         lease = iso(started + timedelta(seconds=LEASE_SECONDS))

@@ -5,9 +5,10 @@ after every read of a superseded footprint by its holder, and every import of it
 and cleared the row's error as it did. But the three dead-letter states say different
 things (`pact_delivery._record`):
 
-  failed         the partner refused THIS event (a 4xx, a redirect): the same bytes are
+  failed         the partner refused THIS event (a 4xx): the same bytes are
                  refused again. NOT revived; an admin's requeue sends it again.
-  undeliverable  configuration (no endpoint, credentials rejected): unchanged, it fails
+  undeliverable  configuration (no endpoint, credentials rejected, a redirect —
+                 test_pact_redirect_is_configuration.py): unchanged, it fails
                  again. Revived only once the endpoint has been configured since it closed.
   dead           transient failures exhausted the retries, or 72 hours passed: it may
                  succeed now. Revived, as #124 intended.

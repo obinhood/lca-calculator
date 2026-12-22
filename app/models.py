@@ -2108,8 +2108,8 @@ class PactOutboundEvent(Base):
     `status`: pending (due at `next_attempt_at`) | delivered | failed (a permanent refusal)
     | dead (retries exhausted, or abandoned 72 hours after acceptance) | undeliverable
     (blocked on configuration: no endpoint, no usable key, an undecryptable secret, a
-    refused destination, credentials the recipient rejects). The last three are the
-    dead-letter queue. None is ever deleted by the worker.
+    refused destination, credentials the recipient rejects, a redirect — never followed).
+    The last three are the dead-letter queue. None is ever deleted by the worker.
     """
     __tablename__ = "pact_outbound_events"
     __table_args__ = (
