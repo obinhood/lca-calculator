@@ -3978,7 +3978,9 @@ def list_pact_outbox(status: Optional[str] = None,
     is never followed: `last_error` names the scheme and host it pointed to, never its
     path or query; a token endpoint that answers 2xx without a usable bearer token:
     `last_error` gives its status, media type, length and what was missing, never its
-    body — almost always a `token_url` that names a web page). A row a redirect closed
+    body — almost always a `token_url` that names a web page, or a token no
+    Authorization header can carry, which the partner must stop issuing; re-save the
+    endpoint once it has). A row a redirect closed
     while a 3xx was still classed a refusal stays `failed`, with `last_error_class`
     `redirect_not_followed`, as does one closed by such a token answer while that was
     (`token_response_invalid`): fix the endpoint and requeue it. A `pending` event with

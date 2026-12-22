@@ -116,8 +116,9 @@ def test_with_no_register_the_no_load_report_says_not_verified_and_its_reason_is
 @pytest.mark.parametrize("load", ["unreadable", "ambiguous"])
 def test_withheld_load_is_judged_against_the_register_too(env, load):
     """Load rows exist but none can be scored. Expected meter A sent nothing and is named
-    either way. Meter m holds the rows: an unreadable row is in no hour, so m is not
-    judged; an ambiguous hour is m's own, so m, unregistered, is flagged."""
+    either way. Meter m holds the rows, and unregistered it is flagged either way: an
+    ambiguous hour is m's own; an unreadable row's hour is unknown, so it may be this
+    period's (it was once left unjudged, and the register read verified)."""
     a = register(env, "A")
     if load == "unreadable":
         _plant(env, ("m", "not-a-date"))
@@ -135,7 +136,13 @@ def test_withheld_load_is_judged_against_the_register_too(env, load):
     else:
         assert body["reason"].startswith("no readable hourly load data for this period; 1 "
                                          "stored load row(s)")
-        assert body.get("meter_set") == VERIFIED
+        assert body.get("meter_set") == INCOMPLETE
+        reg = _coverage(body)["meter_register"]
+        assert reg["with_load_not_in_register"] == []
+        assert reg["unreadable_load_not_in_register"] == [
+            {"metering_point": "m", "entity_id": None, "register": "not_registered"}]
+        assert "hold stored load rows whose hour cannot be read: meter 'm' " \
+               "(not_registered)" in _coverage(body)["warning"]
 
 
 @pytest.mark.parametrize("why", ["not_found", "no_dates"])

@@ -125,7 +125,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     if not loads:
         # No hour is scored, but the period has hours: the register still says which
         # meters were expected in it, and the reason names each one that sent nothing.
-        reg = check_register(db, organisation_id, start, end, held)
+        reg = check_register(db, organisation_id, start, end, held, unreadable)
         return {"available": False, "period_id": period_id,
                 "reason": " ".join(filter(None, (
                     ("every hour of load data in this period is withheld as "
@@ -297,7 +297,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # is consumption in an unknown hour — this period's or another's — so every meter
     # may have every hour and the total still be short.
     period_hours = _hours_between(start, end)
-    reg = check_register(db, organisation_id, start, end, held)
+    reg = check_register(db, organisation_id, start, end, held, unreadable)
     meters = meter_coverage(period_hours, reg["held"], ambiguous)
     annotate(meters, reg)
     meter_set = labels(reg)
