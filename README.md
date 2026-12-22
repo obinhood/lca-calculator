@@ -14,7 +14,7 @@ refused with a reason instead of estimated.
 | | |
 |---|---|
 | Framework registry | 42 entries — 24 `built`, 16 `partial`, 2 `reference` |
-| API | 177 endpoints over 53 ORM models |
+| API | 178 endpoints over 53 ORM models |
 | Engine | 40,000+ lines of Python across 100+ modules |
 | Tests | 2,900+, including property-based (Hypothesis) and calculation oracles |
 
@@ -99,7 +99,9 @@ produced.
   the product and NAICS the establishment. A tenant maps its own chart of accounts
   to UNSPSC, CPC or NAICS (`POST /crosswalks/own`): the table answers that
   organisation's lookups only, and every frozen line names the table each hop used
-  and, for the organisation's own table, who added each row that answered it.
+  and, for the organisation's own table, who added each row that answered it. A
+  version registered by mistake is retired (`POST /crosswalks/own/{id}/retire`,
+  with a reason): unpinned hops take the newest live version, and no frozen run moves.
 - **Spend-based** normalisation with inflation and price-basis adjustment.
 
 ### Data quality and uncertainty

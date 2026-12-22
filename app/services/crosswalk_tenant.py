@@ -29,6 +29,14 @@ THE RULES, each enforced here or by the schema:
     every bad row named, and nothing is added. A row already in the table is reported as
     already present and left unchanged. The platform's own row endpoint applies the same
     rules.
+  * RETIRED, NEVER DELETED (`retire_own`). An unpinned hop resolves against the
+    organisation's newest table, so a version registered by mistake would otherwise answer
+    every unpinned chain for good. A retired table answers no new lookup: an unpinned hop
+    takes the newest LIVE version; a hop pinned to the retired version is unresolved,
+    naming when, by whom and why; an organisation whose every version for the pair is
+    retired gets unresolved, never a platform table. The table keeps its id and rows
+    because frozen lines name it, takes no more rows, and is not reinstated: a mistaken
+    retirement is undone by registering a new version.
 """
 from typing import Optional
 
@@ -75,13 +83,28 @@ def select_table(db: Session, from_scheme: str, to_scheme: str,
                                          Crosswalk.to_scheme == to_scheme)
         if own.first() is not None:
             if table_version:
-                own = own.filter(Crosswalk.table_version == table_version)
-            xw = own.order_by(Crosswalk.id.desc()).first()
+                xw = own.filter(Crosswalk.table_version == table_version).first()
+                if xw is None:
+                    return None, OWNER_ORGANISATION, (
+                        f"this organisation's own {from_scheme} -> {to_scheme} table has "
+                        f"no version {table_version!r}. A platform table is never "
+                        f"substituted for an organisation's own: register that version, "
+                        f"or pin one it has")
+                if xw.retired_at is not None:
+                    return None, OWNER_ORGANISATION, (
+                        f"version {table_version!r} of this organisation's own "
+                        f"{from_scheme} -> {to_scheme} table was retired at "
+                        f"{xw.retired_at} by {xw.retired_actor}: "
+                        f"{xw.retirement_reason}. A retired table answers no new lookup "
+                        f"and no other table is substituted: pin a live version")
+                return xw, OWNER_ORGANISATION, None
+            xw = own.filter(Crosswalk.retired_at.is_(None)) \
+                .order_by(Crosswalk.id.desc()).first()
             if xw is None:
                 return None, OWNER_ORGANISATION, (
-                    f"this organisation's own {from_scheme} -> {to_scheme} table has no "
-                    f"version {table_version!r}. A platform table is never substituted "
-                    f"for an organisation's own: register that version, or pin one it has")
+                    f"every version of this organisation's own {from_scheme} -> "
+                    f"{to_scheme} table is retired. A platform table is never "
+                    f"substituted for an organisation's own: register a new version")
             return xw, OWNER_ORGANISATION, None
     q = db.query(Crosswalk).filter(Crosswalk.organisation_id.is_(None),
                                    Crosswalk.from_scheme == from_scheme,
@@ -264,6 +287,11 @@ def register_own(db: Session, org_id: int, *, from_scheme, to_scheme, source,
             return {"registered": True, **_table_view(_existing()),
                     "uncitable_reason": verdict["reason"],
                     "known_quality": verdict["known_quality"]}
+    if held.retired_at is not None:
+        raise CrosswalkRefused(
+            409, f"this organisation's version {version!r} of this table was retired at "
+                 f"{held.retired_at}: a retired version is not registered again. Register "
+                 f"a new table_version", crosswalk=_table_view(held))
     return {"registered": False, "idempotent": True, **_table_view(held),
             "reason": "this organisation already has this table version; rows are added "
                       "to it with POST /crosswalks/own/{id}/mappings"}
@@ -274,8 +302,40 @@ def add_own_mappings(db: Session, org_id: int, crosswalk_id: int, rows, *, actor
     """Add rows to one of this organisation's tables. 404 before any validation, so a
     malformed body cannot be used to probe for another tenant's table id."""
     xw = _own(db, org_id, crosswalk_id)
+    if xw.retired_at is not None:
+        raise CrosswalkRefused(
+            409, f"this table was retired at {xw.retired_at} and takes no more rows: "
+                 f"nothing was added. Add them to a live version, or register a new one",
+            crosswalk_id=xw.id, retired_at=xw.retired_at)
     return insert_rows(db, xw, validate_rows(rows), now=now, actor=actor,
                        actor_user_id=actor_user_id)
+
+
+def retire_own(db: Session, org_id: int, crosswalk_id: int, *, reason, actor: str,
+               actor_user_id: Optional[int], now: str) -> dict:
+    """Withdraw one of this organisation's tables from resolution, saying why. Returns
+    the table, and which version an unpinned hop for its pair resolves against now
+    (None: every version is retired, so such a hop is unresolved). Retiring a table
+    already retired changes nothing and says when it was."""
+    xw = _own(db, org_id, crosswalk_id)
+    reason = _text(reason, "reason", MAX_NOTE_LENGTH, True)
+    # Conditional, so of two concurrent retirements exactly one is recorded, and the
+    # other reports the first's when, who and why rather than overwriting them.
+    retired = db.query(Crosswalk).filter(
+        Crosswalk.id == xw.id, Crosswalk.retired_at.is_(None)).update(
+        {Crosswalk.retired_at: now, Crosswalk.retirement_reason: reason,
+         Crosswalk.retired_actor: actor, Crosswalk.retired_actor_user_id: actor_user_id},
+        synchronize_session=False) == 1
+    db.commit()
+    db.refresh(xw)
+    live, _, why = select_table(db, xw.from_scheme, xw.to_scheme, None, org_id)
+    return {"retired": retired, **({} if retired else {"idempotent": True}),
+            "crosswalk": _table_view(xw),
+            "unpinned_hops_now_resolve_against": None if live is None else
+            {"id": live.id, "table_version": live.table_version},
+            "unpinned_hops_now_unresolved_because": why,
+            "frozen_runs": "unchanged: each frozen line keeps the table and rows it was "
+                           "calculated with"}
 
 
 def own_table(db: Session, org_id: int, crosswalk_id: int, limit: int,
