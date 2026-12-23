@@ -10,8 +10,8 @@ T10: the gross left out the PCAF financed emissions the same run evaluated, sile
 T16: `residual_tco2e` was set twice, so the 9-decimal residual a within-tolerance warning
 describes was overwritten by a 6-decimal 0.0.
 
-All through the real app over HTTP (tests/claims_util.py). Gas is 0.184 kgCO2e/kWh, so
-10,000 kWh is 1.84 t.
+All through the real app over HTTP (tests/claims_util.py). Gas is 0.18316 kgCO2e/kWh, so
+10,000 kWh is 1.83 t.
 """
 import pathlib
 import re
@@ -19,10 +19,10 @@ import re
 import pytest
 
 from tests.claims_util import (  # noqa: F401  (api, claims_template: fixtures)
-    api, claims_template, GAS_KG_PER_KWH, WASTE_KG_PER_KG,
+    api, claims_template, ELEC_KG_PER_KWH, GAS_KG_PER_KWH, WASTE_KG_PER_KG,
 )
 
-GROSS_T = 10_000 * GAS_KG_PER_KWH / 1000          # 1.84 t
+GROSS_T = 10_000 * GAS_KG_PER_KWH / 1000          # 1.83 t
 FY25 = ("FY25", "2025-01-01", "2025-12-31")
 
 
@@ -36,7 +36,7 @@ def _scoped(api, name, rows=None):
 # --- T9: the claim period ---------------------------------------------------------------
 
 def test_a_neutrality_claim_over_an_unscoped_run_is_refused(api):
-    """Two years of gas, no reporting period: the 3.68 t 'gross' is a two-year total."""
+    """Two years of gas, no reporting period: the 3.66 t 'gross' is a two-year total."""
     o = api.org("Unscoped")
     o.upload([("2024-06-01", "gas", "", 10_000, "kWh", "GB"),
               ("2025-06-01", "gas", "", 10_000, "kWh", "GB")])
@@ -143,8 +143,8 @@ def test_the_gross_includes_the_financed_emissions_the_run_evaluated(api):
     n = o.get("/reports/neutrality", run_id=run)
     financed_t = 10_000_000 / 100_000_000 * (900 + 100)          # 100 t
     assert n.get("financed_emissions_included_tco2e") == pytest.approx(financed_t)
-    assert n["gross_tco2e"] == pytest.approx(GROSS_T + financed_t)  # 101.84 t
-    assert n["neutral"] is False                                    # 2 t against 101.84 t
+    assert n["gross_tco2e"] == pytest.approx(GROSS_T + financed_t)  # 101.83 t
+    assert n["neutral"] is False                                    # 2 t against 101.83 t
     assert "INCLUDED" in n.get("financed_emissions_basis", "")
 
 
@@ -180,7 +180,7 @@ def test_the_residual_shown_is_the_one_the_tolerance_warning_describes(api):
     n = o.get("/reports/neutrality", run_id=run)
     assert n["neutral_within_tolerance_only"] is True
     assert any("WITHIN TOLERANCE" in w for w in n["claim_warnings"])
-    # 1.84 - (1.84 - 1e-9) = 1e-9 t, which rounds to 0.0 at six decimals.
+    # 1.8316 - (1.8316 - 1e-9) = 1e-9 t, which rounds to 0.0 at six decimals.
     assert n["residual_tco2e"] > 0, "the residual the warning describes was rounded away"
     assert n["residual_tco2e"] == pytest.approx(1e-9, rel=1e-3)
 
@@ -207,15 +207,15 @@ def test_credits_retired_for_a_period_count_toward_its_recomputation(api):
     assert m and int(m.group(1)) == fy, refused["blockers"]
     second = o.post("/calculate/run", reporting_period_id=fy, gwp_set=m.group(2))["run"]["id"]
     n = o.get("/reports/neutrality", run_id=second)
-    assert n["gross_tco2e"] == pytest.approx(2 * GROSS_T)                  # 3.68 t
+    assert n["gross_tco2e"] == pytest.approx(2 * GROSS_T)                  # 3.66 t
     assert n["credits_applied_tco2e"] == pytest.approx(2.0), n["credits"]
     assert [c["applied_to_run_id"] for c in n["credits"]] == [first]
-    assert n["residual_tco2e"] == pytest.approx(2 * GROSS_T - 2.0)        # 1.68 t
+    assert n["residual_tco2e"] == pytest.approx(2 * GROSS_T - 2.0)        # 1.66 t
     assert n["neutral"] is False
     o.retire_credit(second, 2.0, serial="PURO-F-2")
     n = o.get("/reports/neutrality", run_id=second)
     assert n["credits_applied_tco2e"] == pytest.approx(4.0)
-    assert n["residual_tco2e"] == pytest.approx(2 * GROSS_T - 4.0)        # -0.32 t
+    assert n["residual_tco2e"] == pytest.approx(2 * GROSS_T - 4.0)        # -0.34 t
     assert n["neutral"] is True and n["disclosure_ready"] is True, n["blockers"]
 
 
@@ -283,7 +283,7 @@ def test_a_missing_vintage_refusal_does_not_send_the_preparer_to_a_dead_end(api)
 # --- Round 4 fix-up: the warnings say what the payload says ------------------------------
 
 def test_the_not_neutral_warning_shows_the_residual_the_payload_states(api):
-    """1e-7 t short of a 1.84 t gross is NOT neutral (the tolerance is 1.84e-9 t), and
+    """1e-7 t short of a 1.83 t gross is NOT neutral (the tolerance is 1.83e-9 t), and
     the key says 1e-07; the warning printed it at six decimals as '0.0 tCO2e residual'."""
     o, run = _scoped(api, "ShortBy1e7")
     o.retire_credit(run, GROSS_T - 1e-7, serial="PURO-R-1")
@@ -307,7 +307,7 @@ def test_a_footprint_of_zero_quantity_records_carries_no_claim(api, kwh):
     n = o.get("/reports/neutrality", run_id=run)
     rm = o.get("/reports/removals", run_id=run)
     if kwh:
-        assert n["gross_tco2e"] == pytest.approx(10_000 * 0.170 / 1000)    # 1.7 t
+        assert n["gross_tco2e"] == pytest.approx(10_000 * ELEC_KG_PER_KWH / 1000)    # 1.7 t
         assert n["disclosure_ready"] is True, n["blockers"]
         assert rm["disclosure_ready"] is True, rm["blockers"]
         return

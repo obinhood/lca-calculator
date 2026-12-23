@@ -34,6 +34,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from .biogenic import run_pool as biogenic_pool
 from .frozen import corrupt_details, parse_detail, parse_list
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
@@ -69,7 +70,15 @@ from ..models import (
 # the run applies to crosswalk rows.
 # The stamp is inside content_hash, so the hash of every unchanged run moves once, here.
 # Old packs keep evp-v9.
-PACK_VERSION = "evp-v10"
+# evp-v11: the identity gap reads OPEN over hops no row answered or chains unread; was evp-v10.
+# evp-v12: section 8 names the pedigree compilation its bands rest on (pedigree_method)
+# and warns when it is not the current one, and both bands are drawn under propagation
+# mc-v2: an unscored line takes its category's all-poor sigma on its run's pedigree
+# scale and the seed covers the compilation, so every band is reseeded once, and each
+# band's reproducibility names its propagation version. No frozen figure moves. Section
+# 8 is inside content_hash, so the hash of an unchanged run moves once, here. Old packs
+# keep evp-v11.
+PACK_VERSION = "evp-v12"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
@@ -82,7 +91,12 @@ _detail = parse_detail
 
 
 def _s1_inventory_statement(db: Session, run: CalculationRun) -> dict:
-    """The figures being assured, on the bases the run actually computed."""
+    """The figures being assured, on the bases the run actually computed.
+
+    A biogenic pool the run froze as NOT DETERMINED carries its reason. The key is added
+    only for such a run, so the content_hash of every run frozen before is unchanged.
+    """
+    _biogenic = biogenic_pool(db, run)
     return {
         "run_id": run.id,
         "status": run.status,
@@ -91,6 +105,8 @@ def _s1_inventory_statement(db: Session, run: CalculationRun) -> dict:
         "total_co2e_kg_location_based": run.total_co2e,
         "total_co2e_kg_market_based": run.total_co2e_market,
         "biogenic_co2e_kg_reported_separately": run.total_biogenic_co2e,
+        **(_biogenic.reason_entry("biogenic_co2e_reason")
+           if _biogenic.undetermined_lines else {}),
         "total_co2e_kg_non_consolidated": run.total_co2e_non_consolidated,
         "note": "Biogenic CO2 is a separate pool under ISO 14067 and is never netted "
                 "into the totals above.",
@@ -435,10 +451,11 @@ def _crosswalk_disclosure(xw: dict, mc: dict, mcx: Optional[dict]) -> dict:
 
 def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
                                      summary_payload: dict, iterations: int) -> dict:
-    from .uncertainty import crosswalk_coverage, propagate
+    from .uncertainty import crosswalk_coverage, pedigree_compilation, propagate
     dq = summary_payload.get("data_quality") or {}
-    # PEDIGREE ONLY, exactly as every earlier pack drew it: same call, same keys, same
-    # seed. Packs already delivered are compared against this band, so it never moves.
+    # PEDIGREE ONLY, exactly as every earlier pack drew it: same call, same keys. Packs
+    # already delivered are compared against this band, so it moves only with the
+    # propagation version, which moves PACK_VERSION with it.
     mc = propagate(db, run.id, method="location", iterations=iterations)
     block = {
         "pedigree": {
@@ -455,6 +472,8 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
                                   .get("primary_data_share_pct"),
         "spend_based_share_pct": (summary_payload.get("method_split") or {})
                                  .get("spend_based_share_pct"),
+        # The scale every sigma in both bands is on, stated even when no band is drawn.
+        **pedigree_compilation(db, run, "location"),
     }
     if mc.get("available"):
         block["monte_carlo"] = {
@@ -729,8 +748,8 @@ def _activity_declarations(attribution: dict):
     return bool(rows), named
 
 
-def _identity_gap(attribution: Optional[dict],
-                  crosswalk_not_measured: Optional[dict] = None) -> dict:
+def _identity_gap(attribution: Optional[dict], crosswalk_not_measured: Optional[dict] = None,
+                  crosswalk_unresolved: Optional[dict] = None) -> dict:
     """Reviewer identity, MEASURED on the judgements THIS RUN rests on, as frozen.
 
     History, because each step corrected the one before. Hard-coded OPEN while there was
@@ -754,12 +773,10 @@ def _identity_gap(attribution: Optional[dict],
     attr-v4 counts the rows of the organisation's own chart-of-accounts crosswalks the
     run's lines rested on (services/attribution_crosswalk.py), and names those added by
     no person. A statement frozen before that renders as it always did unless the run's
-    own lines show a hop the organisation's table answered: `crosswalk_not_measured` then
-    says so, and the gap cannot read CLOSED or NOT APPLICABLE over rows nobody counted.
+    own lines show a hop the organisation's table answered (`crosswalk_not_measured`). That,
+    or a hop no row answered (`crosswalk_unresolved`), keeps a measured gap OPEN.
     """
-    from .attribution_crosswalk import (
-        MAX_FROZEN_ROWS_PER_HOP, gap_clauses, without_frozen_author,
-    )
+    from .attribution_crosswalk import MAX_FROZEN_ROWS_PER_HOP, gap_clauses, without_frozen_author
     item = "Reviewer identity"
     expected_by = "ISSA 5000 / ISAE 3410 — who made each judgement"
     why_not = _attribution_unusable(attribution)
@@ -774,7 +791,8 @@ def _identity_gap(attribution: Optional[dict],
     impersonal = attribution["by_an_impersonal_credential"]
     engine = attribution["by_the_engine"]
     unknown = attribution["no_actor_recorded"]
-    xw = gap_clauses(attribution, crosswalk_not_measured)
+    xw = gap_clauses(attribution, crosswalk_not_measured, crosswalk_unresolved)
+    unresolved = xw.get("unresolved")
     # Rows the run's lines do not name the author of are worded by `xw`, not as records
     # made before the platform captured who made them: the table did capture it.
     unknown_other = max(0, unknown - without_frozen_author(attribution))
@@ -810,15 +828,16 @@ def _identity_gap(attribution: Optional[dict],
               "frozen_at": attribution.get("frozen_at")}
     if crosswalk_not_measured:
         common["not_measured_for_this_run"] = [crosswalk_not_measured]
+    common.update({"unresolved_chart_of_accounts_hops": unresolved} if unresolved else {})
 
-    if total == 0 and uncaptured == 0 and not crosswalk_not_measured:
+    if total == 0 and uncaptured == 0 and not crosswalk_not_measured and not unresolved:
         return {"item": item, "expected_by": expected_by,
                 "why_absent": "NOT APPLICABLE to this run: it rests on no human judgement "
                               "— no binding by a person, disposition, Scope 3 screen or "
                               "boundary declaration — so there is none to attribute." + basis,
                 "what_would_close_it": "Not applicable.", **common}
 
-    if impersonal or engine or unknown or uncaptured or crosswalk_not_measured:
+    if impersonal or engine or unknown or uncaptured or crosswalk_not_measured or unresolved:
         why = (f"OPEN on this run, and measured: {named} of {total} judgements it rests on "
                f"name the individual who made them.")
         if unknown_other:
@@ -883,7 +902,7 @@ def _identity_gap(attribution: Optional[dict],
 
 def _evidence_gaps(coverage: Optional[dict] = None,
                    attribution: Optional[dict] = None,
-                   crosswalk_not_measured: Optional[dict] = None) -> list:
+                   *crosswalk: Optional[dict]) -> list:
     """What an ISAE 3410 / ISSA 5000 file expects that this platform cannot produce.
 
     Named explicitly, with the reason and the change that would close each. A pack
@@ -897,7 +916,7 @@ def _evidence_gaps(coverage: Optional[dict] = None,
     list was built to prevent, and the list was committing it.
     """
     return [
-        _identity_gap(attribution, crosswalk_not_measured),
+        _identity_gap(attribution, *crosswalk),
         _journal_gap(
             coverage, "Override log with before/after values",
             "Audit trail of changes to the mapping",
@@ -1031,11 +1050,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # run that had not changed. They now read `attribution_statement`, frozen when the run
     # was computed; a run that predates it reads NOT MEASURED.
     statement = run_statement(run)
-    # A statement frozen before crosswalk rows were counted cannot say who added the rows
-    # its lines rested on; read from the run's own frozen lines, never from the tables.
-    from .attribution_crosswalk import not_measured_for_statement
+    # Rows an attr-v3 statement cannot count, and hops no row answered: read from the lines.
+    from .attribution_crosswalk import on_lines
     gaps = _evidence_gaps((statement or {}).get("journal_coverage"), statement,
-                          not_measured_for_statement(db, run, statement))
+                          *on_lines(db, run, statement))
 
     # What the pack MEASURES NOW: the same questions, against the records as they stand.
     # Shown, because an assuror needs to see what has changed since the run — and stamped

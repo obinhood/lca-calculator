@@ -87,9 +87,17 @@ def test_the_demo_seeds_the_subsystems_it_used_to_omit(db):
     from app.models import Organisation
 
     org = Organisation(name="DemoSeedOrg"); db.add(org); db.commit(); db.refresh(org)
-    db.add(ActivityRecord(organisation_id=org.id, date="2025-06-01",
-                          category="electricity", subcategory="", description="",
-                          quantity=1000.0, unit="kWh", geo="GB"))
+    # The sample's own rows, as the seed stores them: only those are ever enrolled.
+    db.add_all([ActivityRecord(organisation_id=org.id, date=d, category=cat,
+                               subcategory=sub, description=desc, quantity=float(q),
+                               unit=u, geo=g, source_file="demo", upload_hash="demo_seed",
+                               provenance="process")
+                for (d, cat, sub, desc, q, u, g) in main_mod._DEMO_ACTIVITIES])
+    # And one that is not the sample's, which no key of the sample's may name.
+    own = ActivityRecord(organisation_id=org.id, date="2025-06-01", category="electricity",
+                         subcategory="", description="Plant electricity", quantity=1000.0,
+                         unit="kWh", geo="GB")
+    db.add(own)
     db.commit()
     run = compute_co2e(db, org.id, gwp_set="AR6")
     out = seed_all(db, org.id, run=run)
@@ -103,7 +111,10 @@ def test_the_demo_seeds_the_subsystems_it_used_to_omit(db):
     assert db.query(HourlyGridIntensity).count() == 24
     assert db.query(Scope3CategoryDeclaration).filter(
         Scope3CategoryDeclaration.organisation_id == org.id).count() == 15
-    assert out["series_screening"]["activities_enrolled"] >= 1
+    # HQ's electricity, the Workshop's and HQ's gas, a year of each.
+    assert out["series_screening"]["activities_enrolled"] == 36
+    db.refresh(own)
+    assert (own.series_key, own.series_key_actor) == (None, None)
 
 
 def test_the_demo_seed_is_idempotent(db):
@@ -260,7 +271,8 @@ def _anon(value, name):
     if isinstance(value, list):
         return [_anon(v, name) for v in value]
     if isinstance(value, str):
-        value = re.sub(r"DEMO-ORG\d+-", "DEMO-ORG<n>-", value.replace(name, "<org>"))
+        value = re.sub(r"DEMO-(ORG\d+|[0-9a-f]{16})-", "DEMO-<ref>-",
+                       value.replace(name, "<org>"))
         return _CLOCK.sub("<now>", re.sub(r"\brun #\d+", "run #<id>", value))
     return value
 
@@ -378,7 +390,8 @@ def _fail_after(real, call):
 
 
 @pytest.mark.parametrize("module, attr, call, step", [
-    ("app.services.resolver", "auto_map_activity", 1, "mapping the sample activities"),
+    ("app.services.mapping_pass", "write_mapping", 1, "mapping the sample activities"),
+    ("app.services.screening", "screen", 1, "screening the sample activities"),
     ("app.services.calc", "compute_co2e", 1, "the first-pass calculation"),
     ("app.services.demo_seed", "ensure_prior_period", 1, "the reporting periods"),
     ("app.services.demo_seed", "seed_hourly", 1, "the hourly Scope 2 day"),
@@ -413,43 +426,29 @@ def test_a_seed_that_fails_at_any_step_leaves_nothing_and_says_where(
     assert _rows_of(path, org_id)["calculation_runs"] == 2
 
 
-@pytest.mark.parametrize("holder", ["another organisation", "this organisation"])
-def test_a_certificate_reference_already_taken_refuses_the_whole_seed(
-        shared, tmp_path, holder):
-    """Any tenant can register a certificate under any reference. One holding a reference
-    the seed would give this organisation is refused BY NAME, and nothing is loaded: the
-    guard against a certificate claimed twice is kept, never worked around. So is this
-    organisation's own certificate under such a reference when it is not the sample's:
-    taken for the sample's, it left the day without the sample's 104 kWh at noon while
-    the answer still reported all 624."""
+def test_the_sample_is_screened_before_its_runs_are_computed(shared):
+    """Both runs the seed computes froze a statement warning that no screening pass was
+    recorded, so the demo showed its own screening register as never used. The sample is
+    screened as a preparer would screen it, once, before the first run: each run's
+    statement names that pass and says its data is the data screened."""
     client, path = shared
-    _bravo_id, bravo = _org(client, "Bravo")
-    org_id, hdr = _org(client, "Alpha")
-    # Which references the seed gives Alpha, MEASURED: seed Alpha in a scratch copy of
-    # this database, where it has the same id, and read what it was given.
-    scratch = tmp_path / "scratch.db"
-    shutil.copy(path, scratch)
-    with _api_over(scratch) as dry:
-        assert dry.post("/demo/seed", headers=hdr).status_code == 200
-    refs = [r for (r,) in _sql(scratch, "SELECT issuer || '/' || certificate_ref FROM "
-                                        "granular_certificates WHERE organisation_id = ? "
-                                        "ORDER BY production_start", org_id)]
-    assert len(refs) == 11
-    issuer, ref = refs[5].split("/", 1)
-    taken = client.post("/hourly/certificates", params={
-        "issuer": issuer, "certificate_ref": ref,
-        "production_start": "2025-06-15T12:00:00", "production_end": "2025-06-15T13:00:00",
-        "kwh": 1.0, "grid_region": "GB"},
-        headers=bravo if holder == "another organisation" else hdr)
-    assert taken.status_code == 200, taken.text
-    before = _everything(path)
+    org_id, hdr = _org(client, "Screened")
+    assert client.post("/demo/seed", headers=hdr).status_code == 200
+    passes = _sql(path, "SELECT id, activities_screened FROM screening_passes "
+                        "WHERE organisation_id = ?", org_id)
+    assert [n for _, n in passes] == [len(main_mod._DEMO_ACTIVITIES)]
+    runs = client.get("/runs", headers=hdr).json()["runs"]
+    assert len(runs) == 2
+    for r in runs:
+        st = client.get("/reports/screening", headers=hdr, params={"run_id": r["id"]}).json()
+        assert st["statement"]["screening_pass_id"] == passes[0][0]
+        assert st["statement"]["screened_against_run_data"] is True, st
+        assert not any("no screening pass" in w for w in st["warnings"]), st["warnings"]
 
-    r = client.post("/demo/seed", headers=hdr)
-    assert _everything(path) == before
-    assert r.status_code == 409, r.text
-    assert f"{issuer}/{ref}" in r.json()["detail"] and "nothing" in r.json()["detail"], \
-        r.json()
-    assert r.json()["error"]["context"]["certificates"] == [f"{issuer}/{ref}"]
+
+# A reference the sample gives an organisation can no longer be known to any other tenant,
+# and a certificate an organisation registered itself makes its workspace one the sample
+# does not load into: tests/test_demo_seed_own_data.py.
 
 
 def test_a_grid_hour_another_seed_wrote_meanwhile_is_not_an_error(shared, monkeypatch):

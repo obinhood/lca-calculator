@@ -13,9 +13,11 @@ single-worker server after the handlers left the event loop:
 Each race is made deterministic by PARKING one request at a known point on an event the
 test holds while the other runs, so no outcome depends on how fast anything is. The
 server is the real app on a real uvicorn, over a SQLite FILE behind the app's own engine
-factory, so each request has its own connection and transaction, as in production. The
-tests' usual StaticPool shares ONE connection between sessions: two requests in flight
-there share one transaction, and no race can be shown.
+factory, so each request has its own connection and transaction, as in production, and
+over PostgreSQL too (tests/postgres_util.py), where the server itself shows the second
+upload waiting for the first's lock. The tests' usual StaticPool shares ONE connection
+between sessions: two requests in flight there share one transaction, and no race can be
+shown.
 """
 import json
 import socket
@@ -34,6 +36,7 @@ import app.services.attribution as attribution
 import app.services.pact_store as pact_store
 from app import main as main_mod
 from app.database import Base, _make_engine
+from tests.postgres_util import BACKENDS, until_waiting_for_a_lock
 from tests.test_pact import _doc
 
 CSV = (b"date,category,subcategory,description,quantity,unit,geo\n"
@@ -41,13 +44,16 @@ CSV = (b"date,category,subcategory,description,quantity,unit,geo\n"
        b"2025-02-15,electricity,,Head office,900,kWh,GB\n")
 
 
-@pytest.fixture
-def server(tmp_path):
-    engine = _make_engine(f"sqlite:///{tmp_path / 'app.db'}",
-                          # A request waiting for SQLite's write lock waits out the busy
-                          # timeout. 60 s, so that only a lock never released can end it.
-                          connect_args={"check_same_thread": False, "timeout": 60})
-    Base.metadata.create_all(engine)
+@pytest.fixture(params=BACKENDS)
+def server(request, tmp_path):
+    if request.param == "postgresql":
+        engine = request.getfixturevalue("postgres_engine")
+    else:
+        engine = _make_engine(f"sqlite:///{tmp_path / 'app.db'}",
+                              # A request waiting for SQLite's write lock waits out the busy
+                              # timeout. 60 s, so that only a lock never released can end it.
+                              connect_args={"check_same_thread": False, "timeout": 60})
+        Base.metadata.create_all(engine)
     Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)  # SessionLocal's
 
     def override():
@@ -184,7 +190,13 @@ def test_the_same_file_waits_for_the_upload_storing_it_and_is_then_refused(serve
         assert holding.wait(30), f"the upload never took the organisation's lock: {first!r}"
         second = _InFlight(lambda: _upload(server))
         assert second_waits.wait(30), f"the second upload never reached the lock: {second!r}"
-        second.join(2)
+        if server.engine.dialect.name == "postgresql":      # the server shows the wait
+            waiting = until_waiting_for_a_lock(server.engine, lambda: not second.is_alive())
+            assert waiting and all(q.startswith("UPDATE ORGANISATIONS SET NAME = NAME")
+                                   for q in waiting), (
+                f"the second upload was not waiting for the lock: {waiting} {second!r}")
+        else:
+            second.join(2)
         assert second.is_alive(), (
             f"the second upload was answered while the first held the lock: {second!r}")
     finally:

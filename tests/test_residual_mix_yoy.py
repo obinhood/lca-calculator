@@ -20,7 +20,7 @@ A year's published residual mix is that year's factor, exactly as a location-bas
 factor is: 0.30 one year and 0.35 the next is the grid's residual intensity changing, not
 the method. That pair is comparable.
 
-Catalogue values: electricity 0.170 and gas 0.184 kgCO2e/kWh (tests/claims_util.py).
+Catalogue values: electricity 0.169972 and gas 0.18316 kgCO2e/kWh (tests/claims_util.py).
 """
 import pytest
 

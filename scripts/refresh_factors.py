@@ -9,7 +9,7 @@ Examples:
     python -m scripts.refresh_factors --source defra --version 2024 \
         --file ~/Downloads/defra_2024_flat.csv --dry-run
 
-    # Load a downloaded file under (DEFRA_DESNZ, 2024), superseding the prior version:
+    # Load a downloaded file under (DEFRA_DESNZ, 2024), superseding any OLDER vintage:
     python -m scripts.refresh_factors --source defra --version 2024 \
         --file ~/Downloads/defra_2024_flat.csv
 
@@ -38,12 +38,15 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Refresh emission factors from a published source.")
     p.add_argument("--source", required=True, choices=sorted(SOURCES),
                    help="source key (see app/ef_catalog/sources.py)")
-    p.add_argument("--version", required=True, help="version tag to pin these factors under")
+    p.add_argument("--version", required=True,
+                   help="version tag to pin these factors under, with a defined order: "
+                        "integers joined by '.', '-' or '_', optionally after a 'v'")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--file", help="load bytes from a LOCAL file (recommended: download first)")
     g.add_argument("--url", help="fetch bytes from an HTTPS URL")
     p.add_argument("--dry-run", action="store_true",
-                   help="fetch + parse + report counts, but do NOT insert")
+                   help="fetch + parse + plan the load, refusing what the real run refuses, "
+                        "and report what it would add, skip and supersede; insert nothing")
     args = p.parse_args(argv)
 
     src = SOURCES[args.source]
@@ -66,12 +69,20 @@ def main(argv=None) -> int:
     try:
         summary = refresh_source(session, args.source, args.version,
                                  url=args.url, fetcher=fetcher, dry_run=args.dry_run)
+    except ValueError as exc:
+        print(f"\nRefusing to load: {exc}", file=sys.stderr)
+        return 2
     finally:
         session.close()
 
     print("\nresult:")
     for k, v in summary.items():
-        print(f"  {k}: {v}")
+        if k != "skip_reasons":
+            print(f"  {k}: {v}")
+    for why in summary.get("skip_reasons", [])[:5]:
+        print(f"  skipped: {why}")
+    if len(summary.get("skip_reasons", [])) > 5:
+        print(f"  skipped: and {len(summary['skip_reasons']) - 5} more")
     if args.dry_run:
         print("\n(dry run — nothing was inserted)")
     return 0

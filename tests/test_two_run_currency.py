@@ -4,7 +4,7 @@ Round 4 fix-up. `cross_run_gates` asked each run only the FROZEN questions (part
 empty), so a base or prior run the product itself flags STALE — a late bill for its period
 uploaded after it was computed — went on being subtracted: GRI 305-5, the ESRS E1-6 and
 SECR comparatives and the EcoVadis trend all published a 0.0 change where the base year's
-data now shows a fall of 1.84 t, while SBTi refused the very same base. A run whose data
+data now shows a fall of 1.83 t, while SBTi refused the very same base. A run whose data
 changed after it froze is a different fact from a run that is complete, and the remedy is
 one call: recompute it.
 
@@ -19,7 +19,7 @@ And the list of runs offered as a comparative is held to the same gate as the bu
 stale or empty prior run was offered and then refused, and a prior period whose only run
 was partial disappeared from the list and with it the requirement to compare at all.
 
-Catalogue values (tests/claims_util.py): gas 0.184, electricity 0.170 kgCO2e/kWh.
+Catalogue values (tests/claims_util.py): gas 0.18316, electricity 0.169972 kgCO2e/kWh.
 """
 import csv
 import io
@@ -31,7 +31,7 @@ from tests.claims_util import (  # noqa: F401  (api, claims_template: fixtures)
     api, claims_template, ELEC_KG_PER_KWH, GAS_KG_PER_KWH,
 )
 
-GAS_T = 10_000 * GAS_KG_PER_KWH / 1000              # 1.84 t per 10,000 kWh
+GAS_T = 10_000 * GAS_KG_PER_KWH / 1000              # 1.83 t per 10,000 kWh
 ELEC_T = 10_000 * ELEC_KG_PER_KWH / 1000            # 1.70 t per 10,000 kWh
 FY24 = ("FY24", "2024-01-01", "2024-12-31")
 FY25 = ("FY25", "2025-01-01", "2025-12-31")
@@ -48,8 +48,8 @@ def _year(y, gas_kwh=10_000):
 
 def _two_years(api, name, *, late_bill):
     """FY25 and FY26 with identical consumption. With `late_bill`, a second FY25 gas bill
-    (10,000 kWh) arrives AFTER the FY25 run froze: the run says 3.54 t, FY25's data now
-    says 5.38 t, and FY26 is 3.54 t — a true fall of 1.84 t that the stale run reads as 0."""
+    (10,000 kWh) arrives AFTER the FY25 run froze: the run says 3.53 t, FY25's data now
+    says 5.36 t, and FY26 is 3.53 t — a true fall of 1.83 t that the stale run reads as 0."""
     o = api.org(name)
     o.consolidation()
     fy25, fy26 = o.period(*FY25), o.period(*FY26)
@@ -103,7 +103,7 @@ def test_gri_305_5_refuses_a_stale_base_and_its_remedy_clears_it(api, late_bill)
     if not late_bill:
         assert g["disclosure_ready"] is True, g["blockers"]
         assert g["gri_305_5_reductions"]["reduction_location_based_tco2e"] == \
-            pytest.approx(0.0)                                   # 3.54 - 3.54
+            pytest.approx(0.0)                                   # 3.53 - 3.53
         return
     assert g["disclosure_ready"] is False
     assert stale, f"a reduction against a base the product flags stale: {g['blockers']}"
@@ -113,8 +113,8 @@ def test_gri_305_5_refuses_a_stale_base_and_its_remedy_clears_it(api, late_bill)
     assert named and f"base_run_id={fresh}" in named[0], named
     g = _gri(o, cur, fresh)
     assert g["disclosure_ready"] is True, g["blockers"]
-    # FY25 as its data now stands: 20,000 kWh gas + 10,000 kWh electricity = 5.38 t;
-    # FY26 3.54 t. The reduction is 1.84 t, not the 0.0 the stale base reported.
+    # FY25 as its data now stands: 20,000 kWh gas + 10,000 kWh electricity = 5.36 t;
+    # FY26 3.53 t. The reduction is 1.83 t, not the 0.0 the stale base reported.
     assert g["gri_305_5_reductions"]["reduction_location_based_tco2e"] == \
         pytest.approx((2 * GAS_T + ELEC_T) - (GAS_T + ELEC_T))
 
@@ -139,7 +139,7 @@ def test_esrs_e1_6_refuses_a_stale_prior_run(api, late_bill):
     assert named and f"comparative_run_id={fresh}" in named[0], named
     comp = _esrs(o, cur, fresh)["e1_6_comparative"]
     assert comp["status"] == "computed", comp
-    # Scope 1: FY26 1.84 t against FY25's 3.68 t as its data now stands.
+    # Scope 1: FY26 1.83 t against FY25's 3.66 t as its data now stands.
     assert comp["figures"]["scope1_tco2e"]["change"] == pytest.approx(GAS_T - 2 * GAS_T)
 
 
@@ -319,8 +319,8 @@ def test_a_prior_period_whose_only_run_is_partial_still_requires_a_comparative(a
 
 def _corrected_base(api, name, gwp):
     """A Jan 2025 gas bill that really covers December 2024, re-dated after the FY25 base
-    run (tests/test_base_year_stale.py): the base run says 3.68 t of Scope 1, the data
-    now 1.84 t. No recomputation of FY25 is on file yet."""
+    run (tests/test_base_year_stale.py): the base run says 3.66 t of Scope 1, the data
+    now 1.83 t. No recomputation of FY25 is on file yet."""
     o = api.org(name)
     fy25, fy26 = o.period(*FY25), o.period(*FY26)
     o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB")], "fy25.csv")
@@ -347,7 +347,7 @@ def test_the_printed_c83_remedy_is_a_call_that_clears_it(api, gwp):
     assert rc["base_year_recomputation"]["run_id"] == fresh
     sv = [(t["scope"], t["variation_pct"]) for t in rc["triggers"]
           if t["trigger"] == "scope_variation"]
-    assert sv == [("1", pytest.approx(-50.0))], rc["triggers"]   # 3.68 t -> 1.84 t
+    assert sv == [("1", pytest.approx(-50.0))], rc["triggers"]   # 3.66 t -> 1.83 t
 
 
 @pytest.mark.parametrize("gwp", ["AR6", "AR5"])
@@ -421,6 +421,6 @@ def test_targets_are_not_refused_over_a_pedigree_compilation_change(api, legacy)
     tid = o.target(base, 2025)
     r = o.get("/reports/sbti", target_id=tid, current_run_id=cur, current_year=2026)
     assert r["ok"] is True, r["blockers"]
-    assert r["trajectory"]["actual_tco2e"] == pytest.approx(GAS_T + ELEC_T)    # 3.54 t
+    assert r["trajectory"]["actual_tco2e"] == pytest.approx(GAS_T + ELEC_T)    # 3.53 t
     rc = o.get("/reports/sbti_v2", run_id=cur, base_run_id=base)["recalculation"]
     assert rc["determinable"] is True, rc["blockers"]

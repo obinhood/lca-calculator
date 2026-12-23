@@ -29,6 +29,7 @@ from ..models import CalculationRun, EmissionLineItem
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from .secr import _energy_kwh
@@ -169,7 +170,8 @@ def _e1_comparative_figures(db: Session, run: CalculationRun) -> dict:
         "scope3_tco2e": disclosed["scope3"],
         "total_location_based_tco2e": disclosed["total_location_based"],
         "total_market_based_tco2e": disclosed["total_market_based"],
-        "biogenic_co2_separate_tco2e": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+        # None when not determined: the comparative then reports no movement for it.
+        "biogenic_co2_separate_tco2e": biogenic_pool(db, run).tco2,
     }
 
 
@@ -216,7 +218,9 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         # Annual revenue over a quarter's emissions is an intensity 4x too low, and both
         # inputs are individually right — nothing downstream can catch it.
         _dp = denominator_period_comparable(db, run, revenue_period_days,
-                                            ratio_name="E1-6 GHG intensity")
+                                            ratio_name="E1-6 GHG intensity",
+                                            period_input="revenue_period_days",
+                                            denominator_input="net_revenue_millions")
         if _dp:
             blockers.append(_dp)
     # ESRS AR 46(i): Scope 3 must be screened across all 15 GHG Protocol categories,
@@ -369,6 +373,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         f"{s['method_split']['primary_data_share_pct']}%."
     ) + methodology_sentence(dq)
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "CSRD ESRS E1",
         "disclosure_ready": not blockers,
@@ -398,7 +403,8 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
                 disclosed["total_market_based_excl_financed"],
             "total_location_based": total_loc_disclosed,
             "total_market_based": total_mkt_disclosed,
-            "biogenic_co2_separate": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "biogenic_co2_separate": _biogenic.tco2,
+            **_biogenic.reason_entry("biogenic_co2_separate_reason"),
             # E1-7 ¶56-57: removals reported separately, NOT deducted from gross or
             # gross-reduction targets — the net line is additional information only.
             "inventory_removals_tco2e": (round(run.total_removals_co2e / 1000.0, 6)

@@ -1,18 +1,25 @@
 import { useEffect, useState } from "react";
 import { Access, api, readOnly, Settings } from "../api";
-import type { Page } from "../App";
+import type { Page, ReadErrors } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
 
 const fmt = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : v.toLocaleString(undefined, { maximumFractionDigits: d });
 
+// A step whose read has not answered: it is being checked, or the read failed and says why.
+const unknown = (what: string, why?: string) =>
+  why ? `Could not check whether ${what}: ${why}` : `Checking whether ${what}…`;
+
 // The guided landing INSIDE the app: a 4-step checklist that always says what to do next,
-// plus a snapshot once there is a footprint.
+// plus a snapshot once there is a footprint. `hasData`, `hasRun` and `reviewCount` are
+// App's reads: null until each answers, and while it has failed (`readErrors` says why).
 export default function Home({ settings, go, version, hasData, hasRun, reviewCount,
-                              onChanged, onSelectRun, reached, access, meError }: {
+                              readErrors, onChanged, onSelectRun, claimRun, reached, access,
+                              meError }: {
   settings: Settings; go: (p: Page) => void; version: number;
-  hasData: boolean; hasRun: boolean; reviewCount: number;
-  onChanged: () => void; onSelectRun: (id?: number) => void;
+  hasData: boolean | null; hasRun: boolean | null; reviewCount: number | null;
+  readErrors: ReadErrors; onChanged: () => void;
+  onSelectRun: (id?: number, claim?: number) => void; claimRun: () => number;
   reached: boolean; access: Access | null; meError: string | null;
 }) {
   const ro = readOnly(access);
@@ -21,7 +28,7 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!hasRun) { setSummary(null); return; }
+    if (hasRun !== true) { setSummary(null); return; }
     // `version` moves after every write, so an older ask can answer after a newer one.
     let live = true;
     api.summary(settings).then((s) => { if (live) setSummary(s); }).catch(() => {});
@@ -29,9 +36,12 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
   }, [settings.apiKey, settings.baseUrl, version, hasRun]);
 
   // A 401 is App's (it signs out, with the server's reason); anything else is shown here.
+  // The sample data's run is picked when it answers, unless the user picked another since
+  // (App's `claimRun`).
   const loadDemo = async () => {
     setSeeding(true); setError(null);
-    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
+    const claim = claimRun();
+    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id, claim); onChanged(); }
     catch (e: any) { setError(e.message); }
     setSeeding(false);
   };
@@ -39,39 +49,50 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
   // A read-only credential can see where setup stands but cannot do the next step, so
   // the steps that WRITE say so instead of offering a button that would be refused.
   const needsWrite = <span className="muted">Needs a credential with write access</span>;
-  // step state: done | next (the first incomplete one there is something to do about) | todo
+  // step state: done | next (the first step not done, once that is known) | todo
   // Step 1 is a fact, not a task: nothing here creates a workspace. It is done, and says
   // the credential is active, once a read made with it has answered (`reached`). Before
   // that it is unknown, not undone: a /me that failed or has not answered yet is not a
   // missing workspace, so step 1 is never the one marked next, and never hides the step
-  // there is something to do about.
+  // there is something to do about. Steps 2 and 3 are the same: until App's read of the
+  // activity count (or /runs) answers they are unknown, with no action, so an unread
+  // workspace is never told to add the data or the run it may already have.
   const steps = [
     { done: reached, title: "Create your workspace",
       body: reached ? "Your organisation is set up and this credential is active."
         : meError ? `Could not confirm this credential with the server: ${meError}`
         : "Checking this credential with the server…", action: null as any },
-    { done: hasData, title: "Add your activity data",
-      body: "Upload a CSV of energy, travel, fuel and waste — or load our sample dataset.",
-      action: ro ? needsWrite
+    { done: hasData === true, title: "Add your activity data",
+      body: hasData === null ? unknown("this workspace has activity data", readErrors.data)
+        : "Upload a CSV of energy, travel, fuel and waste — or load our sample dataset.",
+      action: hasData === null ? null : ro ? needsWrite
         : <button className="primary" onClick={() => go("data")}>Add data →</button> },
-    { done: hasRun, title: "Calculate your footprint",
-      body: "We match every line to an emission factor and produce an immutable run.",
-      action: ro ? needsWrite
+    { done: hasRun === true, title: "Calculate your footprint",
+      body: hasRun === null ? unknown("this workspace has a calculation run", readErrors.runs)
+        : "We match every line to an emission factor and produce an immutable run.",
+      action: hasRun === null ? null : ro ? needsWrite
         : <button className="primary" onClick={() => go("footprint")}>Go to footprint →</button> },
     { done: false, title: "Generate a disclosure",
       body: "Pick a framework — SECR, CSRD, ISSB, CDP and 23 more — and generate the report.",
       action: <button className="primary" onClick={() => go("reports")}>Browse reports →</button> },
   ];
-  const nextIdx = steps.findIndex((s) => !s.done && s.action !== null);
+  // Next is the first task (step 2 on) not done, and only once a read says it is not done
+  // (an unread step has no action). An unread step may be the next one, so no later step
+  // is marked in its place: passing over it marked "Generate a disclosure" next while the
+  // activity count and /runs were unanswered, over a workspace with no data and no run.
+  const first = steps.findIndex((s, i) => i > 0 && !s.done);
+  const nextIdx = first !== -1 && steps[first].action !== null ? first : -1;
+  // Steps not known to be done or not: an unknown step is not an incomplete one.
+  const unread = steps.filter((s) => !s.done && s.action === null).length;
 
   return (
     <>
-      {!hasRun && ro && (
+      {hasRun === false && ro && (
         <ReadOnlyNote access={ro} cannot={"You can see this workspace's setup and anything " +
           "it has calculated, but loading data and calculating need a credential with " +
           "write access."} />
       )}
-      {!hasRun && !ro && (
+      {hasRun === false && !ro && (
         <div className="card" style={{ background: "var(--brand-soft)", borderColor: "transparent" }}>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <div>
@@ -93,7 +114,10 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
         <div className="card-head">
           <h2>Your setup</h2>
           <div className="spacer" />
-          <span className="muted">{steps.filter((s) => s.done).length} of {steps.length} complete</span>
+          <span className="muted">
+            {steps.filter((s) => s.done).length} of {steps.length} complete
+            {unread > 0 && ` · ${unread} not known yet`}
+          </span>
         </div>
         <div className="checklist">
           {steps.map((s, i) => (
@@ -110,7 +134,7 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
         </div>
       </div>
 
-      {reviewCount > 0 && (
+      {reviewCount !== null && reviewCount > 0 && (
         <div className="callout warn" style={{ marginBottom: 16 }}>
           <b>{reviewCount} {reviewCount === 1 ? "item needs" : "items need"} review.</b>{" "}
           {ro ? "They are excluded from your totals until someone with write access "

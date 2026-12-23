@@ -24,14 +24,18 @@ from tests.meter_register_util import (
 
 NOT_VERIFIED, INCOMPLETE, VERIFIED = (
     "not_verified", "register_incomplete", "verified_against_register")
-# main's note for an incomplete register, verbatim: unchanged when no row is unreadable.
+# The note for an incomplete register whose one meter outside it is not registered,
+# verbatim: unchanged when no row is unreadable. main also offered "or its active days"
+# here; that is the remedy of a meter registered for other dates, which is now named with
+# its registration (tests/test_hourly_register_remedies.py), and correcting only the days
+# of a registration that does not match the load's point or entity never matches it.
 MAIN_INCOMPLETE_NOTE = (
     "1 meter(s) with load in this period are not in the meter register for it (see "
     "with_load_not_in_register). Their load is real and is counted. But a register that "
     "lacks a meter that reported may lack one that did not, so which meters exist is not "
     "verified: register each (POST /hourly/meters); or, where a registration was meant to "
     "match it, correct that registration's metering point or entity as the load stores "
-    "them, or its active days (POST /hourly/meters/{id}/correct).")
+    "them (POST /hourly/meters/{id}/correct).")
 
 
 @pytest.fixture
@@ -40,10 +44,11 @@ def env():
 
 
 def _unreadable(env, point, n=1, entity_id=None):
+    # n distinct spellings: the database holds one row per meter and hour_start as stored.
     with env["Session"]() as s:
         s.add_all(HourlyLoad(organisation_id=env["org_id"], metering_point=point,
                              entity_id=entity_id, kwh=5.0, grid_region="GB",
-                             hour_start=f"2027-01-02T{h % 24:02d}:00:00+02:00:00")
+                             hour_start=f"2027-01-02T{h % 24:02d}:{h // 24:02d}:00+02:00:00")
                   for h in range(n))
         s.commit()
 

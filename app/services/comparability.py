@@ -195,7 +195,9 @@ def year_within_period(db: Session, run, year: Optional[int], *, year_name: str,
 
 def denominator_period_comparable(db: Session, run, denominator_period_days,
                                   *, ratio_name: str,
-                                  tolerance_pct: float = PERIOD_TOLERANCE_PCT
+                                  tolerance_pct: float = PERIOD_TOLERANCE_PCT,
+                                  period_input: str = "intensity_denominator_period_days",
+                                  denominator_input: str = "intensity_denominator",
                                   ) -> Optional[str]:
     """A reason an intensity denominator cannot be shown to cover the numerator's period.
 
@@ -203,10 +205,14 @@ def denominator_period_comparable(db: Session, run, denominator_period_days,
     figure. If that figure covers a different length of time — annual revenue over a
     quarter's emissions — the ratio is out by the ratio of the lengths and both inputs
     are still individually correct, so nothing downstream can catch it.
+
+    `period_input` and `denominator_input` are the names the caller's report takes them
+    by, so the remedy a blocker prints is an input that report accepts (ESRS E1 takes
+    `net_revenue_millions` and `revenue_period_days`).
     """
     if denominator_period_days is None:
-        return (f"{ratio_name}: intensity_denominator_period_days is required alongside "
-                f"intensity_denominator — a denominator with no period cannot be shown to "
+        return (f"{ratio_name}: {period_input} is required alongside "
+                f"{denominator_input} — a denominator with no period cannot be shown to "
                 f"cover the same span as the emissions it divides, and an annual "
                 f"denominator over a quarter's emissions yields a ratio 4x too low")
     try:
@@ -214,7 +220,7 @@ def denominator_period_comparable(db: Session, run, denominator_period_days,
     except (TypeError, ValueError):
         d_den = -1
     if d_den <= 0:
-        return (f"{ratio_name}: intensity_denominator_period_days must be a positive "
+        return (f"{ratio_name}: {period_input} must be a positive "
                 f"whole number of days, got {denominator_period_days!r}")
     p = run_period(db, run)
     if p is None:

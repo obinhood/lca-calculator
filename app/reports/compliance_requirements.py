@@ -23,7 +23,11 @@ class Req(TypedDict, total=False):
     path: str         # dotted payload path (platform requirements only)
 
 
-def _p(ref, what, path):        return {"ref": ref, "what": what, "source": "platform", "path": path}
+def _p(ref, what, path, unless=None):
+    """A figure the platform supplies at `path`; with `unless`, a field that, when present,
+    says the figure is not the whole of what the row asks for (it is then missing)."""
+    return {"ref": ref, "what": what, "source": "platform", "path": path,
+            **({"unless": unless} if unless else {})}
 def _u(ref, what):              return {"ref": ref, "what": what, "source": "preparer"}
 def _a(ref, what):              return {"ref": ref, "what": what, "source": "assurance"}
 
@@ -174,8 +178,10 @@ REQUIREMENTS: Dict[str, List[Req]] = {
         _u("GHGP Scope 3 Ch.9", "Justification for any excluded category"),
     ],
     "removals": [
+        # The removals report's own field. `inventory_removals_tco2e` is ESRS E1-7's, and
+        # read here it was MISSING beside a removals report that gave the figure.
         _p("GHGP LSRG Ch.6", "Removals reported separately from gross emissions",
-           "inventory_removals_tco2e"),
+           "inventory_removals_kg"),
         _u("GHGP LSRG Ch.10", "Permanence, monitoring and reversal-risk narrative"),
         _a("ISO 14064-3", "Independent verification of removal claims"),
     ],
@@ -214,10 +220,13 @@ REQUIREMENTS: Dict[str, List[Req]] = {
         _u("ETS Dir. Art. 12", "Surrender of allowances equal to verified emissions"),
     ],
     "esos": [
+        # The report publishes the kWh it has, with a blocker, when carriers are omitted:
+        # that figure is not the total this row asks for.
         _p("ESOS reg. 26", "Total energy consumption across buildings, transport and processes",
-           "total_energy_kwh"),
-        _p("ESOS reg. 26", "Areas of significant energy consumption (95% of total)",
-           "significant_energy_use_pct"),
+           "total_energy_kwh", unless="carriers_omitted"),
+        # Which areas make up 95% is the preparer's finding: the platform knows kWh by
+        # carrier, not by area (see THRESHOLDS in compliance.py).
+        _u("ESOS reg. 26", "Areas of significant energy consumption (95% of total)"),
         _u("ESOS reg. 28", "Energy audits covering the areas of significant consumption"),
         _u("ESOS reg. 34", "Cost-effective energy-saving recommendations"),
         _u("ESOS Phase 3", "Action plan published, and board-level director sign-off"),

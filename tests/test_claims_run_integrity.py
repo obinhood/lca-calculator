@@ -21,10 +21,10 @@ import pytest
 
 from tests.claims_util import (  # noqa: F401  (api, claims_template: fixtures)
     api, claims_template, GAS_KG_PER_KWH, ELEC_KG_PER_KWH, WASTE_KG_PER_KG,
-    FLIGHT_KG_PER_PKM,
+    CAR_KG_PER_KM, FLIGHT_KG_PER_PKM,
 )
 
-GAS_KG = 10_000 * GAS_KG_PER_KWH          # 1,840 kg
+GAS_KG = 10_000 * GAS_KG_PER_KWH          # 1,832 kg
 ELEC_KG = 10_000 * ELEC_KG_PER_KWH        # 1,700 kg
 FY25 = ("FY25", "2025-01-01", "2025-12-31")
 FY26 = ("FY26", "2026-01-01", "2026-12-31")
@@ -54,7 +54,7 @@ def test_sbti_trajectory_is_refused_over_a_partial_current_run(api):
     o, tid, cur = _sbti(api, "PartialCurrent", current_unit="kg")
     r = o.get("/reports/sbti", target_id=tid, current_run_id=cur, current_year=2026)
     # Pinned so the test fails loudly if the fixture stops producing the distortion: the
-    # base year is the complete 3.54 t, and the current run is missing its electricity.
+    # base year is the complete 3.53 t, and the current run is missing its electricity.
     assert r["base"]["base_emissions_tco2e"] == pytest.approx((GAS_KG + ELEC_KG) / 1000)
     assert r.get("trajectory") is None, f"a trajectory over a partial run: {r['trajectory']}"
     assert r["ok"] is False
@@ -67,8 +67,8 @@ def test_sbti_trajectory_over_the_complete_run_is_the_control(api):
     o, tid, cur = _sbti(api, "CompleteCurrent")
     r = o.get("/reports/sbti", target_id=tid, current_run_id=cur, current_year=2026)
     assert r["ok"] is True, r["blockers"]
-    base_t = (GAS_KG + ELEC_KG) / 1000                       # 3.54 t
-    allowed_t = base_t * (1 - 0.42 * (2026 - 2025) / (2030 - 2025))  # 3.24264 t
+    base_t = (GAS_KG + ELEC_KG) / 1000                       # 3.53 t
+    allowed_t = base_t * (1 - 0.42 * (2026 - 2025) / (2030 - 2025))  # 3.2347 t
     t = r["trajectory"]
     assert t["actual_tco2e"] == pytest.approx(base_t)
     assert t["pathway_allowed_tco2e"] == pytest.approx(allowed_t)
@@ -78,7 +78,7 @@ def test_sbti_trajectory_over_the_complete_run_is_the_control(api):
 
 def test_sbti_refuses_a_partial_base_run(api):
     """The base run sets every allowance on the pathway. Missing its electricity, it put
-    the base year at 1.84 t where the organisation emitted 3.54 t."""
+    the base year at 1.83 t where the organisation emitted 3.53 t."""
     o, tid, cur = _sbti(api, "PartialBase", base_unit="kg")
     alone = o.get("/reports/sbti", target_id=tid)
     assert alone["ok"] is False
@@ -92,8 +92,8 @@ def test_sbti_refuses_a_partial_base_run(api):
 
 @pytest.mark.parametrize("late_bill", [True, False], ids=["late_bill", "control"])
 def test_sbti_trajectory_is_refused_over_a_current_run_the_product_flags_stale(api, late_bill):
-    """A second FY26 gas bill arrives after the current run: FY26 really emitted 5.38 t,
-    the run says 3.54 t, and the trajectory was placed on the smaller figure."""
+    """A second FY26 gas bill arrives after the current run: FY26 really emitted 5.36 t,
+    the run says 3.53 t, and the trajectory was placed on the smaller figure."""
     o, tid, cur = _sbti(api, f"StaleCurrent{late_bill}")
     if late_bill:
         o.upload([("2026-11-01", "gas", "", 10_000, "kWh", "GB")], "late.csv")
@@ -159,9 +159,9 @@ def test_sbti_v2_significance_over_the_complete_run_is_the_control(api):
     assert sig["determinable"] is True, sig
     waste_t = 10_000 * WASTE_KG_PER_KG / 1000                # 4.8 t, cat 5
     flight_t = 10_000 * FLIGHT_KG_PER_PKM / 1000             # 1.45 t, cat 6
-    car_t = 600_000 * 0.171 / 1000                           # 102.6 t, cat 7
-    assert sig["denominator_tco2e"] == pytest.approx(waste_t + flight_t + car_t)  # 108.85
-    # Cat 7 is 94.3% of 108.85 t; cat 5 is 4.4% and cat 6 1.3%, both under the 5% line.
+    car_t = 600_000 * CAR_KG_PER_KM / 1000                           # 102.6 t, cat 7
+    assert sig["denominator_tco2e"] == pytest.approx(waste_t + flight_t + car_t)  # 108.83
+    # Cat 7 is 94.3% of 108.83 t; cat 5 is 4.4% and cat 6 1.3%, both under the 5% line.
     assert sig["significant"] == [7]
 
 
@@ -185,8 +185,8 @@ def test_sbti_v2_significance_is_refused_over_a_run_the_product_flags_stale(api,
 @pytest.mark.parametrize("elec_unit", ["kg", "kWh"], ids=["partial", "control"])
 def test_sbti_v2_category_is_refused_over_a_partial_run(api, elec_unit):
     """The A.1 high-income test reads the run's Scope 1 + 2. 60 GWh of electricity
-    excluded on a unit put the group at 1.84 t and called it Category B; it emitted
-    10,201.84 t, over the 10,000 t line, and is Category A."""
+    excluded on a unit put the group at 1.83 t and called it Category B; it emitted
+    10,200.15 t, over the 10,000 t line, and is Category A."""
     o = api.org(f"V2Category{elec_unit}")
     fy = o.period(*FY25)
     o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB"),
@@ -198,7 +198,7 @@ def test_sbti_v2_category_is_refused_over_a_partial_run(api, elec_unit):
         assert cat["determinable"] is False and cat["category"] is None, cat
         assert any("PARTIAL" in b for b in cat.get("run_integrity_blockers", [])), cat
     else:
-        scope12_t = (GAS_KG + 60_000_000 * ELEC_KG_PER_KWH) / 1000      # 10,201.84 t
+        scope12_t = (GAS_KG + 60_000_000 * ELEC_KG_PER_KWH) / 1000      # 10,200.15 t
         assert scope12_t >= 10_000
         assert cat["determinable"] is True and cat["category"] == "A", cat
 
@@ -221,8 +221,8 @@ def test_neutrality_is_refused_over_a_partial_run(api):
     run = o.run(fy)
     o.retire_credit(run, 2.0, serial="PURO-NP-1")
     n = o.get("/reports/neutrality", run_id=run)
-    # The partial run total (gas only, 1.84 t) is below the 2.0 t retired; the true gross
-    # is 3.54 t, so "neutral" was a claim over the missing electricity.
+    # The partial run total (gas only, 1.83 t) is below the 2.0 t retired; the true gross
+    # is 3.53 t, so "neutral" was a claim over the missing electricity.
     assert o.get("/results/summary", run_id=run)["total_co2e"] == pytest.approx(GAS_KG)
     assert n["neutral"] is None, "a neutrality verdict over a partial inventory"
     assert n["gross_tco2e"] is None and n["residual_tco2e"] is None
@@ -236,8 +236,8 @@ def test_neutrality_over_the_complete_run_is_the_control(api):
     run = o.run(fy)
     o.retire_credit(run, 2.0, serial="PURO-NC-1")
     n = o.get("/reports/neutrality", run_id=run)
-    assert n["gross_tco2e"] == pytest.approx((GAS_KG + ELEC_KG) / 1000)      # 3.54 t
-    assert n["residual_tco2e"] == pytest.approx((GAS_KG + ELEC_KG) / 1000 - 2.0)  # 1.54
+    assert n["gross_tco2e"] == pytest.approx((GAS_KG + ELEC_KG) / 1000)      # 3.53 t
+    assert n["residual_tco2e"] == pytest.approx((GAS_KG + ELEC_KG) / 1000 - 2.0)  # 1.53
     assert n["neutral"] is False
     assert n.get("disclosure_ready") is True and n.get("blockers") == [], n.get("blockers")
 
@@ -260,14 +260,14 @@ def test_the_removals_statement_over_the_complete_run_is_the_control(api):
     run = o.run(fy)
     j = o.get("/reports/removals", run_id=run)
     assert j["disclosure_ready"] is True, j["blockers"]
-    assert j["gross_emissions_kg"] == pytest.approx(GAS_KG + ELEC_KG)               # 3,540
+    assert j["gross_emissions_kg"] == pytest.approx(GAS_KG + ELEC_KG)               # 3,531
     assert j["net_emissions_after_removals_kg"] == pytest.approx(GAS_KG + ELEC_KG - 1000.0)
 
 
 @pytest.mark.parametrize("late_bill", [True, False], ids=["late_bill", "control"])
 def test_a_claim_is_refused_over_a_run_the_product_flags_stale(api, late_bill):
-    """A second FY25 gas bill arrives after the run: the period really emitted 3.68 t,
-    the run says 1.84 t, and 2.0 t of credits were retired against the smaller figure."""
+    """A second FY25 gas bill arrives after the run: the period really emitted 3.66 t,
+    the run says 1.83 t, and 2.0 t of credits were retired against the smaller figure."""
     o, fy = _claim_org(api, f"Stale{late_bill}",
                        [("2025-06-01", "gas", "", 10_000, "kWh", "GB")], removal_t=0.5)
     run = o.run(fy)
@@ -283,8 +283,8 @@ def test_a_claim_is_refused_over_a_run_the_product_flags_stale(api, late_bill):
         assert rm["disclosure_ready"] is False
         assert any("STALE" in b for b in rm["blockers"]), rm["blockers"]
     else:
-        assert n["neutral"] is True                    # 2.0 t retired against 1.84 t
-        assert n["residual_tco2e"] == pytest.approx(GAS_KG / 1000 - 2.0)   # -0.16
+        assert n["neutral"] is True                    # 2.0 t retired against 1.83 t
+        assert n["residual_tco2e"] == pytest.approx(GAS_KG / 1000 - 2.0)   # -0.17
         assert n.get("disclosure_ready") is True, n.get("blockers")
         assert rm["disclosure_ready"] is True, rm["blockers"]
         assert rm["net_emissions_after_removals_kg"] == pytest.approx(GAS_KG - 500.0)

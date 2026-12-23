@@ -7,6 +7,7 @@ from sqlalchemy import func
 from ..models import (
     ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
+from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail, parse_list
 from ..services.run_integrity import run_staleness
 
@@ -284,6 +285,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     # Computed ONCE: three call sites used to load every line item separately, which was
     # ~a third of summary()'s runtime on a large run, paid by every renderer.
     _cat15_double = _cat15_double_declared(db, run)
+    _biogenic = biogenic_pool(db, run)
 
     return {
         "run": {
@@ -318,7 +320,9 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
                   if run.financed_co2e is not None else None)),
         "cat15_double_count_blocked": _cat15_double,
         # ISO 14067: biogenic CO2 reported separately, never netted into the above.
-        "biogenic_co2e_separate": run.total_biogenic_co2e or 0.0,
+        # None, with its reason, when a biogenic fuel carries no figure (services/biogenic).
+        "biogenic_co2e_separate": _biogenic.kg,
+        **_biogenic.reason_entry("biogenic_co2e_separate_reason"),
         # GHG Protocol Land Sector & Removals: the org's own removals, reported
         # SEPARATELY. total_co2e (gross) stays the headline; net is derived, never
         # stored. None when the dimension was not evaluated (distinct from 0.0).

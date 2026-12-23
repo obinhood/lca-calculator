@@ -68,6 +68,18 @@ def record(db: Session, activity: ActivityRecord, action: str, *,
     return ev
 
 
+def record_many(db: Session, events: list) -> None:
+    """Journal many decisions in one statement, uncommitted: each event names the columns
+    `record` fills, `at` included. Unknown actions are ignored, as there.
+
+    For the automatic pass (services/mapping_pass.settle), which journals what it wrote
+    while it holds SQLite's one writer, and every other writer waits until it commits."""
+    from sqlalchemy import insert
+    rows = [e for e in events if e["action"] in ACTIONS]
+    if rows:
+        db.execute(insert(MappingAuditEvent.__table__), rows)
+
+
 def history(db: Session, organisation_id: int,
             activity_id: Optional[int] = None) -> list:
     """The journal, oldest first — the order a reader reconstructs a binding in."""

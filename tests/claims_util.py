@@ -7,10 +7,15 @@ SQLite FILE once per session; every test then works on its own copy of that file
 built with `create_all` and no figure is written into the database by hand: every run in
 these tests is computed by POST /calculate/run from uploaded activities.
 
-The catalogue values the hand-derived expectations rest on (app/ef_catalog/
-defra_2024_demo.csv, GB 2024, AR6): gas 0.184 and electricity 0.170 kgCO2e/kWh, waste
-landfill_msw 0.480 kgCO2e/kg, short-haul economy flights 0.145 kgCO2e/pkm.
+The catalogue values the hand-derived expectations rest on are read from the file the
+database is seeded from (app/ef_catalog/defra_2024_demo.csv, 2024, AR6): GB gas and
+electricity per kWh, GB waste landfill_msw per kg, a GB average car per km, and Global
+short-haul economy flights per pkm. So each expectation moves with the factor it rests
+on; the figures the tests' comments quote are at the catalogue's values today (gas
+0.18316 and electricity 0.169972 kgCO2e/kWh, waste 0.480 kgCO2e/kg, car 0.170972
+kgCO2e/km, flights 0.1449972 kgCO2e/pkm).
 """
+import csv
 import io
 import json
 import os
@@ -29,10 +34,22 @@ ROOT = Path(__file__).resolve().parents[1]
 # A local test value for the reference-data endpoints; it exists only in this process.
 ADMIN = "claims-test-admin"
 
-GAS_KG_PER_KWH = 0.184
-ELEC_KG_PER_KWH = 0.170
-WASTE_KG_PER_KG = 0.480
-FLIGHT_KG_PER_PKM = 0.145
+
+def _demo_factor(geography, category, subcategory, unit):
+    """The seeded catalogue's 2024 value for one row: kg CO2e per unit."""
+    with (ROOT / "app" / "ef_catalog" / "defra_2024_demo.csv").open(newline="") as f:
+        rows = [r for r in csv.DictReader(f) if (
+            r["geography"], r["year"], r["category"], r["subcategory"], r["unit"]) == (
+                geography, "2024", category, subcategory, unit)]
+    assert len(rows) == 1, rows
+    return float(rows[0]["value"])
+
+
+GAS_KG_PER_KWH = _demo_factor("GB", "gas", "", "kWh")
+ELEC_KG_PER_KWH = _demo_factor("GB", "electricity", "", "kWh")
+WASTE_KG_PER_KG = _demo_factor("GB", "waste", "landfill_msw", "kg")
+CAR_KG_PER_KM = _demo_factor("GB", "car", "average", "km")
+FLIGHT_KG_PER_PKM = _demo_factor("Global", "flight", "short_haul_economy", "pkm")
 
 
 @pytest.fixture(scope="session")

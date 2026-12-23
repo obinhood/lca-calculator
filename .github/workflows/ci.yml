@@ -16,6 +16,27 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    # The suite runs on SQLite, and its PostgreSQL cases against this server: the race
+    # tests whose correctness rests on PostgreSQL's locking (a row lock that SQLite's one
+    # writer makes redundant, a WHERE evaluated again after a concurrent commit), each in
+    # a database of its own that tests/postgres_util.py migrates with alembic and drops.
+    # The service's user is a superuser, so it may create them. Here and not in `deploy`:
+    # they are part of the suite, judged in the one session that collects all of it, and
+    # `deploy` points the app's own engine at PostgreSQL for the whole job. Without the
+    # server those cases FAIL under CI rather than skip.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: lca
+          POSTGRES_PASSWORD: lca
+          POSTGRES_DB: lca
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,6 +69,8 @@ jobs:
         working-directory: frontend
         run: npm ci
       - name: Run test suite
+        env:
+          TEST_POSTGRES_URL: postgresql+psycopg2://lca:lca@localhost:5432/lca
         run: python -m pytest -q
       - name: Migration chain sanity (fresh DB via alembic + seed)
         run: |
