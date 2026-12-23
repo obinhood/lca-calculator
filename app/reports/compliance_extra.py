@@ -123,6 +123,7 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
     # Where carriers are omitted those two differ, and calling the result a share of
     # "total energy" would overstate every carrier by the same factor.
     omitted = energy.get("carriers_omitted") or {}
+    unclassified = energy.get("carriers_unclassified") or {}
     significant = ({c: round(100.0 * v / total_kwh, 1) for c, v in by_carrier.items()}
                    if total_kwh else {})
 
@@ -146,13 +147,30 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
     # over a denominator the engine itself knew was short. ESOS Regulation 4 is an audit
     # of TOTAL energy consumption, so an inventory known to be incomplete is not a
     # smaller total, it is not the total. Fail closed, and name the carriers.
+    # This payload publishes no emissions, so the refusal says what the build cannot do
+    # rather than pointing at figures beside it; and it prints no remedy no route takes
+    # (activities carry no energy field to "state their energy" in).
     if omitted:
         blockers.append(
-            f"energy-denominated activities in {', '.join(sorted(omitted))} are not "
-            f"included in this kWh total, though their emissions are in the figures "
-            f"beside it — ESOS assesses TOTAL energy consumption, so a total measured as "
-            f"incomplete cannot be published as one. Map these carriers or state their "
-            f"energy explicitly.")
+            f"{', '.join(sorted(omitted))} carry energy that is not in this kWh total: "
+            f"this build converts only electricity, gas and diesel to kWh, and only from "
+            f"units it can convert, and holds no calorific value for anything else. ESOS "
+            f"assesses TOTAL energy consumption, so a total measured as incomplete cannot "
+            f"be published as one; the energy of these lines has to be established "
+            f"outside this platform.")
+    # No remedy through the API is printed because there is none: no route edits an
+    # activity's category, and DELETE only redacts an activity a run has frozen (every
+    # activity this report can see), so it stays in the next run as it was.
+    if unclassified:
+        blockers.append(
+            f"{', '.join(sorted(unclassified))} are recorded as a mass or volume under a "
+            f"category this build does not classify, so whether they carry energy this "
+            f"total leaves out cannot be determined, and ESOS assesses TOTAL energy "
+            f"consumption. This build reads that from an activity's category, which no "
+            f"route edits, and an activity a run has frozen can only be redacted, never "
+            f"deleted: this period's total has to be established outside this platform. "
+            f"An activity is classified when it is recorded under refrigerant, fugitive, "
+            f"process, waste, water or spend (no energy) or under its own fuel's category.")
 
     return {
         "framework": "UK ESOS",
@@ -165,10 +183,13 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
         "share_of_reported_carriers_pct": significant,
         "carriers_reported": energy.get("carriers_reported"),
         "carriers_omitted": sorted(omitted) if omitted else [],
+        # Lines that may or may not carry energy: the total is not the total while any
+        # remain, but they are not asserted to be fuels either.
+        "carriers_unclassified": sorted(unclassified) if unclassified else [],
         "energy_basis": energy.get("basis"),
         "energy_notes": energy.get("notes") or [],
         "note": "Energy consumption across the carriers this run reports. ESOS audits "
                 "significant energy use and identifies efficiency measures. Shares are "
                 "over `total_energy_kwh` — which equals total consumption only when "
-                "`carriers_omitted` is empty.",
+                "`carriers_omitted` and `carriers_unclassified` are empty.",
     }

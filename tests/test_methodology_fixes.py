@@ -323,10 +323,13 @@ def test_the_omission_note_respects_the_scope_filter_it_annotates(db):
     run = compute_co2e(db, org.id)
     scoped = _energy_kwh(db, run, scopes=("1", "2"))
     assert "flight" not in (scoped.get("carriers_omitted") or {})
-    # Across all scopes it IS an omission, and the note names the right scopes.
+    # Across all scopes it IS an omission, and the note names the scope the flight's
+    # emissions are in: Scope 3, not the "Scope 1/2" this assertion used to pin
+    # (tests/test_energy_carriers.py).
     allsc = _energy_kwh(db, run)
     assert "flight" in allsc["carriers_omitted"]
-    assert any("Scope 1/2 figures" in n for n in allsc["notes"])
+    assert any("Scope 3 figures" in n for n in allsc["notes"])
+    assert not any("Scope 1/2" in n for n in allsc["notes"])
 
 
 def test_the_omission_detector_catches_the_units_that_actually_appear(db):

@@ -133,6 +133,12 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             f"energy KPI is INCOMPLETE: {', '.join(sorted(energy['carriers_omitted']))} "
             f"carry energy that the kWh total excludes, while their emissions are in the "
             f"Scope 1/2 figures reported beside it")
+    if energy.get("carriers_unclassified"):
+        results_gaps.append(
+            f"energy KPI completeness cannot be determined: "
+            f"{', '.join(sorted(energy['carriers_unclassified']))} are recorded as a mass "
+            f"or volume under a category this build does not classify, so whether they "
+            f"carry energy the kWh total leaves out is not known")
     if scope3 <= 0:
         results_gaps.append("no Scope 3 emissions reported — value-chain emissions are "
                             "expected for a strong Environment score")
@@ -308,6 +314,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             "energy_basis": energy["basis"],
             "energy_carriers_reported": energy["carriers_reported"],
             "energy_carriers_omitted": energy.get("carriers_omitted"),
+            "energy_carriers_unclassified": energy.get("carriers_unclassified"),
             # The shared verdict, not a local re-derivation of it. `not carriers_omitted`
             # read an EMPTY measurement as a complete inventory: on a run whose scope was
             # assumed, the Scope 1/2 filter matched no rows, so no carrier could be

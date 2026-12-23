@@ -24,8 +24,9 @@ class Req(TypedDict, total=False):
 
 
 def _p(ref, what, path, unless=None):
-    """A figure the platform supplies at `path`; with `unless`, a field that, when present,
-    says the figure is not the whole of what the row asks for (it is then missing)."""
+    """A figure the platform supplies at `path`; with `unless`, a field (or a tuple of
+    fields) that, when present, says the figure is not the whole of what the row asks for
+    (it is then missing)."""
     return {"ref": ref, "what": what, "source": "platform", "path": path,
             **({"unless": unless} if unless else {})}
 def _u(ref, what):              return {"ref": ref, "what": what, "source": "preparer"}
@@ -223,7 +224,7 @@ REQUIREMENTS: Dict[str, List[Req]] = {
         # The report publishes the kWh it has, with a blocker, when carriers are omitted:
         # that figure is not the total this row asks for.
         _p("ESOS reg. 26", "Total energy consumption across buildings, transport and processes",
-           "total_energy_kwh", unless="carriers_omitted"),
+           "total_energy_kwh", unless=("carriers_omitted", "carriers_unclassified")),
         # Which areas make up 95% is the preparer's finding: the platform knows kWh by
         # carrier, not by area (see THRESHOLDS in compliance.py).
         _u("ESOS reg. 26", "Areas of significant energy consumption (95% of total)"),

@@ -134,7 +134,9 @@ def test_every_field_a_checklist_reads_is_one_its_route_reports(w):  # noqa: F81
             if req["source"] != "platform":
                 continue
             read += 1
-            for path in filter(None, (req["path"], req.get("unless"))):
+            _unless = req.get("unless") or ()
+            for path in filter(None, (req["path"], *((_unless,) if isinstance(_unless, str)
+                                                     else _unless))):
                 if not any(_resolve(_structure(p), path) is not None for p in payloads):
                     absent.add((key, path))
     assert read >= 40, read               # the guard: the checklists were read

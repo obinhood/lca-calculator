@@ -27,6 +27,7 @@ from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from ..services.calc import scope_declaration_completeness
+from ..services.energy_carriers import carries_energy
 from .comparative import comparative_derivations, prior_period_comparative
 from .summary import summary, run_factor_sources
 from ..services.frozen import parse_detail
@@ -38,17 +39,9 @@ DIESEL_KWH_PER_LITRE_DEMO = 10.0
 
 # Carriers that count toward the SECR "energy use" figure and how to get kWh.
 _ENERGY_CARRIERS = ("electricity", "gas", "diesel")
-# Units that denote an energy-bearing quantity. Used only to DETECT carriers the kWh
-# figure omits — never to convert them, which would need an audited calorific value.
-# Matched case-INSENSITIVELY on a normalised token, because the units that actually appear
-# in a SECR filing are the ones an exact-case list misses: m3 for gas by volume, tonne and
-# kg for solid fuel, and lowercase kwh/l from a spreadsheet export.
-_ENERGY_UNITS = {
-    "kwh", "mwh", "gwh", "wh", "gj", "mj", "kj", "therm", "therms", "btu", "mmbtu",
-    "l", "litre", "litres", "liter", "liters", "gal", "gallon", "gallons",
-    "m3", "m^3", "scf", "ccf", "mcf",
-    "kg", "t", "tonne", "tonnes", "ton", "tons",
-}
+# Which OTHER lines carry energy the figure omits is decided by what the activity is
+# (services/energy_carriers.py), and only to DETECT them — never to convert them, which
+# would need an audited calorific value.
 
 
 def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
@@ -76,8 +69,9 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
         classification the run GUESSED, so the figure is whatever the filter happened to
         match. Always True for the unscoped figure.
       * ``complete`` — True (examined rows, omitted none), False (examined rows, omitted
-        some: `carriers_omitted` names them), or None when `determinable` is False.
-        NEVER True over an empty measurement.
+        some: `carriers_omitted` names them), or None when `determinable` is False or
+        when lines this build cannot classify might carry energy
+        (`carriers_unclassified` names them). NEVER True over an empty measurement.
       * ``blockers`` — the refusal to wire into the caller's own, so the disclosure
         declines to certify the figure instead of certifying an unobserved one.
     """
@@ -90,7 +84,8 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
     # Columns rather than the ORM entity, since every location line is now read and the
     # live values serve only as the pre-freeze fallback.
     q = db.query(ActivityRecord.id, ActivityRecord.category, ActivityRecord.unit,
-                 ActivityRecord.quantity, EmissionLineItem.details).join(
+                 ActivityRecord.quantity, EmissionLineItem.details,
+                 EmissionLineItem.scope).join(
         EmissionLineItem, EmissionLineItem.activity_id == ActivityRecord.id)\
         .filter(EmissionLineItem.run_id == run.id,
                 EmissionLineItem.method == "location")
@@ -109,7 +104,14 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
     # own-operations total it was never part of, and asserted its emissions sat in
     # Scope 1/2, which was simply false, in a filed CSRD disclosure.
     omitted: dict = {}
-    for _aid, _live_cat, _live_unit, _live_qty, details in rows:
+    # The FROZEN scope of each omitted line, so the note says where its emissions are.
+    # It used to be inferred from the scope filter, and the unscoped call (SECR, ESOS)
+    # told a reader a Scope 3 flight's emissions were "in the Scope 1/2 figures".
+    omitted_scopes: set = set()
+    # Lines whose category this build does not classify, recorded as a mass or volume:
+    # each may be a fuel or may not, so the total is neither complete nor short by them.
+    unclassified: dict = {}
+    for _aid, _live_cat, _live_unit, _live_qty, details, _line_scope in rows:
         _d = parse_detail(details)
         # `in`, not a truthiness test: a run frozen before the category/unit freeze has
         # no better source than the live activity, but a run that froze a NULL category
@@ -120,8 +122,13 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
             # A NULL carrier is in NEITHER bucket: it is not one of the reported carriers,
             # and naming it as an omitted one would assert a carrier nobody recorded.
             # (The SQL `~in_()` this replaced dropped it the same way, via NULL logic.)
-            if cat is not None and (unit or "").strip().lower().replace(" ", "") in _ENERGY_UNITS:
-                omitted[cat] = omitted.get(cat, 0) + 1
+            if cat is not None:
+                verdict = carries_energy(cat, unit)
+                if verdict:
+                    omitted[cat] = omitted.get(cat, 0) + 1
+                    omitted_scopes.add(_line_scope)
+                elif verdict is None:
+                    unclassified[cat] = unclassified.get(cat, 0) + 1
             continue
         share = 1.0
         if consolidated:
@@ -144,15 +151,27 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
                 out[cat] += convert(_qty, unit, "kWh") * share
         except UnitConversionError as exc:
             notes.append(f"activity {_aid} excluded from energy figure: {exc}")
+            # A reported carrier in a unit this build cannot convert (gas by the cubic
+            # metre, diesel by the tonne) is energy the total leaves out, like any other
+            # omitted carrier. Excluded with only this note, it left `complete` True.
+            omitted[cat] = omitted.get(cat, 0) + 1
+            omitted_scopes.add(_line_scope)
     if omitted:
         out["carriers_omitted"] = omitted
-        _where = ("the Scope 1/2 figures" if scopes is None or set(scopes) <= {"1", "2"}
-                  else f"the Scope {'/'.join(sorted(scopes))} figures")
+        _named = sorted(sc for sc in omitted_scopes if sc)
+        _where = (f"the Scope {'/'.join(_named)} figures"
+                  if _named and None not in omitted_scopes else "this run's totals")
         notes.append(
-            f"energy-denominated activities outside the reported carriers "
-            f"({', '.join(sorted(omitted))}) are NOT in this kWh total, though their "
-            f"emissions ARE in {_where} — the energy figure is therefore incomplete "
-            f"relative to the emissions beside it")
+            f"lines that carry energy ({', '.join(sorted(omitted))}) are NOT in this kWh "
+            f"total, which converts only electricity, gas and diesel and only from units "
+            f"it can convert, though their emissions ARE in {_where} — the energy figure "
+            f"is therefore incomplete")
+    if unclassified:
+        out["carriers_unclassified"] = unclassified
+        notes.append(
+            f"{', '.join(sorted(unclassified))} are recorded as a mass or volume under a "
+            f"category this build does not classify, so whether they carry energy this "
+            f"total leaves out cannot be determined")
     out["total_kwh"] = sum(v for k, v in out.items() if k in _ENERGY_CARRIERS)
     out["carriers_reported"] = list(_ENERGY_CARRIERS)
     out["basis"] = "consolidated_entity_share" if consolidated else "gross_physical_energy"
@@ -207,7 +226,8 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
             blockers.append(_msg)
             notes.append(_msg)
     out["determinable"] = determinable
-    out["complete"] = (not omitted) if determinable else None
+    out["complete"] = (None if not determinable else False if omitted
+                       else None if unclassified else True)
     out["blockers"] = blockers
 
     out["notes"] = sorted(set(notes))
@@ -401,6 +421,11 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                 _note += (f" INCOMPLETE: {', '.join(sorted(_om))} carry energy that this "
                           f"total does not include, while their emissions are in the "
                           f"figures above.")
+            _un = energy.get("carriers_unclassified") or {}
+            if _un:
+                _note += (f" COMPLETENESS UNDETERMINED: {', '.join(sorted(_un))} are "
+                          f"recorded under a category this build does not classify, so "
+                          f"whether they carry energy this total leaves out is not known.")
             derivations.append(D.total_of(
                 "Energy use", rows, label_key="k", value_key="v", unit="kWh",
                 stated_value=energy["total_kwh"], basis=energy.get("basis"), note=_note))

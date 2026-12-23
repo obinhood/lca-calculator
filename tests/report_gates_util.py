@@ -120,6 +120,17 @@ class Api:
     def org(self, name):
         return Org(self.c, name)
 
+    def load_factors(self, csv_text, version="2025.1"):
+        """Factors through the loader `scripts/load_factors.py --source generic` runs: the
+        operator's only route to a factor the demo seed does not hold."""
+        from app.ef_catalog.loaders.base import load_factors
+        from app.ef_catalog.loaders.generic import parse_generic_csv
+        with self.Session() as db:
+            out = load_factors(db, parse_generic_csv(csv_text.encode()), "TEST_LOADER",
+                               version, supersede=False)
+            db.commit()
+        return out
+
     def residual_mix(self, year, market="GB", rate=0.30):
         """A published residual mix (admin reference data), so a market-based Scope 2
         figure has a methodology the residual-mix gate accepts."""
