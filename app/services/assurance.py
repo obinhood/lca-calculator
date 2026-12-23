@@ -356,6 +356,11 @@ def readiness_assessment(db: Session, run: CalculationRun) -> dict:
         # `is False` on purpose: None means "could not be decided" (an unbounded
         # contractual instrument), and an undecided claim does not pass.
         s2_ok, s2_why = cov.get("over_declared") is False, cov.get("reason", "")
+        # Nor does a certificate the engine never compared with any load (CC-05): the
+        # renderers' shared gate blocks on it, and readiness is not looser than they are.
+        from .instruments import unapplied_instruments, unapplied_reason
+        if unapplied_instruments(cov):
+            s2_ok, s2_why = False, unapplied_reason(cov)
     elif (s2.get("kwh_contractual") or 0.0) > 0:
         s2_ok, s2_why = False, ("run was frozen before the over-declaration check "
                                 "existed and did apply contractual instruments — "

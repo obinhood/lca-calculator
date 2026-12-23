@@ -77,6 +77,32 @@ def find_duplicate(db, model, organisation_id: int, *, instrument_type, kg_co2e_
     return q.first()
 
 
+def unapplied_instruments(cov) -> list:
+    """Contractual instruments a run's frozen statement records as eligible ONLY for
+    Scope 2 load whose energy carrier nothing identified, and so applied to nothing.
+
+    Market instruments cover electricity alone, and a line the engine cannot identify
+    as electricity is never offered to them. The certificate then never reached the
+    volume comparison either: a REC for the whole load, held against 'UK electricity',
+    surfaced nowhere (CC-05). [] for a statement that predates the check."""
+    return list(((cov or {}).get("unidentified_carrier") or {})
+                .get("instruments_not_applied") or [])
+
+
+def unapplied_reason(cov) -> str:
+    ids = cov["unidentified_carrier"].get("activity_ids") or []
+    routes = ", ".join(f"POST /mappings/{i}/override?factor_id=" for i in ids[:5])
+    more = f" (and {len(ids) - 5} more)" if len(ids) > 5 else ""
+    return (f"market-based Scope 2 left contractual instrument(s) "
+            f"{unapplied_instruments(cov)} unapplied: they are eligible for Scope 2 "
+            f"line(s) {ids} whose energy carrier nothing identifies (neither the activity "
+            "category nor the bound factor names electricity), so no certificate reached "
+            "that load and the market-based figure prices it at the grid average. Bind "
+            f"each line to a factor that names its carrier ({routes}{more}): an electricity "
+            "factor brings the instruments to it, a heat, steam or cooling one states that "
+            "they do not apply. Then recompute.")
+
+
 def over_declaration_gate(db, run) -> dict:
     """Blockers + warnings for one run's DECLARED contractual volume.
 
@@ -132,5 +158,10 @@ def over_declaration_gate(db, run) -> dict:
             f"{cov.get('unbounded_contractual_instruments')} declare no coverage_kwh, "
             "so the volume claimed over this inventory is unbounded and cannot be "
             "compared with the load consumed")
+    # The run's own frozen verdict, never one made at render time: a run frozen before
+    # the carrier check renders as it always did, so the content_hash of its evidence
+    # pack (which holds this block) cannot move under it.
+    if unapplied_instruments(cov):
+        blockers.append(unapplied_reason(cov))
     return {"assessable": True, "legacy": False, "blockers": blockers,
             "warnings": warnings, "statement": cov}
