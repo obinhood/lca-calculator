@@ -2,17 +2,27 @@
 
 tests/test_automap_transitions.py races the pass against the writers that land while it
 proposes. These pin what the first round of that left open: what the upload says of the
-rows its pass left alone. Same harness: the real app, on a file database the migrations
-built, behind the engine the app builds. Where a case has a control, it differs in the
-cause alone.
+rows its pass left alone; and a binding the pass made, released by a supplier's withdrawal,
+with nothing as good to bind it to. Same harness: the real app, on a file database the
+migrations built, behind the engine the app builds. Where a case has a control, it differs
+in the cause alone.
 """
 import re
 
 import pytest
 
+from app.models import MappingAuditEvent
 from tests.test_automap_transitions import (  # noqa: F401  (live, migrated: fixtures)
-    X, Y, _add_factor, _correction, _id, _import, _materialised, _post, _skip_notes,
-    _upload, live, migrated, parked)
+    X, Y, _add_factor, _correction, _id, _import, _materialised, _post, _queue, _row,
+    _skip_notes, _upload, live, migrated, parked)
+
+
+def _events(live, aid):
+    """The journal of one activity, oldest first."""
+    with live["Session"]() as db:
+        return [(e.action, e.from_factor_id, e.from_status, e.to_factor_id, e.to_status)
+                for e in db.query(MappingAuditEvent).filter(
+                    MappingAuditEvent.activity_id == aid).order_by(MappingAuditEvent.id)]
 
 
 # --- what the upload says of the rows it left alone ---------------------------------------
@@ -64,3 +74,34 @@ def test_the_upload_names_the_rows_its_pass_left_alone_and_claims_nothing_untrue
     assert "  " not in note, note
     if n == 1:
         assert " each " not in note and " they " not in note.lower(), note
+
+
+# --- a binding the pass made, released, with nothing as good to replace it ----------------
+
+@pytest.mark.parametrize("meanwhile", ["nothing_matches", "an_industry_average_matches"])
+def test_a_released_automatic_binding_waits_in_the_queue_until_one_as_good_is_found(
+        live, meanwhile):
+    """A's correction releases a line the pass bound to A's factor, and another file is
+    uploaded before the correction is materialised. The pass may bind the line again, as
+    it bound it before; with nothing to bind it to, it demoted the line to `unmapped`, out
+    of the review queue, and an industry average replaced the reason it was queued with a
+    suggestion. Until the pass can bind it, the line stays as released.
+    tests/test_automap_transitions.py pins the binding once the correction is there."""
+    a, fa = _materialised(live, category="polymer")
+    _upload(live, "B", "2027-03-01,polymer,Acme Chemicals GmbH,the line,100,kg,DE")
+    assert _row(live, "the line")["factor_id"] == fa
+    assert _import(live, _correction(a))["bindings_released"] == 1
+    if meanwhile == "an_industry_average_matches":
+        _add_factor(live, "polymer", "DE", "kg", 1.5)
+    aid, released = _id(live, "the line"), _row(live, "the line")
+    assert released == {"factor_id": None, "status": "needs_review", "suggested": None,
+                        "basis": "pact_footprint_withdrawn_auto", "confidence": None}
+    journal = _events(live, aid)
+    nxt = _upload(live, "U", "2027-04-01,steel,,unrelated purchase,5,kg,DE")
+    assert _row(live, "the line") == released
+    assert _events(live, aid) == journal
+    assert aid in _queue(live)
+    assert nxt["mapping"] == {"auto": 0, "needs_review": 1, "unmapped": 1}, nxt
+    r = _post(live, f"/mappings/{aid}/approve")
+    assert r.status_code == 400, r.text
+    assert "withdrawn" in r.json()["detail"] and "no suggestion" in r.json()["detail"]

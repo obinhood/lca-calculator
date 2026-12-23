@@ -45,7 +45,8 @@ def reproposable():
     at basis exact — and empty the queue the release put it in. It waits for a person, as
     the bind did. A binding the pass itself made is released under WITHDRAWN_AUTO_BASIS and
     IS re-proposed: no person decided it, and the pass may bind the correction's factor in
-    its place as it bound the withdrawn one.
+    its place as it bound the withdrawn one. Until the pass can bind it, it stays as
+    released (resolver.proposed_state).
     """
     return ActivityRecord.mapping_basis.is_distinct_from(WITHDRAWN_BASIS)
 
@@ -63,9 +64,9 @@ def nothing_to_approve(activity: ActivityRecord) -> str:
     say "not awaiting review" of a line sitting in the review queue."""
     aid = activity.id
     if activity.mapping_basis in WITHDRAWN_BASES:
-        again = (" It was bound automatically, so the next upload's mapping pass also "
-                 "proposes a factor for it." if activity.mapping_basis == WITHDRAWN_AUTO_BASIS
-                 else "")
+        again = (" It was bound automatically, so the next upload's mapping pass binds it "
+                 "again on an exact match, such as the current footprint's factor once it is "
+                 "materialised." if activity.mapping_basis == WITHDRAWN_AUTO_BASIS else "")
         return (f"activity {aid} is awaiting review with no suggestion to approve: its "
                 f"binding was released because the PACT footprint it rested on was "
                 f"withdrawn by its supplier (GET /mappings/audit?activity_id={aid} names the "
@@ -149,8 +150,8 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
         # The FK columns are cleared; a relationship loaded earlier in this session would
         # still hand the run the withdrawn factor object.
         db.expire(a, ["factor", "suggested_factor"])
-        again = (" Bound automatically, so the next mapping pass proposes a factor again."
-                 if values["mapping_basis"] == WITHDRAWN_AUTO_BASIS else "")
+        again = (" Bound automatically, so the next mapping pass binds it again on an exact "
+                 "match." if values["mapping_basis"] == WITHDRAWN_AUTO_BASIS else "")
         _audit(db, a, "unmapped", from_factor_id=fid, from_status=before, actor="engine",
                note=f"binding released for review: {w['reason']}{again}", commit=False)
         released.append({"activity_id": a.id, "factor_id": fid, "pf_id": w["pf_id"]})

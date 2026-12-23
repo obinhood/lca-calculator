@@ -270,9 +270,17 @@ def proposed_state(db: Session, activity: ActivityRecord,
     Exact matches bind ("auto"); anything coarser only fills ``suggested_factor_id`` and
     waits in the review queue ("needs_review"); with nothing that fits, the status is
     "unmapped" and the rest is left as it was.
+
+    A line released from a binding this policy made (pact_withdrawal.WITHDRAWN_AUTO_BASIS)
+    is the policy's to bind again, and only that: anything less leaves it as released, in
+    the review queue under the reason it is there. "unmapped" took it out of the queue, and
+    a suggestion replaced that reason with an industry average, both before the supplier's
+    correction could be materialised and bound.
     """
     from .mapping_pass import MAPPING_COLUMNS
+    from .pact_withdrawal import WITHDRAWN_AUTO_BASIS
     new = {c: getattr(activity, c) for c in MAPPING_COLUMNS}
+    released = activity.mapping_basis == WITHDRAWN_AUTO_BASIS
     # The activity carries its own tenant, so auto-binding is scoped without the
     # caller having to remember: an activity can only ever bind a factor its own
     # organisation may see.
@@ -284,15 +292,19 @@ def proposed_state(db: Session, activity: ActivityRecord,
                           activity.description, activity.geo, gwp_set=gwp_set,
                           org_id=activity.organisation_id,
                           unit=(activity.unit or ""))
+    if hit is not None and hit[2] >= AUTO_BIND_THRESHOLD:
+        factor, basis, confidence = hit
+        new.update(factor_id=factor.id, suggested_factor_id=None, mapping_status="auto",
+                   mapping_basis=basis, mapping_confidence=confidence)
+        return new, "auto_mapped"
+    if released:
+        return new, None                # as released: nothing to write, nothing to journal
     if hit is None:
         new["mapping_status"] = "unmapped"
         return new, "unmapped"
     factor, basis, confidence = hit
-    new.update(mapping_basis=basis, mapping_confidence=confidence)
-    if confidence >= AUTO_BIND_THRESHOLD:
-        new.update(factor_id=factor.id, suggested_factor_id=None, mapping_status="auto")
-        return new, "auto_mapped"
-    new.update(suggested_factor_id=factor.id, mapping_status="needs_review")
+    new.update(suggested_factor_id=factor.id, mapping_status="needs_review",
+               mapping_basis=basis, mapping_confidence=confidence)
     return new, "suggested"
 
 
