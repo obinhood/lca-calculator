@@ -23,11 +23,13 @@ THE GATE IS NOT ONLY THE SIGN. A figure netting a removal it does not declare st
 positive (fossil 10 netted by -4 is 6), and a check for a negative value passed it as a
 factor of 6. The figure includes all fossil emissions, so what the factor carries, with the
 CCS capture added back for the comparison where ccsTechnologicalCO2CaptureIncluded says it
-is netted in, is at least fossilGhgEmissions, to within the
-precision the figures were published at: one unit in the last place of each figure
-compared, a tolerance read from how they were written, never a percentage. Below that,
-something negative is netted in that the document does not declare, and nothing is
-materialised.
+is netted in, is at least fossilGhgEmissions, to within the rounding of the published
+figures: half a unit in the last decimal place of each figure compared (41.2 is within 0.05
+of its unrounded value), read from its decimal places however it is spelt (1E+1 is 10, to
+the unit), never a percentage. Further below, something negative is netted in that the
+document does not declare, and nothing is materialised. AT the bound is not below it: a
+document rounded half to even reaches it exactly (fossil 15.5 and removals -2.5, -2.5,
+published as 16, -2, -2 and 10), so the bound itself is not refused.
 
 THE YEAR is the year of the last instant INSIDE the reference period: referencePeriodEnd is
 "The end (exclusive)", so a period ending 2025-01-01T00:00:00Z is calendar 2024, read on the
@@ -90,9 +92,11 @@ def _text(d: Decimal) -> str:
     return "0" if s in ("", "-0") else s
 
 
-def _last_place(d: Decimal) -> Decimal:
-    """One unit in the last place a figure was written to: 41.2 -> 0.1, 10 -> 1."""
-    return Decimal(1).scaleb(d.as_tuple().exponent)
+def _rounding(d: Decimal) -> Decimal:
+    """Half a unit in the last decimal place a figure was written to, the most rounding to
+    it moved it: 41.2 -> 0.05, 10 -> 0.5. 1E+1 is the decimal 10, so -> 0.5 as well: an
+    exponent is a spelling, and read as a precision it let '1E+3' hide 500 of netting."""
+    return Decimal("0.5").scaleb(min(d.as_tuple().exponent, 0))
 
 
 def factor_figures(pcf: dict) -> dict:
@@ -156,13 +160,14 @@ def factor_figures(pcf: dict) -> dict:
         compared = carried - (ccs[0] if ccs else 0)
         terms = [total, fossil] + [d for _, d, _ in removals] \
             + [p[0] for p in (biogenic, ccs) if p]
-        tolerance = sum(_last_place(t) for t in terms)
+        tolerance = sum(_rounding(t) for t in terms)
         if compared + tolerance < fossil:
             problems.append(
                 f"the footprint's figure, {_text(compared)} with its declared removals "
                 f"added back and biogenic CO2 moved out, is below its fossilGhgEmissions "
-                f"{_written(pcf.get('fossilGhgEmissions'))} by more than the published "
-                f"precision allows ({_text(tolerance)}). pcfExcludingBiogenicUptake "
+                f"{_written(pcf.get('fossilGhgEmissions'))} by more than rounding the "
+                f"published figures allows ({_text(tolerance)}: half a unit in the last "
+                f"decimal place of each). pcfExcludingBiogenicUptake "
                 f"includes all fossil emissions (section 4.7.2), so something negative is "
                 f"netted into it that the document does not declare, and a factor made from "
                 f"it would net a removal into the gross total")

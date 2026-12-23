@@ -246,16 +246,22 @@ def test_the_shown_derivation_reproduces_the_factor(env):
     assert m["factor"]["value"] == pytest.approx(5.0)
 
 
-@pytest.mark.parametrize("fossil,refused", [("10", True), ("6", False)],
-                         ids=["fossil_above_the_figure", "control_fossil_inside_it"])
+@pytest.mark.parametrize("fossil,refused", [
+    ("10", True), ("8", True), ("1E+1", True), ("7", False), ("6", False)],
+    ids=["fossil_above_the_figure", "two_units_above_it", "above_it_written_1E+1",
+         "control_one_unit_above_it", "control_fossil_inside_it"])
 def test_a_figure_netting_a_removal_it_does_not_declare_is_refused(env, fossil, refused):
     """PARTIAL NETTING. pcfExcludingBiogenicUptake 6 cannot hold fossil emissions of 10
     unless something negative was netted into it; nothing is declared to add back, and the
-    sign-only gate passed it as a factor of 6."""
+    sign-only gate passed it as a factor of 6. Written to the unit, each figure is within
+    0.5 of its unrounded value: 6 can trail the fossil emissions by 0.5 + 0.5 = 1, so 7 is
+    rounding and 8 is netting. 1E+1 is 10, to the unit, however it is spelt."""
     hdr = _org(env)
     fp = _import(env, hdr, _doc({"fossilGhgEmissions": fossil,
                                  "pcfExcludingBiogenicUptake": "6",
                                  "pcfIncludingBiogenicUptake": "6"}))
+    preview = env.client.get(f"/pact/footprints/{fp}/materialisation", headers=hdr).json()
+    assert preview["can_materialise"] is not refused, preview
     r = _materialise(env, hdr, fp)
     if not refused:
         assert r.status_code == 200 and r.json()["factor"]["value"] == pytest.approx(6.0)
