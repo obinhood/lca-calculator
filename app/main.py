@@ -1583,12 +1583,12 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     a = _get_own_activity(db, org, activity_id)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
-    from .services.pact_withdrawal import WITHDRAWN_BASIS
+    from .services.pact_withdrawal import WITHDRAWN_BASES
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
-    if a.mapping_basis == WITHDRAWN_BASIS:  # why it was queued, not how this factor matched
+    if a.mapping_basis in WITHDRAWN_BASES:  # why it was queued, not how this factor matched
         a.mapping_basis = None
     _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,

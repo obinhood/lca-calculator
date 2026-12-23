@@ -349,6 +349,82 @@ def test_no_automatic_binding_is_written_on_a_footprint_withdrawn_mid_pass(
     assert "supplier_specific" not in run.json()["method_split"]["co2e_by_method"]
 
 
+# --- a binding released by a withdrawal: whose it was decides who maps it next -------------
+
+def _bound_by(live, binder, fa):
+    """A line bound to A's factor by `binder`: its description."""
+    if binder == "auto":                # an exact match: the engine binds it
+        _upload(live, "B", "2027-03-01,polymer,Acme Chemicals GmbH,the line,100,kg,DE")
+        assert _row(live, "the line")["status"] == "auto"
+        return
+    _upload(live, "B", "2027-03-01,polymer,,the line,100,kg,GB")    # suggested only
+    aid = _id(live, "the line")
+    assert _row(live, "the line")["suggested"] == fa
+    r = {"approved": lambda: _post(live, f"/mappings/{aid}/approve"),
+         "overridden": lambda: _post(live, f"/mappings/{aid}/override", factor_id=fa),
+         "pact_bound": lambda: _post(live, f"/pact/factors/{fa}/bind",
+                                     activity_ids=str(aid))}[binder]()
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("binder", ["auto", "approved", "overridden", "pact_bound"])
+def test_a_released_binding_no_person_made_is_proposed_again_and_a_persons_waits(
+        live, binder):
+    """A's correction releases the line, whoever bound it. Then the correction's factor is
+    materialised and another file is uploaded. A binding the engine made is the engine's to
+    make again; one a person approved, overrode or bound waits for a person."""
+    a, fa = _materialised(live, category="polymer")
+    _bound_by(live, binder, fa)
+    assert _row(live, "the line")["factor_id"] == fa
+    b = _import(live, _correction(a))
+    assert b["bindings_released"] == 1, b
+    fb = _post(live, f"/pact/footprints/{b['id']}/materialise",
+               category="polymer").json()["factor_id"]
+    released = _row(live, "the line")
+    aid, before = _id(live, "the line"), _journal(live)["the line"]
+    assert (released["factor_id"], released["status"]) == (None, "needs_review")
+    assert aid in _queue(live)
+
+    nxt = _upload(live, "U", "2027-04-01,steel,,unrelated purchase,5,kg,DE")
+    row, journal = _row(live, "the line"), _journal(live)["the line"]
+    if binder != "auto":
+        assert row == released == {"factor_id": None, "status": "needs_review",
+                                   "basis": "pact_footprint_withdrawn",
+                                   "confidence": None, "suggested": None}
+        assert journal == before
+        assert aid in _queue(live)
+        assert nxt["mapping"] == {"auto": 0, "needs_review": 0, "unmapped": 1}, nxt
+        return
+    assert released["basis"] != "pact_footprint_withdrawn", released
+    assert (row["factor_id"], row["status"], row["basis"]) == (fb, "auto", "exact"), row
+    assert journal == before + [("auto_mapped", "needs_review", fb)]
+    assert aid not in _queue(live)
+    assert nxt["mapping"] == {"auto": 1, "needs_review": 0, "unmapped": 1}, nxt
+    run = _post(live, "/calculate/run").json()
+    assert run["method_split"]["co2e_by_method"]["supplier_specific"] == pytest.approx(380.0)
+
+
+@pytest.mark.parametrize("binder", ["auto", "pact_bound"])
+def test_a_person_meets_a_released_automatic_binding_as_a_released_one(live, binder):
+    """Before the next pass, a person may act on the line in the queue. Approving says
+    there is nothing to approve, and why, and (for the engine's binding only) that the
+    next pass proposes again; an override replaces the reason it was queued."""
+    a, fa = _materialised(live, category="polymer")
+    _bound_by(live, binder, fa)
+    _import(live, _correction(a))
+    aid = _id(live, "the line")
+    r = _post(live, f"/mappings/{aid}/approve")
+    assert r.status_code == 400, r.text
+    detail = r.json()["detail"]
+    assert "no suggestion to approve" in detail and "withdrawn" in detail, detail
+    assert ("next upload's mapping pass" in detail) is (binder == "auto"), detail
+    industry = _add_factor(live, "polymer", "GB", "kg", 1.5)
+    r = _post(live, f"/mappings/{aid}/override", factor_id=industry)
+    assert r.status_code == 200, r.text
+    assert (_row(live, "the line")["status"], _row(live, "the line")["basis"]) == (
+        "overridden", None)
+
+
 # --- a row gone before the pass writes -----------------------------------------------------
 
 @pytest.mark.parametrize("racing", [True, False], ids=["racing", "control_one_after_another"])
