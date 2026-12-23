@@ -38,7 +38,7 @@ from typing import Iterable, Mapping, Optional
 
 import pandas as pd
 
-from .csv_lines import BOM as _BOM, leading_records, lone_crs_as_lf
+from .csv_lines import BOM as _BOM, allow_cells_as_long_as, leading_records, lone_crs_as_lf
 
 DEFAULT_METER = "default"
 
@@ -287,6 +287,7 @@ def _first_record(raw: bytes, holds):
     text, and a record that is one line of nothing but spaces and tabs is no row. Any
     other record is one: a quoted "" read as blank put every later row one too low."""
     text = raw[len(_BOM):] if raw.startswith(_BOM) else raw
+    allow_cells_as_long_as(text)
     lines = io.StringIO(text.decode("latin-1"), newline="").readlines()
     try:
         reader = csv.reader(lines)

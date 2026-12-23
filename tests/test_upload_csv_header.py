@@ -9,6 +9,7 @@ hour. A column named twice kept the first figure ('quantity' 123 and 999 stored 
 and a semicolon- or tab-delimited activity file read as one column and stored a blank
 activity per row.
 """
+import csv
 import json
 import shutil
 
@@ -143,6 +144,33 @@ def test_the_nul_refusal_counts_rows_as_the_quantity_check_does(api, lead, betwe
     assert (_context(refused).get("row"), _context(refused).get("line")) == (row, line), \
         refused.json()
     assert f"row {row} (line {line} of the file" in refused.json()["detail"], refused.json()
+
+
+@pytest.mark.parametrize("long_row", [0, 1])
+def test_the_nul_refusal_counts_rows_past_a_cell_longer_than_the_csv_default(api, long_row):
+    """A 150,000-character description, in the row holding the NUL or in the one before
+    it: longer than the csv module's default field limit (131,072), which a fresh worker
+    has. The row count stopped at the cell, and the refusal named only the line."""
+    client, hdr, path = api
+    description = ["r0", "r1"]
+    description[long_row] = "x" * 150_000
+
+    def body(quantity: bytes) -> bytes:
+        return (ACTS.encode() + f"2025-05-01,diesel,,{description[0]},5,L,GB\n".encode()
+                + f"2025-05-02,diesel,,{description[1]},".encode() + quantity + b",L,GB\n")
+    checked = _acts(client, hdr, body(b"-1"), name="negative.csv")
+    assert checked.status_code == 200, checked.text[:300]
+    assert any(i.startswith("Negative quantities in rows: [1]")
+               for i in checked.json()["issues"]), checked.json()["issues"]
+    before = csv.field_size_limit(131_072)      # reading the file above raised it
+    try:
+        refused = _acts(client, hdr, body(b"1\x00000"), name="nul.csv")
+    finally:
+        csv.field_size_limit(before)
+    assert refused.status_code == 400, refused.text[:300]
+    assert (_context(refused).get("row"), _context(refused).get("line")) == (1, 3), \
+        _context(refused)
+    assert "row 1 (line 3 of the file" in refused.json()["detail"], refused.json()["detail"]
 
 
 # --- a refusal quotes back a bounded part of the header -----------------------------------
