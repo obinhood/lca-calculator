@@ -18,6 +18,33 @@ from sqlalchemy.orm import Session
 from .frozen import parse_detail
 
 
+def counted_by_as_of(records, as_of):
+    """The removal records a run with this as-of counts, and those it cannot place:
+    `(counted, undetermined)`. One rule for compute_co2e, which freezes the figure, and for
+    R5 below, which re-derives the set the frozen fingerprint covers.
+
+    Compared as DAYS (calc._parse_iso_date, which every range check uses): as text,
+    '20250615' sorts after '2025-06-30' and '2025-07-15' before '20250630', and a row
+    stored before POST /removals wrote the day YYYY-MM-DD may hold either spelling. A
+    record with no as_of_date is its period's own, and counted; with no as-of, every
+    record is. When a day cannot be read, whether it falls on or before the as-of cannot
+    be determined: the record is not counted, and the gate blocks on it."""
+    from .calc import _parse_iso_date
+    if as_of is None:
+        return list(records), []
+    cutoff, counted, undetermined = _parse_iso_date(as_of), [], []
+    for r in records:
+        if not (r.as_of_date or "").strip():
+            counted.append(r)
+            continue
+        day = _parse_iso_date(r.as_of_date)
+        if day is None or cutoff is None:
+            undetermined.append(r)
+        elif day <= cutoff:
+            counted.append(r)
+    return counted, undetermined
+
+
 def _net_removals_kg(run) -> float:
     """Gross removals minus reversals booked this period (may be negative)."""
     if run.total_removals_co2e is None:
@@ -54,6 +81,12 @@ def removals_completeness(db: Session, run) -> dict:
         return {"assessable": True, "blockers": [], "warnings": [], "has_removals": False}
 
     blockers, warnings = [], []
+    for r in counted_by_as_of(org_records, run.removals_as_of)[1]:
+        blockers.append(f"removal record {r.id} is not counted: its as_of_date "
+                        f"{r.as_of_date!r} is not a readable day, so whether it falls on or "
+                        f"before the removals as-of {run.removals_as_of} cannot be "
+                        f"determined — void it (POST /removals/{r.id}/void) and record it "
+                        f"again with the day written YYYY-MM-DD")
 
     # R2 — false zero: the dimension was evaluated but an as_of excluded every record.
     if run.total_removals_co2e is None:
@@ -107,9 +140,7 @@ def removals_completeness(db: Session, run) -> dict:
     # (recording the removed tonne as also sold, to escape R4's frozen-detail reads)
     # moves the fingerprint and is caught here — recompute then trips R4.
     if run.removals_fingerprint:
-        rem_as_of = run.removals_as_of
-        included = [r for r in org_records
-                    if rem_as_of is None or (r.as_of_date or "") <= rem_as_of]
+        included = counted_by_as_of(org_records, run.removals_as_of)[0]
         if _removals_fingerprint(included) != run.removals_fingerprint:
             blockers.append("the removals ledger changed since this run froze it — the run's "
                             "removals figure no longer matches; recompute")

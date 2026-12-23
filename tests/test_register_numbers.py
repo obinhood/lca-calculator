@@ -125,6 +125,58 @@ def test_a_removal_as_of_date_is_one_day_written_yyyy_mm_dd_and_is_counted_in_it
     assert rep["inventory_removals_kg"] == 5000.0                    # 5.0 t x 1000
 
 
+def _h1_with_two_removals(api, a):
+    """An H1 period holding a 5 t removal of 15 June, a 3 t one of 15 July and a 2 t one of
+    10 June: the period id and the first two records' ids."""
+    period = inventory(api, a, start="2025-01-01", end="2025-06-30", day="2025-03-01")
+    june = removal(api, a, reporting_period_id=period, quantity_tco2e=5.0,
+                   as_of_date="2025-06-15")
+    july = removal(api, a, reporting_period_id=period, quantity_tco2e=3.0,
+                   as_of_date="2025-07-15")
+    removal(api, a, reporting_period_id=period, quantity_tco2e=2.0, as_of_date="2025-06-10")
+    return period, june["id"], july["id"]
+
+
+def test_a_removal_day_stored_in_another_iso_spelling_is_counted_by_its_day(api):
+    """POST /removals stored '20250615' as sent until it normalised the day, and no migration
+    rewrites such a row: rewritten, it would move the rm-v1 removals fingerprint of every run
+    that counted it, and block a run whose figure is right. The window compared the TEXT,
+    and as text '20250615' sorts after '2025-06-30', so the 5 t removal of 15 June left the
+    H1 run beside the 2 t one of 10 June: 2,000 kg, and ready. Read as days, 15 June is in
+    H1 and 15 July, spelt the same way, is not."""
+    a = org(api, "Alpha")
+    period, june, july = _h1_with_two_removals(api, a)
+    for rid, day in ((june, "20250615"), (july, "20250715")):
+        sql(api, "UPDATE removal_records SET as_of_date = ? WHERE id = ?", (day, rid))
+    rep = report(api, a, "removals", run_id=run(api, a, period))
+    assert rep["inventory_removals_kg"] == 7000.0                    # (5 + 2) t x 1000
+    assert rep["blockers"] == [] and rep["disclosure_ready"] is True
+
+
+def test_a_period_end_stored_in_another_iso_spelling_bounds_the_removals_by_its_day(api):
+    """The cutoff side of the same comparison: as text, '2025-07-15' sorts BEFORE '20250630',
+    so a removal of 15 July was counted in a period ending 30 June."""
+    a = org(api, "Alpha")
+    period, _, _ = _h1_with_two_removals(api, a)
+    sql(api, "UPDATE reporting_periods SET end_date = '20250630' WHERE id = ?", (period,))
+    rep = report(api, a, "removals", run_id=run(api, a, period))
+    assert rep["inventory_removals_kg"] == 7000.0                    # (5 + 2) t x 1000
+
+
+def test_a_removal_whose_day_cannot_be_read_blocks_the_statement_instead_of_leaving_it(api):
+    """Whether a day that cannot be read falls on or before the as-of cannot be determined:
+    the record is not counted, and the statement says so rather than reading 7,000 kg (or
+    2,000 kg, as text 'mid-June' sorts after every year) as ready."""
+    a = org(api, "Alpha")
+    period, june, _ = _h1_with_two_removals(api, a)
+    sql(api, "UPDATE removal_records SET as_of_date = 'mid-June' WHERE id = ?", (june,))
+    rep = report(api, a, "removals", run_id=run(api, a, period))
+    assert rep["disclosure_ready"] is False
+    assert any(f"removal record {june}" in b and "'mid-June'" in b and "cannot be determined"
+               in b for b in rep["blockers"]), rep["blockers"]
+    assert rep["inventory_removals_kg"] == 2000.0                    # the 2 t of 10 June
+
+
 def test_a_stored_infinity_is_read_back_as_null_with_the_reason(api):
     """SQLite keeps an infinity (and stores a NaN as NULL); PostgreSQL keeps both."""
     a = org(api, "Alpha")

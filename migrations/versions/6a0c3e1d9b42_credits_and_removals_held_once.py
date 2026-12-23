@@ -46,6 +46,12 @@ cc-v1 and rr-v1: a migration must keep doing what it did when it ran.
       oldest keeps the hash and the later ones keep NULL, so both still count and the
       database refuses any NEW copy. The removals gate warns of them in every run.
 
+    * A removal's as_of_date is left as stored, '20250615' included (POST /removals
+      accepted any ISO spelling until it wrote the day YYYY-MM-DD). The run's window reads
+      it as a day (services/removals.counted_by_as_of), and rewriting it would move the
+      rm-v1 removals fingerprint of every run that froze it, blocking a filed run whose
+      figure is right.
+
 Each group is logged (alembic.runtime.migration) by table, ids and the id it repeats.
 Nothing is deleted.
 

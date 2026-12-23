@@ -1387,8 +1387,8 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         if include_removals:
             run.removals_lsrg_version = LSRG_VERSION      # the dimension WAS evaluated
             rem_as_of = removals_as_of or (period.end_date if period is not None else None)
-            included_rem = [r for r in rem
-                            if rem_as_of is None or (r.as_of_date or "") <= rem_as_of]
+            from .removals import counted_by_as_of      # by day, as the gate's R5 reads it
+            included_rem = counted_by_as_of(rem, rem_as_of)[0]
             if rem and not included_rem:
                 # FALSE-ZERO GUARD: an as_of that excludes every record must NOT freeze
                 # a fabricated clean zero. Leave None so the gate blocks (R2).
