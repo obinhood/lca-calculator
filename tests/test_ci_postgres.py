@@ -176,8 +176,10 @@ def test_the_control_outside_ci_the_same_case_skips():
 # --- a template that fails to build -------------------------------------------------------
 
 _BROKEN = {     # how the migration chain fails, and what each test that asks must be told
-    "exits": ("import sys; sys.exit('the migration chain failed: probe')",
-              "the migration chain failed: probe"),
+    # The words are made as it runs, so they reach a test only through what it said: the
+    # command line, which every reason names, does not hold them.
+    "exits": ("import sys; sys.exit('the migration chain failed: ' + 'probe'.upper())",
+              "the migration chain failed: PROBE"),
     "hangs": ("import time; time.sleep(20)", "did not finish building in 2 s"),
 }
 
@@ -191,6 +193,7 @@ def test_a_template_that_failed_to_build_fails_every_test_that_asks_for_it(tmp_p
     build's own words, or with how long it ran without finishing."""
     require_server()
     code, told = _BROKEN[how]
+    assert told not in code
     (tmp_path / "conftest.py").write_text(
         "import sys\n"
         "from tests import postgres_util\n"
