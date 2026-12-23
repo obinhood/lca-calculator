@@ -17,7 +17,9 @@ from sqlalchemy.orm import Session
 
 from ..models import DeliverabilityLink, GranularCertificate, HourlyGridIntensity, HourlyLoad
 from .csv_identifiers import DEFAULT_METER, misreadings_among, text_cell
-from .hourly_time import _hour_key, _hours_between, _on_the_hour, _parse_hour, hour_start_key
+from .hourly_time import _hour_key, _on_the_hour, _parse_hour, hour_start_key
+
+_HOUR = timedelta(hours=1)
 
 
 def meter_of(metering_point: Optional[str]) -> str:
@@ -252,10 +254,16 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
             unplaced["period_cannot_be_scoped_refs"].append(
                 f"{c.issuer}/{c.certificate_ref}")
             continue
-        full = _hours_between(s, e)
-        hours = [h for h in full
-                 if start <= datetime.strptime(h, "%Y-%m-%dT%H:00:00") < end]
-        if not hours:
+        # The hours the window touches are COUNTED, never listed: a stored window can
+        # span centuries, and listing (and strptime-ing) every hour of it made one
+        # 1,000-year certificate cost a one-day report 30 s. n_full is _hours_between's
+        # count; only the hours inside the period are walked, so cost follows the period.
+        first = s.replace(minute=0, second=0, microsecond=0)
+        n_full = -((first - e) // _HOUR)
+        lo = first if start <= first else first - ((first - start) // _HOUR) * _HOUR
+        hi = min(e, end)
+        n_inside = -((lo - hi) // _HOUR) if hi > lo else 0
+        if not n_inside:
             outside += 1
             unplaced["outside_period_kwh"].append(c.kwh or 0.0)
             continue
@@ -267,23 +275,17 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         # put a third of its energy in 03:00, which it covers for 15 of its 90 minutes.
         aligned = _on_the_hour(s) and _on_the_hour(e)
         window = (e - s).total_seconds()
-        inside = set(hours)
-        straddling += len(inside) < len(full)
-        in_period = []
-        for h in full:
+        kwh, region = c.kwh or 0.0, _region(c.grid_region)
+        straddling += n_inside < n_full
+        in_period, h0 = [], lo
+        for _ in range(n_inside):
             if aligned:
-                share = (c.kwh or 0.0) / len(full)
+                share = kwh / n_full
             else:
-                h0 = datetime.strptime(h, "%Y-%m-%dT%H:00:00")
-                covered = (min(e, h0 + timedelta(hours=1)) - max(s, h0)).total_seconds()
-                share = (c.kwh or 0.0) * covered / window
-            if h not in inside:
-                # Produced before or after the period: in none of its hours, so in no
-                # figure of this report, and counted as outside it.
-                unplaced["straddling_outside_kwh"].append(share)
-                continue
+                covered = (min(e, h0 + _HOUR) - max(s, h0)).total_seconds()
+                share = kwh * covered / window
             in_period.append(share)
-            by_hour[(h, _region(c.grid_region))].append({
+            by_hour[(_hour_key(h0), region)].append({
                 "kwh": share,
                 "kg_co2e_per_kwh": c.kg_co2e_per_kwh or 0.0,
                 "certificate_id": c.id,
@@ -291,13 +293,21 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                 "issuer": c.issuer,
                 "technology": c.technology,
                 # Spread over more than one hour: its production in this one is assumed.
-                "apportioned": len(full) > 1,
+                "apportioned": n_full > 1,
             })
-        if len(full) > 1:
+            h0 += _HOUR
+        if n_inside < n_full:
+            # Produced before or after the period: in none of its hours, so in no figure
+            # of this report, and counted as outside it. Its kWh is computed, not walked.
+            covered = (min(e, lo + n_inside * _HOUR) - max(s, lo)).total_seconds()
+            unplaced["straddling_outside_kwh"].append(
+                kwh / n_full * (n_full - n_inside) if aligned
+                else kwh * (window - covered) / window)
+        if n_full > 1:
             apportioned.append({
                 "certificate_id": c.id, "certificate": f"{c.issuer}/{c.certificate_ref}",
                 "production_start": c.production_start,
-                "production_end": c.production_end, "hours_spread_over": len(full),
+                "production_end": c.production_end, "hours_spread_over": n_full,
                 "kwh_in_period": math.fsum(in_period)})
     sums = {k: math.fsum(unplaced[k]) for k in (
         "retired_for_another_period_kwh", "unparseable_window_kwh",

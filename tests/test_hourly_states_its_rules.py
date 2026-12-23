@@ -341,3 +341,36 @@ def test_two_tenants_with_the_same_holdings_publish_the_same_total(api):
                          rate=0.012 if kind == "nuc" else 0.0)
         totals[name] = _ok(org.report(p))["emissions"]["hourly_market_based_kg_co2e"]
     assert totals == {"NuclearFirst": 28.8, "WindFirst": 28.8}
+
+
+# --- H7: the report walks the period's hours, not the certificate's ----------------------
+
+def test_a_thousand_year_certificate_costs_a_one_day_report_next_to_nothing(api):
+    """1500-01-01 to 2500-01-01 is 365,000 days plus 243 leap days (250 years divisible by
+    4, less the 10 centuries, plus 1600, 2000 and 2400) = 365,243 days = 8,765,832 hours.
+    8,765,832 kWh over them is 1 kWh an hour: the day holds 24, matching its 1 kWh an
+    hour, and 8,765,808 is produced outside it. A second 1,000-year certificate
+    (1027-2027, 5 kWh) ends as the day begins: outside the period. a0c23bb listed and
+    parsed every hour of both windows: about 30 s each."""
+    _rates(api, residual=0.3)
+    org = Org(api, "Millennia")
+    p = org.period()
+    org.load(1.0)
+    started = time.perf_counter()
+    _ok(org.report(p))
+    without_them = time.perf_counter() - started
+    org.cert("MILLENNIUM", "1500-01-01T00:00:00", "2500-01-01T00:00:00", 8765832.0)
+    org.cert("BEFORE", "1027-01-01T00:00:00", "2027-01-01T00:00:00", 5.0)
+    started = time.perf_counter()
+    body = _ok(org.report(p))
+    with_them = time.perf_counter() - started
+    assert with_them < 1.0 + 20 * without_them, (with_them, without_them)
+    a = _apportioned(body)
+    assert (a.get("kwh_in_period"), a.get("matched_kwh")) == (24.0, 24.0)
+    assert a["listed"][0]["hours_spread_over"] == 8765832
+    assert a["without_apportioned_matching"]["hourly_market_based_kg_co2e"] == 7.2
+    assert body["certificates"]["excluded"]["outside_period"] == 1
+    rec = body["certificates"]["reconciliation"]
+    assert (rec["reconciles"], rec["certificates_held_kwh"]) == (True, 8765837.0)
+    assert [t["kwh"] for t in rec["terms"]] == [24.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0,
+                                                 8765808.0]
