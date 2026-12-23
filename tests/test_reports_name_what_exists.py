@@ -1,7 +1,9 @@
-"""What a report names exists: the input a blocker asks for is one the report takes.
+"""What a report names exists: the input a blocker asks for, the field a checklist reads.
 
 "X is required" is an instruction, and a remedy the product prints must be one the API
-takes. Measured on the tree this was fixed on:
+takes; a checklist row is a reading of the route's payload, and a field the payload does
+not have reads as MISSING whatever the route reports. Measured on the tree this was
+fixed on:
 
     esrs_e1   "intensity_denominator_period_days is required alongside
               intensity_denominator": the ESRS E1 route takes neither. Its inputs are
@@ -11,6 +13,8 @@ takes. Measured on the tree this was fixed on:
               a report given a denominator could never be ready.
     cdp       the SPA's form never offered the period the C6.10 blocker asks for, so a
               report generated from the page was blocked on an input it could not send.
+    removals  the checklist read `inventory_removals_tco2e`, a field of ESRS E1's payload,
+              and said the removals were missing beside a report that gave them.
 
 Every report is asked bare, with every input, and with each input left out in turn; every
 blocker it answers with, at any depth, is read for the inputs it names.
@@ -18,9 +22,11 @@ blocker it answers with, at any depth, is read for the inputs it names.
 import re
 from urllib.parse import parse_qsl, urlsplit
 
+from app.reports.compliance import _resolve
+from app.reports.compliance_requirements import requirements_for
 from app.reports.export import BUILDERS
 from app.services.report_narrative import narrative_keys
-from tests.test_exports_agree_with_reports import _ask, _declared, w  # noqa: F401
+from tests.test_exports_agree_with_reports import H, _ask, _declared, w  # noqa: F401
 
 _IDENTIFIER = re.compile(r"\b[a-z0-9]+(?:_[a-z0-9]+)+\b")
 
@@ -96,3 +102,44 @@ def test_every_input_a_blocker_names_is_one_the_form_offers(w):  # noqa: F811
         failures += [f"{case['key']}: names {n!r}, which the form does not offer — {b}"
                      for n, b in _unaccepted(r.json(), offered, anywhere)]
     assert failures == [], "\n".join(sorted(set(failures)))
+
+
+
+# Stale since the ESOS share was renamed `share_of_reported_carriers_pct` for the
+# denominator it uses. Pointing the row at that field would count a share over a total
+# the engine knows is short as "present", so which field (if any) shows the areas of
+# significant consumption is a decision, not a rename. Held here so it cannot rot: the
+# test fails when the path starts to resolve.
+_UNDECIDED = {("esos", "significant_energy_use_pct")}
+
+
+def _structure(v):
+    """The payload with every value present, so a path resolves iff its field exists."""
+    if isinstance(v, dict):
+        return {k: _structure(x) for k, x in v.items()} or {"": 0}
+    if isinstance(v, list):
+        return [_structure(x) for x in v] or [0]
+    return 0 if v is None or v is False or v == "" else v
+
+
+def test_every_field_a_checklist_reads_is_one_its_route_reports(w):  # noqa: F811
+    """With data behind every report (a nature site for TNFD), each platform row of each
+    checklist names a field of that report's own payload, bare or with every input."""
+    site = w.c.post("/nature/sites", headers=H, params={"name": "Mill", "area_hectares": 2.0})
+    assert site.status_code == 200, site.text
+    absent, read = set(), 0
+    for key in sorted(BUILDERS):
+        full = {n: w.values[n] for n in _declared(key)}
+        bare = {n: v for n, v in full.items() if _declared(key)[n] or n == "run_id"}
+        payloads = [r.json() for r in (_ask(w, key, q, None)[0] for q in (bare, full))
+                    if r.status_code == 200]
+        assert payloads, key
+        for req in requirements_for(key, period_start=None) or []:
+            if req["source"] != "platform":
+                continue
+            read += 1
+            if not any(_resolve(_structure(p), req["path"]) is not None for p in payloads):
+                absent.add((key, req["path"]))
+    assert read >= 40, read               # the guard: the checklists were read
+    assert absent - _UNDECIDED == set()
+    assert _UNDECIDED <= absent, "an undecided row now resolves: decide it and drop it here"

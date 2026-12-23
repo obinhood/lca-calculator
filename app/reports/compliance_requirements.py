@@ -174,8 +174,10 @@ REQUIREMENTS: Dict[str, List[Req]] = {
         _u("GHGP Scope 3 Ch.9", "Justification for any excluded category"),
     ],
     "removals": [
+        # The removals report's own field. `inventory_removals_tco2e` is ESRS E1-7's, and
+        # read here it was MISSING beside a removals report that gave the figure.
         _p("GHGP LSRG Ch.6", "Removals reported separately from gross emissions",
-           "inventory_removals_tco2e"),
+           "inventory_removals_kg"),
         _u("GHGP LSRG Ch.10", "Permanence, monitoring and reversal-risk narrative"),
         _a("ISO 14064-3", "Independent verification of removal claims"),
     ],
