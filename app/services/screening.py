@@ -59,7 +59,15 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityFinding, ActivityRecord, EmissionFactor
 
-SCREENING_VERSION = "scr-v1"
+# The version of the screening STATEMENT a run freezes, and of the ledger it carries. scr-v2
+# (December 2026): duplicate groups cost every copy beyond the first, one set of rows is
+# accumulated once, and a re-detected correction re-opens (services/screening_rules.py).
+# A run frozen at scr-v1 keeps its statement.
+SCREENING_VERSION = "scr-v2"
+# What a finding's KEY is hashed with. Deliberately not bumped with the statement: every
+# key would change, every finding would be superseded and created again, and each
+# disposition would be orphaned on the old row.
+FINDING_KEY_VERSION = "scr-v1"
 
 # ISAE 3410 A112 / ISSA 5000 A470: "clearly trivial" is NOT another expression for
 # "not material" — trivial items are of a wholly different, smaller order of
@@ -167,7 +175,7 @@ def finding_key(check_code: str, activity_ids, detail: str = "") -> str:
     disposition made last month still attaches to it.
     """
     ids = ",".join(str(i) for i in sorted(activity_ids))
-    blob = f"{SCREENING_VERSION}|{check_code}|{ids}|{detail}"
+    blob = f"{FINDING_KEY_VERSION}|{check_code}|{ids}|{detail}"
     return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
@@ -282,56 +290,16 @@ def _check_duplicates(acts: list) -> list:
 
 
 def _check_unit_signature(acts: list) -> list:
-    """Two otherwise-identical rows whose quantities differ by a conversion constant.
+    """Rows whose quantities differ from a sibling's by a conversion constant.
 
     The highest-precision check in the set. A generic "this is 40x the others"
     flag is weak evidence; "these two rows are identical except one is exactly
     1000x the other, which is the kWh<->MWh constant" is a near-certain diagnosis
-    that names its own remedy and can be re-performed by an assuror by hand.
+    that names its own remedy and can be re-performed by an assuror by hand. Every
+    row of a group is tested, not only its extremes: services/screening_rules.py.
     """
-    out = []
-    groups = defaultdict(list)
-    for a in acts:
-        if a.quantity is None or not isinstance(a.quantity, (int, float)):
-            continue
-        if not math.isfinite(a.quantity) or a.quantity <= 0:
-            continue
-        # Deliberately excludes `date` from the signature: a unit error usually
-        # shows up as one month recorded in the wrong unit alongside its siblings.
-        groups[(a.entity_id, _norm(a.category), _norm(a.subcategory),
-                _norm(a.geo), _norm(a.unit))].append(a)
-
-    for _, rows in groups.items():
-        if len(rows) < 2:
-            continue
-        qs = sorted(rows, key=lambda r: r.quantity)
-        lo, hi = qs[0], qs[-1]
-        if lo.quantity <= 0:
-            continue
-        ratio = hi.quantity / lo.quantity
-        if ratio < MIN_DIAGNOSTIC_RATIO:
-            # Ordinary operational variation. No constant this small is diagnostic.
-            continue
-        for const, label in UNIT_SIGNATURES.items():
-            if abs(ratio - const) <= const * UNIT_SIGNATURE_TOLERANCE:
-                confident = ratio >= HIGH_CONFIDENCE_RATIO
-                out.append(_mk(
-                    "unit_signature", "high" if confident else "medium", [lo.id, hi.id],
-                    f"rows sharing category, subcategory, unit and geography differ "
-                    f"by an operational amount, not by a unit-conversion constant",
-                    f"ratio >= {MIN_DIAGNOSTIC_RATIO} and "
-                    f"|ratio - {const}| <= {UNIT_SIGNATURE_TOLERANCE:.0%} of {const}",
-                    (f"ratio={ratio:.4f} is within tolerance of {const} ({label}) — "
-                     f"activity {hi.id} is probably recorded in the wrong unit rather "
-                     f"than genuinely {ratio:.0f}x activity {lo.id}")
-                    if confident else
-                    (f"ratio={ratio:.4f} is within tolerance of {const} ({label}), which "
-                     f"MAY mean activity {hi.id} is recorded in the wrong unit — but a "
-                     f"{ratio:.1f}x seasonal or operational swing explains it equally "
-                     f"well. Check the unit label; this is a prompt, not a diagnosis"),
-                    detail_key=f"{const}"))
-                break
-    return out
+    from .screening_rules import check_unit_signature
+    return check_unit_signature(acts)
 
 
 def _overlaps(a: ActivityRecord, b: ActivityRecord) -> bool:
@@ -381,6 +349,7 @@ def screen(db: Session, organisation_id: int, *,
     cleared items cannot answer "what did you know on the day you signed".
     """
     from .calc import _utcnow_iso
+    from .screening_rules import finding_effect, reopen
     now = now or _utcnow_iso()
 
     acts = db.query(ActivityRecord).filter(
@@ -405,12 +374,11 @@ def screen(db: Session, organisation_id: int, *,
     created = reopened = 0
 
     for f in raw:
-        # The effect at risk is the largest of the activities the finding names —
-        # a duplicated pair puts one copy's worth of emissions at risk.
-        effects = [_effect_kg(db, by_id[i]) for i in f["activity_ids"] if i in by_id]
-        known = [e for e in effects if e is not None]
-        effect = max(known) if known else None
-        unquantifiable = len(known) < len(effects)
+        # The effect at risk: the largest of the activities the finding names, or for a
+        # duplicate group every copy beyond the first (services/screening_rules.py).
+        effect, unquantifiable = finding_effect(
+            f["check_code"],
+            [_effect_kg(db, by_id[i]) for i in f["activity_ids"] if i in by_id])
 
         # ISAE 3410 A112: below the clearly-trivial floor a finding need not be
         # accumulated. An UNQUANTIFIABLE effect is never trivial — that is exactly
@@ -435,24 +403,20 @@ def screen(db: Session, organisation_id: int, *,
                 observed=f["observed"],
                 estimated_effect_kg=effect,
                 effect_quantifiable=not unquantifiable,
+                disposition_history="[]",
                 screening_version=SCREENING_VERSION,
                 detected_at=now, created_at=now))
             created += 1
         else:
-            # The defect is still present. Refresh the observation and the effect,
-            # keep the disposition, and RE-OPEN anything previously superseded.
+            # The defect is still present. Refresh the observation and the effect, keep an
+            # acceptance, and RE-OPEN anything superseded or marked corrected: a defect
+            # the screen finds again was not corrected. Its disposition goes to history.
             row.observed = f["observed"]
             row.estimated_effect_kg = effect
             row.effect_quantifiable = not unquantifiable
-            if row.status == "superseded":
-                row.status = "open"
-                row.disposition_reason_code = None
-                row.disposition_note = None
-                row.dispositioned_at = None
-                # WHO disposed it goes with the disposition. Left behind, a re-opened
-                # finding would name a decider for a judgement it no longer carries.
-                row.disposition_actor = None
-                row.disposition_actor_user_id = None
+            row.screening_version = SCREENING_VERSION
+            if row.status in ("superseded", "corrected"):
+                reopen(row, now)
                 reopened += 1
 
     superseded = 0
@@ -484,6 +448,7 @@ def summary(db: Session, organisation_id: int, *,
     approach materiality, and ISSA 5000 para 160 requires the same evaluation. A
     platform that hands that total over pre-computed has removed real fieldwork.
     """
+    from .screening_rules import accumulated_effect
     rows = db.query(ActivityFinding).filter(
         ActivityFinding.organisation_id == organisation_id).order_by(
         ActivityFinding.id).all()
@@ -501,7 +466,7 @@ def summary(db: Session, organisation_id: int, *,
     quantified = [r for r in uncorrected
                   if r.effect_quantifiable and r.estimated_effect_kg is not None]
     unquantified = [r for r in uncorrected if r not in quantified]
-    accumulated = sum(r.estimated_effect_kg for r in quantified)
+    accumulated = accumulated_effect(quantified)
 
     inventory_kg = 0.0
     for a in db.query(ActivityRecord).filter(
@@ -533,7 +498,12 @@ def summary(db: Session, organisation_id: int, *,
             "note": "Uncorrected = open OR explicitly accepted. A finding whose "
                     "effect could not be quantified is counted separately and is "
                     "NEVER treated as nil — an unquantified misstatement is exactly "
-                    "the kind an assuror most wants raised. Mirrors ISAE 3410 "
+                    "the kind an assuror most wants raised. Each set of activities is "
+                    "accumulated once: where two findings name the same rows, the "
+                    "larger effect counts, not both, and an overlapping window between "
+                    "two copies of one duplicate group is not counted again, the "
+                    "group's effect (every copy beyond the first) already being them. "
+                    "Mirrors ISAE 3410 "
                     "paras 50-56 / ISSA 5000 paras 153-161.",
         },
         "open_blocking": len(blocking_open),
@@ -730,6 +700,7 @@ def dispose(db: Session, organisation_id: int, finding_id: int, *,
 
 
 def finding_view(row: ActivityFinding) -> dict:
+    from .screening_rules import history_view
     return {
         "id": row.id, "finding_key": row.finding_key,
         "check_code": row.check_code, "severity": row.severity, "status": row.status,
@@ -749,6 +720,8 @@ def finding_view(row: ActivityFinding) -> dict:
             "by": row.disposition_actor,
             "by_user_id": row.disposition_actor_user_id,
         },
+        # The dispositions a re-opening cleared; None on a finding older than the history.
+        "disposition_history": history_view(row),
         "screening_version": row.screening_version,
         "detected_at": row.detected_at,
     }
