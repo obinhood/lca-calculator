@@ -10,10 +10,14 @@ after the text had reached the log, and the export then carried it out through t
 
 The rule now has one source, a per-framework map of narrative keys, read by every route
 that renders a report. The GET forms refuse those keys; POST forms of /export and
-/compliance take them in a JSON body.
+/compliance take them in a JSON body. The SPA marks the same keys narrative in
+frameworks.ts and sends them in that body, which the last test holds to the API's own
+answers.
 """
 import csv
 import io
+import pathlib
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -165,3 +169,65 @@ def test_a_body_key_this_report_does_not_take_is_refused_not_dropped(env, path):
         ok = client.post(path, headers=HDR, params=q, **kw)
         assert ok.status_code == 200, f"{path} {kw} -> {ok.status_code} {ok.text[:160]}"
 
+
+# --- the SPA sends in the body exactly what the API refuses in the URL ----------------
+
+FRAMEWORKS_TS = pathlib.Path("frontend/src/frameworks.ts")
+
+
+def _spa_frameworks():
+    """(key, path, assessment-scoped, exportable, checklist, {param: (narrative, default)})
+    for every entry in the SPA's registry, read from its source."""
+    src = FRAMEWORKS_TS.read_text()
+    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    src = re.sub(r"^\s*//.*$", " ", src, flags=re.M)
+    body = src.split("export const FRAMEWORKS: Framework[] = [", 1)[1]
+    body = body.split("export const byCategory", 1)[0]
+    starts = [m.start() for m in re.finditer(r'\{\s*key:\s*"', body)]
+    out = []
+    for i, s in enumerate(starts):
+        chunk = body[s:starts[i + 1] if i + 1 < len(starts) else len(body)]
+        params = {}
+        for m in re.finditer(r'\{\s*name:\s*"([^"]+)"[^{}]*\}', chunk):
+            default = re.search(r'\bdef:\s*"([^"]*)"', m.group(0))
+            params[m.group(1)] = (bool(re.search(r"\bnarrative:\s*true\b", m.group(0))),
+                                  default.group(1) if default else "")
+        out.append((re.match(r'\{\s*key:\s*"([^"]+)"', chunk).group(1),
+                    re.search(r'\bpath:\s*"([^"]+)"', chunk).group(1),
+                    bool(re.search(r"\bassessmentScoped:\s*true", chunk)),
+                    not re.search(r"\bexportable:\s*false", chunk),
+                    not re.search(r"\bhasChecklist:\s*false", chunk),
+                    params))
+    return out
+
+
+def test_the_spa_marks_narrative_exactly_what_the_api_refuses_in_the_url(env):
+    """Measured, not named: every input of every registry form is put in the URL of the
+    report's own GET (its default, or "1"), and the API's refusal decides which of them
+    are narrative. One the API refuses that the SPA still puts in the URL is the 400 the
+    reviewer reproduced on Generate. Where the SPA does mark one, every POST form it then
+    calls must exist."""
+    client, ids = env
+    frameworks = _spa_frameworks()
+    assert len(frameworks) > 30 and any(p for *_, p in frameworks), "parser found nothing"
+    seen_narrative = []
+    for key, path, scoped, exportable, checklist, params in frameworks:
+        url = f"{path}/1" if scoped else path
+        r = client.get(url, headers=HDR,
+                       params={n: d or "1" for n, (_, d) in params.items()})
+        assert r.status_code != 422, f"{url}: cannot tell ({r.text[:120]})"
+        moved = set(((r.json().get("error") or {}).get("context") or {})
+                    .get("moved_parameters", [])) if r.status_code == 400 else set()
+        marked = {n for n, (narrative, _) in params.items() if narrative}
+        assert marked == moved, (
+            f"{key}: the API refuses {sorted(moved)} in the URL and frameworks.ts marks "
+            f"{sorted(marked)} narrative")
+        seen_narrative += [(key, n) for n in moved]
+        if marked:
+            q = ids.get(key, {})
+            posts = [url] + ([f"/export/{key}"] if exportable else []) \
+                + ([f"/compliance/{key}"] if checklist else [])
+            for p in posts:
+                r = client.post(p, headers=HDR, params=q, json={})
+                assert r.status_code == 200, f"POST {p} -> {r.status_code} {r.text[:120]}"
+    assert sorted(seen_narrative) == sorted(_NARRATIVE)

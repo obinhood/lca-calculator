@@ -15,6 +15,12 @@ export type Param = {
   kind?: "run";
   help?: string;                // shown under the field
   width?: number;
+  // Narrative text, or the name of a person or firm. It travels in the JSON body of a
+  // POST, never in the URL: the API refuses it there, because the production access log
+  // keeps every URL verbatim. A report with one uses the POST form of its endpoint, of
+  // /compliance and of /export. tests/test_report_narrative_bodies.py holds these flags
+  // to the parameters the API actually refuses.
+  narrative?: boolean;
 };
 
 export type Framework = {
@@ -28,7 +34,8 @@ export type Framework = {
   category: (typeof CATEGORIES)[number];
   blurb: string;                // one line, plain English: what this report is for
   needs: "run" | "assessment" | "portfolio" | "target" | "nature" | "year";
-  path: string;                 // GET endpoint (assessment-scoped: /{id} appended)
+  path: string;                 // endpoint (assessment-scoped: /{id} appended); GET, or
+                                // POST when a param is narrative
   runScoped?: boolean;          // send run_id (default true; ignored when assessmentScoped)
   assessmentScoped?: boolean;
   params: Param[];
@@ -129,7 +136,8 @@ export const FRAMEWORKS: Framework[] = [
     path: "/reports/sb253", params: [
       { name: "assurance_level", label: "Assurance level", def: "limited",
         options: ["none", "limited", "reasonable"] },
-      { name: "assurance_provider", label: "Assurance provider", def: "", width: 180 } ] },
+      { name: "assurance_provider", label: "Assurance provider", def: "", width: 180,
+        narrative: true } ] },
   { key: "tcfd", label: "TCFD", full: "Task Force on Climate-related Financial Disclosures",
     category: "Corporate reporting", needs: "run",
     blurb: "Maps your figures onto the four TCFD pillars (legacy framework, now via ISSB S2).",
@@ -217,8 +225,8 @@ export const FRAMEWORKS: Framework[] = [
       { name: "project_run_id", label: "Project run ID", def: "", width: 130 },
       { name: "leakage_tco2e", label: "Leakage (tCO₂e)", def: "0", width: 120 },
       { name: "baseline_justification", label: "Baseline justification", def: "", width: 320,
-        help: "why this is what would have happened without the project" },
-      { name: "project_name", label: "Project name", def: "", width: 160 } ],
+        help: "why this is what would have happened without the project", narrative: true },
+      { name: "project_name", label: "Project name", def: "", width: 160, narrative: true } ],
     note: "A separate account from your corporate inventory — never add the two together." },
 
   // --- Products & buildings ---
