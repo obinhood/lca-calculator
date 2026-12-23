@@ -33,6 +33,7 @@ from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJ
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
                                      ReportInputInvalid as _ReportInputInvalid,
                                      ReportObjectNotFound as _ReportObjectNotFound)
+from .services.request_boundary import boundary_route as _boundary_route
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
@@ -266,6 +267,11 @@ def _refuse_get_body(request: Request, *names: str) -> None:
                  + ("" if names else ", and this report takes no narrative input")
                  + ". Send the request without one.",
             remedy="send no request body", body_keys=[])
+
+
+# Every route below is declared with the boundary's route class, which holds each request
+# to one set of rules before its handler reads it (services/request_boundary.py).
+app.router.route_class = _boundary_route()
 
 
 def _page_args(limit=None, offset=None):

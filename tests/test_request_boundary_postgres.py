@@ -1,0 +1,61 @@
+"""The boundary's integer rule, on SQLite and on PostgreSQL migrated by alembic.
+
+Measured before, on PostgreSQL 16: a year or a day count of 2**31 answered 500 'integer
+out of range' from the int4 column it was written to, and an offset of 2**63 answered 500
+'bigint out of range'. SQLite took 2**31. Each is now the same 422 naming the input on
+both, and the edge of each range is still taken.
+"""
+import pytest
+
+from app.database import Base, _make_engine
+from tests.postgres_util import BACKENDS
+from tests.request_boundary_util import INT4, INT8, api, refusal
+
+
+@pytest.fixture(params=BACKENDS)
+def env(request, tmp_path, monkeypatch):
+    if request.param == "postgresql":
+        engine = request.getfixturevalue("postgres_engine")
+    else:
+        engine = _make_engine(f"sqlite:///{tmp_path / 'boundary.db'}",
+                              connect_args={"check_same_thread": False})
+        Base.metadata.create_all(engine)
+    with api(engine, monkeypatch) as e:
+        yield e
+    engine.dispose()
+
+
+@pytest.mark.parametrize("path,params,name", [
+    ("/credits", {"registry": "Verra", "quantity_tco2e": 1, "credit_type": "removal",
+                  "serial_number": "V-1"}, "vintage_year"),
+    ("/nature/targets", {"realm": "freshwater", "name": "W", "baseline_value": 100,
+                         "baseline_unit": "m3", "target_value": 50, "target_year": 2030},
+     "baseline_year"),
+    ("/organisations/retention", {}, "retention_days"),
+])
+def test_a_year_or_a_day_count_past_int4_is_refused_before_it_is_written(env, path, params,
+                                                                        name):
+    r = env.c.post(path, headers=env.owner, params={**params, name: INT4[1] + 1})
+    status, message, fields = refusal(r)
+    assert (status, fields) == (422, [name]) and str(INT4[1]) in message, r.text[:300]
+    # The control: the edge of the column is written, or refused for something else.
+    edge = env.c.post(path, headers=env.owner, params={**params, name: INT4[1]})
+    status, _, fields = refusal(edge)
+    assert status != 500 and not (status == 422 and name in fields), edge.text[:300]
+
+
+def test_an_offset_past_bigint_is_refused_and_the_widest_is_a_page(env):
+    r = env.c.get("/runs", headers=env.owner, params={"offset": INT8[1] + 1})
+    assert (refusal(r)[0], refusal(r)[2]) == (422, ["offset"]), r.text[:300]
+    page = env.c.get("/runs", headers=env.owner, params={"offset": INT8[1]})
+    assert page.status_code == 200 and page.json()["runs"] == [], page.text[:300]
+
+
+def test_an_id_the_route_resolves_as_missing_is_the_missing_404(env):
+    """The ids services.tenant_ids resolves are not range-refused: past the column, on
+    either backend, they are the id that exists nowhere, word for word."""
+    said = [env.c.post("/calculate/run", headers=env.owner,
+                       params={"reporting_period_id": v}) for v in (10 ** 9, INT4[1] + 1,
+                                                                    INT8[1] + 1)]
+    assert {(r.status_code, r.json()["detail"]) for r in said} == {
+        (404, "reporting period not found for this organisation")}, [r.text for r in said]
