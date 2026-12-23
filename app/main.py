@@ -4475,12 +4475,15 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
 def check_scope2_conformance(target_types: str = Query(...),
                              company_category: Optional[str] = None,
                              projected_electricity_growth: Optional[float] = None,
-                             coverage_pct: float = 100.0,
+                             coverage_pct: Optional[float] = None,
                              org: Organisation = Depends(current_org)):
     """C12 Scope 2 target conformance. `target_types` is comma-separated.
 
     ONE target suffices — V2.0 does NOT require a location-based plus market-based
-    pair. That appeared in the consultation drafts and was dropped.
+    pair. That appeared in the consultation drafts and was dropped. `coverage_pct` has
+    no default: an unstated coverage is not 100%, and an input that decides the answer
+    and was not given makes it `determinable: false`. Non-finite or out-of-range values
+    are a 400.
     """
     from .services.sbti_v2 import scope2_target_conformance
     types = [t.strip() for t in target_types.split(",") if t.strip()]
@@ -4488,10 +4491,13 @@ def check_scope2_conformance(target_types: str = Query(...),
         raise HTTPException(status_code=400,
                             detail="company_category must be 'A' or 'B' — V2.0 defines "
                                    "exactly two categories, there is no Category C")
-    return JSONResponse(scope2_target_conformance(
-        types, company_cat=company_category,
-        projected_electricity_growth=projected_electricity_growth,
-        coverage_pct=coverage_pct))
+    try:
+        return JSONResponse(scope2_target_conformance(
+            types, company_cat=company_category,
+            projected_electricity_growth=projected_electricity_growth,
+            coverage_pct=coverage_pct))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # --- Period-over-period screening over DECLARED series -----------------------

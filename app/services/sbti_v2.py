@@ -461,8 +461,29 @@ def scope2_target_conformance(target_types: list, *,
     location-based-plus-market-based PAIR that circulated widely was in the
     consultation drafts and did not survive into the final text. Requiring both
     would reject conformant companies.
+
+    AN INPUT NOT GIVEN IS NOT A PASS. `coverage_pct=None` used to skip the C12.2 100%
+    test, and C12.4 ran only when BOTH the category and the growth were given, so a
+    caller who left either out was told C12.4 did not apply. Where an unknown input
+    can change the verdict the verdict is undeterminable (`conformant: None`) and the
+    inputs are named; a definite problem stands whatever else is unknown; and an
+    unknown that cannot change the verdict is not asked for — C12.4 only demands an
+    absolute reduction target, so holding one settles it. Non-finite and impossible
+    values are refused (ValueError) rather than compared: NaN < 100 is False, so a NaN
+    coverage passed the 100% test.
     """
-    problems, warnings = [], []
+    if coverage_pct is not None and not (
+            isinstance(coverage_pct, (int, float)) and math.isfinite(coverage_pct)
+            and 0.0 <= coverage_pct <= 100.0):
+        raise ValueError(f"coverage_pct must be a finite percentage from 0 to 100; got "
+                         f"{coverage_pct!r}")
+    growth = projected_electricity_growth
+    if growth is not None and not (
+            isinstance(growth, (int, float)) and math.isfinite(growth) and growth >= -1.0):
+        raise ValueError(f"projected_electricity_growth must be a finite annual fraction "
+                         f"of -1.0 or more (0.35 means 35% a year); got {growth!r}")
+
+    problems, warnings, missing = [], [], []
     unknown = [t for t in target_types if t not in SCOPE2_TARGET_TYPES]
     if unknown:
         problems.append(f"unknown Scope 2 target type(s) {unknown}; C12.2 permits "
@@ -470,24 +491,55 @@ def scope2_target_conformance(target_types: list, *,
     if not target_types:
         problems.append("at least one Scope 2 near-term target is required (C12.1)")
 
-    if coverage_pct is not None and coverage_pct < 100.0:
+    if coverage_pct is None:
+        missing.append("coverage_pct")
+    elif coverage_pct < 100.0:
         problems.append(f"Scope 2 targets must cover 100% of Scope 2; "
                         f"{coverage_pct}% declared (C12.2)")
 
-    forced = False
-    if (company_cat == "A" and projected_electricity_growth is not None
-            and projected_electricity_growth > SCOPE2_HIGH_GROWTH_THRESHOLD):
+    # C12.4 binds a Category A company with growth above the threshold: True when both
+    # are known to hold, False when either is known not to, None when that is open.
+    high = None if growth is None else growth > SCOPE2_HIGH_GROWTH_THRESHOLD
+    if company_cat == "B" or high is False:
+        forced = False
+    elif company_cat == "A" and high:
         forced = True
-        if "ABSOLUTE_EMISSIONS_REDUCTION" not in target_types:
-            problems.append(
-                f"C12.4 — Category A with projected average annual electricity growth "
-                f"of {projected_electricity_growth:.0%} (above "
-                f"{SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
-                f"ABSOLUTE_EMISSIONS_REDUCTION; an LCE alignment target may only be "
-                f"additional")
+    else:
+        forced = None
+    absolute = "ABSOLUTE_EMISSIONS_REDUCTION" in target_types
+    if forced and not absolute:
+        problems.append(
+            f"C12.4 — Category A with projected average annual electricity growth "
+            f"of {growth:.0%} (above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
+            f"ABSOLUTE_EMISSIONS_REDUCTION; an LCE alignment target may only be "
+            f"additional")
+    elif forced is None and not absolute:
+        missing.extend(name for name, v in (("company_category", company_cat),
+                                            ("projected_electricity_growth", growth))
+                       if v is None)
+
+    determinable = bool(problems) or not missing
+    reason = None
+    if not determinable:
+        parts = []
+        if "coverage_pct" in missing:
+            parts.append("C12.2 requires the Scope 2 targets to cover 100% of Scope 2, "
+                         "and coverage_pct was not given")
+        c124 = [m for m in missing if m != "coverage_pct"]
+        if c124:
+            parts.append(f"C12.4 requires ABSOLUTE_EMISSIONS_REDUCTION of a Category A "
+                         f"company whose projected average annual electricity growth is "
+                         f"above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}, and "
+                         f"{' and '.join(c124)} {'was' if len(c124) == 1 else 'were'} "
+                         f"not given")
+        reason = ("; ".join(parts) + ". An input not given is not a pass: supply "
+                  + " and ".join(missing) + " and ask again.")
 
     return {
-        "conformant": not problems,
+        "conformant": (not problems) if determinable else None,
+        "determinable": determinable,
+        "missing_inputs": missing,
+        "reason": reason,
         "problems": problems, "warnings": warnings,
         "target_types": target_types,
         "absolute_reduction_forced_by_growth": forced,

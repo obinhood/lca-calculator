@@ -29,7 +29,8 @@ def test_there_is_no_dual_scope_2_target_requirement():
     """THE most-repeated error. C12.2 offers 'either of the following options' —
     one target suffices. The location-based + market-based pair was in the drafts
     and was dropped; requiring it would reject conformant companies."""
-    r = scope2_target_conformance(["LCE_ALIGNMENT"], coverage_pct=100.0)
+    # Category B, so C12.4 (which can require an absolute target of Category A) is out.
+    r = scope2_target_conformance(["LCE_ALIGNMENT"], company_cat="B", coverage_pct=100.0)
     assert r["conformant"] is True
     assert r["dual_target_required"] is False
     assert "dropped" in r["dual_target_note"]
@@ -242,7 +243,8 @@ def test_low_carbon_cannot_be_assumed_from_a_technology_label():
 
 @pytest.mark.parametrize("t", SCOPE2_TARGET_TYPES)
 def test_each_permitted_scope2_target_type_is_conformant(t):
-    assert scope2_target_conformance([t], coverage_pct=100.0)["conformant"] is True
+    assert scope2_target_conformance([t], company_cat="B",
+                                     coverage_pct=100.0)["conformant"] is True
 
 
 def test_an_unknown_scope2_target_type_is_refused():
@@ -473,7 +475,8 @@ def test_report_endpoint_computes_significance(env):
 def test_scope2_conformance_endpoint(env):
     client, hdr = env
     r = client.post("/sbti_v2/scope2_conformance", headers=hdr,
-                    params={"target_types": "LCE_ALIGNMENT"})
+                    params={"target_types": "LCE_ALIGNMENT", "coverage_pct": 100,
+                            "company_category": "B"})
     assert r.status_code == 200
     assert r.json()["conformant"] is True
     assert r.json()["dual_target_required"] is False
