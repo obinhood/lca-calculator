@@ -10,9 +10,10 @@ the same year under a lower version) of each matching platform factor, so the
 resolver then uses the newest whatever order the files were loaded in. Back-filling
 an earlier year supersedes nothing. Refused, with exit 2 and nothing written: a
 --version with no defined order (it must be integers joined by '.', '-' or '_',
-optionally after a 'v'), and a row that cannot be placed against the live factor of
-its key (older than, or the same version as, the live one of its year, or a row with
-no year). Each row skipped is named, with the reason. Only the free, redistributable
+optionally after a 'v'), a row that cannot be placed against the live factor of
+its key (older than, or the same version as, the live one of its year, the live tag
+itself included, or a row with no year), and two rows of one factor and year in one
+file. Each row skipped is named, with the reason. Only the free, redistributable
 sources (DEFRA OGL, EPA/USEEIO public domain) are shipped as adapters; see
 app/ef_catalog/registry.py for the licence of each source.
 """

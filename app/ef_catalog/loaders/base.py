@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from sqlalchemy import text
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from ...models import EmissionFactor, FactorGasMass, factor_visible_to
@@ -76,8 +77,8 @@ def refuse_unorderable_version(version: Optional[str]) -> None:
             f"could be placed before or after it. Use {ORDERABLE_VERSIONS}")
 
 
-# Why a row cannot be placed against the live factor of its key.
-_OLDER, _SAME, _UNDATED = "older", "same", "undated"
+# Why a row cannot be placed against the live factor of its key, or beside another row.
+_OLDER, _SAME, _UNDATED, _REPEATED = "older", "same", "undated", "repeated"
 
 
 def _vintage(p: EmissionFactor) -> tuple:
@@ -90,15 +91,17 @@ def _supersede_target(session: Session, source: str, version: str,
     """(the live platform row ``r`` supersedes or None, (kind, what, live version) or None).
 
     ``order`` is the sortable form of ``version`` (refuse_unorderable_version has passed
-    it). Candidates are the LIVE platform rows of the same source and key under another
-    version. One of an earlier year is older; one of a later year is newer and stays live
+    it). Candidates are the LIVE platform rows of the same source and key, under any
+    version: the tag being loaded included, which re-loaded is the same version, not a
+    newer one. One of an earlier year is older; one of a later year is newer and stays live
     (the resolver's newest-year order prefers it). Within one year the version order
     decides. Where nothing can decide, the row is a conflict, because left live beside the
     other the resolver would price whichever was loaded LAST, or the newer-year row it
     prefers, so that the load silently changes nothing:
 
       * ``older``: a version of the same year that sorts AFTER this one is live;
-      * ``same``: a version of the same year that sorts alike is live ("v2024" and "2024");
+      * ``same``: a version of the same year that sorts alike is live ("v2024" and "2024",
+        or "2024" itself);
       * ``undated``: the row has no year (0) and the live row has one.
 
     A live row with no year is older than a dated one, as the resolver ranks it; rows with
@@ -111,7 +114,6 @@ def _supersede_target(session: Session, source: str, version: str,
     live = session.query(EmissionFactor).filter(
         factor_visible_to(None),        # platform rows only: never a tenant's own factor
         EmissionFactor.source == source,
-        EmissionFactor.version != version,
         EmissionFactor.category == r.category,
         EmissionFactor.subcategory == r.subcategory,
         EmissionFactor.geography == r.geography,
@@ -150,6 +152,9 @@ _CONFLICTS = {
     _SAME: ("{n} row(s) carry a version that sorts the same as the live one of the same year "
             "({shown}). If this file is that version, it is already loaded; if it corrects "
             "it, load it under a version that sorts after the live one (e.g. {example!r})."),
+    _REPEATED: ("{n} row(s) repeat the factor and year of an earlier row of this file "
+                "({shown}), so which of their figures is the factor would be a guess: give "
+                "the file one row per factor and year."),
     _UNDATED: ("{n} row(s) have no year while the live factor of their key has one "
                "({shown}), so they cannot be placed before or after it: loaded, they would "
                "change nothing. Give every row its year (the generic CSV's year column; a "
@@ -179,8 +184,10 @@ def _lock_key(source: str) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
-def _hold_the_catalogue(session: Session, source: str) -> None:
+def _hold_the_catalogue(session: Session, source: str) -> bool:
     """Make every other load of ``source`` wait until this one commits or rolls back.
+    True when this call BEGAN the transaction holding the lock, which load_factors then
+    ends whatever happens, so the lock never outlives the load.
 
     load_factors decides what each row supersedes by LOOKING at what is live, then writes.
     Two loads in flight at once (an operator's and a scheduled refresh) could each look
@@ -191,16 +198,38 @@ def _hold_the_catalogue(session: Session, source: str) -> None:
     SQLite: the transaction is opened IMMEDIATE, as a writer (as database.one_transaction
     does), so a second writer waits for it (sqlite3's busy timeout) and fails loudly past
     it. A connection already in a transaction is left in it, since BEGIN cannot nest: the
-    sqlite3 module opens one only before a write, which already holds the write lock.
-    PostgreSQL: an advisory lock keyed on the source, held to the end of the transaction.
+    sqlite3 module opens one only before a write, which already holds the write lock. A
+    session that has only READ is in SQLAlchemy's transaction but not in sqlite3's, so the
+    BEGIN is this call's even then.
+    PostgreSQL: an advisory lock keyed on the source, held to the end of the transaction,
+    whose look must see what a load that committed while this one waited wrote. So a
+    transaction this call begins runs at READ COMMITTED, whatever the database's default:
+    at REPEATABLE READ its snapshot is taken by the lock's own statement, before the wait.
+    One already open at another level is refused rather than locked to no effect.
     """
-    conn = session.connection()
+    bind = session.get_bind()
+    opens = not session.in_transaction() and not (
+        isinstance(bind, Connection) and bind.in_transaction())
+    if opens and bind.dialect.name == "postgresql":
+        conn = session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+    else:
+        conn = session.connection()
     raw = conn.connection.dbapi_connection
     if isinstance(raw, sqlite3.Connection):
-        if not raw.in_transaction:
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-    elif conn.dialect.name == "postgresql":
+        if raw.in_transaction:
+            return False
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        return True
+    if conn.dialect.name == "postgresql":
+        level = conn.exec_driver_sql("SHOW transaction_isolation").scalar()
+        if level != "read committed":
+            raise ValueError(
+                f"a factor load cannot run in a transaction already open at {level} "
+                f"isolation: its look would read the snapshot taken before it waited for "
+                f"another load of {source}, and both could supersede one row. Run it in a "
+                f"session of its own, as the CLIs do, or at READ COMMITTED")
         conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _lock_key(source)})
+    return opens
 
 
 def _gas_masses_ok(gas_masses: Optional[Dict[str, float]]) -> bool:
@@ -301,8 +330,17 @@ def plan_load(session: Session, rows: List[FactorRow], source: str, version: str
         else:
             reasons.append(why)
 
-    targets, conflicts = [], []
+    targets, conflicts, planned = [], [], set()
     for r in accepted:
+        # Each row is planned against the catalogue as it was before the load, so a second
+        # row of one factor and year would supersede the same live row as the first, and
+        # both would stay live. Superseding or not, which of the two is the factor is a guess.
+        factor = tuple(getattr(r, k) for k in _KEY) + (int(r.year or 0),)
+        if factor in planned:
+            conflicts.append((_REPEATED, f"{r.category}/{r.subcategory or '-'} {r.geography} "
+                                         f"{r.unit} ({r.year or 'no year'})", None))
+            continue
+        planned.add(factor)
         target, conflict = (_supersede_target(session, source, version, order, r)
                             if supersede else (None, None))
         targets.append(target)
@@ -329,9 +367,17 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
     no defined order is refused outright, and a row that cannot be placed against the
     live one (older than the live version of its year, the same version, or no year at
     all) is refused — ValueError, nothing written — because left live beside it the
-    resolver would price whichever was loaded last. Tenant rows are never candidates,
-    and the label reserved for them is refused outright. The decision and the writes
-    run under ``_hold_the_catalogue``, so an overlapping load of the source waits.
+    resolver would price whichever was loaded last; so are two rows of one factor and
+    year in one load, and a re-load of the live version itself. Tenant rows are never
+    candidates, and the label reserved for them is refused outright. The decision and the
+    writes run under ``_hold_the_catalogue``, so an overlapping load of the source waits.
+
+    load_factors owns the transaction it runs in: it COMMITS it on success, with whatever
+    the session held pending, and on a refusal or any error it rolls back a transaction it
+    began, so the lock never outlives the load. To make a load part of larger work that
+    lands whole or not at all, run it in database.one_transaction, where its commit only
+    releases a savepoint; never inside database.savepoint(), whose outer transaction its
+    commit would end.
 
     A row's ``gas_masses`` become ``FactorGasMass`` association rows, which is how
     every gas without a dedicated column (HFCs, PFCs, SF6, NF3) reaches the engine.
@@ -342,28 +388,25 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
     a non-finite or negative figure skips the row rather than poisoning the separate pool
     or netting an uptake into it.
     """
-    fresh = not session.in_transaction()
-    _hold_the_catalogue(session, source)
+    began = _hold_the_catalogue(session, source)
     try:
         plan = plan_load(session, rows, source, version, supersede)
-    except ValueError:
-        if fresh:
-            session.rollback()      # nothing was written: end the transaction the lock opened
+        for r, target in zip(plan.rows, plan.targets):
+            ef = EmissionFactor(
+                source=source, version=version, geography=r.geography, year=r.year,
+                category=r.category, subcategory=r.subcategory, unit=r.unit,
+                gwp_set=r.gwp_set, value=r.value, kg_co2=r.kg_co2, kg_ch4=r.kg_ch4,
+                kg_n2o=r.kg_n2o, ch4_origin=r.ch4_origin, method_type=r.method_type,
+                lca_boundary=r.lca_boundary, base_year=r.base_year,
+                price_basis=r.price_basis, kg_co2_biogenic=r.kg_co2_biogenic)
+            for gas, kg in (r.gas_masses or {}).items():
+                ef.gas_masses.append(FactorGasMass(gas=gas, kg_per_unit=float(kg)))
+            if target is not None:
+                ef.supersedes_id = target.id
+            session.add(ef)
+        session.commit()
+    except BaseException:
+        if began:
+            session.rollback()      # a refusal or an error: end the transaction the lock began
         raise
-
-    for r, target in zip(plan.rows, plan.targets):
-        ef = EmissionFactor(
-            source=source, version=version, geography=r.geography, year=r.year,
-            category=r.category, subcategory=r.subcategory, unit=r.unit,
-            gwp_set=r.gwp_set, value=r.value, kg_co2=r.kg_co2, kg_ch4=r.kg_ch4,
-            kg_n2o=r.kg_n2o, ch4_origin=r.ch4_origin, method_type=r.method_type,
-            lca_boundary=r.lca_boundary, base_year=r.base_year, price_basis=r.price_basis,
-            kg_co2_biogenic=r.kg_co2_biogenic)
-        for gas, kg in (r.gas_masses or {}).items():
-            ef.gas_masses.append(FactorGasMass(gas=gas, kg_per_unit=float(kg)))
-        if target is not None:
-            ef.supersedes_id = target.id
-        session.add(ef)
-
-    session.commit()
     return plan.summary(source, version)
