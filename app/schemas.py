@@ -56,6 +56,15 @@ class UserBody(NarrativeBody):
     role: str = "member"
 
 
+class TokenBody(NarrativeBody):
+    """What a credential is for (`api_tokens.label`), which usually says whom it is for:
+    a person, or the firm a user-less token is issued to (an assuror, a consultancy).
+    That is a counterparty's name, the reason `partner_name` and `assuror_name` are in a
+    body too. The token's scope, user and lifetime are codes and ids, and stay in the
+    query string of POST /tokens."""
+    label: str = Field(max_length=200)       # REQUIRED; names a person or firm
+
+
 class MarketInstrumentBody(NarrativeBody):
     description: Optional[str] = None
 
@@ -138,6 +147,15 @@ class HourlyMeterWithdrawalBody(NarrativeBody):
 
 class CrosswalkRetirementBody(NarrativeBody):
     reason: Optional[str] = None             # why the version was withdrawn; REQUIRED
+
+
+class CrosswalkRegistrationBody(NarrativeBody):
+    """The narrative of an own crosswalk version (POST /crosswalks/own). The schemes and
+    the version stay in the query: they are codes. `source` is REQUIRED, and checked by
+    the service, so a missing, null and blank source are one refusal."""
+    source: Optional[str] = None             # who prepared the mapping; may name a person
+    licence: Optional[str] = None
+    url: Optional[str] = None                # where it is documented; may be a personal link
 
 
 class PactClientBody(NarrativeBody):

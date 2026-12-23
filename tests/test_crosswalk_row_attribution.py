@@ -41,8 +41,8 @@ KINDS = ("judgements", "by_a_named_person", "by_an_impersonal_credential", "by_t
 def _table(e, version="fy25"):
     """The organisation's own table, registered with its key: a table is not a row."""
     r = e.c.post("/crosswalks/own", headers=e.admin, params={
-        "from_scheme": COA, "to_scheme": UNSPSC, "source": "our ledger",
-        "table_version": version})
+        "from_scheme": COA, "to_scheme": UNSPSC, "table_version": version},
+        json={"source": "our ledger"})
     assert r.status_code == 200, r.text
     return r.json()["id"]
 
@@ -173,7 +173,7 @@ def test_a_run_counts_the_rows_its_hops_rested_on_and_names_the_shared_keys(env)
     assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
     assert (f"the {LABEL} — 1 of 2 name no person (1 by a credential naming no person)"
             in gap["why_absent"]), gap["why_absent"]
-    assert "as a new version of the table" in gap["what_would_close_it"]
+    assert "Register a new version of the table" in gap["what_would_close_it"]
 
 
 @pytest.mark.parametrize("cred", ["person", "org_key", "firm"])

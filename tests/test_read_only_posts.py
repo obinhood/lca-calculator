@@ -179,7 +179,8 @@ def test_a_read_credential_gets_each_read_only_post(env, template, reader):
 @pytest.mark.parametrize("url,kw", [
     # a real write beside an allowlisted one: the match is by template, not by prefix
     ("/crosswalks/own", {"params": {"from_scheme": "CHART_OF_ACCOUNTS", "to_scheme": "CPC",
-                                    "source": "ledger", "table_version": "v1"}}),
+                                    "table_version": "v1"},
+                         "json": {"source": "ledger"}}),
     # a POST that sounds like a read and writes the exception register
     ("/activities/screen", {}),
     ("/reporting_periods", {"params": {"label": "FY26", "start_date": "2026-01-01",

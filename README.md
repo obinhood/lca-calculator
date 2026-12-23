@@ -78,8 +78,10 @@ produced.
   incomplete). The report reads the register as it stands now, so a correction
   changes past periods too, and `hour_coverage.meter_register` says when the
   register last changed. A report with no load to score still names every
-  registered meter it expected; a period with no hours (not found, no usable
-  dates) says `meter_set: null`, which cannot be judged. A Green Button import
+  registered meter it expected; one in which no registered meter was active says
+  `meter_set: "no_registered_meter_in_period"`, never verified over zero meters;
+  a period with no hours (not found, no usable dates) says `meter_set: null`,
+  which cannot be judged. A Green Button import
   reports where each metering point it stored stands in the register
   (registered, registered for other dates, or not registered; a withdrawn
   meter is not registered), names an unregistered one exactly as stored, and
@@ -99,9 +101,11 @@ produced.
   the product and NAICS the establishment. A tenant maps its own chart of accounts
   to UNSPSC, CPC or NAICS (`POST /crosswalks/own`): the table answers that
   organisation's lookups only, and every frozen line names the table each hop used
-  and, for the organisation's own table, who added each row that answered it. A
-  version registered by mistake is retired (`POST /crosswalks/own/{id}/retire`,
-  with a reason): unpinned hops take the newest live version, and no frozen run moves.
+  and, for the organisation's own table, who added each row that answered it, up to
+  100 rows per hop: any beyond count as no actor recorded, and the line and the
+  evidence pack say so. A version registered by mistake is retired
+  (`POST /crosswalks/own/{id}/retire`, with a reason): unpinned hops take the
+  newest live version, and no frozen run moves.
 - **Spend-based** normalisation with inflation and price-basis adjustment.
 
 ### Data quality and uncertainty
@@ -239,9 +243,10 @@ Stated plainly because a reader deciding whether to use this deserves them:
   partner; a partner with none configured is not sent anything — its notices are filed
   `undeliverable` in the outbox. A notice abandoned after its retries is revived the
   next time that partner is handed a footprint it concerns, an undeliverable one (no
-  endpoint, rejected credentials, a redirect — never followed — or a token endpoint
-  that issues no usable bearer token) only once that partner's endpoint has been
-  configured since, and one the partner refused (a 4xx) is
+  endpoint, rejected credentials, a token endpoint that refuses the token request or
+  issues no usable bearer token, a redirect — never followed) only once that partner's
+  endpoint has been re-saved since the attempt that failed, and one the partner's events
+  endpoint refused (a 4xx) is
   never re-sent by a read: it waits in the dead-letter queue for an admin's requeue. A
   brand-new footprint is announced to no one; a
   chain that supersedes itself in a cycle has no current footprint, so its holders are
@@ -262,9 +267,10 @@ Stated plainly because a reader deciding whether to use this deserves them:
   organisation's own chart-of-accounts crosswalk record the authenticated
   principal that made them. Each run freezes who made the judgements it rests
   on — an activity's declarations onto its own lines, and who added each
-  crosswalk row a line's hop resolved through onto that hop — and its evidence
-  pack reports that, not today's records; a screening series is no part of a
-  run, so it is reported only as the records stand now. Platform concordance
+  crosswalk row a line's hop resolved through onto that hop, up to 100 rows per
+  hop (any beyond count as no actor recorded, and the line and the pack say so) —
+  and its evidence pack reports that, not today's records; a screening series is
+  no part of a run, so it is reported only as the records stand now. Platform concordance
   tables are reference data, not a tenant's judgement, and are never counted.
   Records made before this, including bindings approved before the journal
   existed and every activity declaration made before this change, carry no

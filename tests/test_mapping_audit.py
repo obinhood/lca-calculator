@@ -325,9 +325,8 @@ def test_the_pack_now_reports_three_gaps_as_closed(env):
     # it, and the negative control below is the half that was missing.
     uid = client.post("/users", json={"email": "preparer@a.test", "role": "member"},
                       headers=hdr).json()["id"]
-    tok = client.post("/tokens", headers=hdr,
-                      params={"label": "preparer", "scopes": "write",
-                              "user_id": uid}).json()["api_key"]
+    tok = client.post("/tokens", headers=hdr, json={"label": "preparer"},
+                      params={"scopes": "write", "user_id": uid}).json()["api_key"]
     person = {"X-API-Key": tok}
 
     client.post(f"/mappings/{aid}/override", headers=person, params={"factor_id": f2})

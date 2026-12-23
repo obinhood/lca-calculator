@@ -1,0 +1,183 @@
+"""A declared crosswalk chain: every hop checked before anything reads it, then combined.
+
+A chain is preparer-declared JSON (POST /activities/crosswalk_chain), resolved again at
+every calculation run. A hop the resolver could not read used to reach it unread: a GL
+code sent as the JSON number 6100 failed `.strip()`, and a table_version sent as an
+array, or any hop text holding a NUL or half of a surrogate pair, failed in the database
+driver. Declared, any of them failed every calculation run of the organisation with a
+500. So every path that stores or resolves a hop checks it here first, before any query:
+declaration, POST /crosswalks/chain, GET /crosswalks/resolve, and `chain_uncertainty`,
+through which each run reads a stored chain (crosswalk.activity_verdict). It must be
+before: on PostgreSQL a failed statement aborts the whole transaction, so a bad value
+cannot be caught once it has reached the database.
+
+Scheme names are not checked against crosswalk.SCHEMES: a hop through an unknown scheme
+is unresolved, which the chain reports. `chain_uncertainty` is imported from
+services/crosswalk.py too, where it lived; it reads each hop through that module.
+"""
+import math
+from typing import Optional
+
+HOP_REQUIRED_KEYS = ("from_scheme", "from_code", "to_scheme")     # non-empty strings
+HOP_OPTIONAL_KEYS = ("table_version", "factor_source")            # absent, null or a string
+
+
+def pinned_version(table_version: Optional[str]) -> Optional[str]:
+    """A table_version as registration stores it: stripped, and None when blank.
+
+    Registration strips the version, so a hop pinned ' fy27 ' and compared raw was
+    unresolved against the table stored as 'fy27'. A blank pin never reaches this from a
+    hop: `check_chain` refuses it."""
+    return None if table_version is None else (table_version.strip() or None)
+
+
+def unstorable(value: str) -> Optional[str]:
+    """The first character of `value` the database cannot store ('U+0000'), or None.
+
+    PostgreSQL's text type refuses NUL, and a lone surrogate (half of a UTF-16 pair, which
+    JSON's '\\ud800' escape yields) has no UTF-8 encoding, so no driver can send it. In a
+    query parameter, either fails the statement."""
+    for ch in value:
+        if ch == "\x00" or "\ud800" <= ch <= "\udfff":
+            return f"U+{ord(ch):04X}"
+    return None
+
+
+def unstorable_problem(**texts) -> Optional[str]:
+    """The refusal for the first of `texts` (name=value) the database cannot store, or None."""
+    for name, value in texts.items():
+        bad = unstorable(value) if isinstance(value, str) else None
+        if bad:
+            return f"{name} contains the character {bad}, which the database cannot store"
+    return None
+
+
+def _kind(value) -> str:
+    """What a JSON value is, for a refusal that expected a string."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true/false"
+    if isinstance(value, (int, float)):
+        shown = repr(value)
+        return f"the number {shown if len(shown) <= 24 else shown[:21] + '...'}"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, str):
+        return "a string" if value.strip() else "blank"
+    return type(value).__name__
+
+
+class MalformedChain(ValueError):
+    """A chain with a hop the resolver cannot read. `problems` names each problem as
+    {index, key, problem}; `key` is None when the hop itself is not an object."""
+
+    def __init__(self, problems: list):
+        self.problems = problems
+        first = problems[0]
+        more = (f" ({len(problems)} problems in all, each in error.context.bad_hops)"
+                if len(problems) > 1 else "")
+        super().__init__(f"malformed hop at index {first['index']}: {first['problem']}"
+                         f"{more}")
+
+
+def _problem(hop: dict, key: str) -> Optional[str]:
+    """What is wrong with one key of a hop object, or None."""
+    required = key in HOP_REQUIRED_KEYS
+    if key not in hop or (hop[key] is None and not required):
+        return f"{key} is missing" if required else None
+    value = hop[key]
+    if not isinstance(value, str):
+        return (f"{key} must be a non-empty string, not {_kind(value)}" if required
+                else f"{key} must be a string when given, not {_kind(value)}")
+    if required and not value.strip():
+        return f"{key} must be a non-empty string, not blank"
+    if key == "table_version" and not value.strip():
+        # Neither a version nor no version: read as unpinned, it would be answered by
+        # whichever version is newest, a table the preparer never named.
+        return ("table_version is blank: name a version, or leave it out (or null) for "
+                "an unpinned hop")
+    bad = unstorable_problem(**{key: value})
+    return None if bad is None else f"{bad}: remove it"
+
+
+def check_chain(hops: list) -> list:
+    """The hops as they are resolved and stored, or MalformedChain naming every problem.
+
+    A hop is an object whose from_scheme, from_code and to_scheme are non-empty strings,
+    whose table_version is absent, null or a non-blank string, and whose factor_source is
+    absent, null or a string, none holding a character the database cannot store
+    (`unstorable`). A pinned table_version is stripped (`pinned_version`).
+    """
+    problems, out = [], []
+    for i, h in enumerate(hops):
+        if not isinstance(h, dict):
+            problems.append({"index": i, "key": None,
+                             "problem": f"a hop must be a JSON object, not {_kind(h)}"})
+            continue
+        problems += [{"index": i, "key": k, "problem": p}
+                     for k in HOP_REQUIRED_KEYS + HOP_OPTIONAL_KEYS
+                     for p in (_problem(h, k),) if p]
+        if isinstance(h.get("table_version"), str):
+            h = {**h, "table_version": pinned_version(h["table_version"])}
+        out.append(h)
+    if problems:
+        raise MalformedChain(problems)
+    return out
+
+
+def chain_uncertainty(db, hops: list,
+                      org_id: Optional[int] = None, row_authors: bool = False) -> dict:
+    """Combine a chain of hops, e.g. chart of accounts -> UNSPSC -> CPC -> ISIC.
+
+    Variances add on the log scale. An UNRESOLVABLE hop makes the whole chain
+    unquantifiable rather than contributing zero — a chain is only as citable as
+    its weakest link. A malformed hop raises MalformedChain before any query.
+    """
+    from .crosswalk import CROSSWALK_VERSION, hop_uncertainty
+    hops = check_chain(hops)
+    results, total_var = [], 0.0
+    unresolved, uncitable, unmeasurable = [], [], []
+    for h in hops:
+        r = hop_uncertainty(db, from_scheme=h["from_scheme"],
+                            from_code=h["from_code"], to_scheme=h["to_scheme"],
+                            table_version=h.get("table_version"),
+                            factor_source=h.get("factor_source"),
+                            org_id=org_id, row_authors=row_authors)
+        results.append(r)
+        if not r["resolved"]:
+            unresolved.append(f"{h['from_scheme']}->{h['to_scheme']}")
+            continue
+        if r.get("uncitable"):
+            uncitable.append(f"{h['from_scheme']}->{h['to_scheme']}")
+        # A hop that RESOLVED but is ambiguous with too few factors to measure the spread
+        # is unknown, not zero. Adding 0.0 here would have quietly declared the chain
+        # clean — the same failure the unresolved branch above already refuses.
+        if r["variance_contribution"] is None:
+            unmeasurable.append(f"{h['from_scheme']}->{h['to_scheme']}")
+            continue
+        total_var += r["variance_contribution"]
+
+    quantifiable = not unresolved and not unmeasurable
+    return {
+        "version": CROSSWALK_VERSION,
+        "hops": results,
+        "hop_count": len(hops),
+        "quantifiable": quantifiable,
+        "total_variance": round(total_var, 6) if quantifiable else None,
+        "total_sigma": round(math.sqrt(total_var), 6) if quantifiable else None,
+        "combined_gsd": round(math.exp(math.sqrt(total_var)), 4) if quantifiable else None,
+        "unresolved_hops": unresolved,
+        "uncitable_hops": uncitable,
+        "unmeasurable_hops": unmeasurable,
+        "note": "Variances add on the log scale. A hop that cannot be resolved, or that "
+                "resolves ambiguously with too few factors loaded to measure its spread, "
+                "makes the CHAIN unquantifiable rather than contributing zero — a chain "
+                "is only as citable as its weakest link.",
+        "version_pinning_note": "Every hop carries its table version. A frozen report "
+                                "must freeze its crosswalk versions exactly as it "
+                                "freezes FX rates, or a concordance revision silently "
+                                "moves a filed figure.",
+    }

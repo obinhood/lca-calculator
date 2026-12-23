@@ -215,6 +215,10 @@ def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
     misses it, so every other statement renders exactly as before."""
     rec = record_of(attribution)
     out = {"basis": "", "why": "", "remedy": []}
+    # A run freezes who added at most the cap of rows per hop, so no remedy promises more.
+    per_hop = f"up to {MAX_FROZEN_ROWS_PER_HOP} per hop"
+    recompute = (f"Recompute the run: it freezes who added each crosswalk row its lines "
+                 f"rest on, {per_hop}.")
     if rec is not None:
         out["basis"] = (", and the rows of its own chart-of-accounts crosswalks from the "
                         "hops of its own lines")
@@ -234,21 +238,30 @@ def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
                                      or f"{missing} row(s) carry no frozen author.")
                            .rstrip(".") + ".")
         if missing > cut:
-            out["remedy"].append("Recompute the run: it freezes who added each "
-                                 "crosswalk row its lines rest on.")
+            out["remedy"].append(recompute)
         if cut:
             out["remedy"].append(
-                f"Nothing short of mapping each account code to at most "
-                f"{MAX_FROZEN_ROWS_PER_HOP} codes: a run freezes who added that many "
-                f"rows per hop, and recomputing freezes no more.")
+                f"Nothing short of a new version of the table mapping every account code "
+                f"the chains need to at most {MAX_FROZEN_ROWS_PER_HOP} codes, each row "
+                f"added under a person's own credential, with any chain pinned to the "
+                f"old version re-declared against the new version, or unpinned, and a "
+                f"recompute: a run freezes who added that many rows per hop, and "
+                f"recomputing alone freezes no more.")
         if (rec.get("by_an_impersonal_credential") or rec.get("by_the_engine")
                 or (rec.get("no_actor_recorded") or 0) > missing):
+            # Every step, since leaving any one out was a way to follow this and not close
+            # the gap: a chain pinned to the old version keeps resting on its rows, and an
+            # unpinned hop takes the newest version, so a row left out of that leaves its
+            # chain unresolved.
             out["remedy"].append(
-                "Add those chart-of-accounts mappings again under a person's own "
-                "credential, as a new version of the table (rows are add-only), and "
-                "recompute: the next run freezes who added each row it rests on.")
+                "Register a new version of the table and add to it, under a person's own "
+                "credential, every row the chains need, not only those naming no person: "
+                "rows are add-only, so the old ones cannot be re-attributed, and an "
+                "unpinned hop resolves through the newest version alone. Have a person "
+                "re-declare any chain pinned to the old version against the new one, or "
+                f"unpin it. Then recompute: the next run freezes who added each row it "
+                f"rests on, {per_hop}.")
     if not_measured:
         out["why"] += " " + not_measured["why"]
-        out["remedy"].append("Recompute the run: it freezes who added each crosswalk row "
-                             "its lines rest on.")
+        out["remedy"].append(recompute)
     return out

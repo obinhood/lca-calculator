@@ -271,7 +271,7 @@ def test_deleting_an_hourly_row_is_tenant_scoped_and_write_gated(env):
     [rid] = _plant_load(("m", H00, 3.0))
     other = {"X-API-Key": client.post("/organisations", params={"name": "x"}).json()["api_key"]}
     assert client.delete(f"/hourly/loads/{rid}", headers=other).status_code == 404
-    ro = client.post("/tokens", headers=hdr, params={"label": "ro", "scopes": "read"})
+    ro = client.post("/tokens", headers=hdr, params={"scopes": "read"}, json={"label": "ro"})
     ro_hdr = {"X-API-Key": ro.json()["api_key"]}
     assert client.delete(f"/hourly/loads/{rid}", headers=ro_hdr).status_code == 403
     assert client.delete(f"/hourly/loads/{rid}", headers=hdr,

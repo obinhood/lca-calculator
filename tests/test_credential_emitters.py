@@ -226,6 +226,37 @@ def test_the_owning_tenants_tokens_read_its_own_engagement(env, who):
     assert _reads_engagement(env, getattr(env, who)) == (200, 200)
 
 
+def test_a_live_credential_is_told_not_found_and_never_to_sign_in_again(env):
+    """A refused read by a WORKING credential is not a credential failure.
+
+    Reproduced on main: every answer below was the 401 a dead credential gets, "valid
+    X-API-Key (owner) or X-Assurance-Token required", although each key worked on every
+    other route. A client that re-authenticates or discards its key on a 401 threw away
+    a working credential, and the owner's own key was told a valid key was required.
+    Another tenant's id answers exactly as a missing one, as on every other route: 404,
+    with one body for both, so the 404 is no existence oracle either. The reference body
+    is the sibling route's own (`revoke_access` on an unknown id), not a string written
+    here."""
+    reference = env.c.post("/assurance/engagements/999999/revoke_access",
+                           headers=env.owner)
+    assert reference.status_code == 404, reference.text
+    other_key = {H: "otherkey"}
+    answers = {}
+    for label, hdr, eng in (("B's org key, A's engagement", other_key, env.eng),
+                            ("B's read token, A's engagement", env.foreign, env.eng),
+                            ("B's org key, no such engagement", other_key, 999999),
+                            ("A's org key, no such engagement", env.owner, 999999),
+                            ("A's member, no such engagement", env.member, 999999)):
+        for suffix in ("", "/lineage"):
+            r = env.c.get(f"/assurance/engagements/{eng}{suffix}", headers=hdr)
+            answers[label + suffix] = (r.status_code, r.json())
+    wrong = {k: a for k, a in answers.items() if a != (404, reference.json())}
+    assert not wrong, wrong
+    # The owning tenant's credentials still read it, so the 404 is not a blanket refusal.
+    assert _reads_engagement(env, env.owner) == (200, 200)
+    assert _reads_engagement(env, env.member) == (200, 200)
+
+
 def test_the_assuror_token_and_the_org_key_still_read(env):
     """The negative control for the rewrite: both paths that worked before still do."""
     assuror = _grant(env, env.owner).json()["assurance_token"]
@@ -249,7 +280,12 @@ def _expired_assuror(e):
 
 def _dead_credentials(e):
     """Credentials refused, each for a different reason: by `_resolve_principal`, and an
-    assuror token refused by `_engagement_for_reader` because it has expired."""
+    assuror token refused by `_engagement_for_reader` because it has expired.
+
+    Another tenant's LIVE token is not here. It used to be, answered with this same 401,
+    which told a working credential to sign in again; it now gets the 404 every other
+    route gives, one body for a foreign id and a missing one
+    (`test_a_live_credential_is_told_not_found_and_never_to_sign_in_again`)."""
     db = e.db
     return {
         "garbage": {H: "not-a-key"},
@@ -257,7 +293,6 @@ def _dead_credentials(e):
         "expired token": {H: _token(db, e.org, "ex", "read", expires_at=_iso(-1))},
         "suspended user": {H: _person(db, e.org, "gone@acme.test", "member", "sus",
                                       "read", status="suspended")},
-        "another tenant": e.foreign,
         "expired assuror token": _expired_assuror(e),
     }
 
