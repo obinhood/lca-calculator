@@ -175,6 +175,27 @@ def _pdf(w, key, query, hdr=H, body=None):
     return _pdf_text(r)
 
 
+# A report whose verdict is not a disclosure verdict: the key it gives it under, and the
+# words its PDF says it in, ready and not. Written out, not read from the renderer's
+# OWN_VERDICTS: a table read from it would pass when it lost a report.
+_OWN_VERDICT = {
+    "assurance_readiness": ("ready", "readyforassurance", "notreadyforassurance"),
+    "csddd": ("climate_transition_plan_carbon_inputs_ready", "article22carboninputsready",
+              "article22carboninputsnotready"),
+}
+
+
+def _notes(obj):
+    """Every `<blockers or warnings key>_note` string beside a non-empty list of them."""
+    if isinstance(obj, list):
+        return [n for v in obj for n in _notes(v)]
+    if not isinstance(obj, dict):
+        return []
+    return [v for k, v in obj.items() if isinstance(v, str) and v and str(k).endswith(
+        ("blockers_note", "warnings_note")) and obj.get(str(k)[:-5])] + [
+        n for v in obj.values() for n in _notes(v)]
+
+
 def test_the_filed_pdf_states_the_report_s_verdict_and_every_reason_it_gives(w):  # noqa: F811
     """The PDF is the document a human files, so it says what the report says.
 
@@ -184,37 +205,62 @@ def test_the_filed_pdf_states_the_report_s_verdict_and_every_reason_it_gives(w):
     with no outstanding item; neutrality's "NOT neutral" claim warning and every nested
     warning (SB 253's residual mix, ISO 14064-2's double counting) were never printed;
     a neutrality tolerance of 1e-09 tCO2e printed as 0. The assurance cases include a
-    run that fails its checks, so a Checks table that says "Pass" of a failed one shows."""
-    from app.services.filed_document import reasons
+    run that fails its checks, so a Checks table that says "Pass" of a failed one shows.
+
+    Then CSDDD, whose verdict is that the carbon INPUTS to an Article 22 plan are ready:
+    the PDF stamped DRAFT over a report that said they were, listing as outstanding a
+    trajectory blocker the report says does not affect that verdict, and the report's
+    note saying so as one more outstanding item; with no such blocker it printed
+    INFORMATION REPORT over the verdict."""
+    from app.services.filed_document import OWN_VERDICTS, reasons
     from tests.test_exports_agree_with_reports import HF, _ask
+    assert set(OWN_VERDICTS) <= set(_OWN_VERDICT), sorted(set(OWN_VERDICTS) - set(_OWN_VERDICT))
     squash = lambda s: "".join(str(s).split()).lower()  # noqa: E731
-    failures, judged = [], set()
+    failures, judged, verdicts, noted = [], set(), set(), 0
     partial, run, _ = _run_of(w, "kq", "unobtainium")
+    sbt = {"run_id": w.r25, "target_id": w.target}
     for key, hdr, query, banner in (
             ("assurance_readiness", H, {"run_id": w.r25}, None),
             ("assurance_readiness", HF, {}, None),
             ("assurance_readiness", partial, {"run_id": run}, None),
-            ("csddd", HF, {}, "draft—notdisclosure-ready"),
+            ("csddd", HF, {}, None),
+            ("csddd", H, {**sbt, "current_year": 2025}, None),
+            ("csddd", H, {**sbt, "current_year": 2020}, None),   # before the base year
             ("tcfd", HF, {}, "draft—notdisclosure-ready"),
             ("neutrality", H, {"run_id": w.r25}, None),
             ("sb253", H, {n: w.values[n] for n in _declared("sb253")}, None),
             ("iso_14064_2", H, {n: w.values[n] for n in _declared("iso_14064_2")}, None)):
         payload = _ask(w, key, query, None, hdr=hdr)[0].json()
         text = _pdf(w, key, query, hdr=hdr)
-        wrong = "informationreport"
-        if key == "assurance_readiness":    # "ready…" is inside "not ready…": check both
-            banner, wrong = (("readyforassurance", "notreadyforassurance") if payload["ready"]
-                             else ("notreadyforassurance", "informationreport"))
-        if banner and (banner not in text or wrong in text):
-            failures.append(f"{key}: banner {banner!r} not printed, or {wrong!r} is")
+        case, wrong, ready = f"{key} {query}", ["informationreport"], None
+        if key in _OWN_VERDICT:             # "ready…" is inside "not ready…": check both
+            field, yes, no = _OWN_VERDICT[key]
+            ready = payload.get(field)
+            verdicts.add((key, ready))
+            banner = yes if ready else no
+            wrong = [x for x in (yes, no, "informationreport", "draft—notdisclosure-ready")
+                     if x not in banner]
+        if banner and (banner not in text or any(x in text for x in wrong)):
+            failures.append(f"{case}: banner {banner!r} not printed, or one of {wrong} is")
+        # Its blockers are outstanding items only where the verdict is not that it is ready.
+        heading = ["outstandingitemsbeforethiscanbefiled", "blockersoutsidethisverdict"]
+        if ready is True:
+            heading.reverse()
+        if reasons(payload)[0] and (heading[0] not in text or heading[1] in text):
+            failures.append(f"{case}: its blockers are not printed under {heading[0]!r}")
+        for note in _notes(payload):        # a note is printed, and printed as a note
+            noted += 1
+            if squash(note)[:60] not in text or "blockersnote:" in text or any(
+                    note in r for r in reasons(payload)[0]):
+                failures.append(f"{case}: the note {note[:60]!r} is not printed as a note")
         for c in payload.get("checks") or []:      # each says whether it passed
             judged.add(bool(c["pass"]))
             said = squash(f"{'Pass' if c['pass'] else 'FAIL'} — {c['detail']}")[:40]
             if said not in text:
                 failures.append(f"{key}: check {c['check']!r} is not printed as {said!r}")
         said = [*reasons(payload)[0], *reasons(payload)[1]]
-        if not said and not payload.get("checks"):
-            failures.append(f"{key}: the case gives no reason to print")
+        if not said and not payload.get("checks") and ready is not True:
+            failures.append(f"{case}: the case gives no reason to print")
         failures += [f"{key}: does not print {r[:80]!r}" for r in said
                      if squash(r.split(": ", 1)[-1])[:60] not in text]
     tolerance = _ask(w, "neutrality", {"run_id": w.r25}, None)[0].json()
@@ -223,6 +269,8 @@ def test_the_filed_pdf_states_the_report_s_verdict_and_every_reason_it_gives(w):
         failures.append(f"neutrality: a tolerance of {tolerance['neutrality_tolerance_tco2e']} "
                         f"printed as 0")
     assert judged == {True, False}, judged     # a passed check and a failed one were read
+    assert verdicts == {(k, b) for k in _OWN_VERDICT for b in (True, False)}, verdicts
+    assert noted, "no case gave a note beside its blockers"
     assert failures == [], "\n".join(failures)
 
 

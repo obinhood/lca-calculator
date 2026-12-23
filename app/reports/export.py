@@ -351,6 +351,7 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     body = ParagraphStyle("body", parent=ss["Normal"], fontSize=9.5, leading=13)
     small = ParagraphStyle("small", parent=ss["Normal"], fontSize=8, leading=11,
                            textColor=colors.HexColor("#5f6f68"))
+    note = ParagraphStyle("note", parent=body, fontName="Helvetica-Oblique")
 
     def _p(text, style=body):
         # Payload text is data (a preparer's unit, a jurisdiction, an activity category,
@@ -388,8 +389,9 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     # A report whose verdict is not a disclosure verdict says it in its own words, and
     # every blocker and warning it gives, at any depth, is printed: a blocker anywhere
     # is a document that cannot be filed as it stands (app/services/filed_document.py).
-    from ..services.filed_document import OWN_VERDICTS, check_rows, reasons
+    from ..services.filed_document import OWN_VERDICTS, check_rows, notes, reasons
     blockers, warnings = reasons(payload)
+    on_blockers, on_warnings = notes(payload)
     own = OWN_VERDICTS.get(framework_key or "")
     if own and isinstance(payload.get(own[0]), bool):
         ready = payload[own[0]]
@@ -407,16 +409,18 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
                            ("PADDING", (0, 0), (-1, -1), 8)]))
     story.append(t)
 
-    if blockers:
-        story.append(Paragraph("Outstanding items before this can be filed", h2))
-        story.append(ListFlowable(
-            [ListItem(_p(b)) for b in blockers],
-            bulletType="bullet", start="•", leftIndent=12))
-    if warnings:
-        story.append(Paragraph("Warnings", h2))
-        story.append(ListFlowable(
-            [ListItem(_p(x)) for x in warnings],
-            bulletType="bullet", start="•", leftIndent=12))
+    # Under a verdict that it is ready, the blockers the report gives beside it are not
+    # outstanding before filing: the report reached that verdict with them (CSDDD's
+    # trajectory blockers, which its note says do not affect input readiness).
+    for heading, items, said in (
+            ("Blockers outside this verdict" if ready is True
+             else "Outstanding items before this can be filed", blockers, on_blockers),
+            ("Warnings", warnings, on_warnings)):
+        if items:
+            story.append(Paragraph(heading, h2))
+            story.append(ListFlowable([ListItem(_p(x)) for x in items],
+                                      bulletType="bullet", start="•", leftIndent=12))
+            story += [_p(f"Note — {n}", note) for n in said]
 
     if payload.get("report_scope"):
         story.append(Paragraph("Scope of this report", h2))
