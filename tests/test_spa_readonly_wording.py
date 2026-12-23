@@ -30,12 +30,8 @@ from sqlalchemy.pool import StaticPool
 
 from app import main as main_mod
 from app.database import Base
-from tests.spa_source_util import definition, flat, source
-
-
-def _joined(text: str) -> str:
-    """Flattened, with string concatenations ("a " + "b") joined back into one string."""
-    return re.sub(r"\"\s*\+\s*\"", "", flat(text))
+from tests.spa_source_util import calls, definition, flat, source
+from tests.spa_source_util import joined as _joined
 
 
 # --- Settings: what this credential is --------------------------------------------------
@@ -80,12 +76,42 @@ def test_settings_says_connected_only_once_me_has_answered():
     assert "{access && ( <tr> <td><b>Credential</b></td> <td>{credentialKind(access)}</td>" in page
 
 
-def test_home_says_the_credential_is_active_only_once_me_has_answered():
+def test_get_started_reads_an_unanswered_check_as_unknown_not_as_no_workspace():
+    """Step 1 was done only once GET /me answered. A /me that failed (a 503, a dropped
+    connection) or had not answered yet made 'Create your workspace' the unfinished NEXT
+    step, '0 of 4 complete', and hid the writer's 'Add data' button, although /runs had
+    answered with the same credential. A read that has not answered is not a missing
+    workspace: step 1 is done once ANY read made with the credential has answered, says the
+    credential is active only then, and is never the step marked next, because nothing on
+    this page creates a workspace."""
     home = _joined(source("components/Home.tsx"))
-    assert "your API key is active" not in home
-    assert re.search(r"\{ done: access !== null, title: \"Create your workspace\", body: access \? "
-                     r"\"Your organisation is set up and this credential is active.\" : meError \? ",
+    assert "your API key is active" not in home and "done: access !== null" not in home
+    assert re.search(r"\{ done: reached, title: \"Create your workspace\", body: reached \? "
+                     r"\"Your organisation is set up and this credential is active.\" : meError \? "
+                     r"`Could not confirm this credential with the server: \$\{meError\}` : "
+                     r"\"Checking this credential with the server…\", action: null as any \},",
                      home), home
+    # Marked next: the first incomplete step there is something to do about. Step 1 is the
+    # only one with nothing to do.
+    assert "const nextIdx = steps.findIndex((s) => !s.done && s.action !== null);" in home, home
+    steps = flat(definition(source("components/Home.tsx"), "steps"))
+    assert len(re.findall(r"\baction: ", steps)) == 4 and steps.count("action: null") == 1, steps
+    # `reached` is set by each read App makes with the credential, only for an answer that
+    # is still live, and forgotten when the credential changes.
+    app = source("App.tsx")
+    effects = [flat(e) for e in calls(app, "useEffect")]
+    me = [e for e in effects if "api.me(" in e]
+    assert len(me) == 1 and "if (live) { setAccess(accessFrom(me)); setReached(true); }" in me[0], me
+    reads = [e for e in effects if "api.runs(" in e]
+    assert len(reads) == 1 and "api.reviewQueue(" in reads[0], reads
+    answers = calls(reads[0], ".then")
+    assert len(answers) == 2
+    for then in answers:
+        assert re.match(r"\(\(\w+\) => \{ if \(!live\) return; setReached\(true\);", then), then
+    reset = [e for e in effects if "setRunId(undefined);" in e]
+    assert len(reset) == 1 and "setReached(false);" in reset[0], reset
+    element = flat(app)[flat(app).index("<Home "):]
+    assert "reached={reached}" in element[:element.index("/>")], element[:400]
 
 
 @pytest.fixture

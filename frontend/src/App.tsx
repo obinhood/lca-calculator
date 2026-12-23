@@ -88,6 +88,10 @@ export default function App() {
   // why /me could not be read, so Settings can say so instead of claiming anything.
   const [access, setAccess] = useState<Access | null>(null);
   const [meError, setMeError] = useState<string | null>(null);
+  // Whether a read made with this credential has answered (/me, /runs or the review
+  // queue): that is what says its workspace exists and it reaches it. Until one has, that
+  // is unknown, which is not the same as "not created".
+  const [reached, setReached] = useState(false);
   const [hasRun, setHasRun] = useState(false);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -176,6 +180,7 @@ export default function App() {
   useEffect(() => {
     setAccess(null);
     setMeError(null);
+    setReached(false);
     setRunId(undefined);
     setHasData(false);
     setHasRun(false);
@@ -186,7 +191,7 @@ export default function App() {
     // answered after switching to a write key marked the new session read-only, under the
     // old credential's name. (A 401 is onSessionGone's, which applies the same rule.)
     let live = true;
-    api.me(settings).then((me) => { if (live) setAccess(accessFrom(me)); })
+    api.me(settings).then((me) => { if (live) { setAccess(accessFrom(me)); setReached(true); } })
       .catch((e) => { if (live) setMeError(e?.message || String(e)); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl]);
@@ -200,6 +205,7 @@ export default function App() {
     api.runs(settings)
       .then((r) => {
         if (!live) return;
+        setReached(true);
         setHasRun(r.runs.length > 0);
         if (r.runs.length > 0) setHasData(true);
       })
@@ -209,6 +215,7 @@ export default function App() {
       // longer under-reports once the queue is larger than one page.
       .then((q) => {
         if (!live) return;
+        setReached(true);
         setReviewCount(q.page.total_matched);
         if (q.page.total_matched) setHasData(true);
       })
@@ -299,7 +306,7 @@ export default function App() {
             <Home settings={settings} go={go} version={version}
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
                   onChanged={scoped(() => { setHasData(true); setHasRun(true); bump(); })}
-                  onSelectRun={selectRun} access={access} meError={meError} />
+                  onSelectRun={selectRun} reached={reached} access={access} meError={meError} />
           )}
           {page === "data" && (
             <Upload settings={settings} go={go} access={access}
