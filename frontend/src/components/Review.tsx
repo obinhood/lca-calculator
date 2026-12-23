@@ -9,6 +9,11 @@ export default function Review({ settings, version, onChanged, access }:
   const ro = readOnly(access);
   const [queue, setQueue] = useState<any[]>([]);
   const [page, setPage] = useState<Page | null>(null);
+  // `loaded`: the latest read of the queue answered. Before that, and after a read that
+  // failed, the page knows nothing about the queue, so it says nothing about emptiness:
+  // an empty `queue` is also what a 5xx, a network failure or a pending read leaves.
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [factors, setFactors] = useState<any[]>([]);
   const [factorQuery, setFactorQuery] = useState("");
   const [overrideSel, setOverrideSel] = useState<Record<number, number>>({});
@@ -27,11 +32,11 @@ export default function Review({ settings, version, onChanged, access }:
     api.reviewQueue(settings)
       .then((d) => {
         if (q !== queueAsk.current) return;
-        setQueue(d.activities); setPage(d.page);
+        setQueue(d.activities); setPage(d.page); setLoadError(null); setLoaded(true);
       })
       .catch((e) => {
         if (q !== queueAsk.current) return;
-        setError(e.message);
+        setQueue([]); setPage(null); setLoaded(false); setLoadError(e.message);
       });
     const f = ++factorAsk.current;
     api.factors(settings, { q: factorQuery })
@@ -51,19 +56,23 @@ export default function Review({ settings, version, onChanged, access }:
   return (
     <div className="panel">
       <h2>Mapping review queue</h2>
-      {ro && queue.length > 0 && (
+      {ro && loaded && queue.length > 0 && (
         <ReadOnlyNote access={ro} cannot={"You can see what awaits review, but approving or " +
           "overriding a match needs a credential with write access."} />
       )}
       {error && <p className="bad">{error}</p>}
-      {page && page.has_more && (
+      {loaded && page && page.has_more && (
         <p className="muted">
           Showing {page.returned} of {page.total_matched} activities awaiting review.
           Clearing this page does not empty the queue — the next {page.total_matched - page.returned} are
           at offset {page.next_offset}.
         </p>
       )}
-      {queue.length === 0 ? (
+      {loadError ? (
+        <p className="bad">Could not load the review queue: {loadError}</p>
+      ) : !loaded ? (
+        <p className="muted">Loading…</p>
+      ) : page?.total_matched === 0 ? (
         <p className="ok">Queue is empty — every mapped activity was an exact match or human-reviewed.</p>
       ) : (
         <table>

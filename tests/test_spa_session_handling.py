@@ -283,3 +283,17 @@ def test_review_drops_superseded_queue_and_factor_answers():
     effect = [e for e in calls(review, "useEffect") if "refresh()" in e]
     assert effect and "return () => { queueAsk.current++; factorAsk.current++; };" in \
         flat(effect[0]), effect
+
+
+# --- unknown is never a verdict -----------------------------------------------------------
+
+def test_the_review_queue_is_called_empty_only_after_a_read_said_so():
+    review = flat(source("components/Review.tsx"))
+    chain = re.search(r"\{loadError \? \( <p className=\"bad\">Could not load the review queue: "
+                      r"\{loadError\}</p> \) : !loaded \? \( <p className=\"muted\">Loading…</p> "
+                      r"\) : page\?\.total_matched === 0 \? \( <p className=\"ok\">Queue is empty",
+                      review)
+    assert chain, "the empty-queue verdict is not behind loadError, loaded and total_matched"
+    assert "queue.length === 0 ?" not in review
+    failed = calls(flat(definition(source("components/Review.tsx"), "refresh")), ".catch")[0]
+    assert "setQueue([]); setPage(null); setLoaded(false); setLoadError(e.message);" in failed
