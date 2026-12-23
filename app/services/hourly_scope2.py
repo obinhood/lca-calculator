@@ -262,7 +262,8 @@ def _match(db: Session, organisation_id: int, period_id: int) -> dict:
         },
         "emissions": {
             # The PERIOD's total, so it needs every hour of the period: see
-            # coverage_reason and unpriced_reason for why it is None.
+            # coverage_reason and unpriced_reason for why it is None, or
+            # `not_finite`, added by hourly_finite when it is too large for a double.
             "hourly_market_based_kg_co2e": headline["hourly_market_based_kg_co2e"],
             **meter_set,
             "coverage_reason": None if complete else coverage_reason(

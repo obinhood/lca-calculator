@@ -36,7 +36,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DAY = [f"2027-01-01T{h:02d}:00:00" for h in range(24)] + ["2027-01-02T00:00:00"]
 ORDER = ["kg_co2e_per_kwh_highest_first", "hour_issued_before_apportioned",
          "certificate_id_lowest_first"]
-NONE_NOT_FINITE = {"count": 0, "figures": [], "hour_rows": 0, "reason": None}
+NONE_NOT_FINITE = {"count": 0, "figures": [], "hour_rows": 0, "hours": [],
+                   "reason": None}
 
 
 @pytest.fixture(scope="module")

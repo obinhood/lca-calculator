@@ -87,7 +87,7 @@ def test_every_existing_key_of_an_unavailable_payload_is_unchanged(env, reason):
     assert list(body)[:len(_pinned(reason, asked))] == list(_pinned(reason, asked))
     added = set(body) - set(_pinned(reason, asked)) - {"certificates"} - FINITE_KEYS
     assert body["figures_not_finite"] == {"count": 0, "figures": [], "hour_rows": 0,
-                                          "reason": None}
+                                          "hours": [], "reason": None}
     if reason in NO_WINDOW:
         # No hours to scope: the label alone, null (tests/test_hourly_unavailable_register).
         assert added == {"meter_set", "meter_set_note"} and body["meter_set"] is None
