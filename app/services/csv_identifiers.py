@@ -87,6 +87,11 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
     and `renames`, in which `text_columns` hold the text in the file. THE reader of an
     uploaded CSV: every CSV upload route reads its file here, and the header once.
 
+    A CR that ends a line on its own (Excel for Mac's "CSV (Macintosh)", or a stray one)
+    is read as the LF the csv module reads it as: pandas' C parser misread one in places,
+    and stored a row's cells one column to the left, the header as a row, or 262,145 rows
+    for an 89-byte file. A CR inside a quoted cell is the cell's text, as it always was.
+
     Refuses (UploadRefused) a file it would misread, before any row of it is returned:
       * a NUL byte anywhere, naming the first row that holds one. pandas' C parser ends
         a cell at one: the quantity "1<NUL>000" was stored as 1.0, and the meter
@@ -107,6 +112,7 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
     default missing values, as it always was. A blank header cell (a trailing comma) is
     a column named "unnamed: <position>", as pandas has always named it.
     """
+    raw = _lone_crs_as_lf(raw)
     _refuse_nul(raw)
     renames = renames or {}
     first = pd.read_csv(io.BytesIO(raw), header=None, nrows=1, dtype=str,
@@ -202,6 +208,20 @@ _BOM = b"\xef\xbb\xbf"
 # with pandas 2.2.3: a quoted "" or " ", a quoted line break, a form feed, a vertical tab
 # and \x1c-\x1f are each a row, though str.strip() takes the last four for blank.
 _SKIPPED_LINE = re.compile(r"[ \t]*(?:\r\n|\r|\n)?")
+
+
+# A quoted cell (a quote opens one only at the start of a cell, as both readers take it),
+# kept whole; or a CR that does not end a CRLF.
+_QUOTED_OR_LONE_CR = re.compile(rb'(?:(?<=[,\r\n])|\A)"(?:[^"]+|"")*"?|\r(?!\n)')
+
+
+def _lone_crs_as_lf(raw: bytes) -> bytes:
+    """`raw` with every CR that ends a line on its own, outside a quoted cell, as LF."""
+    if not re.search(rb"\r(?!\n)", raw):
+        return raw
+    body = raw[len(_BOM):] if raw.startswith(_BOM) else raw
+    return raw[:len(raw) - len(body)] + _QUOTED_OR_LONE_CR.sub(
+        lambda m: b"\n" if m.group() == b"\r" else m.group(), body)
 
 
 def _refuse_nul(raw: bytes) -> None:
