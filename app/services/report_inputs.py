@@ -81,13 +81,16 @@ def read_inputs(key: str, params: Mapping[str, Any]) -> Dict[str, Any]:
 
     Undeclared keys are ignored, as the route ignores them; an empty string is a value,
     validated like any other, as it is in a URL. Raises `ReportInputInvalid` with the
-    errors the route would answer with.
+    errors the route would answer with, each located in the query: an assessment's
+    route takes its id in the path, but `/export` and `/compliance` take every input in
+    the query string, and a 422 saying "path" asked for it where the URL has no slot.
     """
     from fastapi.dependencies.utils import request_params_to_args
     from .report_narrative import narrative_keys
     values, errors = request_params_to_args(declared_inputs(key), params)
     if errors:
-        raise ReportInputInvalid(errors)
+        raise ReportInputInvalid([{**e, "loc": ("query", *tuple(e.get("loc") or ())[1:])}
+                                  for e in errors])
     for name in narrative_keys(key):
         values[name] = params.get(name)
     return values

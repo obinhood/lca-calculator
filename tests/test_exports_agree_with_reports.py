@@ -196,7 +196,12 @@ def _disagreement(key, route, export, check):
         return (f"status: route {route.status_code} {route.text[:120]} | export "
                 f"{export.status_code} {export.text[:120]} | checklist {check.status_code}")
     if route.status_code != 200:
-        if not (export.json() == route.json() == check.json()):
+        # The route's refusal, located where the documents take each input: an
+        # assessment's id is in the route's path and in their query string.
+        said = route.json()
+        for f in (said.get("error") or {}).get("fields") or []:
+            f["location"] = "query" if f.get("location") == "path" else f.get("location")
+        if not (export.json() == said == check.json()):
             return f"refusal: route {route.text[:160]} | export {export.text[:160]}"
         return None
     report = route.json()
