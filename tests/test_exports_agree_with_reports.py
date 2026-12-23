@@ -21,6 +21,7 @@ the tree this was fixed on:
             justification were in the CSV and not in the PDF; and a text input with a
             "<" in it (a unit, a jurisdiction, a currency) made the PDF a 500 where the
             route answered 200, because the PDF read the route's text as markup.
+    SPA     the SB 253 form opened on assurance level "limited", the API's default "none".
 
 The fix is one reading of the request: the builder parses it with the route's own
 declaration and renders the route's own computation. This file holds that by
@@ -438,3 +439,31 @@ def test_the_filed_pdf_prints_text_as_text(w):
         failures.append(f"organisation name: PDF {pdf.status_code} {pdf.text[:100]}")
     assert failures == [], "\n".join(failures)
     assert printed >= 5, printed          # the guard: text inputs do reach the PDF
+
+
+def test_the_spa_opens_every_choice_on_the_api_s_own_default():
+    """A select is a choice a preparer may never open, so the form opens it on what the
+    API assumes when it is not told. SB 253's assurance level opened on "limited": every
+    filing generated from the form asserted an assurance engagement nobody had stated,
+    where the API's default, and the truth until someone says otherwise, is "none"."""
+    from tests.test_spa_report_requests import _record
+    plan = {"baseUrl": "http://testserver", "apiKey": "k", "runId": 1, "assessmentId": "1"}
+    keys = [c["key"] for c in _record({**plan, "cases": "*"})]
+    routes = {r.path: r for r in main_mod.app.routes
+              if isinstance(r, APIRoute) and "GET" in r.methods}
+    compared, failures = 0, []
+    for case in _record({**plan, "cases": [{"key": k, "vals": {}} for k in keys]}):
+        route = routes.get(case["path"]) or routes.get(case["path"] + "/{assessment_id}")
+        declared = {f.name: f for f in _fields(route)} if route else {}
+        for name in case["choices"]:
+            field = declared.get(name)
+            if field is None or field.required or field.default is None:
+                continue
+            api = str(field.default).lower() if isinstance(field.default, bool) \
+                else str(field.default)
+            compared += 1
+            if case["vals"][name] != api:
+                failures.append(f"{case['key']}.{name}: the form opens on "
+                                f"{case['vals'][name]!r}, the API assumes {api!r}")
+    assert compared >= 10, compared
+    assert failures == [], "\n".join(failures)

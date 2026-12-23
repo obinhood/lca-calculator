@@ -134,7 +134,9 @@ export const FRAMEWORKS: Framework[] = [
     category: "Corporate reporting", needs: "run",
     blurb: "California filing for large businesses, including the assurance statement.",
     path: "/reports/sb253", params: [
-      { name: "assurance_level", label: "Assurance level", def: "limited",
+      // Opens on the API's own default. "limited" asserted, on every filing generated
+      // from this form, an assurance engagement nobody had said exists.
+      { name: "assurance_level", label: "Assurance level", def: "none",
         options: ["none", "limited", "reasonable"] },
       { name: "assurance_provider", label: "Assurance provider", def: "", width: 180,
         narrative: true } ] },
