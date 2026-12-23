@@ -78,8 +78,10 @@ produced.
   incomplete). The report reads the register as it stands now, so a correction
   changes past periods too, and `hour_coverage.meter_register` says when the
   register last changed. A report with no load to score still names every
-  registered meter it expected; a period with no hours (not found, no usable
-  dates) says `meter_set: null`, which cannot be judged. A Green Button import
+  registered meter it expected; one in which no registered meter was active says
+  `meter_set: "no_registered_meter_in_period"`, never verified over zero meters;
+  a period with no hours (not found, no usable dates) says `meter_set: null`,
+  which cannot be judged. A Green Button import
   reports where each metering point it stored stands in the register
   (registered, registered for other dates, or not registered; a withdrawn
   meter is not registered), names an unregistered one exactly as stored, and

@@ -5091,7 +5091,9 @@ def get_hourly_scope2(reporting_period_id: int, include_hours: bool = False,
     per meter, and every reason a certificate did not count. A PARALLEL method: the
     annual location and market figures on the run are untouched. A report with no load
     to score still checks the meter register for the period and names each registered
-    meter it expected; a period that cannot be scoped says `meter_set: null`.
+    meter it expected; one in which no registered meter was active and no meter has
+    load says `meter_set: "no_registered_meter_in_period"` (nothing was checked, so it
+    is never read as verified); a period that cannot be scoped says `meter_set: null`.
     """
     from .services.hourly_scope2 import match
     result = match(db, org.id, reporting_period_id)

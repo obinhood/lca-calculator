@@ -40,9 +40,11 @@ changed.
 
 A REPORT THAT IS NOT AVAILABLE
 With no load scored in a period, the register is still checked for it: the reason names
-every registered meter it expected, and `meter_set` is labelled as it is elsewhere. A
-period with no hours (not found, no usable dates) cannot be scoped, so `meter_set` is
-null: unknown, never verified.
+every registered meter it expected, and `meter_set` is labelled as it is elsewhere. With
+no registered meter active in the period and no load, nothing was checked:
+`no_registered_meter_in_period`, never verified over zero meters, and never not_verified,
+which says there is no register. A period with no hours (not found, no usable dates)
+cannot be scoped, so `meter_set` is null: unknown, never verified.
 
 ONE LIVE REGISTRATION PER POINT
 The database refuses a second live registration of a (metering point, entity), with an
@@ -70,13 +72,12 @@ from sqlalchemy.orm import Session
 from ..models import HourlyMeter, HourlyMeterRevision, ReportingEntity
 from .csv_identifiers import DEFAULT_METER, text_cell
 from .hourly_inputs import meter_of, unplaced_meters
-from .hourly_meter_wording import _name, _outside_text, _silent_text, _unplaced_text
+from .hourly_meter_wording import (
+    NO_METER_IN_PERIOD, NOT_VERIFIED, READ_NOTE, REGISTER_INCOMPLETE, SET_NOTE, VERIFIED,
+    _name, _outside_text, _silent_text, _unplaced_text, block_note,
+)
 
 log = logging.getLogger("app.hourly_meters")
-
-NOT_VERIFIED = "not_verified"
-REGISTER_INCOMPLETE = "register_incomplete"
-VERIFIED = "verified_against_register"
 
 # Per meter in hour_coverage.meters, only when the organisation has a register.
 EXPECTED = "expected"
@@ -87,21 +88,6 @@ MAX_POINT_CHARS = 1024
 MAX_LABEL_CHARS = 200
 _LISTED = 50
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-
-_SET_NOTE = {
-    NOT_VERIFIED: (
-        "not verified: this organisation has no meter register, so a meter with no load "
-        "rows in this period cannot be detected and its consumption would be missing "
-        "here without any sign; see hour_coverage.meter_register"),
-    REGISTER_INCOMPLETE: (
-        "not verified: meters with load in this period are not in the meter register "
-        "for it, so the register may also lack meters that sent nothing; see "
-        "hour_coverage.meter_register"),
-    VERIFIED: (
-        "checked against the meter register: every meter with load is registered, and "
-        "every registered meter active in the period is counted; see "
-        "hour_coverage.meter_register"),
-}
 
 
 class RegisterRefused(Exception):
@@ -394,7 +380,9 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
     unregistered = listed(outside, lambda p, e: standing[(p, e)])
     unplaced_out = listed(doubtful, lambda p, e: OTHER_DATES if (p, e) in registered
                           else NOT_REGISTERED)
-    status = REGISTER_INCOMPLETE if outside or doubtful else VERIFIED
+    # Nothing expected and nothing outside is no check at all, not a verified one.
+    status = (REGISTER_INCOMPLETE if outside or doubtful
+              else VERIFIED if expected else NO_METER_IN_PERIOD)
     reason = _silent_text(silent, len(expected), unread) if silent else None
     return {"held": held, "status": status, "standing": standing,
             "block": _block(status, rows, expected, silent, unregistered, unplaced_out,
@@ -407,7 +395,7 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
 
 def labels(reg: dict) -> dict:
     """Spliced beside every statement of completeness in the hourly payload."""
-    return {"meter_set": reg["status"], "meter_set_note": _SET_NOTE[reg["status"]]}
+    return {"meter_set": reg["status"], "meter_set_note": SET_NOTE[reg["status"]]}
 
 
 def unavailable_coverage(reg: dict) -> dict:
@@ -451,48 +439,9 @@ def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> d
         "with_load_not_in_register": unregistered[:_LISTED],
         "unreadable_load_not_in_register_count": len(unplaced),
         "unreadable_load_not_in_register": unplaced[:_LISTED],
-        "note": _NOTE[status](len(unregistered), len(unplaced)),
+        "note": block_note(status, len(unregistered), len(unplaced)),
         # The report is live: say which register it read, and when that last changed.
         "register_read_as": "as_it_stands_now",
         "register_last_changed_at": changed,
-        "register_read_note": _READ_NOTE,
+        "register_read_note": READ_NOTE,
     }
-
-
-_READ_NOTE = (
-    "The register is read as it stands now, not as it stood when the period ended or "
-    "when this report was last read: the hourly report is computed live, not frozen into "
-    "a run, so registering, retiring, correcting or withdrawing a meter changes this "
-    "report for every period that meter's days touch, past periods included. "
-    "register_last_changed_at is the latest such change (null: nothing was ever "
-    "registered); each meter's changes, with who made them, are at GET "
-    "/hourly/meters/{id}/history.")
-
-_NOTE = {
-    NOT_VERIFIED: lambda _n, _u: (
-        "This organisation has no meter register. Completeness is checked only against "
-        "the meters that reported: a meter with no load row in this period cannot be "
-        "detected, so every figure here, the total included, would leave its "
-        "consumption out without any sign. Registering every metering point (POST "
-        "/hourly/meters) enables the check: each registered meter active during the "
-        "period is then expected in every hour of it."),
-    REGISTER_INCOMPLETE: lambda n, u: " ".join(filter(None, (
-        f"{n} meter(s) with load in this period are not in the meter register for it "
-        f"(see with_load_not_in_register). Their load is real and is counted." if n
-        else None,
-        f"{u} meter(s) not in the register for this period have stored load rows whose "
-        f"hour cannot be read (see unreadable_load_not_in_register): their load may be "
-        f"this period's." if u else None))) + (
-        f" But a "
-        f"register that lacks a meter that reported may lack one that did not, so which "
-        f"meters exist is not verified: register each (POST /hourly/meters); or, where "
-        f"a registration was meant to match it, correct that registration's metering "
-        f"point or entity as the load stores them, or its active days (POST "
-        f"/hourly/meters/{{id}}/correct)."),
-    VERIFIED: lambda _n, _u: (
-        "Every meter with load in the period is in the meter register, and every "
-        "registered meter active during any part of it is expected in every hour of it "
-        "(see meters). The register is the organisation's own statement of which meters "
-        "it has; a meter left out of it is not seen."),
-}
-
