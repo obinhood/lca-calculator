@@ -5,9 +5,10 @@ FX/CPI and CBAM seed. It runs ONCE per test module into a file; each test works 
 behind an engine built by the app's own factory, and talks to the app only through its
 routes, so a report is rendered exactly as a caller sees it.
 
-The seeded DEFRA demo factors the expected figures below are derived from
-(app/ef_catalog/defra_2024_demo.csv): electricity 0.170 kg/kWh, gas 0.184 kg/kWh, diesel
-2.676 kg/L, flight long-haul economy 0.110 kg/pkm, waste landfill_msw 0.480 kg/kg. SECR and
+The expected figures are derived from the seeded DEFRA demo factors, read below from the
+catalogue itself (app/ef_catalog/defra_2024_demo.csv) so that a correction to a row moves
+the expectation with it: electricity 0.169972 kg/kWh, gas 0.18316 kg/kWh, diesel 2.67572
+kg/L, flight long-haul economy 0.1099972 kg/pkm, waste landfill_msw 0.480 kg/kg. SECR and
 ESOS convert diesel to energy at the DEMO constant 10 kWh/L.
 """
 import io
@@ -24,6 +25,12 @@ from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
 from app.database import SessionLocal, _make_engine
+from tests.claims_util import _demo_factor
+
+ELEC_KG_PER_KWH = _demo_factor("GB", "electricity", "", "kWh")
+GAS_KG_PER_KWH = _demo_factor("GB", "gas", "", "kWh")
+DIESEL_KG_PER_L = _demo_factor("GB", "diesel", "", "L")
+FLIGHT_LONG_KG_PER_PKM = _demo_factor("Global", "flight", "long_haul_economy", "pkm")
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN = "report-gates-admin-key"

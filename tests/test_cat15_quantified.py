@@ -11,8 +11,9 @@ Scope 3, and checked only the status, so declaring Cat 15 included with nothing 
 cleared the blocker and the excluded kilograms appeared nowhere.
 
 Figures, from the seeded DEFRA demo factors:
-  own       electricity 10,000 kWh x 0.170 = 1,700 kg; flight 20,000 pkm x 0.110 = 2,200 kg
-  associate 30%, not operated: diesel 2,000 L x 2.676 = 5,352 kg, all of it excluded
+  own       electricity 10,000 kWh x 0.169972 = 1,699.72 kg; flight 20,000 pkm x
+            0.1099972 = 2,199.944 kg
+  associate 30%, not operated: diesel 2,000 L x 2.67572 = 5,351.44 kg, all of it excluded
             under operational control
   position  outstanding / denominator x investee Scope 1+2:
             1,000,000 / 10,000,000 x (500 + 100) t = 60 t;  300,000 / 1,000,000 x 5.352 t
@@ -23,7 +24,9 @@ import json
 import pytest
 
 from app.services.evidence_pack import PACK_VERSION
-from tests.report_gates_util import METHOD, api, seeded  # noqa: F401  (fixtures)
+from tests.report_gates_util import DIESEL_KG_PER_L, METHOD, api, seeded  # noqa: F401
+
+EXCLUDED_KG = round(2000 * DIESEL_KG_PER_L, 3)      # as boundary B8 prints it
 
 EMPTY = "declared INCLUDED but the run contains no emission lines in it"
 B8 = "kgCO2e were EXCLUDED from the inventory"
@@ -108,9 +111,9 @@ def _b8(issb):
 def test_b8_wants_the_excluded_residual_quantified_not_only_declared(api):  # noqa: F811
     org, run = _org(api, "Na", associate=True)
     s = org.ok(org.get("/results/summary", run_id=run))
-    assert s["consolidation"]["excluded_by_boundary_kg"] == pytest.approx(2000 * 2.676)
+    assert s["consolidation"]["excluded_by_boundary_kg"] == pytest.approx(2000 * DIESEL_KG_PER_L)
     na = _b8(org.report("issb_s2", run_id=run))
-    assert len(na) == 1 and na[0].startswith("5352.0 kgCO2e were EXCLUDED"), na
+    assert len(na) == 1 and na[0].startswith(f"{EXCLUDED_KG} kgCO2e were EXCLUDED"), na
 
     # Declared included, nothing in it: the residual is still nowhere.
     org, run = _org(api, "Empty", cat15=15, associate=True)
@@ -133,8 +136,8 @@ def test_a_financed_figure_summed_over_no_position_quantifies_nothing(api):  # n
     """include_financed=true over an organisation that holds no position evaluates the
     portfolio and freezes financed_co2e = 0.0 with no financed line: a sum over nothing.
     Counted as a figure, it let Cat 15 stand as included at 0.0 in IFRS S2, the Scope 3
-    inventory and SB 253, all ready, and it cleared B8, so the associate's 5,352 kg
-    (2,000 L x 2.676, excluded under operational control) appeared nowhere: the audited
+    inventory and SB 253, all ready, and it cleared B8, so the associate's 5,351.44 kg
+    (2,000 L x 2.67572, excluded under operational control) appeared nowhere: the audited
     failure, reached through one documented parameter."""
     org, run = _org(api, "NoBook", cat15=15, associate=True, exposure=1_000_000)
     issb = org.report("issb_s2", run_id=run)
@@ -145,7 +148,7 @@ def test_a_financed_figure_summed_over_no_position_quantifies_nothing(api):  # n
     assert (f["tco2e"], f["positions"]) == (0.0, 0), f
     assert inv["scope3"]["categories"]["15"]["line_count"] == 0
     empty = (f"category 15 {EMPTY} and froze no financed position")
-    b8 = ("5352.0 kgCO2e were EXCLUDED from the inventory by the operational_control "
+    b8 = (f"{EXCLUDED_KG} kgCO2e were EXCLUDED from the inventory by the operational_control "
           "boundary")
     for name, r, ready in (("issb_s2", issb, "disclosure_ready"),
                            ("scope3_inventory", inv, "disclosure_ready"),
@@ -162,11 +165,11 @@ def test_a_financed_figure_summed_over_no_position_quantifies_nothing(api):  # n
 
 # The words these two gates give inside the evidence pack's content_hash (section 7's Scope
 # 3 completeness blockers, section 9's consolidation blockers), under the PACK_VERSION that
-# ships them. evp-v11 gave neither for this run, so an assuror holding an evp-v11 stamp for
-# it would see the hash move with nothing to attribute it to. A change to them is a new
+# ships them. evp-v11 and evp-v12 gave neither for this run, so an assuror holding either
+# stamp for it would see the hash move with nothing to attribute it to. A change to them is a new
 # stamp and a new line here, never an edit to the line of a stamp that has shipped.
 _CAT15_GATES_BY_PACK_VERSION = {
-    "evp-v12": "b1a107b9ebdbb58e0c23dfd9135f6c28bb005b2d5a4187ffc02b02d6a7c274e1",
+    "evp-v13": "b07f4914e8a18593cb965339a8655a98ff97f4a4317d6c949db0e40c4a3dcfac",
 }
 
 

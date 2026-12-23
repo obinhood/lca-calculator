@@ -52,6 +52,7 @@ from app.models import (ActivityRecord, EmissionFactor, LcaAssessment, LcaItem,
 from app.reports.compliance import evaluate
 from app.reports.export import BUILDERS, _flatten
 from app.services.calc import compute_co2e
+from app.services.csv_cells import cell
 from app.services.report_narrative import REPORT_NARRATIVE_BODIES, narrative_keys
 from tests.scope3_util import make_period, screen_complete
 
@@ -66,11 +67,12 @@ _VALUES = {
     "credits_as_of": "2025-12-31T00:00:00+00:00", "assurance_level": "reasonable",
     "jurisdiction": "UK_SRS", "jurisdiction_reference": "California SB 261",
     "verification_status": "third_party_limited", "current_year": "2025",
+    "submission_year": "2025",
     "basis": "market", "scheme": "UK ETS", "verified": "true", "reporting_year": "2025",
     "year": "2027", "ets_price_eur_per_t": "80", "denominator_unit": "FTE",
     "has_environmental_policy": "true", "iso_14001_certified": "true",
     "published_sustainability_report": "true", "include_scope3": "false",
-    "as_of": "2025-12-31T00:00:00+00:00", "portfolio_value_millions": "50",
+    "as_of": "2025-12-31", "portfolio_value_millions": "50",
     "portfolio_value_currency": "USD", "fx_year": "2025", "leakage_tco2e": "0.05",
     "pcr_reference": "PCR 2019:14 v1.3", "programme_operator": "EPD International",
     "gia_unit": "m2 GIA",
@@ -168,11 +170,13 @@ def _declared(key):
 
 
 def _rows(payload):
-    """A payload as the CSV writes it: (section, field, value), in order."""
+    """A payload as the CSV writes it: (section, field, value), in order, each cell as
+    csv_cells.cell writes it (text a spreadsheet would evaluate, such as a "==" comparator,
+    starts with a quote)."""
     out = []
     for path, value in _flatten(payload):
         head, _, tail = path.partition(".")
-        out.append([head, tail or head, "" if value is None else str(value)])
+        out.append([cell(head), cell(tail or head), "" if value is None else str(cell(value))])
     return out
 
 

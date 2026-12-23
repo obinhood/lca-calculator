@@ -29,6 +29,7 @@ energy is flagged as missing until it is converted or listed below as carrying n
 from typing import Optional
 
 from .calc import SCOPE_RULES
+from .units import NET_CV_SUFFIX
 
 # A quantity in one of these IS energy, whatever the activity.
 ENERGY_UNITS = frozenset({
@@ -50,8 +51,9 @@ TRANSPORT_CATEGORIES = frozenset(
 
 
 def unit_token(unit) -> str:
-    """The unit as these sets spell it: case- and space-insensitive (kWh, kwh, k Wh)."""
-    return (unit or "").strip().lower().replace(" ", "")
+    """The unit as these sets spell it: case- and space-insensitive (kWh, kwh, k Wh), on
+    either calorific-value basis (a net-CV unit, "kWh_net_CV", carries it as a suffix)."""
+    return (unit or "").strip().lower().replace(" ", "").removesuffix(NET_CV_SUFFIX.lower())
 
 
 def carries_energy(category, unit) -> Optional[bool]:

@@ -29,6 +29,7 @@ from ..models import CalculationRun, EmissionLineItem
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from .secr import _energy_kwh
@@ -39,7 +40,9 @@ from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
+from ..services.run_integrity import stale_run_blocker
 from ..services.frozen import parse_detail
+from ..services.finite import ratio as _ratio
 
 NOT_COVERED = [
     "E1-1 transition plan for climate change mitigation",
@@ -52,21 +55,25 @@ NOT_COVERED = [
 
 
 def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict:
-    """E1-7 removals & carbon credits, from the retired-credit register applied
-    to this run (was hardcoded 'none' before the credits module existed).
+    """E1-7 removals & carbon credits, from the retired-credit register: the credits the
+    ISO 14068 claim over this run counts (`neutrality.claim_credits`), so the two never
+    disagree over one ledger (was hardcoded 'none' before the credits module existed).
 
     The credits ledger is live, so an ``as_of`` cutoff (retirement_date <= as_of)
     makes a filed disclosure reproducible — re-pulling the same run + as_of
     returns the same figures even after later retirements. Stamped in output.
+
+    Both are compared as UTC instants (services/dates.py), never as text. A date alone
+    is midnight UTC at its start, so a credit retired later that day is not counted. A
+    credit whose retirement time cannot be read cannot be placed against the cutoff: it
+    is not counted, and it is named.
     """
-    from ..models import CarbonCredit
-    q = db.query(CarbonCredit).filter(
-        CarbonCredit.organisation_id == run.organisation_id,
-        CarbonCredit.retired.is_(True),
-        CarbonCredit.applied_to_run_id == run.id)
+    from ..services.dates import require_instant
+    from ..services.neutrality import claim_credits
     if as_of is not None:
-        q = q.filter(CarbonCredit.retirement_date <= as_of)
-    applied = q.all()
+        as_of = require_instant(as_of, "credits_as_of").isoformat()
+    unplaced = []
+    applied = claim_credits(db, run.organisation_id, run, as_of=as_of, unplaced=unplaced)
     removals = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
     credits = sum(c.quantity_tco2e for c in applied)
 
@@ -102,8 +109,11 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
             "credits_retired_total_tco2e": round(credits, 6),
             "credit_count": len(applied),
             "as_of": as_of,
-            "note": "PURCHASED credits retired against this run (ISO 14068). A removal-type "
-                    "credit is a market instrument, distinct from an inventory removal above.",
+            "retirement_date_unreadable_credit_ids": unplaced,
+            "note": "PURCHASED credits retired for this run's claim period (ISO 14068): "
+                    "against any run of the same reporting period, or this run if it is "
+                    "unscoped. A removal-type credit is a market instrument, distinct from "
+                    "an inventory removal above.",
         },
         # Back-compat keys (purchased credits), retained so existing consumers don't break.
         "removals_retired_tco2e": round(removals, 6),
@@ -172,7 +182,8 @@ def _e1_comparative_figures(db: Session, run: CalculationRun) -> dict:
         "scope3_tco2e": disclosed["scope3"],
         "total_location_based_tco2e": disclosed["total_location_based"],
         "total_market_based_tco2e": disclosed["total_market_based"],
-        "biogenic_co2_separate_tco2e": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+        # None when not determined: the comparative then reports no movement for it.
+        "biogenic_co2_separate_tco2e": biogenic_pool(db, run).tco2,
     }
 
 
@@ -206,7 +217,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     _coverage = coverage_blocker(cov)
     if _coverage:
         blockers.append(_coverage)
@@ -260,7 +271,10 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         extract=_e1_comparative_figures,
         clause="ESRS E1-6 comparative",
         quantity="the year-on-year change",
-        measures="a real change in emissions")
+        measures="a real change in emissions",
+        # The two figures a Scope 2 pricing change moves; a refusal on that ground alone
+        # withholds these and differences the rest (comparative.py).
+        market_figures=("scope2_market_based_tco2e", "total_market_based_tco2e"))
     comparative = _comp["comparative"]
     blockers.extend(_comp["blockers"])
 
@@ -344,10 +358,12 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         intensity = {
             "tco2e_total_location_per_million_revenue":
                 (None if total_loc_disclosed is None
-                 else round(total_loc_disclosed / net_revenue_millions, 6)),
+                 else round(_ratio(total_loc_disclosed, net_revenue_millions,
+                                   "net_revenue_millions"), 6)),
             "tco2e_total_market_per_million_revenue":
                 (None if total_mkt_disclosed is None
-                 else round(total_mkt_disclosed / net_revenue_millions, 6)),
+                 else round(_ratio(total_mkt_disclosed, net_revenue_millions,
+                                   "net_revenue_millions"), 6)),
             "net_revenue_millions": net_revenue_millions,
             "revenue_currency": revenue_currency,
             "numerator_basis": ("refused — " + disclosed["note"]
@@ -373,6 +389,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         f"{s['method_split']['primary_data_share_pct']}%."
     ) + methodology_sentence(dq)
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "CSRD ESRS E1",
         "disclosure_ready": not blockers,
@@ -402,7 +419,8 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
                 disclosed["total_market_based_excl_financed"],
             "total_location_based": total_loc_disclosed,
             "total_market_based": total_mkt_disclosed,
-            "biogenic_co2_separate": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "biogenic_co2_separate": _biogenic.tco2,
+            **_biogenic.reason_entry("biogenic_co2_separate_reason"),
             # E1-7 ¶56-57: removals reported separately, NOT deducted from gross or
             # gross-reduction targets — the net line is additional information only.
             "inventory_removals_tco2e": (round(run.total_removals_co2e / 1000.0, 6)

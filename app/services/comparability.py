@@ -31,6 +31,7 @@ from ..models import ReportingPeriod
 from .calc import _parse_iso_date
 from .boundary import boundary_comparable
 from .residual_mix import residual_mix_comparable
+from .run_integrity import run_integrity_gate
 
 # How far two period lengths may differ before a delta between them is refused. Stated
 # as a constant and echoed in every payload that relies on it, because a silent
@@ -348,7 +349,9 @@ def scope_basis_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: 
 
 
 def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
-                    quantity: str, measures: str, prefix: str = "") -> list:
+                    quantity: str, measures: str, prefix: str = "",
+                    market_based: bool = True, uncertainty: bool = True,
+                    live: bool = True, select_a: Optional[str] = None) -> list:
     """EVERY reason two runs cannot be subtracted, in one call.
 
     THE POINT OF THIS FUNCTION IS THAT THERE IS ONLY ONE OF IT.
@@ -367,8 +370,46 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
 
     `prefix` is for renderers that tag their blockers by clause ("305-5: "). It changes
     the label, never the set.
+
+    `market_based=False` is for a quantity that reads NO market-based figure (the SBTi
+    trajectory over location-based lines, the V2 Scope 3 significance test). It drops
+    exactly one gate, the residual-mix one — the only gate whose subject is the market-
+    based total alone — so a Scope 2 pricing change cannot refuse a figure it cannot
+    move. Every other answer is unchanged.
+
+    `uncertainty=False` is the same for a quantity that publishes no uncertainty
+    interval: it drops `pedigree_comparable`, whose subject is the interval alone (a
+    pedigree compilation rescales the band, never the central figure).
+
+    `live` asks the FIRST run's CURRENCY as well as its frozen integrity: a base or prior
+    run whose activity data changed after it was computed is subtracted as superseded
+    figures, so it cannot be differenced any more than a partial one. It is True for
+    every difference published as a change today. `live=False` is for a frozen
+    counterfactual (an ISO 14064-2 scenario), and for a caller that asks a stale run's
+    currency in its own terms — the SBTi base year (`base_year_recalculation`) and the
+    C8.3 test, which MEASURES a stale base year against its recomputation. `select_a`
+    names the request parameter the first run was chosen through, so a currency refusal
+    says where to pass its recomputation.
+
+    The SECOND run is the one being reported, and its currency is that report's own
+    question, asked once in its own terms with its own remedy: GRI, ESRS E1, SECR and
+    EcoVadis refuse a stale run of their own (`run_integrity.stale_run_blocker`), the
+    SBTi trajectory and V2 ask their current run's integrity beside this call. Asked here
+    too, one stale reporting run was refused twice, with two remedies. So the second
+    run is asked the frozen questions only.
     """
     reasons = [
+        # Each run's own total must be a sound measurement of its own period before the
+        # two can be subtracted: a run that EXCLUDED activities, or covered none at all,
+        # reports the missing lines as a change. Asked of BOTH runs — a partial base run
+        # reached a GRI 305-5 reduction when this list asked it of neither. And, with
+        # `live`, whether each still describes its data: asked of neither, a base run
+        # flagged STALE by the product published a 0.0 reduction where its period's data
+        # now shows a fall, while SBTi refused the same base. The second run's currency
+        # is its own report's question (see above), so it is asked the frozen ones only.
+        *run_integrity_gate(db, run_a, label=label_a, quantity=quantity, live=live,
+                            select=select_a),
+        *run_integrity_gate(db, run_b, label=label_b, quantity=quantity, live=False),
         # Elapsed time — the dimension the arithmetic is blindest to, since both totals
         # are correct for the span they cover.
         period_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b,
@@ -381,7 +422,7 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # The same shape as the GWP gate: a methodology change that moves the
         # numbers without anything in the inventory moving.
         pedigree_comparable(run_a, run_b, label_a=label_a, label_b=label_b,
-                            quantity=quantity),
+                            quantity=quantity) if uncertainty else None,
         # And again: a category recognised in one year and not the other moves Scope 1
         # and 2 wholesale, because an unrecognised one defaults the whole inventory to
         # Scope 3. The single-run scope gate cannot see this — it judges one run, and
@@ -391,6 +432,7 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # The market-based total moves when uncovered load starts being priced at the
         # residual mix instead of the grid average. A "reduction" spanning that change is
         # a methodology artefact.
-        residual_mix_comparable(db, run_a, run_b),
+        residual_mix_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b)
+        if market_based else None,
     ]
     return [f"{prefix}{r}" if prefix else r for r in reasons if r]

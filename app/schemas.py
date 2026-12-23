@@ -145,8 +145,16 @@ class HourlyMeterWithdrawalBody(NarrativeBody):
     reason: Optional[str] = None             # why it was never a meter; REQUIRED
 
 
+class CertificateWithdrawalBody(NarrativeBody):
+    reason: Optional[str] = None             # why it was registered in error; REQUIRED
+
+
 class CrosswalkRetirementBody(NarrativeBody):
     reason: Optional[str] = None             # why the version was withdrawn; REQUIRED
+
+
+class RegisterVoidBody(NarrativeBody):
+    reason: Optional[str] = None             # why the credit or removal was a mistake; REQUIRED
 
 
 class CrosswalkRegistrationBody(NarrativeBody):

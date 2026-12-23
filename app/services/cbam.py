@@ -23,6 +23,7 @@ Default matching is by LONGEST CN-code prefix for the import year (falling
 back to the latest earlier vintage), deterministic; empty/blank prefixes are
 never matched (an empty prefix would hijack every unknown CN code).
 """
+import math
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -72,7 +73,14 @@ DE_MINIMIS_TONNES = 50.0
 
 
 class CbamResolutionError(ValueError):
-    """A goods line has no usable emissions basis (fail-closed)."""
+    """A goods line has no usable emissions basis (fail-closed). `cause` says which, in
+    the words the declaration's blocker lists it under."""
+    cause = "no emissions basis"
+
+
+class CbamNotFinite(CbamResolutionError):
+    """A goods line whose embedded emissions overflow: its basis is there, its figure is not."""
+    cause = "embedded emissions that are not a finite number"
 
 
 def resolve_default(db: Session, cn_code: str, year: int,
@@ -186,6 +194,11 @@ def line_embedded(db: Session, good: CbamGood) -> dict:
     # Unknown category (verified actuals, no default row) -> conservative: include.
     indirect_in_scope = category in INDIRECT_IN_OBLIGATION if category else True
     obligation = embedded_direct + (embedded_indirect if indirect_in_scope else 0.0)
+    if not math.isfinite(embedded_direct + embedded_indirect):
+        # 1e308 t passes the write's "finite and > 0"; its embedded emissions do not.
+        raise CbamNotFinite(
+            f"{good.quantity_tonnes!r} t at {direct!r} + {indirect!r} tCO2e/t: the embedded "
+            f"emissions are not a finite number — line cannot be declared")
 
     return {
         "good_id": good.id,

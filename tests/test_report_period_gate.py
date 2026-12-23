@@ -12,12 +12,16 @@ same run through `period_scope_gate`, which nothing else called.
 One organisation, one upload; the cause varied is only whether the run is scoped to FY25.
 
 Expected figures, from the seeded demo factors (tests/report_gates_util.py), per year:
-  Scope 1 = 4 x 8,000 kWh gas x 0.184 + 500 L diesel x 2.676 = 5,888 + 1,338 = 7,226 kg
+  Scope 1 = 4 x 8,000 kWh gas x 0.18316 + 500 L diesel x 2.67572 = 5,861.12 + 1,337.86
+          = 7,198.98 kg (the factors read from the catalogue, report_gates_util)
   energy  = 4 x 10,000 kWh electricity + 4 x 8,000 kWh gas + 500 L x 10 kWh/L = 77,000 kWh
 """
 import pytest
 
-from tests.report_gates_util import api, seeded  # noqa: F401  (fixtures)
+from tests.report_gates_util import (  # noqa: F401  (fixtures)
+    DIESEL_KG_PER_L, GAS_KG_PER_KWH, api, seeded)
+
+SCOPE1_T = (4 * 8000 * GAS_KG_PER_KWH + 500 * DIESEL_KG_PER_L) / 1000
 
 _PERIOD_BOUND = "is a period-bound disclosure and this run is NOT scoped to a reporting period"
 
@@ -43,13 +47,13 @@ def test_ets_mrv_refuses_an_unscoped_run_as_the_annual_direct_figure(api, scheme
     org, scoped, unscoped = _two_years(api)
 
     year = org.report("ets_mrv", scheme=scheme, run_id=scoped, verified=True)
-    assert year["direct_emissions_tco2e"] == pytest.approx((5888.0 + 1338.0) / 1000.0)
+    assert year["direct_emissions_tco2e"] == round(SCOPE1_T, 3)    # ETS states it to 3 dp
     assert year["report_ready"] is True, year["blockers"]
     assert year["blockers"] == []
 
     whole = org.report("ets_mrv", scheme=scheme, run_id=unscoped, verified=True)
     # Both years' direct emissions, which is what the unscoped run covers.
-    assert whole["direct_emissions_tco2e"] == pytest.approx(2 * 7.226)
+    assert whole["direct_emissions_tco2e"] == round(2 * SCOPE1_T, 3)
     assert whole["report_ready"] is False
     period = [b for b in whole["blockers"] if _PERIOD_BOUND in b]
     assert len(period) == 1, whole["blockers"]
@@ -76,11 +80,11 @@ def test_ecovadis_refuses_an_unscoped_run_as_the_years_kpis(api):  # noqa: F811
     org, scoped, unscoped = _two_years(api)
 
     year = org.report("ecovadis", run_id=scoped)
-    assert year["kpis"]["scope1_tco2e"] == pytest.approx(7.226)
+    assert year["kpis"]["scope1_tco2e"] == pytest.approx(SCOPE1_T)
     assert year["assessment_ready"] is True, year["blockers"]
 
     whole = org.report("ecovadis", run_id=unscoped)
-    assert whole["kpis"]["scope1_tco2e"] == pytest.approx(2 * 7.226)
+    assert whole["kpis"]["scope1_tco2e"] == pytest.approx(2 * SCOPE1_T)
     assert whole["assessment_ready"] is False
     period = [b for b in whole["blockers"] if _PERIOD_BOUND in b]
     assert len(period) == 1, whole["blockers"]

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..models import CalculationRun
 from ..services.comparability import denominator_period_comparable
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
@@ -23,6 +24,7 @@ from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
+from ..services.finite import ratio as _ratio
 
 
 def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
@@ -80,6 +82,7 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
     ef_sources = run_factor_sources(db, run)
     dq = s.get("data_quality") or {}
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "CDP Climate",
         "questionnaire_note": "Classic C-question codes; CDP renumbered modules in "
@@ -107,12 +110,14 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
             "C6.5_scope3_excl_financed_tco2e": round(by_scope.get("3", 0.0) / 1000.0, 6),
             "C6.5_scope3_by_ghgp_category_tco2e": category_tco2e(s.get("scope3_ghgp") or {}),
             "C6.5_cat15_financed_tco2e": round(_financed_tco2e, 6) if run.financed_co2e is not None else None,
-            "C6.7_biogenic_co2_tco2": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "C6.7_biogenic_co2_tco2": _biogenic.tco2,
+            **_biogenic.reason_entry("C6.7_biogenic_co2_reason"),
             # CDP C6.10 asks for gross global combined SCOPE 1 AND 2 emissions per unit
             # of total revenue. Computing it over the whole inventory plus financed
             # emissions inflated the filed ratio by the entire value chain.
             "C6.10_intensity": ({
-                "tco2e_per_unit": round(_scope12_tco2e / intensity_denominator, 6),
+                "tco2e_per_unit": round(_ratio(_scope12_tco2e, intensity_denominator,
+                                               "intensity_denominator"), 6),
                 "numerator_tco2e": round(_scope12_tco2e, 6),
                 "numerator_basis": "gross Scope 1 + Scope 2 (location-based), per CDP "
                                    "C6.10 — NOT the whole inventory and NOT including "

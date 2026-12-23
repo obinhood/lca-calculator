@@ -70,6 +70,9 @@ def _pinned(reason, period):
 # meter set's label, and with a period window the register block. Only ever ADDED, after
 # the pinned keys; with no register every pinned value, the reason included, is unchanged.
 REGISTER_KEYS = {"meter_set", "meter_set_note", "hour_coverage"}
+# Which figures, if any, were too large for a double (hourly_finite, s2h-v2): every report
+# carries it, so it is only ever ADDED, after the pinned keys, and empty here.
+FINITE_KEYS = {"figures_not_finite"}
 
 
 @pytest.mark.parametrize("reason", WINDOW + NO_WINDOW)
@@ -79,10 +82,12 @@ def test_every_existing_key_of_an_unavailable_payload_is_unchanged(env, reason):
     _register_two(client, hdr)
     asked = _scenario(client, hdr, period, reason)
     body = _report(client, hdr, asked)
-    assert {k: v for k, v in body.items()
-            if k != "certificates" and k not in REGISTER_KEYS} == _pinned(reason, asked)
+    assert {k: v for k, v in body.items() if k != "certificates"
+            and k not in REGISTER_KEYS | FINITE_KEYS} == _pinned(reason, asked)
     assert list(body)[:len(_pinned(reason, asked))] == list(_pinned(reason, asked))
-    added = set(body) - set(_pinned(reason, asked)) - {"certificates"}
+    added = set(body) - set(_pinned(reason, asked)) - {"certificates"} - FINITE_KEYS
+    assert body["figures_not_finite"] == {"count": 0, "figures": [], "hour_rows": 0,
+                                          "hours": [], "reason": None}
     if reason in NO_WINDOW:
         # No hours to scope: the label alone, null (tests/test_hourly_unavailable_register).
         assert added == {"meter_set", "meter_set_note"} and body["meter_set"] is None
@@ -126,12 +131,15 @@ def test_the_available_path_is_unchanged(db):
     assert r["available"] is True
     # meter_set / meter_set_note: the meter register's label (hourly_meter_register),
     # beside every statement of completeness. Added after this test was written.
+    # apportioned (s2h-v2): a multi-hour certificate is placed by spreading its window,
+    # not excluded, so its count left `excluded` for a block that quantifies it.
     assert list(c) == ["covers", "covers_applies_to", "covers_the_whole_period",
                        "meter_set", "meter_set_note",
-                       "excluded", "surplus_kwh_not_carried_forward", "surplus_note",
-                       "coverage_note", "in_hours_with_no_scored_load", "reconciliation"]
+                       "excluded", "apportioned", "surplus_kwh_not_carried_forward",
+                       "surplus_note", "coverage_note", "in_hours_with_no_scored_load",
+                       "reconciliation"]
     assert c["excluded"] == {"retired_for_another_period": 1, "unparseable_window": 0,
-                             "outside_period": 0, "apportioned_multi_hour": 0}
+                             "outside_period": 0}
     rec = c["reconciliation"]
     assert [t["term"] for t in rec["terms"]] == [
         "matched", "surplus_not_carried_forward", "rejected_undeliverable",

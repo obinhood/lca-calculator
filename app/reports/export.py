@@ -21,6 +21,8 @@ from xml.sax.saxutils import escape as _escape
 
 from sqlalchemy.orm import Session
 
+from ..services.csv_cells import cell as _cell
+from ..services.finite import sanitise as _sanitise
 from ..services.report_inputs import (ReportInputError, owned, read_inputs,
                                       require_finite_positive, require_one_of)
 
@@ -45,7 +47,11 @@ def _b_sb253(db, org, a):
 
 def _b_esrs(db, org, a):
     from .esrs_e1 import esrs_e1_report
+    from ..services.dates import require_instant
     require_finite_positive(a["net_revenue_millions"], _FINITE.format("net_revenue_millions"))
+    if a["credits_as_of"] is not None:          # compared as an instant, stated in UTC
+        a = {**a, "credits_as_of":
+             require_instant(a["credits_as_of"], "credits_as_of").isoformat()}
     return esrs_e1_report(db, org, **a)
 
 def _b_issb(db, org, a):
@@ -102,7 +108,8 @@ def _b_ecovadis(db, org, a):
 
 def _b_pcaf(db, org, a):
     from ..services.pcaf import portfolio_financed
-    return portfolio_financed(db, org, **a)
+    from ..services.dates import canonical_day
+    return portfolio_financed(db, org, **{**a, "as_of": canonical_day(a["as_of"], "as_of")})
 
 def _b_sfdr(db, org, a):
     from .sfdr_pai import sfdr_pai_report
@@ -146,7 +153,7 @@ def _b_removals(db, org, a):
     run = _resolve_run(db, org, a["run_id"])
     if run is None:
         return {"framework": framework, "disclosure_ready": False, "blockers": [_NO_RUN]}
-    g = removals_completeness(db, run)
+    g = removals_completeness(db, run, statement=True)
     return {
         "framework": framework,
         "disclosure_ready": bool(g.get("assessable")) and not g.get("blockers"),
@@ -219,13 +226,19 @@ BUILDERS: Dict[str, Callable[[Session, int, dict], dict]] = {
 }
 
 
+def render(key: str, db: Session, organisation_id: int, inputs: dict) -> dict:
+    """The report `key` over parsed `inputs`, as its route, export and checklist all give
+    it: a figure in it that is not finite is null, and the report says why and is not
+    ready (services/finite.sanitise), so no document prints inf or files over it."""
+    return _sanitise(BUILDERS[key](db, organisation_id, inputs), document=True)
+
+
 def build_report(db: Session, organisation_id: int, key: str, params: dict) -> dict:
     """The report for `params` as its route would read them (a query string, values as
     strings or already typed), rendered by the route's own renderer."""
-    builder = BUILDERS.get(key)
-    if builder is None:
+    if key not in BUILDERS:
         raise KeyError(key)
-    return builder(db, organisation_id, read_inputs(key, params))
+    return render(key, db, organisation_id, read_inputs(key, params))
 
 
 def build_with_compliance(db: Session, organisation_id: int, key: str, params: dict) -> dict:
@@ -267,14 +280,15 @@ def to_csv(payload: dict) -> str:
     """Report as CSV: section, field, value — one leaf per row, stable order.
 
     A flat long format (rather than a guessed wide table) because report payloads are deeply
-    nested and differ per framework; this keeps every field addressable in a spreadsheet.
+    nested and differ per framework; this keeps every field addressable in a spreadsheet,
+    and every column goes through `csv_cells.cell` so none is a formula it would execute.
     """
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["section", "field", "value"])
     for path, value in _flatten(payload):
         head, _, tail = path.partition(".")
-        w.writerow([head, tail or head, value])
+        w.writerow([_cell(head), _cell(tail or head), _cell(value)])
     return buf.getvalue()
 
 
@@ -377,15 +391,10 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     # their own key and the banner never learned them, so an ESOS/ETS/CBAM/EcoVadis PDF
     # that was NOT ready printed the neutral grey "INFORMATION REPORT" instead of the red
     # DRAFT stamp — the fail-closed gate held in the JSON and was lost on the way to the
-    # artefact a human actually files. Not `endswith("_ready")`: tcfd.py and pef.py
-    # publish top-level SUB-verdicts (one criterion each), which must not drive the
-    # banner for a whole document.
-    ready = None
-    for k in ("disclosure_ready", "filing_ready", "report_ready", "declaration_ready",
-              "assessment_ready", "submission_ready", "ok"):
-        if isinstance(payload.get(k), bool):
-            ready = payload[k]
-            break
+    # artefact a human actually files. The list is compliance.READINESS_KEYS, which the
+    # required-data checklist reads too, so the banner and the checklist never disagree.
+    from .compliance import report_readiness
+    ready = report_readiness(payload)
     # A report whose verdict is not a disclosure verdict says it in its own words, and
     # every blocker and warning it gives, at any depth, is printed: a blocker anywhere
     # is a document that cannot be filed as it stands (app/services/filed_document.py).

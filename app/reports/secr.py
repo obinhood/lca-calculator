@@ -21,17 +21,20 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, CalculationRun, EmissionLineItem
-from ..services.units import convert, UnitConversionError
+from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
 from ..services.run_coverage import coverage_blocker
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
+from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from ..services.calc import scope_declaration_completeness
 from ..services.energy_carriers import carries_energy
 from .comparative import comparative_derivations, prior_period_comparative
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail
+from ..services.finite import ratio as _ratio
 
 # Energy content used to express transport fuel as kWh for the SECR energy
 # figure. DEMO constant (net CV, DEFRA-style); replace with the licensed
@@ -142,14 +145,16 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
         # periods for a 1000 kWh invoice. Falls back for runs frozen before proration
         # existed, whose details carry no `quantity` key, so those stay byte-identical.
         _qty = _d["quantity"] if "quantity" in _d else _live_qty
+        # convert_frozen: the line was priced under the unit rules of its run, so a unit
+        # a later rule refuses ("gals") keeps the energy figure filed beside it.
         try:
             if cat == "diesel":
-                litres = convert(_qty, unit, "L")
+                litres = convert_frozen(_qty, unit, "L")
                 out["diesel"] += litres * DIESEL_KWH_PER_LITRE_DEMO * share
                 notes.append(f"diesel converted at DEMO constant "
                              f"{DIESEL_KWH_PER_LITRE_DEMO} kWh/L")
             else:
-                out[cat] += convert(_qty, unit, "kWh") * share
+                out[cat] += convert_frozen(_qty, unit, "kWh") * share
         except UnitConversionError as exc:
             notes.append(f"activity {_aid} excluded from energy figure: {exc}")
             # A reported carrier in a unit this build cannot convert (gas by the cubic
@@ -290,7 +295,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     _coverage = coverage_blocker(cov)
     if _coverage:
         blockers.append(_coverage)
@@ -325,7 +330,10 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         extract=_secr_comparative_figures,
         clause="SECR prior-year comparative",
         quantity="the year-on-year change",
-        measures="a real change in emissions")
+        measures="a real change in emissions",
+        # The one figure a Scope 2 pricing change moves; a refusal on that ground alone
+        # withholds it and differences the headline and the rest (comparative.py).
+        market_figures=("scope2_market_based_tco2e",))
     comparative = _comp["comparative"]
     blockers.extend(_comp["blockers"])
 
@@ -341,8 +349,9 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         if _dp:
             blockers.append(_dp)
         intensity = {
-            "tco2e_scope1_and_2_location": round((scope1_kg + scope2_loc_kg) / 1000.0
-                                                 / intensity_denominator, 6),
+            "tco2e_scope1_and_2_location": round(_ratio(
+                (scope1_kg + scope2_loc_kg) / 1000.0, intensity_denominator,
+                "intensity_denominator"), 6),
             "denominator": intensity_denominator,
             "denominator_unit": intensity_denominator_unit or "unit",
         }
@@ -437,6 +446,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         figures=(("scope1_and_2_location_tco2e", "Scope 1 + 2 (location-based)"),
                  ("total_location_based_tco2e", "Total (location-based)"))))
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "UK SECR",
         "derivations": D.summarise(derivations),
@@ -466,7 +476,8 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             "financed_emissions_excluded": run.financed_co2e is not None,
             # Reported separately across ALL renderers (ISO 14067) — omission
             # here would be a silent cross-framework inconsistency.
-            "biogenic_co2_separate": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "biogenic_co2_separate": _biogenic.tco2,
+            **_biogenic.reason_entry("biogenic_co2_separate_reason"),
         },
         "energy_use_kwh": energy,
         "intensity_ratio": intensity,

@@ -2,7 +2,7 @@ import json
 import math
 import hashlib
 from datetime import date as date_cls, datetime, timezone
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from sqlalchemy.orm import Session
 from . import sectors
 from ..models import (
@@ -30,6 +30,10 @@ from .crosswalk import activity_verdict as crosswalk_verdict
 from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
+from .finite import guard_run
+from .energy_carrier import ELECTRICITY, carrier as energy_carrier
+from .resolver_rules import location_refusal
+from .biogenic import factor_biogenic
 
 # GHG Protocol scope by activity category. Purchased energy carriers (electricity,
 # heat, steam, cooling) are Scope 2; on-site fuel combustion and fugitive/process
@@ -40,6 +44,9 @@ SCOPE_RULES = {
     # Scope 2 — purchased/network-supplied energy
     "electricity": "2", "heat": "2", "steam": "2", "cooling": "2",
     "district_heat": "2", "district_heating": "2", "purchased_heat": "2",
+    # Purchased electricity by its other names, and the grid the resolver already treats
+    # as grid energy: Scope 3 by default left each one's supplier rate free to bind it.
+    "grid": "2", "power": "2", "purchased_electricity": "2", "purchased_power": "2",
     # Scope 1 — direct combustion + fugitive/process
     "gas": "1", "natural_gas": "1", "diesel": "1", "petrol": "1", "gasoline": "1",
     "lpg": "1", "fuel_oil": "1", "oil": "1", "coal": "1",
@@ -47,7 +54,33 @@ SCOPE_RULES = {
     # Scope 3 — value chain
     "flight": "3", "train": "3", "car": "3", "waste": "3", "spend": "3",
     "business_travel": "3", "commuting": "3", "freight": "3", "water": "3",
+    # DESNZ/DEFRA conversion-factor tables by their Level-1 names, as an upload stores
+    # them (lowercased), each under the scope DESNZ publishes it in. Without them a file
+    # in DESNZ's own vocabulary put its fuels and its electricity in Scope 3 (CC-08).
+    "fuels": "1", "bioenergy": "1", "refrigerant & other": "1",
+    "passenger vehicles": "1", "delivery vehicles": "1",
+    "uk electricity": "2", "uk electricity for evs": "2", "heat and steam": "2",
+    "wtt- fuels": "3", "wtt- bioenergy": "3", "wtt- heat and steam": "3",
+    "transmission and distribution": "3", "water supply": "3", "water treatment": "3",
+    "material use": "3", "waste disposal": "3", "business travel- air": "3",
+    "wtt- business travel- air": "3", "business travel- sea": "3",
+    "wtt- business travel- sea": "3", "business travel- land": "3",
+    "wtt- pass vehs & travel- land": "3", "freighting goods": "3",
+    "wtt- delivery vehs & freight": "3", "hotel stay": "3", "homeworking": "3",
+    "managed assets- electricity": "3", "managed assets- vehicles": "3",
 }
+
+
+def scope_of(declared: Optional[str], category: Optional[str]) -> Tuple[str, str]:
+    """(scope, scope_source) for an activity: the preparer's declaration, else the
+    category's rule, else Scope 3 flagged as assumed. The one rule the run and the
+    resolver (which must know Scope 2 energy before it binds) both read."""
+    cat = (category or "").lower()
+    if declared:
+        return declared, "explicit"
+    if cat in SCOPE_RULES:
+        return SCOPE_RULES[cat], "category_rule"
+    return "3", "assumed_scope3"
 
 class ReportingPeriodError(ValueError):
     """Invalid reporting period for a calculation (wrong org, frozen, or missing)."""
@@ -217,8 +250,9 @@ def activities_in_scope(db: Session, organisation_id: int,
 
 def window_declared(a) -> bool:
     """Whether `a` carries a usable consumption window: the test activities_in_scope and
-    coverage_overlap each apply before reading one. In a period-scoped run such a window
-    decides the record's membership (and any proration), so the run rests on it."""
+    coverage_overlap each apply before reading one. Such a window decides the date the
+    record is priced at (pricing_date) in every run, and its membership (and any
+    proration) in a period-scoped one, so the run rests on it."""
     cs = _parse_iso_date(getattr(a, "coverage_start", None))
     ce = _parse_iso_date(getattr(a, "coverage_end", None))
     return cs is not None and ce is not None and ce >= cs
@@ -256,6 +290,24 @@ def coverage_overlap(a, p_start, p_end):
         "overlap_start": o_start.isoformat(), "overlap_end": o_end.isoformat(),
         "proration_fraction": frac, "proration_basis": "inclusive_calendar_days",
     }
+
+
+def pricing_date(a, cov) -> tuple:
+    """(date, basis): the date `a`'s consumption is priced at in this run.
+
+    A usable window decides it whenever there is one, as it decides membership: the
+    overlap's start for a share prorated into the period (`cov`, from coverage_overlap),
+    otherwise the window's start. A bill dated 5 January 2026 for December 2025's power is
+    December 2025 consumption, so 2025 prices it: the residual-mix year, the contractual
+    instruments it may draw on (Scope 2 Quality Criterion 4: an instrument is issued as
+    close as possible to the period of the consumption it is applied to), the spend CPI
+    year and the data-quality year. Without a window the record's date prices it.
+    """
+    if cov is not None:
+        return cov["overlap_start"], "consumption_window_overlap_start"
+    if window_declared(a):
+        return _parse_iso_date(a.coverage_start).isoformat(), "consumption_window_start"
+    return a.date, "record_date"
 
 
 def factor_gases(factor: EmissionFactor) -> dict:
@@ -337,6 +389,11 @@ class _InstrumentPool:
         # year's volume, is within the annual total and over-declares its month many
         # times over.
         self.eligible_kwh = {}
+        # Scope 2 lines whose energy carrier nothing identifies, and the contractual
+        # instruments eligible for them (note_unidentified).
+        self.unidentified = set()
+        self.unidentified_eligible = set()
+        self.unidentified_residual = set()
         self.skipped_vintage = sorted({
             i.id for i in self.instruments
             if i.gwp_set and run_gwp_set and i.gwp_set != run_gwp_set})
@@ -365,6 +422,25 @@ class _InstrumentPool:
             if end and adate > end:
                 return False
         return True
+
+    def note_unidentified(self, activity_id: int, activity_date: Optional[str],
+                          activity_market: Optional[str], residual_mix: bool) -> None:
+        """A Scope 2 line no name identifies as electricity (energy_carrier.carrier None).
+
+        It is never offered to the pool, so an instrument that would have covered it was
+        absent from the statement below: a certificate for the whole load, held against
+        'UK electricity', surfaced nowhere and the market figure repeated the location
+        one (CC-05). Recorded by the same eligibility test allocation uses. So is a
+        residual mix that would price it as electricity (`residual_mix`, the caller's
+        reference-table verdict, or the org's own residual_mix instrument): with no
+        instrument held, its market figure was the location one all the same."""
+        self.unidentified.add(activity_id)
+        eligible = [i for i in self.instruments
+                    if self._applies(i, activity_date, activity_market)]
+        self.unidentified_eligible.update(
+            i.id for i in eligible if i.instrument_type != "residual_mix")
+        if residual_mix or any(i.instrument_type == "residual_mix" for i in eligible):
+            self.unidentified_residual.add(activity_id)
 
     def coverage_statement(self) -> dict:
         """Declared contractual volume against the load it was offered.
@@ -431,6 +507,15 @@ class _InstrumentPool:
             "over_declared": over,
             "over_declared_kwh": (round(max(declared - load, excess_eligible), 6) if over
                                   else (0.0 if determinable else None)),
+            # Instruments eligible ONLY for Scope 2 load whose carrier nothing identified:
+            # declared, offered to no electricity, compared with nothing above.
+            "unidentified_carrier": {
+                "activity_ids": sorted(self.unidentified),
+                "instruments_not_applied": sorted(
+                    self.unidentified_eligible - self.applicable_ids),
+                # ...and those a residual mix would have priced, as electricity.
+                "residual_mix_not_applied": sorted(self.unidentified_residual),
+            },
             "reason": (
                 "a contractual instrument declares no coverage_kwh, so the volume "
                 "claimed over this inventory is unbounded and cannot be compared with "
@@ -593,10 +678,10 @@ def _removals_fingerprint(records) -> str:
 
 
 def financed_included_positions(positions, financed_as_of: Optional[str]):
-    """The positions that actually feed a run's Cat 15 figure — those at/before the
-    as_of cutoff (matching pcaf.portfolio_financed's `<= as_of`). This is the set the
-    staleness fingerprint must cover: a position dated AFTER the cutoff is not in the
-    filed figure, so adding/editing it must NOT mark the run stale."""
+    """The positions that actually feed a run's Cat 15 figure — those dated at/before the
+    as_of cutoff, compared as dates; pcaf.portfolio_financed selects with this, so the
+    figure and the staleness fingerprint cover one set. A position dated AFTER the cutoff
+    is not in the filed figure, so adding/editing it must NOT mark the run stale."""
     if not financed_as_of:
         return list(positions)
     cutoff = _parse_iso_date(financed_as_of)
@@ -640,9 +725,11 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 
     # The run's activity set — the SAME definition the staleness check uses.
     acts = activities_in_scope(db, organisation_id, period)
-    # In a period-scoped run an undatable row cannot be attributed to the period,
-    # so it is kept but bucketed as a data_error below (never silently dropped).
-    undatable = ({a.id for a in acts if _parse_iso_date(a.date) is None}
+    # In a period-scoped run a row with neither a date nor a window cannot be attributed
+    # to the period, so it is kept but bucketed as a data_error below (never silently
+    # dropped). A window places and prices a row that has no date.
+    undatable = ({a.id for a in acts
+                  if _parse_iso_date(a.date) is None and not window_declared(a)}
                  if period is not None else set())
 
     # Hoisted once per run (was an N+1 query inside the loop).
@@ -690,6 +777,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         consolidation_fingerprint=consolidation_fingerprint(approach, cons_reason, entities),
     )
     errors = []
+    # A line, pool or ratio that is not finite (1e308 L of diesel) refuses the run as it
+    # is flushed, before SQLite can bind a NaN as NULL; the except below rolls it back.
+    watch = guard_run(db, run)
     try:
         db.add(run)
         db.flush()  # assign run.id for the line-item FK
@@ -698,6 +788,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         total = 0.0          # location-based total (headline)
         total_market = 0.0   # dual reporting: Scope 2 swapped to market basis
         total_biogenic = 0.0 # ISO 14067: separate pool, never netted into totals
+        biogenic_undetermined = 0  # lines whose share of that pool is unknown
         dq_weighted_sum = 0.0  # emissions-weighted data-quality accumulator
         _p_start = _parse_iso_date(period.start_date) if period else None
         _p_end = _parse_iso_date(period.end_date) if period else None
@@ -715,11 +806,10 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # everywhere below — the emissions figure, the biogenic pool and the Scope 2
             # kWh must all be on the SAME prorated basis or the line contradicts itself.
             _frac, _cov = coverage_overlap(a, _p_start, _p_end)
-            # The EFFECTIVE date for period-sensitive pricing. When a share was prorated
-            # into this period, that share is the consumption occurring inside the overlap,
-            # so it must be priced with the overlap's own vintage — residual-mix year,
-            # spend base year and contractual-instrument matching alike.
-            _eff_date = _cov["overlap_start"] if _cov else a.date
+            # The EFFECTIVE date for period-sensitive pricing: the consumption's own
+            # vintage, read from the window whenever there is one (pricing_date) — the
+            # residual-mix year, spend base year, DQ year and instrument matching alike.
+            _eff_date, _eff_basis = pricing_date(a, _cov)
             _qty = (a.quantity * _frac) if a.quantity is not None else None
             per_gas = a.factor.has_gas_breakdown
             # Aggregate factors bake a GWP vintage into `value`, so a vintage
@@ -734,6 +824,12 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             if a.quantity is not None and a.quantity < 0:
                 run.data_errors += 1
                 errors.append({"activity_id": a.id, "error": "negative quantity"})
+                continue
+            # Location-based Scope 2 is the grid average, however the line was bound (CC-06).
+            _refused = location_refusal(a, scope_of(a.scope, a.category)[0])
+            if _refused:
+                run.data_errors += 1
+                errors.append({"activity_id": a.id, "error": _refused})
                 continue
 
             _pdate = _parse_iso_date(_eff_date)
@@ -844,6 +940,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 "quantity": _qty,
                 "quantity_as_recorded": a.quantity,
                 "temporal_proration": _cov,
+                "pricing_date": {"date": _eff_date, "basis": _eff_basis},
                 "calc_method": "per_gas" if per_gas else "aggregate",
                 # GHG Protocol Scope 3 method hierarchy + LCA system boundary —
                 # the lineage an assurer needs to check for double counting and
@@ -876,20 +973,33 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # with a raw convert() of the recorded spend. Across currencies that is not
             # merely a different number: convert() has no rate for GBP->USD and raises,
             # and the comment claiming it "cannot fail here" was reasoning about the
-            # NON-spend path only. Latent today (nothing loads a spend factor carrying
-            # kg_co2_biogenic) and wrong the moment one does.
-            if a.factor.kg_co2_biogenic is not None and math.isfinite(a.factor.kg_co2_biogenic):
+            # NON-spend path only. It was latent while no loader could store
+            # kg_co2_biogenic; the generic loader's column now loads one on any factor.
+            #
+            # A factor of biogenic origin with NO figure (services/biogenic) leaves the
+            # line's share unknown, and with it the pool: never 0.0, which would say the
+            # fuel burned released no biogenic CO2. The reason is frozen on the line.
+            _bio_per_unit, _bio_reason = factor_biogenic(a.factor)
+            if _bio_per_unit is not None:
                 if spend_steps is not None:
                     qty_fu = spend_steps["amount_in_factor_currency"]
                 else:
                     qty_fu = convert(_qty, a.unit, a.factor.unit)
                 # Weighted too, or the ISO 14067 biogenic pool would sit on a different
                 # (gross) basis from the consolidated total reported beside it.
-                biogenic_gross = qty_fu * a.factor.kg_co2_biogenic
+                biogenic_gross = qty_fu * _bio_per_unit
                 biogenic = biogenic_gross * _w
                 detail["biogenic_co2e_gross"] = biogenic_gross
                 detail["biogenic_co2e"] = biogenic
                 total_biogenic += biogenic
+            elif _bio_reason is not None:
+                detail["biogenic_co2e_gross"] = None
+                detail["biogenic_co2e_reason"] = _bio_reason
+                # 0 x an unknown is exactly 0: a line weighted out of the consolidation
+                # adds nothing to the consolidated pool, whatever its figure.
+                detail["biogenic_co2e"] = 0.0 if _w == 0 else None
+                if _w != 0:
+                    biogenic_undetermined += 1
 
             # Scope classification: explicit declaration > category rule > flagged default.
             # An unrecognised category defaults to Scope 3 but records scope_source
@@ -902,13 +1012,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # assumed-scope caveat disappeared from the summary (a reader could no longer
             # tell a preparer's declaration from a machine guess), and no later
             # SCOPE_RULES entry could ever reach the activity again.
-            _cat = (a.category or "").lower()
-            if a.scope:
-                scope, scope_source = a.scope, "explicit"
-            elif _cat in SCOPE_RULES:
-                scope, scope_source = SCOPE_RULES[_cat], "category_rule"
-            else:
-                scope, scope_source = "3", "assumed_scope3"
+            scope, scope_source = scope_of(a.scope, a.category)
             detail["scope_source"] = scope_source
             # IFRS S2 ¶29(a)(iv) per-entity Scope 1 / Scope 2 split. Uses the same
             # WEIGHTED (consolidated) co2e that feeds `total` — the location basis, to
@@ -955,7 +1059,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # line resting on none carries no key, so its lineage is unchanged.
             _declared_by = line_declarers(
                 a, scope_source=scope_source, ghgp_category_source=ghgp_src,
-                window_used=(period is not None and window_declared(a)))
+                window_used=window_declared(a))
             if _declared_by:
                 detail["declared_by"] = _declared_by
             line_items.append(EmissionLineItem(
@@ -982,7 +1086,12 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 # appear twice across the location+market lineage pair.
                 market_detail.pop("biogenic_co2e", None)
                 market_detail.pop("biogenic_co2e_gross", None)
-                is_electricity = (a.category or "").lower() == "electricity"
+                market_detail.pop("biogenic_co2e_reason", None)
+                # Electricity by what prices it: the activity's category, or the bound
+                # factor's identity (services/energy_carrier.py). The literal category
+                # 'electricity' alone left 'UK electricity' and a grid-factor line out.
+                _carrier = energy_carrier(a.category, a.factor.category, a.factor.subcategory)
+                is_electricity = _carrier == ELECTRICITY
                 # NOT `and instruments`: an org holding ZERO contractual instruments is
                 # exactly the population whose ENTIRE market figure was the location
                 # figure, and the residual mix has to reach them or the fix is dead code
@@ -1017,6 +1126,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                         market_detail = {**detail, **alloc}
                         market_detail.pop("biogenic_co2e", None)
                         market_detail.pop("biogenic_co2e_gross", None)
+                        market_detail.pop("biogenic_co2e_reason", None)
                         # The grid rate is frozen for the FIRST time here: it was derived
                         # and thrown away before, which is exactly why the understatement
                         # a legacy run carries cannot be quantified after the fact.
@@ -1086,11 +1196,25 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                         market_detail["method_basis"] = "grid_average_fallback"
                         market_detail["fallback_reason"] = str(exc)
                         _b["unpriceable_lines"] += 1
+                elif _carrier is None:
+                    # Not "not electricity": nothing names this line's carrier. Priced at
+                    # the grid average as before, but said so, and any instrument that
+                    # would have covered it is reported (pool.note_unidentified).
+                    market_detail["method_basis"] = "grid_average_fallback"
+                    market_detail["fallback_reason"] = (
+                        "scope 2 energy carrier not identified: neither the activity "
+                        "category nor the bound factor names electricity, heat, steam, "
+                        "cooling or a fuel, so no electricity instrument was applied")
+                    # As electricity it would take the residual mix where one is published,
+                    # and where its market or year is unknown that cannot be ruled out.
+                    _adate = _parse_iso_date(_eff_date)
+                    _mk, _yr = market_key(a.geo), (_adate.year if _adate else None)
+                    pool.note_unidentified(a.id, _eff_date, a.geo, not (_mk and _yr) or (
+                        _residual_for(_mk, _yr).get("rate") is not None))
                 else:
                     market_detail["method_basis"] = "grid_average_fallback"
-                    if not is_electricity:
-                        market_detail["fallback_reason"] = \
-                            "non-electricity scope 2: electricity instruments not applicable"
+                    market_detail["fallback_reason"] = \
+                        "non-electricity scope 2: electricity instruments not applicable"
                 market_co2e = market_co2e_gross * _w
                 market_detail["consolidation"] = {
                     **detail["consolidation"],
@@ -1108,7 +1232,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         db.add_all(line_items)
         run.total_co2e = total
         run.total_co2e_market = total_market
-        run.total_biogenic_co2e = total_biogenic
+        run.total_biogenic_co2e = None if biogenic_undetermined else total_biogenic
         # Emissions-weighted data-quality score (1 best .. 5 worst); 0.0 = no data.
         run.data_quality_score = round(dq_weighted_sum / total, 3) if total else 0.0
         run.notes = json.dumps(errors)
@@ -1310,7 +1434,8 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         if include_financed is None:
             include_financed = len(all_positions) > 0
         if include_financed:
-            period_end = period.end_date if period is not None else None
+            from .dates import stored_day     # a kept legacy period end, as its day
+            period_end = stored_day(period.end_date) if period is not None else None
             as_of = financed_as_of or period_end
             pf = portfolio_financed(db, organisation_id,
                                     include_scope3=financed_include_scope3, as_of=as_of)
@@ -1375,8 +1500,10 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         # occur WITHIN the boundary, so each is weighted by the SAME entity share the
         # emissions use (else net = consolidated emissions - gross removals mixes bases).
         from ..models import RemovalRecord, RunRemovalLine
+        # A VOIDED record was entered by mistake (POST /removals/{id}/void): in no run.
         rq = db.query(RemovalRecord).filter(
-            RemovalRecord.organisation_id == organisation_id)
+            RemovalRecord.organisation_id == organisation_id,
+            RemovalRecord.voided_at.is_(None))
         if reporting_period_id is not None:
             rq = rq.filter(RemovalRecord.reporting_period_id == reporting_period_id)
         rem = rq.order_by(RemovalRecord.id).all()
@@ -1384,9 +1511,11 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             include_removals = len(rem) > 0
         if include_removals:
             run.removals_lsrg_version = LSRG_VERSION      # the dimension WAS evaluated
-            rem_as_of = removals_as_of or (period.end_date if period is not None else None)
-            included_rem = [r for r in rem
-                            if rem_as_of is None or (r.as_of_date or "") <= rem_as_of]
+            from .dates import stored_day     # a kept legacy period end, as its day
+            from .removals import counted_by_as_of      # by day, as the gate's R5 reads it
+            rem_as_of = removals_as_of or (stored_day(period.end_date) if period is not None
+                                           else None)
+            included_rem = counted_by_as_of(rem, rem_as_of)[0]
             if rem and not included_rem:
                 # FALSE-ZERO GUARD: an as_of that excludes every record must NOT freeze
                 # a fabricated clean zero. Leave None so the gate blocks (R2).
@@ -1477,6 +1606,8 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
     except Exception:
         db.rollback()
         raise
+    finally:
+        watch.stop()
 
     db.refresh(run)
     return run

@@ -137,6 +137,8 @@ ROUTES = {
         {"factor_id": t.factor, "activity_ids": str(t.kg_activity)}, None),
     ("POST", "/hourly/certificates/{certificate_id}/retire"): lambda t: (
         {"certificate_id": t.certificate, "reporting_period_id": t.period}, None),
+    ("POST", "/hourly/certificates/{certificate_id}/withdraw"): lambda t: (
+        {"certificate_id": t.certificate}, {"reason": "Registered with the wrong window."}),
     ("POST", "/hourly/meters"): lambda t: ({"metering_point": "M2", "entity_id": t.entity},
                                            None),
     ("POST", "/hourly/meters/{meter_id}/retire"): lambda t: (
@@ -151,6 +153,10 @@ ROUTES = {
          "base_year": 2025, "target_year": 2030, "target_reduction_pct": 0.42}, None),
     ("POST", "/credits/{credit_id}/retire"): lambda t: ({"credit_id": t.credit,
                                                          "run_id": t.run}, None),
+    ("POST", "/credits/{credit_id}/void"): lambda t: (
+        {"credit_id": t.credit}, {"reason": "The serial was typed from another holding."}),
+    ("POST", "/removals/{removal_id}/void"): lambda t: (
+        {"removal_id": t.removal}, {"reason": "Entered twice from the same meter export."}),
     ("DELETE", "/activities/{activity_id}"): lambda t: ({"activity_id": t.activity}, None),
     ("DELETE", "/hourly/loads/{load_id}"): lambda t: ({"load_id": t.load}, None),
 }
@@ -419,7 +425,12 @@ def test_an_id_past_the_widest_key_is_the_same_404(env):
         for case in (("POST", "/calculate/run", "reporting_period_id"),
                      ("POST", "/removals", "reporting_period_id"),
                      ("POST", "/removals", "entity_id"),
-                     ("POST", "/removals", "reverses_record_id")):
+                     ("POST", "/removals", "reverses_record_id"),
+                     ("POST", "/removals/{removal_id}/void", "removal_id"),
+                     ("POST", "/credits/{credit_id}/void", "credit_id"),
+                     ("POST", "/credits/{credit_id}/retire", "credit_id"),
+                     ("POST", "/credits/{credit_id}/retire", "run_id"),
+                     ("POST", "/targets", "base_run_id")):
             fv = _value(*case, env.a)
             foreign, past = (_ask(c, *case, v, env.b) for v in (fv, 2 ** 63))
             if foreign.status_code != 404 or not _same(foreign, past, fv, 2 ** 63):

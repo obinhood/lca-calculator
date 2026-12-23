@@ -356,6 +356,13 @@ def readiness_assessment(db: Session, run: CalculationRun) -> dict:
         # `is False` on purpose: None means "could not be decided" (an unbounded
         # contractual instrument), and an undecided claim does not pass.
         s2_ok, s2_why = cov.get("over_declared") is False, cov.get("reason", "")
+        # Nor does Scope 2 load whose carrier nothing identified, where a certificate or
+        # the residual mix would price it as electricity (CC-05): the renderers' shared
+        # gate blocks on it, and readiness is not looser than they are.
+        from .instruments import unidentified_carrier_blocker
+        carrier_blocker = unidentified_carrier_blocker(cov)
+        if carrier_blocker:
+            s2_ok, s2_why = False, carrier_blocker
     elif (s2.get("kwh_contractual") or 0.0) > 0:
         s2_ok, s2_why = False, ("run was frozen before the over-declaration check "
                                 "existed and did apply contractual instruments — "

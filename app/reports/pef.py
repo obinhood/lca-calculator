@@ -27,6 +27,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from ..services.biogenic import carry
 from ..services.lca import compute_assessment
 
 # PEF is a PRODUCT method. These are the product-footprint standards on the platform; a
@@ -152,6 +153,7 @@ def pef_report(db: Session, organisation_id: int, assessment_id: int) -> dict:
                                     "(GWP-total) category, which also includes GWP-biogenic "
                                     "and GWP-land-use-change",
         "biogenic_co2_kg_separate": r.get("biogenic_co2_kg_separate", 0.0),
+        **carry(r, "biogenic_co2_kg_separate_reason"),     # None is never shown as 0
         "not_produced": _NOT_PRODUCED,
         "methodology": (
             f"EF 3.1 impact-category structure over LCA assessment #{a.id}; {a.gwp_set} "

@@ -4,7 +4,7 @@ whose organisational boundary is unresolved or has moved, as every sibling rende
 `scope3_inventory_report` added only the Scope 3 completeness and scope-declaration gates.
 Measured on the tree this was fixed on: with one Cat 6 hotel stay that no factor prices
 beside a priced flight, the run was PARTIAL at 75% coverage and the statement was
-disclosure_ready with blockers [], publishing Cat 6 at 2,200 kg (the flight alone) while
+disclosure_ready with blockers [], publishing Cat 6 at the flight alone while
 IFRS S2 refused the same run. After a post-run upload (STALE) and a post-run change of
 consolidation approach it stayed ready too.
 
@@ -14,11 +14,12 @@ issb_s2_report's do. The claims stream's shared run-integrity gate was not on ma
 this was written, so the checks follow issb_s2_report's.
 
 Each case varies one cause against CTRL, which stays ready:
-  flight 20,000 pkm long-haul economy x 0.110 kg/pkm = 2,200 kg in Cat 6.
+  flight 20,000 pkm long-haul economy x 0.1099972 kg/pkm = 2,199.944 kg in Cat 6.
 """
 import pytest
 
-from tests.report_gates_util import EQUITY, METHOD, api, seeded  # noqa: F401  (fixtures)
+from tests.report_gates_util import (  # noqa: F401  (fixtures)
+    EQUITY, FLIGHT_LONG_KG_PER_PKM, METHOD, api, seeded)
 
 
 def _org(api, name, hotel=False):  # noqa: F811
@@ -42,7 +43,7 @@ def _org(api, name, hotel=False):  # noqa: F811
 def _inventory(org, run):
     inv = org.report("scope3_inventory", run_id=run)
     cat6 = inv["scope3"]["categories"]["6"]
-    assert cat6["co2e_kg"] == pytest.approx(20000 * 0.110)
+    assert cat6["co2e_kg"] == pytest.approx(20000 * FLIGHT_LONG_KG_PER_PKM)
     return inv
 
 

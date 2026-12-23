@@ -174,6 +174,14 @@ class Derivation:
 
     def build(self, stated: Optional[float] = None) -> dict:
         """Finish the derivation, checking it against the figure actually reported."""
+        lost = [str(t["label"]) for t in self.terms
+                if isinstance(t["value"], float) and not math.isfinite(t["value"])]
+        if self.operation != BLOCKED and (lost or (
+                isinstance(stated, float) and not math.isfinite(stated))):
+            # "inf + 0" reproduces nothing, and inf == inf would tick it as reconciling.
+            return blocked(self.figure, f"{', '.join(lost) or 'the stated figure'} is not "
+                           f"a finite number (infinite, or not a number), so no working "
+                           f"can reproduce it", reported=stated, unit=self.unit)
         computed = self._compute()
         # NOT defaulted to `computed`: doing so made the derivation certify its own
         # output, and printed a `reported` value the report does not publish (a run with
