@@ -1300,11 +1300,20 @@ def _visible_factor(db: Session, org: Organisation, factor_id: int) -> EmissionF
 
 
 def _refuse_a_withdrawn_footprint(db: Session, factor: Optional[EmissionFactor]) -> None:
-    """409, before any write, when `factor` carries a PACT figure its supplier has since
-    withdrawn (services/pact_factor.withdrawn_footprint), naming what replaced it."""
+    """409 when `factor` carries a PACT figure its supplier has since withdrawn
+    (services/pact_factor.withdrawn_footprint), naming what replaced it.
+
+    Call it with the binding SET and not yet committed: it flushes, then looks, so the look
+    is taken under this transaction's write (`withdrawn_footprint(lock=True)`). A correction
+    committing meanwhile is then either seen here, or waits for this commit and has its own
+    release see the binding. On refusal the binding is rolled back. (add_lca_item looks
+    before it writes: an assessment re-checks every item each time it is computed.)
+    """
     from .services.pact_factor import withdrawn_footprint
-    w = withdrawn_footprint(db, factor)
+    db.flush()
+    w = withdrawn_footprint(db, factor, lock=True)
     if w is not None:
+        db.rollback()
         _refuse(409, w["reason"], **{k: v for k, v in w.items() if k != "reason"})
 
 
@@ -1323,12 +1332,13 @@ def approve_mapping(activity_id: int,
     a = _get_own_activity(db, org, activity_id)
     if a.mapping_status != "needs_review" or a.suggested_factor_id is None:
         raise HTTPException(status_code=400, detail="activity is not awaiting review")
-    # Suggested while its footprint was Active; approving it now would bind a withdrawn figure.
-    _refuse_a_withdrawn_footprint(db, a.suggested_factor)
+    suggested = a.suggested_factor
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = a.suggested_factor_id
     a.mapping_status = "approved"
+    # Suggested while its footprint was Active; approving it now would bind a withdrawn figure.
+    _refuse_a_withdrawn_footprint(db, suggested)
     _audit(db, a, "approved", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)
@@ -1344,12 +1354,12 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     org = principal.org
     a = _get_own_activity(db, org, activity_id)
     factor = _visible_factor(db, org, factor_id)
-    _refuse_a_withdrawn_footprint(db, factor)
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
+    _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)

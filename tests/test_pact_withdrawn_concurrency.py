@@ -15,11 +15,12 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
-from app.database import Base
+from app.database import Base, SessionLocal
 from app.models import ActivityRecord, MappingAuditEvent, Organisation
 from tests.test_pact_factor import _activity, _doc
 
 UNHELD = "ffffffff-0000-4000-8000-000000000000"     # a footprint this tenant never held
+FIRST_WRITE = ("UPDATE ACTIVITIES", "INSERT INTO MAPPING_AUDIT_EVENTS")
 
 
 @pytest.fixture
@@ -27,7 +28,9 @@ def live(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}",
                            connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
-    Session = sessionmaker(bind=engine)
+    # Configured as the application's own sessions are (autoflush OFF): a path that must
+    # flush before it looks has to do so itself, as it does in production.
+    Session = sessionmaker(**{**SessionLocal.kw, "bind": engine})
 
     def override():
         s = Session()
@@ -49,9 +52,9 @@ def live(tmp_path):
 
 @contextmanager
 def before_first(engine, starts, action, *, has=(), lacks=()):
-    """Run `action` once, just before the first statement that starts with `starts`,
-    contains every string in `has` and none in `lacks` (whitespace-folded, upper case).
-    Yields a list that holds what `action` returned once it has fired."""
+    """Run `action` once, just before the first statement that starts with `starts` (a
+    string, or a tuple of them), contains every string in `has` and none in `lacks`
+    (whitespace-folded, upper case). Yields a list holding what `action` returned."""
     fired = []
 
     def hook(conn, cursor, statement, params, context, executemany):
@@ -179,3 +182,86 @@ def test_the_control_with_nothing_racing_releases_once(live):
     assert _post(live, "/calculate/run").status_code == 200
     assert _post(live, "/calculate/run").status_code == 200
     assert [e[0] for e in _journal(live, aid)] == ["unmapped"]
+
+
+# --- a person's binding that loses the race to the correction ------------------------------
+
+def _upload(live, line):
+    import io
+    csv = f"date,category,subcategory,description,quantity,unit,geo\n{line}\n".encode()
+    r = live["client"].post("/activities/upload_csv", headers=live["hdr"],
+                            files={"file": ("a.csv", io.BytesIO(csv), "text/csv")})
+    assert r.status_code == 200, r.text
+    with live["Session"]() as db:
+        return db.query(ActivityRecord.id).filter(
+            ActivityRecord.description == line.split(",")[3]).one()[0]
+
+
+def _a_person_binds(live, path):
+    """Footprint A materialised, a line, and the call by which a person binds the line to
+    A's factor: (A, A's factor, the line, the call, the journal action it writes)."""
+    if path == "approve":           # suggested while A is Active: the only polymer factor
+        a, fa = _materialised(live, category="polymer")
+        aid = _upload(live, "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
+        with live["Session"]() as db:
+            assert db.get(ActivityRecord, aid).suggested_factor_id == fa
+        return a, fa, aid, (lambda: _post(live, f"/mappings/{aid}/approve")), "approved"
+    a, fa = _materialised(live)
+    aid, _ = _purchase(live)
+    if path == "bind":
+        return a, fa, aid, (lambda: _post(live, f"/pact/factors/{fa}/bind",
+                                          activity_ids=str(aid))), "pact_bound"
+    return a, fa, aid, (lambda: _post(live, f"/mappings/{aid}/override",
+                                      factor_id=fa)), "overridden"
+
+
+@pytest.mark.parametrize("superseded", [True, False], ids=["superseded", "control"])
+@pytest.mark.parametrize("path", ["bind", "override", "approve"])
+def test_a_binding_written_after_the_correction_committed_is_refused(live, path, superseded):
+    """The path looked while A was Active; the correction commits before the path writes.
+    Its own release looked before the binding existed and found nothing, so a binding
+    committed now would rest on the withdrawn figure with nothing left to release it.
+    The path looks again under its own write, and refuses. Control: the second import
+    corrects a footprint this tenant never held, so A stays Active and the binding holds."""
+    a, fa, aid, call, action = _a_person_binds(live, path)
+    before = _row(live, aid)
+    # Before the path's FIRST write, whichever the flush emits first.
+    with before_first(live["engine"], FIRST_WRITE,
+                      lambda: _import(live, _correction(a, superseded))) as fired:
+        r = call()
+    assert fired, "the correction never ran"
+    assert fired[0]["bindings_released"] == 0       # it looked before the binding existed
+    if not superseded:
+        assert r.status_code == 200, r.text
+        assert _row(live, aid)[0] == fa
+        return
+    assert r.status_code == 409, (r.status_code, r.text)
+    ctx = r.json()["error"]["context"]
+    assert (ctx["pf_id"], ctx["superseded_by"]) == (a["pf_id"], [fired[0]["pf_id"]]), ctx
+    assert _row(live, aid) == before
+    assert [e for e in _journal(live, aid) if e[0] == action] == []
+    run = _post(live, "/calculate/run")
+    assert run.status_code == 200 and _priced_by_supplier(run.json()) is None, run.text
+
+
+def test_the_look_under_a_write_share_locks_the_footprint_on_postgresql(live):
+    """SQLite admits one writer, so there the flush alone makes the second look atomic.
+    PostgreSQL locks rows: without FOR SHARE a correction's UPDATE of the footprint would
+    not wait for the binding's commit. Control: the look before a write takes no lock."""
+    from sqlalchemy.dialects import postgresql
+
+    from app.models import EmissionFactor
+    from app.services.pact_factor import withdrawn_footprint
+    _, fa = _materialised(live)
+    with live["Session"]() as db:
+        factor = db.get(EmissionFactor, fa)
+        seen = []
+        event.listen(db, "do_orm_execute", lambda state: seen.append(
+            str(state.statement.compile(dialect=postgresql.dialect()))))
+        looks = {}
+        for lock in (True, False):
+            seen.clear()
+            assert withdrawn_footprint(db, factor, lock=lock) is None
+            looks[lock] = [s for s in seen if "product_footprints" in s]
+    assert looks[True] and all(s.rstrip().endswith("FOR SHARE") for s in looks[True]), looks
+    assert looks[False] and not any("FOR SHARE" in s for s in looks[False]), looks

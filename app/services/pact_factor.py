@@ -233,6 +233,11 @@ def materialise(db: Session, row: ProductFootprint, *,
     }
 
 
+def _refused_as_withdrawn(withdrawn: dict) -> dict:
+    return {"bound": 0, "activity_ids": [], "skipped": [], "withdrawn": withdrawn,
+            "reason": f"nothing was bound: {withdrawn['reason']}"}
+
+
 def bind_activities(db: Session, organisation_id: int, factor_id: int,
                     activity_ids: list, *, actor=None, actor_user_id=None) -> dict:
     """Bind activities to a materialised supplier factor: all of them, or none. Any
@@ -257,8 +262,7 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     # The footprint first: a withdrawn figure refuses the whole batch, whatever the units.
     withdrawn = withdrawn_footprint(db, factor)
     if withdrawn is not None:
-        return {"bound": 0, "activity_ids": [], "skipped": [], "withdrawn": withdrawn,
-                "reason": f"nothing was bound: {withdrawn['reason']}"}
+        return _refused_as_withdrawn(withdrawn)
 
     # ALL OR NOTHING: every activity is checked before any is bound. The buyer named
     # these purchases as this supplier's product; binding some leaves that decision half
@@ -303,6 +307,13 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
                from_status=prev_status, actor=actor, actor_user_id=actor_user_id,
                note=f"bound to PACT footprint {factor.version}", commit=False)
         bound.append(a.id)
+    # AND AGAIN UNDER THE WRITE: the look above ran before anything was written, and a
+    # correction committing since would otherwise leave this batch on the withdrawn figure.
+    db.flush()
+    withdrawn = withdrawn_footprint(db, factor, lock=True)
+    if withdrawn is not None:
+        db.rollback()
+        return _refused_as_withdrawn(withdrawn)
     db.commit()
     return {"bound": len(bound), "activity_ids": bound,
             "skipped": skipped,
@@ -349,7 +360,8 @@ def _successors(db: Session, organisation_id: int, row: ProductFootprint) -> lis
     return [r for r in rows if me in _ids_of(r.preceding_pf_ids)]
 
 
-def withdrawn_footprint(db: Session, factor: Optional[EmissionFactor]) -> Optional[dict]:
+def withdrawn_footprint(db: Session, factor: Optional[EmissionFactor], *,
+                        lock: bool = False) -> Optional[dict]:
     """Why a materialised PACT factor may no longer price a line, or None if it may.
 
     None for any factor that is not a PACT factor, and for a PACT factor whose received
@@ -362,13 +374,23 @@ def withdrawn_footprint(db: Session, factor: Optional[EmissionFactor]) -> Option
       superseded_by  the footprints naming it in precedingPfIds, v3's own link
       current        the Active footprints reached through those: what to bind instead
       reason         one sentence, for a refusal or a journal note
+
+    ``lock=True`` is for a caller that has FLUSHED the binding it is about to commit, so
+    that the look is taken under its write. The Active footprint is then share-locked
+    (PostgreSQL ``FOR SHARE``; SQLite admits one writer at a time anyway), and a correction
+    cannot deprecate it before that commit: it waits, and its own release then sees the
+    binding. Looked at before the write instead, a correction committing in between left
+    the binding on the withdrawn figure, its release having looked before it existed.
     """
     if factor is None or factor.source != PACT_FACTOR_SOURCE:
         return None
     pf = ProductFootprint
     same = (pf.organisation_id == factor.organisation_id, pf.direction == "received",
             func.lower(pf.pf_id) == func.lower(literal(factor.version)))
-    if db.query(pf.id).filter(*same, pf.status == "Active").first() is not None:
+    held = db.query(pf.id).filter(*same, pf.status == "Active")
+    if lock:
+        held = held.with_for_update(read=True)
+    if held.first() is not None:
         return None
     row = db.query(pf).filter(*same).order_by(pf.id).first()
     out = {"factor_id": factor.id, "pf_id": row.pf_id if row else factor.version,
