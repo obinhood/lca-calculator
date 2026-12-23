@@ -8,6 +8,7 @@ from ..services.sbti import (
     financed_comparable, financed_included,
     run_scoped_emissions_kg, linear_pathway, assess_ambition,
 )
+from ..services.sbti_criteria import scope3_evidence
 from ..services.boundary import base_year_recalculation
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import (
@@ -17,8 +18,12 @@ from ..services.comparability import (
 
 def sbti_report(db: Session, organisation_id: int, target_id: int,
                 current_run_id: Optional[int] = None,
-                current_year: Optional[int] = None) -> dict:
+                current_year: Optional[int] = None,
+                submission_year: Optional[int] = None) -> dict:
     """Pathway, minimum-ambition check, and trajectory vs actuals for one target.
+
+    `submission_year` is the year the target was or will be submitted for validation:
+    the near-term timeframe criterion (C13) counts from it, and it is not stored.
 
     Both years in play are ASSERTIONS about when a run's emissions occurred —
     `target.base_year` about the base run, `current_year` about the current run — and both
@@ -73,9 +78,16 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
     base_kg = run_scoped_emissions_kg(db, base_run.id, target.scope_coverage)
     base_t = base_kg / 1000.0
     target_t = base_t * (1.0 - target.target_reduction_pct)
+    # Every criterion the cited clauses set, each a named result (services/sbti_criteria).
+    # Scope 3 coverage (C4) reads the BASE run's scope split and the organisation's other
+    # targets, since coverage is met company-wide (NT fn 27).
     ambition = assess_ambition(target.target_reduction_pct, target.base_year,
                                target.target_year, target.ambition,
-                               target_type=target.target_type)
+                               target_type=target.target_type,
+                               scope_coverage=target.scope_coverage,
+                               submission_year=submission_year,
+                               scope3_evidence=scope3_evidence(db, organisation_id, target,
+                                                               base_run))
 
     trajectory = None
     current = None

@@ -157,7 +157,8 @@ def _b_sbti(db, org, p):
     if tid is None:
         raise ValueError("target_id is required for an SBTi report")
     return sbti_report(db, org, tid, current_run_id=_p(p, "current_run_id", _int),
-                       current_year=_p(p, "current_year", _int))
+                       current_year=_p(p, "current_year", _int),
+                       submission_year=_p(p, "submission_year", _int))
 
 def _b_14064_2(db, org, p):
     from .iso_14064_2 import iso_14064_2_report

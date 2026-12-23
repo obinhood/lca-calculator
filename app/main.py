@@ -5611,9 +5611,14 @@ def create_target(name: str = Query(...), target_type: str = Query(...),
 @app.get("/reports/sbti")
 def get_sbti_report(target_id: int = Query(...), current_run_id: Optional[int] = None,
                     current_year: Optional[int] = None,
+                    submission_year: Optional[int] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+    """`submission_year`: the year the target was or will be submitted for validation,
+    from which the near-term timeframe criterion (C13) counts. Not stored; without it
+    that criterion is undetermined unless the target year is 2030 (R7)."""
     return JSONResponse(with_guidance(sbti_report(db, org.id, target_id, current_run_id=current_run_id,
-                                    current_year=current_year)))
+                                    current_year=current_year,
+                                    submission_year=submission_year)))
 
 
 @app.post("/credits")
