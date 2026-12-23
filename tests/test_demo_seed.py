@@ -337,6 +337,30 @@ def test_a_second_click_for_the_same_organisation_doubles_nothing(shared):
         "mapping_audit_events": len(main_mod._DEMO_ACTIVITIES)}
 
 
+def test_loading_the_sample_again_after_deleting_its_load_restores_it_once(shared):
+    """seed_hourly read 'no load' as 'nothing hourly seeded', so after the sample's meter
+    was deleted it wrote the same certificates again: under the old fixed references the
+    database refused them (500), and under any reference not seen before the organisation
+    would hold the day's certificates twice."""
+    client, path = shared
+    org_id, hdr = _org(client, "Alpha")
+    first = client.post("/demo/seed", headers=hdr)
+    assert first.status_code == 200, first.text
+    fy = first.json()["also_seeded"]["reporting_period"]["id"]
+    hourly = client.get("/reports/hourly_scope2", headers=hdr,
+                        params={"reporting_period_id": fy}).json()
+    gone = client.delete("/hourly/loads", headers=hdr, params={"metering_point": "HQ"})
+    assert gone.status_code == 200, gone.text
+    assert _rows_of(path, org_id)["hourly_loads"] == 0
+
+    again = client.post("/demo/seed", headers=hdr)
+    assert again.status_code == 200, again.text
+    rows = _rows_of(path, org_id)
+    assert (rows["hourly_loads"], rows["granular_certificates"]) == (24, 11)
+    assert client.get("/reports/hourly_scope2", headers=hdr,
+                      params={"reporting_period_id": fy}).json() == hourly
+
+
 def _fail_after(real, call):
     """`real`, except that its `call`-th invocation does its work and THEN raises: the
     step has written what it writes before it fails."""
@@ -385,3 +409,36 @@ def test_a_seed_that_fails_at_any_step_leaves_nothing_and_says_where(
     monkeypatch.undo()
     assert client.post("/demo/seed", headers=hdr).status_code == 200
     assert _rows_of(path, org_id)["calculation_runs"] == 2
+
+
+def test_a_certificate_reference_another_organisation_holds_refuses_the_whole_seed(
+        shared, tmp_path):
+    """Any tenant can register a certificate under any reference. One holding a reference
+    the seed would give this organisation is refused BY NAME, and nothing is loaded: the
+    guard against a certificate claimed twice is kept, never worked around."""
+    client, path = shared
+    _bravo_id, bravo = _org(client, "Bravo")
+    org_id, hdr = _org(client, "Alpha")
+    # Which references the seed gives Alpha, MEASURED: seed Alpha in a scratch copy of
+    # this database, where it has the same id, and read what it was given.
+    scratch = tmp_path / "scratch.db"
+    shutil.copy(path, scratch)
+    with _api_over(scratch) as dry:
+        assert dry.post("/demo/seed", headers=hdr).status_code == 200
+    refs = [r for (r,) in _sql(scratch, "SELECT issuer || '/' || certificate_ref FROM "
+                                        "granular_certificates WHERE organisation_id = ? "
+                                        "ORDER BY production_start", org_id)]
+    assert len(refs) == 11
+    issuer, ref = refs[5].split("/", 1)
+    taken = client.post("/hourly/certificates", headers=bravo, params={
+        "issuer": issuer, "certificate_ref": ref,
+        "production_start": "2025-06-15T12:00:00", "production_end": "2025-06-15T13:00:00",
+        "kwh": 1.0, "grid_region": "GB"})
+    assert taken.status_code == 200, taken.text
+    before = _everything(path)
+
+    r = client.post("/demo/seed", headers=hdr)
+    assert _everything(path) == before
+    assert r.status_code == 409, r.text
+    assert f"{issuer}/{ref}" in r.json()["detail"] and "nothing" in r.json()["detail"], \
+        r.json()

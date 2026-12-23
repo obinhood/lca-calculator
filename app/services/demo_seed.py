@@ -83,6 +83,14 @@ class SampleDataNotLoaded(Exception):
         self.status, self.message, self.context = status, message, context
 
 
+class CertificateHeldElsewhere(Exception):
+    """A reference the sample gives this organisation is held by another one."""
+
+    def __init__(self, refs: list):
+        super().__init__(", ".join(refs))
+        self.refs = refs
+
+
 class _StepFailed(Exception):
     def __init__(self, step: str):
         super().__init__(f"the sample data failed at {step}")
@@ -129,24 +137,43 @@ def ensure_prior_period(db: Session, organisation_id: int) -> ReportingPeriod:
 
 
 def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
-    """One metered day with certificates and grid intensity, for hourly Scope 2."""
+    """One metered day with certificates and grid intensity, for hourly Scope 2.
+
+    An organisation with no hourly load may still hold the day's certificates: deleting
+    the sample meter's load (DELETE /hourly/loads) leaves the certificates it was matched
+    against. Those it already holds are not written again. One held by ANOTHER
+    organisation is refused by name (CertificateHeldElsewhere), never worked around: the
+    reference is what stops a certificate being counted twice.
+    """
     if db.query(HourlyLoad).filter(
             HourlyLoad.organisation_id == organisation_id).first() is not None:
         return {"seeded": False, "reason": "hourly data already present"}
+
+    certs = {demo_certificate_ref(organisation_id, h): h
+             for h, kwh in enumerate(_CERT_KWH) if kwh > 0}
+    holders = db.query(GranularCertificate.certificate_ref,
+                       GranularCertificate.organisation_id).filter(
+        GranularCertificate.issuer == DEMO_ISSUER,
+        GranularCertificate.certificate_ref.in_(sorted(certs))).all()
+    elsewhere = sorted(f"{DEMO_ISSUER}/{ref}" for ref, org in holders
+                       if org != organisation_id)
+    if elsewhere:
+        raise CertificateHeldElsewhere(elsewhere)
+    # Only this organisation's: another's holding is never "already have it".
+    held = {ref for ref, org in holders if org == organisation_id}
 
     for h, kwh in enumerate(_LOAD_KWH):
         db.add(HourlyLoad(organisation_id=organisation_id, metering_point="HQ",
                           hour_start=_hour(h), kwh=float(kwh), grid_region=DEMO_REGION,
                           source_file="demo"))
-    for h, kwh in enumerate(_CERT_KWH):
-        if kwh <= 0:
+    for ref, h in certs.items():
+        if ref in held:
             continue
         db.add(GranularCertificate(
-            organisation_id=organisation_id, issuer=DEMO_ISSUER,
-            certificate_ref=demo_certificate_ref(organisation_id, h),
+            organisation_id=organisation_id, issuer=DEMO_ISSUER, certificate_ref=ref,
             production_start=_hour(h), production_end=_hour(h + 1) if h < 23
             else f"{DEMO_YEAR}-06-16T00:00:00",
-            kwh=float(kwh), technology="solar", grid_region=DEMO_REGION,
+            kwh=float(_CERT_KWH[h]), technology="solar", grid_region=DEMO_REGION,
             kg_co2e_per_kwh=0.0,
             retired_at=f"{DEMO_YEAR + 1}-01-15T00:00:00",
             retired_for_period_id=period_id))
@@ -313,12 +340,19 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
         with one_transaction(db) as s:
             return _load(s, organisation_id, activities)
     except _StepFailed as failed:
+        cause = failed.__cause__
+        if isinstance(cause, CertificateHeldElsewhere):
+            raise SampleDataNotLoaded(
+                409, f"Another organisation holds a certificate under a reference the "
+                     f"sample data gives this one ({', '.join(cause.refs)}). A "
+                     f"certificate has one holder, so nothing was loaded.",
+                failed_step=failed.step, certificates=cause.refs) from cause
         log.error("sample data not loaded", exc_info=failed, extra={"fields": {
             "organisation_id": organisation_id, "failed_step": failed.step}})
         raise SampleDataNotLoaded(
             500, f"Loading the sample data failed at {failed.step}, so nothing was "
                  f"loaded: everything this attempt wrote was undone, its calculation "
-                 f"runs included.", failed_step=failed.step) from failed.__cause__
+                 f"runs included.", failed_step=failed.step) from cause
     except Exception as exc:
         step = "saving the sample data"
         log.error("sample data not loaded", exc_info=exc, extra={"fields": {
