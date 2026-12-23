@@ -180,6 +180,21 @@ def _page_args(limit=None, offset=None):
 
 _WRITE_METHODS = frozenset(("POST", "PUT", "PATCH", "DELETE"))
 
+# POST routes that only READ, which the write gate in `current_principal` therefore opens
+# to a read-only credential. Each is a POST because its input cannot ride in a URL: a
+# report's narrative, which the access log would keep (`services.report_narrative`), a
+# chain of hops given as a JSON array, or a document to validate and not store. Matched by
+# the matched route's path TEMPLATE, exactly, never by prefix, so `/crosswalks/chain`
+# opens nothing under `/crosswalks/own`. A handler on this list must never write: if one
+# has to, take it off. tests/test_read_only_posts.py pins the list and checks at the
+# database that none of them writes.
+_READ_ONLY_POST_ROUTES = frozenset((
+    "/reports/sb253", "/reports/iso_14064_2",
+    "/export/{framework_key}", "/compliance/{framework_key}",
+    "/crosswalks/chain",
+    "/pact/validate", "/bills/validate", "/sbti_v2/scope2_conformance",
+))
+
 
 # True if an expiry has passed or cannot be read (FAILS CLOSED). Moved to services.calc
 # unchanged so the assuror's engagement token (`services.assurance.assuror_access`) is
@@ -318,9 +333,17 @@ def current_principal(request: Request,
     A read-only principal reaching a write method is 403, not 401: the credential worked,
     and it is the action that was refused. A client must be able to tell "sign in again"
     from "you may not do this".
+
+    The one exception is a POST that only reads, named by route template in
+    `_READ_ONLY_POST_ROUTES`. Refused by method, an auditor could not obtain an SB 253
+    report naming its assurance provider at all, because the GET refuses the name in the
+    URL and the POST form was a "write".
     """
     principal = _resolve_principal(x_api_key, db)
-    if request.method in _WRITE_METHODS and not principal.may_write:
+    route = request.scope.get("route")
+    reads = (request.method == "POST"
+             and getattr(route, "path_format", None) in _READ_ONLY_POST_ROUTES)
+    if request.method in _WRITE_METHODS and not principal.may_write and not reads:
         raise HTTPException(
             status_code=403,
             detail=(f"this credential is read-only (scope '{principal.scopes}'"
@@ -5418,7 +5441,8 @@ def post_iso_14064_2_report(request: Request, baseline_run_id: Optional[int] = N
 
     A POST that reads rather than writes, because the alternative was logging a baseline
     justification in a URL. The payload is byte-for-byte what the GET returns for the
-    same inputs — one renderer serves both.
+    same inputs — one renderer serves both. So it is open to read-only credentials
+    (`_READ_ONLY_POST_ROUTES`), and must never write.
 
     The guard applies HERE TOO. Sending the narrative in this endpoint's query string
     put it straight back in the access log, and reading only the body meant the report
@@ -5507,6 +5531,8 @@ def post_sb253_report(request: Request, run_id: Optional[int] = None,
 
     Guarded like the GET: a provider sent in this endpoint's query string was logged AND
     dropped from the filing, which is the worse half of the defect, not the better one.
+    A POST that reads, so it is open to read-only credentials (`_READ_ONLY_POST_ROUTES`),
+    and must never write.
     """
     _reject_narrative_query_params(request, *_narrative_keys("sb253"))
     return JSONResponse(with_guidance(sb253_report(
@@ -5564,9 +5590,9 @@ def post_compliance(framework_key: str, request: Request,
     """The same checklist as GET /compliance/{framework_key}, with the report's narrative
     inputs in the JSON body and every other input in the query string, as for the GET.
 
-    A POST that reads. A body key this report does not take is refused (422), not
-    dropped from the checklist under a 200; a narrative key in the URL is refused (400),
-    as on the GET.
+    A POST that reads, open to read-only credentials (`_READ_ONLY_POST_ROUTES`). A body
+    key this report does not take is refused (422), not dropped from the checklist under
+    a 200; a narrative key in the URL is refused (400), as on the GET.
     """
     _reject_narrative_query_params(request, *_narrative_keys(framework_key))
     return _compliance_checklist(framework_key, request, body, org, db)
@@ -5635,8 +5661,8 @@ def post_export_report(framework_key: str, request: Request, format: str = "csv"
     (an SB 253 assurance provider; an ISO 14064-2 baseline justification and project name)
     in the JSON body, and `format` and every other input in the query string.
 
-    A POST that reads. A body key this report does not take is refused with 422 rather
-    than dropped from the filing.
+    A POST that reads, open to read-only credentials (`_READ_ONLY_POST_ROUTES`). A body
+    key this report does not take is refused with 422 rather than dropped from the filing.
     """
     _reject_narrative_query_params(request, *_narrative_keys(framework_key))
     return _export_document(framework_key, request, format, body, org, db)
