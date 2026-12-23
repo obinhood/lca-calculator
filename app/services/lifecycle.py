@@ -449,11 +449,10 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
             "remedy": "mode=redact",
         }
     else:
+        from .erasure_record import kept_row_note
         out = redact_activity(db, activity, reason, now)
         out["blocking_runs"] = blockers
-        out["note"] = ("hard delete was not available: {} filed run(s) froze this "
-                       "activity, so its free text was erased and the row kept so those "
-                       "runs stay reproducible".format(len(blockers)))
+        out["note"] = kept_row_note(out, len(blockers))      # only the erasure that happened
 
     # Declared once, at the one exit every success takes, rather than per outcome: a hard
     # delete and a row found already redacted each returned 200 without it.
@@ -1134,17 +1133,13 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         {c.name: getattr(org, c.name) for c in md.tables["organisations"].columns}
     ) if org is not None else None
 
-    redacted = db.query(func.count(ActivityRecord.id)).filter(
-        ActivityRecord.organisation_id == organisation_id,
-        ActivityRecord.redacted_at.isnot(None)).scalar() or 0
+    from .erasure_record import EXPORT_NOTE, redaction_counts
 
     notes = [
         "Credential columns are omitted ({}): they are secrets, not inventory, and "
         "an export file gets copied and mailed. The plaintext API key was never "
         "stored at all.".format(", ".join(sorted(NEVER_SERIALISE))),
-        "Rows whose free text was erased carry a [redacted ...] tombstone and a "
-        "redacted_at timestamp; redacted_activities counts them, so a reader can "
-        "tell erased text from text that was never recorded.",
+        EXPORT_NOTE,
         "The platform's global emission factor catalogue is NOT included: it is "
         "reference data shared by every tenant. Figures already computed are "
         "reproducible from the frozen `details` on each emission line item.",
@@ -1173,7 +1168,7 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         "exported_at": now,
         "organisation": org_row,
         "counts": counts,
-        "redacted_activities": int(redacted),
+        **redaction_counts(db, organisation_id),     # redacted_activities, erased_activities
         "excluded": {**EXPORT_EXCLUDED, **withheld},
         "notes": notes,
         "data": data,

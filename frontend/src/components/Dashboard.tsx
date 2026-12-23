@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Access, api, readOnly, ReportingPeriod, Settings } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
 import type { Page } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
 
@@ -23,19 +23,27 @@ const periodLine = (p: ReportingPeriod) =>
   + (p.frozen ? "frozen" : "open");
 
 // A 401 anywhere on this page is App's (it signs out, with the server's reason).
-export default function Dashboard({ settings, runId, onSelectRun, version, onChanged, go,
-                                   access }: {
-  settings: Settings; runId?: number; onSelectRun: (id?: number) => void;
-  version: number; onChanged: () => void; go: (p: Page) => void;
+export default function Dashboard({ settings, runId, onSelectRun, claimRun, version,
+                                   onChanged, go, access }: {
+  settings: Settings; runId?: number; onSelectRun: (id?: number, claim?: number) => void;
+  claimRun: () => number; version: number; onChanged: () => void; go: (p: Page) => void;
   access: Access | null;
 }) {
   const ro = readOnly(access);
   const [runs, setRuns] = useState<any[]>([]);
   const [summary, setSummary] = useState<any>(null);
+  // Why the summary could not be read. Until it is read there is no inventory to show,
+  // and none to say is missing: "No emissions inventory yet" is a read's answer.
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [gwpSet, setGwpSet] = useState("AR6");
   const [busy, setBusy] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Each read's failure, named and its own: kept in `error`, which only an action clears,
+  // a failed read of the runs or periods stood as "service unavailable" after every read
+  // had answered.
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [periodsError, setPeriodsError] = useState<string | null>(null);
   // Why the latest run is on screen when another was picked: the pick was refused (404).
   // Not kept in `error`, which nothing clears on a later load: this describes what is
   // shown, so picking a run ends it, and it is never shown beside a picked run.
@@ -51,10 +59,24 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const [newPeriod, setNewPeriod] = useState<{ label: string; start: string; end: string }
     | null>(null);
   const [creating, setCreating] = useState(false);
+  // Every read of the periods takes a number, and only the newest one's answer is kept.
+  // The page's first read could answer after the read a new period made, and replaced
+  // the list with one that did not have the new period.
+  const periodsAsk = useRef(0);
+  const takePeriods = (ask: number, items: ReportingPeriod[]) => {
+    if (ask !== periodsAsk.current) return;
+    setPeriods(items); setPeriodsRead(true);
+  };
+  // How often the user has changed the period choice: a new period is chosen for them
+  // only if they did not choose another while it was being created.
+  const choiceMoves = useRef(0);
 
+  // A click whose answer picks a run claims the pick first (App's `claimRun`): a run
+  // picked meanwhile, or a later click, wins over this one's answer.
   const loadDemo = async () => {
     setSeeding(true); setError(null);
-    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
+    const claim = claimRun();
+    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id, claim); onChanged(); }
     catch (e: any) { setError(e.message); }
     setSeeding(false);
   };
@@ -64,9 +86,12 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   // Without the guard, choosing #4 then #5 showed #4's late summary under #5's selector.
   useEffect(() => {
     let live = true;
+    setRunsError(null);
     api.runs(settings).then((r) => { if (live) setRuns(r.runs); })
-      .catch((e) => { if (live) setError(e.message); });
-    api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
+      .catch((e) => { if (live) setRunsError(e.message); });
+    // A read that has not answered has not failed: the last read's failure is not its own.
+    setSummaryError(null);
+    api.summary(settings, runId).then((s) => { if (live) { setSummary(s); setSummaryError(null); } })
       .catch((e) => {
         if (!live) return;
         // The picked run is not this organisation's (a run chosen under another key, say):
@@ -77,11 +102,14 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
           onSelectRun(undefined);
           return;
         }
-        setError(e.message);
+        // Not the inventory shown before (another run's, or an older read's).
+        setSummary(null); setSummaryError(e.message);
       });
+    setPeriodsError(null);
+    const ask = ++periodsAsk.current;
     api.reportingPeriods(settings)
-      .then((r) => { if (live) { setPeriods(r.items); setPeriodsRead(true); } })
-      .catch((e) => { if (live) setError(e.message); });
+      .then((r) => { if (live) takePeriods(ask, r.items); })
+      .catch((e) => { if (live && ask === periodsAsk.current) setPeriodsError(e.message); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
@@ -92,11 +120,12 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
       return;
     }
     setBusy(true); setError(null);
+    const claim = claimRun();
     try {
       // undefined for the whole-history case, so no reporting_period_id is sent.
       const r = await api.run(settings, gwpSet,
         periodChoice === WHOLE_HISTORY ? undefined : Number(periodChoice));
-      onSelectRun(r.run?.id);
+      onSelectRun(r.run?.id, claim);
       onChanged();
     } catch (e: any) { setError(e.message); }
     setBusy(false);
@@ -111,11 +140,15 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
       return;
     }
     setCreating(true); setError(null);
+    const moves = choiceMoves.current;
     try {
       const p = await api.createReportingPeriod(settings, label.trim(), start, end);
-      const r = await api.reportingPeriods(settings);
-      setPeriods(r.items);
-      setPeriodChoice(String(p.id));          // select what was just created
+      const ask = ++periodsAsk.current;
+      takePeriods(ask, (await api.reportingPeriods(settings)).items);
+      // The newest read of the periods answered: an older one's failure is not theirs.
+      if (ask === periodsAsk.current) setPeriodsError(null);
+      // Select what was just created, unless the user chose another period meanwhile.
+      if (moves === choiceMoves.current) setPeriodChoice(String(p.id));
       setNewPeriod(null);
     } catch (e: any) { setError(e.message); }
     setCreating(false);
@@ -137,7 +170,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             </span>
           ) : (<>
           <label className="muted">Reporting period</label>
-          <select value={periodChoice} onChange={(e) => setPeriodChoice(e.target.value)}>
+          <select value={periodChoice} onChange={(e) => { choiceMoves.current += 1; setPeriodChoice(e.target.value); }}>
             <option value="">— choose —</option>
             {periods.map((p) => (
               <option key={p.id} value={String(p.id)} disabled={p.frozen}>
@@ -164,8 +197,8 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             <option value="">latest</option>
             {runs.map((r) => (
               <option key={r.id} value={r.id}>
-                #{r.id} · {periods.find((p) => p.id === r.reporting_period_id)?.label
-                           ?? "whole history"} · {r.gwp_set} ·{" "}
+                {/* A run with a period is never "whole history", read or not. */}
+                #{r.id} · {runPeriodLabel(r, periods)} · {r.gwp_set} ·{" "}
                 {r.created_at?.slice(0, 16)} · {fmt(r.total_co2e)} kg
               </option>
             ))}
@@ -213,6 +246,10 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
           </p>
         )}
         {fallback && runId === undefined && <p className="warn">⚠ {fallback}</p>}
+        {runsError && <p className="bad">Could not read this workspace's runs: {runsError}</p>}
+        {periodsError && (
+          <p className="bad">Could not read this workspace's reporting periods: {periodsError}</p>
+        )}
         {error && <p className="bad">{error}</p>}
       </div>
 
@@ -320,7 +357,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             )}
           </div>
         </>
-      ) : (
+      ) : summary ? (
         <div className="panel">
           <div className="empty">
             <h3>No emissions inventory yet</h3>
@@ -341,6 +378,12 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             </div>
             </>)}
           </div>
+        </div>
+      ) : (
+        <div className="panel">
+          {summaryError
+            ? <p className="bad">Could not read this workspace's inventory: {summaryError}</p>
+            : <p className="muted">Reading this workspace's inventory…</p>}
         </div>
       )}
     </>

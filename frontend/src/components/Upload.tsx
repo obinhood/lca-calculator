@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Access, api, readOnly, Settings } from "../api";
 import type { Page } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
@@ -52,9 +52,15 @@ export default function Upload({ settings, onChanged, go, access }:
     setBusy(null);
   };
 
+  // Whether this page is still the one shown. The sample data answers seconds later, and
+  // by then the user may have opened another page, which its answer must not take them
+  // away from.
+  const shown = useRef(false);
+  useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
+
   const loadDemo = async () => {
     setBusy("demo"); setError(null);
-    try { await api.seedDemo(settings); onChanged(); go("footprint"); }
+    try { await api.seedDemo(settings); onChanged(); if (shown.current) go("footprint"); }
     catch (e: any) { setError(e.message); }
     setBusy(null);
   };
