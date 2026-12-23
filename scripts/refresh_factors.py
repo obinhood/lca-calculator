@@ -9,7 +9,7 @@ Examples:
     python -m scripts.refresh_factors --source defra --version 2024 \
         --file ~/Downloads/defra_2024_flat.csv --dry-run
 
-    # Load a downloaded file under (DEFRA_DESNZ, 2024), superseding the prior version:
+    # Load a downloaded file under (DEFRA_DESNZ, 2024), superseding any OLDER vintage:
     python -m scripts.refresh_factors --source defra --version 2024 \
         --file ~/Downloads/defra_2024_flat.csv
 
@@ -66,6 +66,9 @@ def main(argv=None) -> int:
     try:
         summary = refresh_source(session, args.source, args.version,
                                  url=args.url, fetcher=fetcher, dry_run=args.dry_run)
+    except ValueError as exc:
+        print(f"\nRefusing to load: {exc}", file=sys.stderr)
+        return 2
     finally:
         session.close()
 

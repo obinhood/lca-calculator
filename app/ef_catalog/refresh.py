@@ -6,8 +6,8 @@ The fetch is INJECTABLE (`fetcher`), so:
     --url or --file.
 
 Loading reuses load_factors, so the immutable/version-pinned/supersede semantics are identical
-to any other catalog load — a refresh adds a new version and supersedes the old one; it never
-mutates a factor in place.
+to any other catalog load — a refresh adds a new version and supersedes an OLDER vintage of each
+matching platform factor (never a newer one, never a tenant's); it never mutates a factor in place.
 """
 import urllib.request
 from typing import Callable, Optional
@@ -15,7 +15,7 @@ from typing import Callable, Optional
 from sqlalchemy.orm import Session
 
 from .sources import SOURCES
-from .loaders.base import load_factors
+from .loaders.base import load_factors, refuse_reserved_source
 
 DEFAULT_TIMEOUT_SECONDS = 30
 
@@ -43,6 +43,8 @@ def refresh_source(session: Session, source_key: str, version: str, *,
     src = SOURCES.get(source_key)
     if src is None:
         raise ValueError(f"unknown source {source_key!r}; one of {sorted(SOURCES)}")
+    # Before the fetch, so a dry run is refused too: the label is never an operator's.
+    refuse_reserved_source(src.default_source)
 
     raw = fetcher(url or src.url)
     rows = src.parse(raw)
