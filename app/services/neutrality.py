@@ -1,23 +1,149 @@
 """ISO 14068-1 carbon-neutrality accounting over the credits register.
 
-Only RETIRED credits applied to a specific run count toward neutrality. The
-residual after retirement determines arithmetic neutrality; a defensible CLAIM
-additionally needs quality criteria (removals over avoidance, CCP-approved,
-retired, reasonable vintage) — surfaced as claim warnings, plus the EU ECGT
-restriction on offset-based "carbon neutral" product claims from Sept 2026.
+Only RETIRED credits applied to a specific run count toward neutrality. The residual
+after retirement decides ARITHMETIC neutrality. Whether that arithmetic can carry a CLAIM
+is a separate question, answered in `blockers`, because each of these was once answered
+"yes" by default:
+
+  * the inventory — the run must be complete, non-empty and current against the data it
+    covers (services.run_integrity). A run missing a line, a run that measured nothing,
+    and a run superseded by a late bill were each certified neutral.
+  * the period — a neutrality claim is made FOR a period, and the payload states it
+    (`claim_period`). An unscoped run is a whole-history total; presented as a period's
+    footprint it was neutral against two years of emissions.
+  * the whole footprint — PCAF financed emissions (Scope 3 Category 15) the run evaluated
+    are part of the gross, through the same component and Category 15 guard the SBTi
+    trajectory uses (services.sbti._financed_component). A bank's portfolio was left out.
+  * the credits — a credit whose vintage is after the claim period cannot compensate it.
+
+When the inventory, the period or the financed component fails, the gross is UNKNOWN:
+`gross_tco2e`, `residual_tco2e` and `neutral` are null with the reasons in `blockers`,
+never a figure that reads as a measurement (`run_total_tco2e` states what the run itself
+holds). A credit or market-basis refusal leaves the arithmetic intact and refuses the
+claim.
+
+`iso14068_conformant_claim` is THREE-VALUED and never True. Conformance needs the
+reduction hierarchy — reduce first, offset the residual — and this assessment does not
+evaluate it, so a claim it cannot test is reported as not determined (null) with the
+reason, and False only when a criterion it DOES test fails.
 """
-import math
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
 from ..models import CarbonCredit, CalculationRun
+from .calc import _parse_iso_date
+from .comparability import period_info, period_scope_gate
+from .run_integrity import run_integrity_gate
+
+FRAMEWORK = "ISO 14068-1 carbon neutrality"
+
+# How far before the claim period a credit's vintage may fall before it is flagged. A
+# PLATFORM threshold, disclosed as one: old vintages are not barred, but a claim resting
+# on mitigation from long before the period should say why.
+VINTAGE_WARN_YEARS = 5
+
+# The rule a post-period vintage breaks, stated once and quoted by the refusal.
+VINTAGE_CRITERION = (
+    "offsetting compensates the claim period's emissions with mitigation that had "
+    "occurred by the end of that period, so a credit vintaged after the period cannot "
+    "count toward it (the platform's rule for a neutrality claim; ISO 14068-1:2023 sets "
+    "the offsetting requirements, and its clause wording is not reproduced here)")
+
+# The product's own requirements checklist lists this as an item the PREPARER supplies.
+REDUCTION_NOT_EVALUATED = (
+    "whether the organisation reduced its emissions before retiring credits is NOT "
+    "evaluated by this assessment — the reduction hierarchy (reduce first, offset the "
+    "residual) is the preparer's to evidence ('ISO 14068-1 §6 Carbon-reduction plan: "
+    "reduce first, offset the remainder' in the requirements checklist), for example "
+    "with an on-track SBTi trajectory (GET /reports/sbti) — so a conformant claim cannot "
+    "be stated here")
+
+
+def _credit_name(c) -> str:
+    serial = f" {c.serial_number}" if getattr(c, "serial_number", None) else ""
+    return f"credit #{c.id} ({c.registry}{serial})"
+
+
+def _vintage_findings(credits, period: Optional[dict]) -> tuple:
+    """(blockers, warnings, criterion) for the applied credits' vintages.
+
+    `criterion` is False if any credit post-dates the claim period, None when it cannot
+    be judged (no period, unreadable dates, a credit with no vintage, no credits), and
+    True only when every credit was checked and none post-dates it.
+    """
+    if not credits:
+        return [], [], None
+    start = _parse_iso_date((period or {}).get("start_date") or "")
+    end = _parse_iso_date((period or {}).get("end_date") or "")
+    if start is None or end is None:
+        return [], [], None          # the period gate already names why
+    blockers, warnings, unknown, after = [], [], False, False
+    for c in credits:
+        v = c.vintage_year
+        if v is None:
+            unknown = True
+            blockers.append(
+                f"{_credit_name(c)} was registered with no vintage — it cannot be shown "
+                f"not to post-date the claim period ending {end.isoformat()}, so it "
+                f"cannot be shown to compensate it (a credit's vintage is recorded when "
+                f"it is registered: POST /credits with vintage_year)")
+        elif v > end.year:
+            after = True
+            blockers.append(
+                f"{_credit_name(c)} has vintage {v}, AFTER the claim period ends "
+                f"({end.isoformat()}) — {VINTAGE_CRITERION}")
+        else:
+            if v == end.year and (end.month, end.day) != (12, 31):
+                warnings.append(
+                    f"{_credit_name(c)} has vintage {v}, a year that runs past the claim "
+                    f"period's end ({end.isoformat()}) — confirm the mitigation it "
+                    f"represents occurred by that date")
+            if start.year - v > VINTAGE_WARN_YEARS:
+                warnings.append(
+                    f"{_credit_name(c)} has vintage {v}, {start.year - v} years before the "
+                    f"claim period starts ({start.isoformat()}) — older than the "
+                    f"{VINTAGE_WARN_YEARS}-year window this platform flags (a platform "
+                    f"threshold, not a figure from ISO 14068): an old vintage is not "
+                    f"barred, but the claim should state why it was used")
+    return blockers, warnings, (False if after else None if unknown else True)
+
+
+def _and3(values) -> Optional[bool]:
+    """Three-valued AND: False if any is False, else None if any is None, else True."""
+    values = list(values)
+    if any(v is False for v in values):
+        return False
+    return None if any(v is None for v in values) else True
 
 
 def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun,
                           basis: str = "location") -> dict:
-    gross_kg = run.total_co2e if basis == "location" else run.total_co2e_market
-    gross_t = (gross_kg or 0.0) / 1000.0
+    from .sbti import _financed_component
+    claim_period = period_info(db, run)
+
+    # What the gross rests on. Each refusal leaves the gross UNKNOWN.
+    blockers = run_integrity_gate(db, run, label="reporting", quantity="the neutrality claim")
+    blockers += period_scope_gate(db, run, framework=FRAMEWORK,
+                                  requirement="the neutrality claim")
+    # PCAF financed emissions are Scope 3 Category 15 and live outside the line items,
+    # so the run total omits them. None from the shared component means "not evaluated"
+    # when the run has no financed figure, and "Category 15 declared through BOTH
+    # activity lines and a portfolio" when it has one: adding the two double counts the
+    # investee, and leaving either out omits a declaration.
+    financed_kg = _financed_component(db, run.id)
+    financed_double = run.financed_co2e is not None and financed_kg is None
+    if financed_double:
+        blockers.append(
+            "Scope 3 Category 15 is declared through BOTH activity lines and a PCAF "
+            "portfolio — adding them double counts the same investee and leaving either "
+            "out omits one declaration, so the gross the neutrality claim compensates "
+            "cannot be determined. Remove one declaration and recompute the run")
+    gross_determinable = not blockers
+
+    run_total_kg = (run.total_co2e if basis == "location" else run.total_co2e_market) or 0.0
+    gross_t = ((run_total_kg + (financed_kg or 0.0)) / 1000.0
+               if gross_determinable else None)
 
     # A market-basis neutrality claim rests on total_co2e_market, which is exactly the
     # figure the Scope 2 residual-mix gate polices. Without this, an ISO 14068 claim could
@@ -34,6 +160,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         # figure no framework would publish cannot be made here either.
         residual_blockers = residual_blockers + over_declaration_gate(
             db, run).get("blockers", [])
+    blockers += residual_blockers
 
     applied = db.query(CarbonCredit).filter(
         CarbonCredit.organisation_id == organisation_id,
@@ -41,23 +168,26 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         CarbonCredit.applied_to_run_id == run.id).all()
     applied_total = sum(c.quantity_tco2e for c in applied)
     removals_total = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
+    vintage_blockers, vintage_warnings, vintage_ok = _vintage_findings(applied, claim_period)
+    blockers += vintage_blockers
 
-    residual_t = gross_t - applied_total
-    # RELATIVE tolerance. `gross_t` is the sum of thousands of float line items, so its
-    # accumulated representation error scales with the inventory: for a megatonne
-    # footprint it comfortably exceeds a fixed 1e-9 tCO2e (one microgram). Judging exact
-    # neutrality against an absolute microgram therefore decided the claim on float noise
-    # rather than on the accounting — an org that had retired precisely enough could be
-    # told it was NOT neutral, and the error grew with the org.
-    #
-    # The tolerance is DISCLOSED beside the residual rather than hidden, and it is applied
-    # symmetrically: it can only ever forgive a rounding-scale residual, never a real one
-    # (1e-9 relative on a megatonne is a single kilogram).
-    neutrality_tolerance_t = max(1e-9, abs(gross_t) * 1e-9)
-    neutral = residual_t <= neutrality_tolerance_t
-    # True only when the verdict RESTS on the tolerance — surfaced so an assurer can see
-    # that the claim was decided within rounding rather than with room to spare.
-    within_tolerance = neutral and residual_t > 0
+    neutral = residual_t = tolerance_t = within_tolerance = None
+    if gross_t is not None:
+        residual_t = gross_t - applied_total
+        # RELATIVE tolerance. `gross_t` is the sum of thousands of float line items, so
+        # its accumulated representation error scales with the inventory: for a
+        # megatonne footprint it comfortably exceeds a fixed 1e-9 tCO2e (one microgram).
+        # Judging exact neutrality against an absolute microgram decided the claim on
+        # float noise rather than on the accounting.
+        #
+        # The tolerance is DISCLOSED beside the residual rather than hidden, and it is
+        # applied symmetrically: it can only ever forgive a rounding-scale residual, never
+        # a real one (1e-9 relative on a megatonne is a single kilogram).
+        tolerance_t = max(1e-9, abs(gross_t) * 1e-9)
+        neutral = residual_t <= tolerance_t
+        # True only when the verdict RESTS on the tolerance — surfaced so an assurer can
+        # see that the claim was decided within rounding rather than with room to spare.
+        within_tolerance = neutral and residual_t > 0
 
     # Register hygiene (context, not claim-affecting on their own).
     n_unretired = db.query(CarbonCredit).filter(
@@ -65,12 +195,12 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         CarbonCredit.retired.is_(False)).count()
 
     warnings = []
-    if not neutral:
+    if neutral is False:
         warnings.append(f"NOT neutral: {round(residual_t, 6)} tCO2e residual remains "
                         f"after applied retirements — retire more credits or reduce first")
     elif within_tolerance:
         warnings.append(f"neutral WITHIN TOLERANCE: a residual of {residual_t:.3e} tCO2e "
-                        f"remains, at or below the {neutrality_tolerance_t:.3e} tCO2e "
+                        f"remains, at or below the {tolerance_t:.3e} tCO2e "
                         f"float-accumulation tolerance for an inventory of this size — the "
                         f"claim rests on rounding, not on a margin")
     avoidance = [c for c in applied if c.credit_type == "avoidance"]
@@ -81,31 +211,65 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     if non_ccp:
         warnings.append(f"{len(non_ccp)} applied credit(s) are not ICVCM CCP-approved — "
                         f"integrity not independently assured")
+    warnings += vintage_warnings
     if applied and neutral:
         warnings.append("EU ECGT (from Sept 2026) bans offset-based 'carbon neutral' "
                         "product claims — this neutrality is offset-based; confirm the "
                         "claim's permissibility and jurisdiction before publishing")
 
-    # An ISO 14068-conformant claim: arithmetically neutral, offset with retired
-    # credits, and the residual fully covered by removals with integrity signals.
-    iso14068_conformant = bool(
-        neutral and applied and not avoidance and not non_ccp
-        and removals_total + 1e-9 >= max(0.0, gross_t))
+    criteria = {
+        "arithmetically_neutral": neutral,
+        "credits_retired_against_this_run": bool(applied),
+        "no_avoidance_credits": not avoidance,
+        "all_credits_ccp_approved": not non_ccp,
+        "residual_covered_by_removals": (None if gross_t is None else
+                                         removals_total + 1e-9 >= max(0.0, gross_t)),
+        "credit_vintage_within_claim_period": vintage_ok,
+        "reductions_before_credits": None,
+    }
+    conformant = _and3(criteria.values())
+    failed = [k for k, v in criteria.items() if v is False]
+    undetermined = [k for k, v in criteria.items() if v is None]
+    conformance_reason = (
+        f"NOT conformant — failed: {', '.join(failed)}. Separately, {REDUCTION_NOT_EVALUATED}"
+        if failed else
+        f"NOT DETERMINED — not evaluated or not determinable: {', '.join(undetermined)}. "
+        f"In particular, {REDUCTION_NOT_EVALUATED}")
 
+    fin_t = None if financed_kg is None else round(financed_kg / 1000.0, 6)
     return {
-        "residual_tco2e": round(residual_t, 9),
-        "neutrality_tolerance_tco2e": neutrality_tolerance_t,
-        "neutral_within_tolerance_only": within_tolerance,
-        "scope2_residual_mix_blockers": residual_blockers,
-        "claim_supportable": not residual_blockers,
-        "framework": "ISO 14068-1 carbon neutrality",
+        "framework": FRAMEWORK,
         "basis": basis,
-        "gross_tco2e": round(gross_t, 6),
+        "disclosure_ready": not blockers,
+        "blockers": blockers,
+        "claim_supportable": not blockers,
+        # The period the claim is FOR. None = the run is unscoped (and blocked above).
+        "claim_period": claim_period,
+        "gross_tco2e": None if gross_t is None else round(gross_t, 6),
+        # What the run itself holds, disclosed so a refused gross can be checked. Not the
+        # claim's gross: that is null whenever `blockers` say the run cannot carry one.
+        "run_total_tco2e": round(run_total_kg / 1000.0, 6),
+        "financed_emissions_included_tco2e": fin_t,
+        "financed_emissions_basis": (
+            f"PCAF financed emissions (Scope 3 Category 15) are INCLUDED in the gross: "
+            f"{fin_t} tCO2e evaluated on this run" if fin_t is not None else
+            "financed emissions are NOT included and the gross is not determined — "
+            "Category 15 is declared through both activity lines and a PCAF portfolio"
+            if financed_double else
+            "financed emissions were not evaluated on this run (no PCAF portfolio), so "
+            "none are included — not evaluated, which is not the same as zero"),
         "credits_applied_tco2e": round(applied_total, 6),
         "credits_applied_removals_tco2e": round(removals_total, 6),
-        "residual_tco2e": round(residual_t, 6),
+        # ONE residual, at the precision the tolerance below is stated in: a 6-decimal
+        # copy overwrote this key, so a residual the WITHIN TOLERANCE warning describes
+        # was published as 0.0 beside it.
+        "residual_tco2e": None if residual_t is None else round(residual_t, 9),
+        "neutrality_tolerance_tco2e": tolerance_t,
+        "neutral_within_tolerance_only": within_tolerance,
         "neutral": neutral,
-        "iso14068_conformant_claim": iso14068_conformant,
+        "scope2_residual_mix_blockers": residual_blockers,
+        "iso14068_conformant_claim": conformant,
+        "iso14068_conformance": {"criteria": criteria, "reason": conformance_reason},
         "credits": [{
             "id": c.id, "registry": c.registry, "project_id": c.project_id,
             "vintage_year": c.vintage_year, "quantity_tco2e": c.quantity_tco2e,
@@ -114,7 +278,10 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         } for c in applied],
         "unretired_credits_in_register": n_unretired,
         "claim_warnings": warnings,
-        "note": "Only retired credits applied to this run count. Reduction hierarchy "
-                "(reduce first, offset the residual) is expected under ISO 14068; this "
-                "assessment does not enforce prior-reduction evidence.",
+        "note": "Only retired credits applied to this run count, against the gross of a "
+                "complete, current, period-scoped run including any financed emissions it "
+                "evaluated. The reduction hierarchy (reduce first, offset the residual) is "
+                "NOT evaluated here, so iso14068_conformant_claim is never true: false "
+                "when a criterion this assessment tests fails, null (not determined) "
+                "otherwise.",
     }

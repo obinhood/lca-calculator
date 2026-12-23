@@ -201,6 +201,81 @@ def test_sbti_v2_category_is_refused_over_a_partial_run(api, elec_unit):
         assert cat["determinable"] is True and cat["category"] == "A", cat
 
 
+# --- ISO 14068 neutrality and the removals statement ----------------------------------
+
+def _claim_org(api, name, rows, *, removal_t=1.0):
+    o = api.org(name)
+    fy = o.period(*FY25)
+    o.upload(rows)
+    o.post("/removals", removal_category="technological", method="dac", scope="1",
+           quantity_tco2e=removal_t, quantification_method="metered",
+           monitoring_method="continuous CO2 flow metering", expected_durability_years=10_000,
+           reporting_period_id=fy, as_of_date="2025-12-31")
+    return o, fy
+
+
+def test_neutrality_is_refused_over_a_partial_run(api):
+    o, fy = _claim_org(api, "NeutralPartial", _gas_and_electricity(2025, "kg"))
+    run = o.run(fy)
+    o.retire_credit(run, 2.0, serial="PURO-NP-1")
+    n = o.get("/reports/neutrality", run_id=run)
+    # The partial run total (gas only, 1.84 t) is below the 2.0 t retired; the true gross
+    # is 3.54 t, so "neutral" was a claim over the missing electricity.
+    assert o.get("/results/summary", run_id=run)["total_co2e"] == pytest.approx(GAS_KG)
+    assert n["neutral"] is None, "a neutrality verdict over a partial inventory"
+    assert n["gross_tco2e"] is None and n["residual_tco2e"] is None
+    assert n["iso14068_conformant_claim"] is not True
+    assert n.get("disclosure_ready") is False and n["claim_supportable"] is False
+    assert any("PARTIAL" in b for b in n.get("blockers", [])), n.get("blockers")
+
+
+def test_neutrality_over_the_complete_run_is_the_control(api):
+    o, fy = _claim_org(api, "NeutralComplete", _gas_and_electricity(2025))
+    run = o.run(fy)
+    o.retire_credit(run, 2.0, serial="PURO-NC-1")
+    n = o.get("/reports/neutrality", run_id=run)
+    assert n["gross_tco2e"] == pytest.approx((GAS_KG + ELEC_KG) / 1000)      # 3.54 t
+    assert n["residual_tco2e"] == pytest.approx((GAS_KG + ELEC_KG) / 1000 - 2.0)  # 1.54
+    assert n["neutral"] is False
+    assert n.get("disclosure_ready") is True and n.get("blockers") == [], n.get("blockers")
+
+
+def test_neutrality_is_refused_over_a_run_that_covered_nothing(api):
+    """T7: a period with no activity data computes a run 'complete' at 0 of 0 activities,
+    total 0.0. That is an absence of data; `0.0 <= tolerance` read it as neutral, and one
+    token credit made it 'conformant'."""
+    o = api.org("NothingMeasured")
+    fy = o.period(*FY25)
+    run = o.run(fy)
+    n = o.get("/reports/neutrality", run_id=run)
+    assert n["neutral"] is None, "neutral over an inventory that measured nothing"
+    assert n.get("disclosure_ready") is False
+    assert any("ZERO activities" in b for b in n.get("blockers", [])), n.get("blockers")
+    # A 0.0 gross is the absence read as a figure, and the requirements checklist counted
+    # it as "Quantified GHG footprint for the subject: present".
+    assert n["gross_tco2e"] is None
+    c = o.get("/compliance/neutrality", run_id=run)
+    footprint = next(r for r in c["requirements"] if r.get("field") == "gross_tco2e")
+    assert footprint["status"] == "missing", footprint
+    o.retire_credit(run, 0.001, serial="PURO-ZERO-1")
+    n = o.get("/reports/neutrality", run_id=run)
+    assert n["iso14068_conformant_claim"] is not True
+    assert n["neutral"] is None
+
+
+def test_an_empty_run_control_with_one_row_computed(api):
+    o = api.org("OneRowMeasured")
+    fy = o.period(*FY25)
+    o.upload([("2025-06-01", "electricity", "", 10_000, "kWh", "GB")])
+    run = o.run(fy)
+    n = o.get("/reports/neutrality", run_id=run)
+    assert n["gross_tco2e"] == pytest.approx(ELEC_KG / 1000)                  # 1.7 t
+    assert n["neutral"] is False and n.get("disclosure_ready") is True, n.get("blockers")
+    c = o.get("/compliance/neutrality", run_id=run)
+    footprint = next(r for r in c["requirements"] if r.get("field") == "gross_tco2e")
+    assert footprint["status"] == "present", footprint
+
+
 # --- GRI 305-5: the shared cross-run gate covers BOTH runs ----------------------------
 
 @pytest.mark.parametrize("base_unit", ["kg", "kWh"], ids=["partial_base", "control"])
