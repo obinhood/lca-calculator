@@ -1224,56 +1224,16 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
 
     Relies on the demo emission-factor catalog (seeded at startup by scripts.init_db); the
     auto-mapper binds each activity to a factor exactly as an upload would.
+
+    All or nothing, in one transaction (services/demo_seed.load_sample_data): a step that
+    fails leaves the organisation with none of the sample and no run from it, and the
+    answer names the step (500), or the certificate another organisation holds (409).
     """
-    existing = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == org.id).count()
-    seeded = 0
-    if existing == 0:
-        recs = [ActivityRecord(
-            organisation_id=org.id, date=d, category=cat, subcategory=sub, description=desc,
-            quantity=float(qty), unit=unit, geo=geo, source_file="demo",
-            upload_hash="demo_seed", provenance="process")
-            for (d, cat, sub, desc, qty, unit, geo) in _DEMO_ACTIVITIES]
-        db.add_all(recs); db.commit()
-        seeded = len(recs)
-        try:
-            for a in db.query(ActivityRecord).filter(
-                    ActivityRecord.organisation_id == org.id,
-                    ActivityRecord.factor_id.is_(None),
-                    ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None])).all():
-                auto_map_activity(db, a)
-            db.commit()
-        except Exception:
-            db.rollback()
-
-    # Everything the demo used to omit: a reporting period, an hourly day with
-    # certificates, series keys, and a Scope 3 screen. Without them the demo showed a
-    # spend-and-energy calculator and none of the rest of the product — and since the
-    # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
-    # all refuse, which is a worse advert than no demo at all.
-    from .services.demo_seed import seed_all
-    # Screen-then-compute, which is the realistic workflow: a first pass shows which
-    # Scope 3 categories actually carry lines, the screen is declared against that, and
-    # the final run freezes the screen. Guessing the set instead produced a category
-    # declared "included" with no lines — the demo shipping the defect the product
-    # exists to catch.
-    first_pass = compute_co2e(db, org.id, gwp_set="AR6")
-    extras = seed_all(db, org.id, run=first_pass)
-
-    # Always (re)compute so a run exists for the reports to read — now SCOPED to the
-    # demo reporting period, which is what every intensity ratio needs.
-    run = compute_co2e(db, org.id, gwp_set="AR6",
-                       reporting_period_id=extras["reporting_period"]["id"])
-    return JSONResponse({
-        "seeded_activities": seeded,
-        "already_had_activities": existing > 0,
-        "run_id": run.id,
-        "total_co2e_kg": run.total_co2e,
-        "also_seeded": extras,
-        "next": "Open the Dashboard to see the run, then the Reports tab to generate "
-                "disclosures. Hourly Scope 2, period-over-period screening and the "
-                "Scope 3 screen now have data too.",
-    })
+    from .services.demo_seed import SampleDataNotLoaded, load_sample_data
+    try:
+        return JSONResponse(load_sample_data(db, org.id, _DEMO_ACTIVITIES))
+    except SampleDataNotLoaded as exc:
+        _refuse(exc.status, exc.message, **exc.context)
 
 
 @app.get("/mappings/review")
