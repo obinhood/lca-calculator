@@ -69,6 +69,10 @@ const viewFromHash = (): SiteRoute => {
 // one is that credential's business, not the live session's.
 const credKey = (s: Settings) => `${s.baseUrl}\u0000${s.apiKey}`;
 
+/** Why each of App's reads of the workspace last failed; absent while it answers. */
+export type ReadErrors = { runs?: string; data?: string; queue?: string };
+const why = (e: any) => e?.message || String(e);
+
 export default function App() {
   const [settings, setSettings] = useState<Settings>(loadSettings);
   // The credential that is live NOW. It changes in the same call that changes `settings`,
@@ -81,8 +85,16 @@ export default function App() {
   const [page, setPage] = useState<Page>("home");
   const [runId, setRunId] = useState<number | undefined>(undefined);
   const [version, setVersion] = useState(0);            // bump -> siblings refetch
-  const [reviewCount, setReviewCount] = useState(0);
-  const [hasData, setHasData] = useState(false);
+  // What this credential's workspace holds, each from a read of its own (below): whether
+  // it has a calculation run, any activity data, and how many items await review. null
+  // until that read has answered: unknown, which is not "none", so no page words it as
+  // none. A failed read leaves the fact as it was and says why in `readErrors`; opening a
+  // page asks again (`readAsk`).
+  const [hasRun, setHasRun] = useState<boolean | null>(null);
+  const [hasData, setHasData] = useState<boolean | null>(null);
+  const [reviewCount, setReviewCount] = useState<number | null>(null);
+  const [readErrors, setReadErrors] = useState<ReadErrors>({});
+  const [readAsk, setReadAsk] = useState(0);
   // What this credential may do, from GET /me. null until asked, and when /me cannot be
   // read: pages then show their controls and the API's write gate decides. `meError` is
   // why /me could not be read, so Settings can say so instead of claiming anything.
@@ -93,7 +105,6 @@ export default function App() {
   // queue): that is what says its workspace exists and it reaches it. Until one has, that
   // is unknown, which is not the same as "not created".
   const [reached, setReached] = useState(false);
-  const [hasRun, setHasRun] = useState(false);
 
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -177,16 +188,18 @@ export default function App() {
   // had: its selected run (another tenant's id, which this one cannot read), whether it
   // had data or a run, and its review count. hasData was only ever set, never cleared, so
   // an empty workspace showed "Add your activity data" as done after signing in over one
-  // that had data. An effect of its own: asking /me again is not a new credential, and
+  // that had data. They return to unknown, not to "none": nothing has been read for this
+  // credential yet. An effect of its own: asking /me again is not a new credential, and
   // must not drop the run the user picked.
   useEffect(() => {
     setAccess(null);
     setMeError(null);
     setReached(false);
     setRunId(undefined);
-    setHasData(false);
-    setHasRun(false);
-    setReviewCount(0);
+    setHasData(null);
+    setHasRun(null);
+    setReviewCount(null);
+    setReadErrors({});
   }, [settings.apiKey, settings.baseUrl]);
 
   // GET /me, once per credential, and again after an ask failed when the user opens a
@@ -216,9 +229,20 @@ export default function App() {
         if (!live) return;
         setReached(true);
         setHasRun(r.runs.length > 0);
-        if (r.runs.length > 0) setHasData(true);
+        setReadErrors((x) => ({ ...x, runs: undefined }));
       })
-      .catch(() => {});
+      .catch((e) => { if (live) setReadErrors((x) => ({ ...x, runs: why(e) })); });
+    // Whether there is activity data is the activity count's to say. It was inferred from a
+    // run or a queued item, so an upload whose every row matched a factor, not calculated
+    // yet, read as no data at all.
+    api.activityCount(settings)
+      .then((n) => {
+        if (!live) return;
+        setReached(true);
+        setHasData(n > 0);
+        setReadErrors((x) => ({ ...x, data: undefined }));
+      })
+      .catch((e) => { if (live) setReadErrors((x) => ({ ...x, data: why(e) })); });
     api.reviewQueue(settings)
       // total_matched, not the page length: the badge counts the whole queue, so it no
       // longer under-reports once the queue is larger than one page.
@@ -226,17 +250,24 @@ export default function App() {
         if (!live) return;
         setReached(true);
         setReviewCount(q.page.total_matched);
-        if (q.page.total_matched) setHasData(true);
+        setReadErrors((x) => ({ ...x, queue: undefined }));
       })
-      .catch(() => {});
+      .catch((e) => { if (live) setReadErrors((x) => ({ ...x, queue: why(e) })); });
     return () => { live = false; };
-  }, [settings.apiKey, settings.baseUrl, version]);
+  }, [settings.apiKey, settings.baseUrl, version, readAsk]);
 
   // Ask /me again. Only setters, so a closure from any render does the same thing.
   const recheck = () => { setMeError(null); setMeAsk((n) => n + 1); };
-  // Opening a page asks /me again when the last ask failed, so one transient failure does
-  // not stand until the next sign-in.
-  const openPage = (p: Page) => { setPage(p); if (meError) recheck(); };
+  // Ask the workspace reads again, the same way.
+  const reread = () => { setReadErrors({}); setReadAsk((n) => n + 1); };
+  // Opening a page asks again whatever last failed: /me, and the workspace reads. Asked
+  // only once, one transient failure stood until the next sign-in (/me) or the next write
+  // (the reads, which kept "no calculation run yet" on Reports over a workspace with runs).
+  const openPage = (p: Page) => {
+    setPage(p);
+    if (meError) recheck();
+    if (Object.values(readErrors).some(Boolean)) reread();
+  };
 
   // Every callback App hands a page belongs to the credential of the render that made it.
   // A page can call one long after: a calculation or an upload answers seconds later, and
@@ -284,8 +315,11 @@ export default function App() {
                       className={"nav-item" + (page === it.key ? " active" : "")}
                       onClick={() => openPage(it.key)}>
                 <span className="ico">{it.ico}</span>{it.label}
-                {it.key === "review" && reviewCount > 0 && (
+                {it.key === "review" && reviewCount !== null && reviewCount > 0 && (
                   <span className="count">{reviewCount}</span>
+                )}
+                {it.key === "review" && reviewCount === null && readErrors.queue && (
+                  <span className="count" title={`Could not read the review queue: ${readErrors.queue}`}>?</span>
                 )}
               </button>
             ))}
@@ -307,7 +341,7 @@ export default function App() {
             <div className="sub">{ro && t.roSub ? t.roSub : t.sub}</div>
           </div>
           <div className="spacer" />
-          {hasRun && page !== "home" && (
+          {hasRun === true && page !== "home" && (
             <span className="badge brand">{runId ? `Run #${runId}` : "Latest run"}</span>
           )}
           {access && !access.mayWrite && (
@@ -321,6 +355,7 @@ export default function App() {
           {page === "home" && (
             <Home settings={settings} go={go} version={version}
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
+                  readErrors={readErrors}
                   onChanged={scoped(() => { setHasData(true); setHasRun(true); bump(); })}
                   onSelectRun={selectRun} reached={reached} access={access} meError={meError} />
           )}

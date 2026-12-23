@@ -43,6 +43,20 @@ export type ReportingPeriod = {
   start_date: string | null; end_date: string | null; frozen: boolean;
 };
 
+/** The reporting period a run covers, in words, from the periods the caller has READ.
+ *  Only a run whose `reporting_period_id` is null is whole-history. A run with a period id
+ *  is scoped to that period whether or not its label has been read (the periods may be
+ *  unanswered, their read may have failed, or the period may be past the page read), so
+ *  it is named by its id, never called whole-history. `withDates` adds the period's span. */
+export const runPeriodLabel = (run: { reporting_period_id?: number | null },
+                               periods: ReportingPeriod[], withDates = false): string => {
+  if (run.reporting_period_id === null) return "whole history";
+  if (run.reporting_period_id === undefined) return "reporting period not stated";
+  const p = periods.find((x) => x.id === run.reporting_period_id);
+  if (!p) return `reporting period #${run.reporting_period_id}`;
+  return withDates ? `${p.label} (${p.start_date} → ${p.end_date})` : p.label;
+};
+
 /** GET /me: the principal behind the stored credential and what it may do. `may_write`
  *  and `may_administer` are the properties the API's own gates read. */
 export type Me = {
@@ -252,6 +266,9 @@ export const api = {
             { params: { label, start_date: startDate, end_date: endDate } }),
   runs: (s: Settings, limit = 100): Promise<RunsPage> =>
     request<RunsPage>(s, "GET", "/runs", { params: { limit } }),
+  // How many activity records this organisation holds: one row's page, for its count.
+  activityCount: (s: Settings): Promise<number> =>
+    request<ItemsPage>(s, "GET", "/activities", { params: { limit: 1 } }).then((p) => p.total_matched),
   seedDemo: (s: Settings) => request(s, "POST", "/demo/seed"),
   sectors: (s: Settings) => request(s, "GET", "/sectors"),
   setProfile: (s: Settings, params: Record<string, string | number | undefined>) =>

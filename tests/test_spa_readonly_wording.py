@@ -104,8 +104,9 @@ def test_get_started_reads_an_unanswered_check_as_unknown_not_as_no_workspace():
     assert len(me) == 1 and "if (live) { setAccess(accessFrom(me)); setReached(true); }" in me[0], me
     reads = [e for e in effects if "api.runs(" in e]
     assert len(reads) == 1 and "api.reviewQueue(" in reads[0], reads
+    assert "api.activityCount(" in reads[0], reads
     answers = calls(reads[0], ".then")
-    assert len(answers) == 2
+    assert len(answers) == 3
     for then in answers:
         assert re.match(r"\(\(\w+\) => \{ if \(!live\) return; setReached\(true\);", then), then
     reset = [e for e in effects if "setRunId(undefined);" in e]
@@ -194,8 +195,8 @@ def test_the_sector_card_is_disabled_for_a_reader_and_says_so_first():
         assert opened < control.start() < closed, card[control.start():control.start() + 60]
     # ...and the one that saves it is not offered at all.
     save = card.find("Save profile")
-    assert closed < save and "{!ro && ( <div className=\"row\" style={{ marginTop: 16 }}> " \
-        "<button className=\"primary\" onClick={save}" in card
+    assert closed < save and "{!ro && profileRead && ( <div className=\"row\" " \
+        "style={{ marginTop: 16 }}> <button className=\"primary\" onClick={save}" in card
     joined = _joined(source("components/SectorCard.tsx"))
     assert re.search(r"\{ro \? \"These decide[^{}]*?A blank field is[^{}]*?\" : "
                      r"\"These decide[^{}]*?Leave a field blank", joined), joined
@@ -229,8 +230,9 @@ def test_footprint_promises_no_more_runs_than_its_picker_lists():
 
 def test_reports_does_not_send_a_reader_to_add_data():
     reports = flat(source("components/Reports.tsx"))
-    ro_at = reports.find("{!hasRun && readOnly(access) && (")
-    rw_at = reports.find("{!hasRun && !readOnly(access) && (")
+    # Shown only once a read of /runs found none (tests/test_spa_unknown_is_not_no.py).
+    ro_at = reports.find("{hasRun === false && readOnly(access) && (")
+    rw_at = reports.find("{hasRun === false && !readOnly(access) && (")
     end = reports.find("<div className=\"filters\">")
     assert -1 < ro_at < rw_at < end, "the no-run banner is not split by access"
     ro_banner, rw_banner = reports[ro_at:rw_at], reports[rw_at:end]

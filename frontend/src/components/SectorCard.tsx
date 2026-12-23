@@ -41,30 +41,41 @@ export default function SectorCard({ settings, onSaved, access }:
   const [touchedMkt, setTouchedMkt] = useState(false);
   const [vocab, setVocab] = useState<{ jurisdictions: Record<string, string>;
                                        listing_markets: Record<string, string> } | null>(null);
+  // The form shows the STORED profile, so it is shown, and can be saved, only once that
+  // profile has been read. A blank field means "unanswered"; before the read answers, or
+  // after it failed, a blank form would say that of values that are stored, and a save
+  // from it would answer over them.
+  const [profileRead, setProfileRead] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileAsk, setProfileAsk] = useState(0);
 
   useEffect(() => {
     // This card sits on the page where the base URL is edited, so an answer from a URL
     // (or a key) already left behind must not fill the form for the current one.
     let live = true;
+    setProfileRead(false); setProfileError(null);
     api.sectors(settings).then((c) => { if (live) setCat(c); })
       .catch((e) => { if (live) setErr(String(e.message || e)); });
     api.applicabilityVocab(settings).then((v) => { if (live) setVocab(v); }).catch(() => {});
     // Load what is ALREADY saved. Rendering an empty form over a stored profile tells
     // the user nothing is set when something is — and they would then have to retype
-    // values they already gave us, or leave fields blank and lose them.
+    // values they already gave us, or leave fields blank and lose them. Every field is set
+    // from the answer, an absent one too: one left as it was would show another
+    // credential's value as this one's.
     api.applicability(settings).then((a: any) => {
       if (!live) return;
       const p = a.entity_profile || {};
-      if (p.sector) setChosen(p.sector);
-      if (p.employees != null) setEmp(String(p.employees));
-      if (p.annual_turnover != null) setTurn(String(p.annual_turnover));
-      if (p.balance_sheet_total != null) setBs(String(p.balance_sheet_total));
-      if (p.currency) setCur(p.currency);
-      if (p.jurisdictions) { setJur(p.jurisdictions); setTouchedJur(true); }
-      if (p.listed_markets) { setMkt(p.listed_markets); setTouchedMkt(true); }
-    }).catch(() => {});
+      setChosen(p.sector ?? "");
+      setEmp(p.employees != null ? String(p.employees) : "");
+      setTurn(p.annual_turnover != null ? String(p.annual_turnover) : "");
+      setBs(p.balance_sheet_total != null ? String(p.balance_sheet_total) : "");
+      setCur(p.currency ?? "EUR");
+      setJur(p.jurisdictions ?? []); setTouchedJur(p.jurisdictions != null);
+      setMkt(p.listed_markets ?? []); setTouchedMkt(p.listed_markets != null);
+      setProfileRead(true);
+    }).catch((e) => { if (live) setProfileError(String(e.message || e)); });
     return () => { live = false; };
-  }, [settings.baseUrl, settings.apiKey]);
+  }, [settings.baseUrl, settings.apiKey, profileAsk]);
 
   const toggle = (list: string[], set: (v: string[]) => void, key: string) =>
     set(list.includes(key) ? list.filter((x) => x !== key) : [...list, key]);
@@ -120,11 +131,30 @@ export default function SectorCard({ settings, onSaved, access }:
         </div>
       )}
 
+      {!profileRead && (
+        <div className="notice" style={{ marginTop: 12 }}>
+          {profileError ? (
+            <>
+              Could not read the stored profile, so it is not shown and cannot be changed
+              here: {profileError}{" "}
+              <button onClick={() => setProfileAsk((n) => n + 1)}>Check again</button>
+            </>
+          ) : "Reading the stored profile…"}
+        </div>
+      )}
+
+      {profileRead && (
       <fieldset disabled={!!ro} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
       <div className="row" style={{ marginTop: 12, alignItems: "flex-end" }}>
         <label className="field" style={{ maxWidth: 380 }}>Industry
           <select value={chosen} onChange={(e) => { setChosen(e.target.value); setSaved(null); }}>
             <option value="">Select your industry…</option>
+            {/* A stored sector the list read from the server does not hold (the list could
+                not be read, or no longer has it) is still the stored one: a select whose
+                value matches no option shows its first, "Select your industry…". */}
+            {chosen && !cat?.sectors.some((s) => s.key === chosen) && (
+              <option value={chosen}>{chosen} (not in the industry list read from the server)</option>
+            )}
             {(cat?.sectors || []).map((s) => (
               <option key={s.key} value={s.key}>{s.label}</option>
             ))}
@@ -217,8 +247,9 @@ export default function SectorCard({ settings, onSaved, access }:
         </>
       )}
       </fieldset>
+      )}
 
-      {!ro && (
+      {!ro && profileRead && (
         <div className="row" style={{ marginTop: 16 }}>
           <button className="primary" onClick={save} disabled={busy}>
             {busy ? "Saving…" : "Save profile"}

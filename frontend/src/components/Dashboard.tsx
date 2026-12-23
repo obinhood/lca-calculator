@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Access, api, readOnly, ReportingPeriod, Settings } from "../api";
+import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
 import type { Page } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
 
@@ -32,6 +32,9 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const ro = readOnly(access);
   const [runs, setRuns] = useState<any[]>([]);
   const [summary, setSummary] = useState<any>(null);
+  // Why the summary could not be read. Until it is read there is no inventory to show,
+  // and none to say is missing: "No emissions inventory yet" is a read's answer.
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [gwpSet, setGwpSet] = useState("AR6");
   const [busy, setBusy] = useState(false);
   const [seeding, setSeeding] = useState(false);
@@ -66,7 +69,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
     let live = true;
     api.runs(settings).then((r) => { if (live) setRuns(r.runs); })
       .catch((e) => { if (live) setError(e.message); });
-    api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
+    api.summary(settings, runId).then((s) => { if (live) { setSummary(s); setSummaryError(null); } })
       .catch((e) => {
         if (!live) return;
         // The picked run is not this organisation's (a run chosen under another key, say):
@@ -77,7 +80,8 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
           onSelectRun(undefined);
           return;
         }
-        setError(e.message);
+        // Not the inventory shown before (another run's, or an older read's).
+        setSummary(null); setSummaryError(e.message);
       });
     api.reportingPeriods(settings)
       .then((r) => { if (live) { setPeriods(r.items); setPeriodsRead(true); } })
@@ -164,8 +168,8 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             <option value="">latest</option>
             {runs.map((r) => (
               <option key={r.id} value={r.id}>
-                #{r.id} · {periods.find((p) => p.id === r.reporting_period_id)?.label
-                           ?? "whole history"} · {r.gwp_set} ·{" "}
+                {/* A run with a period is never "whole history", read or not. */}
+                #{r.id} · {runPeriodLabel(r, periods)} · {r.gwp_set} ·{" "}
                 {r.created_at?.slice(0, 16)} · {fmt(r.total_co2e)} kg
               </option>
             ))}
@@ -320,7 +324,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             )}
           </div>
         </>
-      ) : (
+      ) : summary ? (
         <div className="panel">
           <div className="empty">
             <h3>No emissions inventory yet</h3>
@@ -341,6 +345,12 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             </div>
             </>)}
           </div>
+        </div>
+      ) : (
+        <div className="panel">
+          {summaryError
+            ? <p className="bad">Could not read this workspace's inventory: {summaryError}</p>
+            : <p className="muted">Reading this workspace's inventory…</p>}
         </div>
       )}
     </>

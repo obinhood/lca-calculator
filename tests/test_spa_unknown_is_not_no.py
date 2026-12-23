@@ -1,0 +1,308 @@
+"""The SPA says nothing about the workspace that it has not read.
+
+App kept what a credential's workspace holds as plain booleans and a count, reset to
+false and 0. Until /runs and the review queue answered, and for as long after a failed
+read as it took the next write to ask again, those resets read as facts:
+
+* Reports told a writer "You don't have a calculation run yet" (and a reader "This
+  workspace has no calculation run yet") over a workspace with three runs, and Get started
+  offered "Add data" and the sample data to it, "1 of 4 complete".
+* Opening a page asked /me again after a failure, but not /runs or the review queue, so
+  one transient 503 kept those claims up until something was written.
+* "Has data" was inferred from a run or a queued item, so an upload whose every row matched
+  a factor, not yet calculated, read as no activity data at all, with both reads answered.
+* Footprint's and Reports' run pickers called a run scoped to FY2025 "whole history"
+  whenever the periods had not been read, or their read failed.
+* The sector card showed an empty, editable profile form when its read of the stored
+  profile failed: every field "unanswered", with values stored behind them.
+
+Each fact is now null until its own read answers, every page gives unknown wording of its
+own, a failed read is asked again when a page opens, and a run's period is named from what
+was read. These pins read the sources (comments stripped); one runs the run-label rule
+under node, and one asks the real API what the activity count says.
+"""
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app import main as main_mod
+from app.database import Base
+from tests.spa_source_util import calls, definition, flat, joined, source
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _reads_effect():
+    effects = [e for e in calls(source("App.tsx"), "useEffect") if "api.runs(" in e]
+    assert len(effects) == 1, effects
+    return flat(effects[0])
+
+
+# --- App: what the workspace holds is unknown until read ------------------------------
+
+def test_app_keeps_what_it_has_not_read_unknown():
+    app = flat(source("App.tsx"))
+    for decl in ("const [hasRun, setHasRun] = useState<boolean | null>(null);",
+                 "const [hasData, setHasData] = useState<boolean | null>(null);",
+                 "const [reviewCount, setReviewCount] = useState<number | null>(null);"):
+        assert decl in app, decl
+    # Only a read that said so makes one of them "none".
+    assert not re.search(r"setHasRun\(false\)|setHasData\(false\)|setReviewCount\(0\)", app)
+    # A new credential's workspace is unknown again, not empty.
+    reset = [flat(e) for e in calls(source("App.tsx"), "useEffect") if "setRunId(undefined);" in e]
+    assert len(reset) == 1, reset
+    for what in ("setHasRun(null);", "setHasData(null);", "setReviewCount(null);",
+                 "setReadErrors({});"):
+        assert what in reset[0], (what, reset[0])
+
+
+def test_each_fact_is_read_by_its_own_request_and_a_failure_says_why():
+    effect = _reads_effect()
+    thens = calls(effect, ".then")
+    catches = calls(effect, ".catch")
+    assert len(thens) == len(catches) == 3, (thens, catches)
+    facts = {"api.runs(settings)": ("setHasRun(r.runs.length > 0);", "runs"),
+             "api.activityCount(settings)": ("setHasData(n > 0);", "data"),
+             "api.reviewQueue(settings)": ("setReviewCount(q.page.total_matched);", "queue")}
+    for (request, (sets, key)), then, catch in zip(facts.items(), thens, catches):
+        assert request in effect, request
+        assert then.startswith("((") and sets in then, (request, then)
+        assert f"setReadErrors((x) => ({{ ...x, {key}: undefined }}));" in then, then
+        assert catch == (f"((e) => {{ if (live) setReadErrors((x) => ({{ ...x, {key}: "
+                         f"why(e) }})); }})"), catch
+    # Has data is the activity count's to say, never inferred from a run or a queued item.
+    assert effect.count("setHasData(") == 1, effect
+    api = flat(source("api.ts"))
+    assert ("activityCount: (s: Settings): Promise<number> => request<ItemsPage>(s, \"GET\", "
+            "\"/activities\", { params: { limit: 1 } }).then((p) => p.total_matched),") in api
+
+
+def test_a_failed_read_is_asked_again_when_a_page_opens():
+    app = source("App.tsx")
+    assert _reads_effect().endswith("}, [settings.apiKey, settings.baseUrl, version, readAsk])")
+    reread = flat(definition(app, "reread"))
+    assert reread == "const reread = () => { setReadErrors({}); setReadAsk((n) => n + 1); };"
+    open_page = flat(definition(app, "openPage"))
+    assert open_page == ("const openPage = (p: Page) => { setPage(p); if (meError) recheck(); "
+                         "if (Object.values(readErrors).some(Boolean)) reread(); };"), open_page
+
+
+# --- the pages: unknown has wording of its own ------------------------------------------
+
+def test_reports_says_no_run_only_after_a_read_said_so():
+    reports = flat(source("components/Reports.tsx"))
+    assert "hasRun: boolean | null;" in reports
+    assert "{!hasRun" not in reports
+    assert reports.count("{hasRun === false && readOnly(access) && (") == 1
+    assert reports.count("{hasRun === false && !readOnly(access) && (") == 1
+    app = flat(source("App.tsx"))
+    assert "{hasRun === true && page !== \"home\" && (" in app
+
+
+def test_get_started_words_an_unread_step_as_unknown():
+    home = joined(source("components/Home.tsx"))
+    assert "hasData: boolean | null; hasRun: boolean | null; reviewCount: number | null;" in home
+    assert "{!hasRun" not in home and "if (!hasRun)" not in home
+    # The sample data and the read-only note are for a workspace a read found without a
+    # run; the summary is asked for only once one says there is one.
+    assert "{hasRun === false && ro && (" in home and "{hasRun === false && !ro && (" in home
+    assert "if (hasRun !== true) { setSummary(null); return; }" in home
+    steps = flat(definition(source("components/Home.tsx"), "steps"))
+    # Unknown is not done, has no action (so it is never the step marked next), and says
+    # it is being checked, or why it could not be.
+    assert ("{ done: hasData === true, title: \"Add your activity data\", body: hasData === null "
+            "? unknown(\"this workspace has activity data\", readErrors.data) :") in steps, steps
+    assert "action: hasData === null ? null : ro ? needsWrite :" in steps, steps
+    assert ("{ done: hasRun === true, title: \"Calculate your footprint\", body: hasRun === null "
+            "? unknown(\"this workspace has a calculation run\", readErrors.runs) :") in steps
+    assert "action: hasRun === null ? null : ro ? needsWrite :" in steps, steps
+    unknown = joined(definition(source("components/Home.tsx"), "unknown"))
+    assert unknown == ("const unknown = (what: string, why?: string) => why ? `Could not check "
+                       "whether ${what}: ${why}` : `Checking whether ${what}…`;"), unknown
+    # The count does not call an unread step incomplete.
+    assert "const unread = steps.filter((s) => !s.done && s.action === null).length;" in home
+    assert ("{steps.filter((s) => s.done).length} of {steps.length} complete "
+            "{unread > 0 && ` · ${unread} not known yet`}") in home, home
+    assert "{reviewCount !== null && reviewCount > 0 && (" in home
+
+
+def test_the_review_badge_says_when_the_queue_could_not_be_read():
+    nav = flat(source("App.tsx"))
+    assert ("{it.key === \"review\" && reviewCount !== null && reviewCount > 0 && "
+            "( <span className=\"count\">{reviewCount}</span> )}") in nav, nav
+    assert ("{it.key === \"review\" && reviewCount === null && readErrors.queue && ( "
+            "<span className=\"count\" title={`Could not read the review queue: "
+            "${readErrors.queue}`}>?</span> )}") in nav
+
+
+@pytest.fixture
+def env():
+    """The real app over one in-memory database holding one factor."""
+    from app.models import EmissionFactor
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                           poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)
+    seed = session()
+    seed.add(EmissionFactor(source="T", version="1", geography="GB", year=2024,
+                            category="electricity", subcategory="", unit="kWh",
+                            gwp_set="AR6", value=0.2))
+    seed.commit()
+    seed.close()
+
+    def override():
+        s = session()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    main_mod.app.dependency_overrides[main_mod.get_db] = override
+    yield TestClient(main_mod.app, raise_server_exceptions=False)
+    main_mod.app.dependency_overrides.clear()
+
+
+def test_the_activity_count_sees_data_that_has_no_run_and_no_queue(env):
+    """The case the inference missed: one row, matched to a factor on upload, never
+    calculated. /runs and the review queue are both empty; the activity count is not."""
+    client = env
+    key = client.post("/organisations", params={"name": "Matched"}).json()["api_key"]
+    org = {"X-API-Key": key}
+    up = client.post("/activities/upload_csv", headers=org, files={"file": (
+        "a.csv", "date,category,subcategory,description,quantity,unit,geo\n"
+                 "2025-01-15,electricity,,HQ,1200,kWh,GB\n", "text/csv")})
+    assert up.status_code == 200, up.text
+    assert up.json()["mapping"]["needs_review"] == 0, up.json()
+    runs = client.get("/runs", params={"limit": 100}, headers=org).json()
+    queue = client.get("/mappings/review", params={"limit": 100, "offset": 0}, headers=org).json()
+    assert runs["runs"] == [] and queue["page"]["total_matched"] == 0
+    # What api.activityCount asks, and the number App reads from it.
+    count = client.get("/activities", params={"limit": 1}, headers=org)
+    assert count.status_code == 200, count.text
+    assert count.json()["total_matched"] == 1
+    # A reader may ask it too: Get started is shown to every credential.
+    user = client.post("/users", json={"email": "aud@m.test", "role": "auditor"}, headers=org)
+    tok = client.post("/tokens", params={"scopes": "read", "user_id": user.json()["id"]},
+                      json={"label": "aud"}, headers=org).json()["api_key"]
+    assert client.get("/activities", params={"limit": 1},
+                      headers={"X-API-Key": tok}).json()["total_matched"] == 1
+
+
+def test_footprint_says_there_is_no_inventory_only_once_a_read_said_so():
+    """Footprint's empty state was the else of `summary?.run`: "No emissions inventory
+    yet", and the sample data offered, over a workspace with runs while its summary was
+    unanswered, and again after the read failed (reproduced: held, then a 503)."""
+    dash = flat(source("components/Dashboard.tsx"))
+    shown = dash.find("{summary?.run ? (")
+    empty = dash.find(") : summary ? ( <div className=\"panel\"> <div className=\"empty\"> "
+                      "<h3>No emissions inventory yet</h3>")
+    unread = dash.find(") : ( <div className=\"panel\"> {summaryError ? <p className=\"bad\">"
+                       "Could not read this workspace's inventory: {summaryError}</p> : <p "
+                       "className=\"muted\">Reading this workspace's inventory…</p>} </div> )}")
+    assert -1 < shown < empty < unread, (shown, empty, unread)
+    assert dash.count("No emissions inventory yet") == 1
+    effect = [flat(e) for e in calls(source("components/Dashboard.tsx"), "useEffect")
+              if "api.summary(" in e]
+    assert len(effect) == 1, effect
+    assert "if (live) { setSummary(s); setSummaryError(null); }" in effect[0], effect[0]
+    # A failed read clears the inventory shown before it: another run's, or a stale one.
+    assert "setSummary(null); setSummaryError(e.message);" in effect[0], effect[0]
+
+
+# --- a run's period is named from what was read -----------------------------------------
+
+def _call(module, fn, args):
+    node = shutil.which("node")
+    if not (node and (ROOT / "frontend" / "node_modules" / "typescript").exists()):
+        why = "needs node, and the SPA's toolchain installed (npm ci in frontend/)"
+        if os.environ.get("CI"):
+            pytest.fail(f"{why}: a skipped pin is no pin")
+        pytest.skip(why)
+    done = subprocess.run([node, str(ROOT / "tests" / "spa_call.mjs"),
+                           json.dumps({"module": module, "fn": fn, "calls": args})],
+                          cwd=ROOT, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-3000:]
+    return json.loads(done.stdout)
+
+
+def test_a_run_with_a_period_is_never_called_whole_history():
+    # Neither run picker says "whole history" of a run by itself any more: both fell back
+    # to it for every run whose period they had not read. They name it by one rule.
+    dash = flat(source("components/Dashboard.tsx"))
+    reports = flat(source("components/Reports.tsx"))
+    assert '"whole history"' not in dash and '"whole history"' not in reports
+    assert "· {runPeriodLabel(r, periods)} ·" in dash, dash
+    assert "`#${r.id} · ${runPeriodLabel(r, periods, true)} · ${r.gwp_set} · " in reports
+    # The rule, run: only a run with NO period is whole history.
+    fy = {"id": 1, "label": "FY2025", "start_date": "2025-01-01", "end_date": "2025-12-31",
+          "frozen": False}
+    scoped, unscoped, unstated = {"reporting_period_id": 1}, {"reporting_period_id": None}, {}
+    said = _call("api", "runPeriodLabel", [
+        [scoped, [fy]], [scoped, [fy], True], [scoped, []], [scoped, [], True],
+        [scoped, [{**fy, "id": 2}]], [unscoped, []], [unscoped, [fy], True], [unstated, [fy]],
+    ])
+    assert said == ["FY2025", "FY2025 (2025-01-01 → 2025-12-31)",
+                    "reporting period #1", "reporting period #1", "reporting period #1",
+                    "whole history", "whole history", "reporting period not stated"], said
+
+
+# --- the sector card: the stored profile, or no form -----------------------------------
+
+def test_the_sector_card_shows_the_profile_only_once_it_is_read():
+    card = flat(source("components/SectorCard.tsx"))
+    # The form is the stored profile, so it is shown only once that was read: until then,
+    # and after a failed read, there is no form to read as "unanswered" or to save over
+    # the stored values, and the card says why.
+    assert "{profileRead && ( <fieldset disabled={!!ro} style=" in card
+    assert ("{!ro && profileRead && ( <div className=\"row\" style={{ marginTop: 16 }}> "
+            "<button className=\"primary\" onClick={save} disabled={busy}>") in card
+    assert card.count("<fieldset") == 1 and card.count("onClick={save}") == 1
+    status = card.find("{!profileRead && (")
+    assert -1 < status < card.find("<fieldset"), "the card does not say why there is no form"
+    said = card[status:card.find("<fieldset")]
+    assert ("Could not read the stored profile, so it is not shown and cannot be changed "
+            "here: {profileError}{\" \"} <button onClick={() => setProfileAsk((n) => n + 1)}>"
+            "Check again</button>") in said, said
+    assert "Reading the stored profile…" in said
+    # Every field is set from the answer, an absent value included: a field left as it was
+    # would show the previous endpoint's value as this one's.
+    effect = [flat(e) for e in calls(source("components/SectorCard.tsx"), "useEffect")
+              if "api.applicability(" in e]
+    assert len(effect) == 1 and effect[0].endswith(
+        "}, [settings.baseUrl, settings.apiKey, profileAsk])"), effect
+    read = calls(effect[0], ".then")[-1]
+    for line in ("setChosen(p.sector ?? \"\");",
+                 "setEmp(p.employees != null ? String(p.employees) : \"\");",
+                 "setTurn(p.annual_turnover != null ? String(p.annual_turnover) : \"\");",
+                 "setBs(p.balance_sheet_total != null ? String(p.balance_sheet_total) : \"\");",
+                 "setCur(p.currency ?? \"EUR\");",
+                 "setJur(p.jurisdictions ?? []); setTouchedJur(p.jurisdictions != null);",
+                 "setMkt(p.listed_markets ?? []); setTouchedMkt(p.listed_markets != null);",
+                 "setProfileRead(true);"):
+        assert line in read, (line, read)
+    assert "if (p." not in read, read
+    failed = calls(effect[0], ".catch")[-1]
+    assert failed == "((e) => { if (live) setProfileError(String(e.message || e)); })", failed
+
+
+def test_the_industry_shown_is_the_stored_one_even_when_the_list_is_unread():
+    """With the sector catalogue unreadable (a 503), the Industry select showed "Select
+    your industry…", the unanswered placeholder, over a stored sector: a controlled select
+    whose value matches no option shows its first. The stored key is now an option of its
+    own whenever the list read from the server does not hold it."""
+    card = flat(source("components/SectorCard.tsx"))
+    unlisted = ("{chosen && !cat?.sectors.some((s) => s.key === chosen) && ( <option "
+                "value={chosen}>{chosen} (not in the industry list read from the server)"
+                "</option> )}")
+    at = card.find(unlisted)
+    assert -1 < card.find("<option value=\"\">Select your industry…</option>") < at, card[:0]
+    assert at < card.find("{(cat?.sectors || []).map((s) => (")

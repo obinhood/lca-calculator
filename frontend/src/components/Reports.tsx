@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import Derivations from "./Derivations";
-import { Access, api, readOnly, ReportingPeriod, Settings } from "../api";
+import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
 import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests } from "../frameworks";
 import type { Page } from "../App";
 
@@ -8,8 +8,10 @@ import type { Page } from "../App";
 // a runner for the one you pick. The runner is generic — it reads the registry entry for the
 // endpoint + its inputs, then shows the fail-closed gate, the numbers, and the raw payload.
 
+// `hasRun` is App's read of /runs: null until it answers, and while it has failed. Only a
+// read that found none says "no calculation run yet"; unknown says nothing.
 export default function Reports({ settings, runId, go, hasRun, access }:
-    { settings: Settings; runId?: number; go: (p: Page) => void; hasRun: boolean;
+    { settings: Settings; runId?: number; go: (p: Page) => void; hasRun: boolean | null;
       access: Access | null }) {
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [q, setQ] = useState("");
@@ -33,13 +35,13 @@ export default function Reports({ settings, runId, go, hasRun, access }:
 
   return (
     <>
-      {!hasRun && readOnly(access) && (
+      {hasRun === false && readOnly(access) && (
         <div className="callout warn" style={{ marginBottom: 16 }}>
           <b>This workspace has no calculation run yet.</b> Most reports need one, and adding
           data and calculating need a credential with write access.
         </div>
       )}
-      {!hasRun && !readOnly(access) && (
+      {hasRun === false && !readOnly(access) && (
         <div className="callout warn" style={{ marginBottom: 16 }}>
           <b>You don't have a calculation run yet.</b> Most reports need one — add data and
           calculate first, and they'll fill in automatically.{" "}
@@ -113,12 +115,10 @@ function Runner({ fw, settings, runId, back }:
 
   // A run is only useful as a comparative if a reader can see WHICH period it covers —
   // the whole point of the gates is that two runs of different spans must not be
-  // subtracted, and an id alone hides the span.
-  const runOptionLabel = (r: any) => {
-    const p = periods.find((x) => x.id === r.reporting_period_id);
-    const where = p ? `${p.label} (${p.start_date} → ${p.end_date})` : "whole history";
-    return `#${r.id} · ${where} · ${r.gwp_set} · ${r.created_at?.slice(0, 10)}`;
-  };
+  // subtracted, and an id alone hides the span. A run whose period is unread is not
+  // whole-history: `runPeriodLabel` names it by its period's id.
+  const runOptionLabel = (r: any) =>
+    `#${r.id} · ${runPeriodLabel(r, periods, true)} · ${r.gwp_set} · ${r.created_at?.slice(0, 10)}`;
 
   const generate = async () => {
     setError(null); setReport(null); setCheck(null); setCheckError(null);
