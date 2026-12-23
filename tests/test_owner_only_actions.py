@@ -43,8 +43,8 @@ class Env:
 
 
 def _mint(e, hdr, label, **params):
-    """POST /tokens as a client sends it."""
-    return e.c.post("/tokens", headers=hdr, params={"label": label, **params})
+    """POST /tokens as a client sends it: the label in the body, codes in the query."""
+    return e.c.post("/tokens", headers=hdr, params=params, json={"label": label})
 
 
 @pytest.fixture

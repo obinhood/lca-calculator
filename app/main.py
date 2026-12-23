@@ -24,7 +24,7 @@ from .schemas import (
     CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
     Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
-    PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
+    PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody, TokenBody,
 )
 from .services import applicability
 from .services.ingestion import CoverageWindowRefused, parse_csv
@@ -968,7 +968,8 @@ def set_user_status(user_id: int, status: str = Query(...),
 
 
 @app.post("/tokens")
-def issue_token(label: str = Query(..., max_length=200),
+def issue_token(request: Request,
+                body: Optional[TokenBody] = None,
                 expires_in_days: int = Query(30, ge=1, le=_MAX_TOKEN_DAYS),
                 scopes: str = Query("read"),
                 user_id: Optional[int] = Query(None),
@@ -989,10 +990,16 @@ def issue_token(label: str = Query(..., max_length=200),
 
     Only the owner issues a token to an OWNER: whoever mints it holds its secret, and can
     act as the owner with it.
+
+    The `label` travels in the JSON body (`schemas.TokenBody`), never the URL: it usually
+    names the holder, a person or a firm, and the access log keeps a URL verbatim. A
+    `?label=` is refused with 400 rather than ignored, so nothing is minted unlabelled.
     """
     from .models import ApiToken, User as _User
     from .services.calc import _utcnow_iso
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    _reject_narrative_query_params(request, "label")
+    label = _require_body(body, "label").label
     if scopes not in _SCOPES:
         raise HTTPException(status_code=400,
                             detail=f"scopes must be one of {', '.join(_SCOPES)}")

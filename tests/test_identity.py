@@ -209,9 +209,10 @@ def test_issuing_a_write_token_to_an_auditor_is_refused_at_the_mint(env):
     client, db = env
     org = _org(db)
     a = _user(db, org, email="auditor@firm.test", role="auditor")
-    r = client.post(f"/tokens?label=x&scopes=write&user_id={a.id}", headers={H: "orgkey"})
+    r = client.post(f"/tokens?scopes=write&user_id={a.id}", json={"label": "x"},
+                    headers={H: "orgkey"})
     assert r.status_code == 409, r.text
-    assert client.post(f"/tokens?label=x&scopes=read&user_id={a.id}",
+    assert client.post(f"/tokens?scopes=read&user_id={a.id}", json={"label": "x"},
                        headers={H: "orgkey"}).status_code == 200
 
 
@@ -267,7 +268,7 @@ def test_no_response_ever_carries_a_token_hash(env):
 def test_the_minted_secret_is_returned_exactly_once(env):
     client, db = env
     _org(db)
-    r = client.post("/tokens?label=ci&scopes=read&expires_in_days=7",
+    r = client.post("/tokens?scopes=read&expires_in_days=7", json={"label": "ci"},
                     headers={H: "orgkey"})
     assert r.status_code == 200, r.text
     secret = r.json()["api_key"]
@@ -283,9 +284,9 @@ def test_a_token_cannot_be_minted_without_a_bounded_life(env):
     endpoint's ceiling is a year."""
     client, db = env
     _org(db)
-    assert client.post("/tokens?label=x&expires_in_days=0",
+    assert client.post("/tokens?expires_in_days=0", json={"label": "x"},
                        headers={H: "orgkey"}).status_code == 422
-    assert client.post("/tokens?label=x&expires_in_days=99999",
+    assert client.post("/tokens?expires_in_days=99999", json={"label": "x"},
                        headers={H: "orgkey"}).status_code == 422
 
 
@@ -354,7 +355,7 @@ def test_every_write_route_is_covered_by_one_enforcement_point(env):
     org = _org(db)
     _token(db, org, secret="ro", scopes="read")
 
-    probes = ["/tokens?label=x",
+    probes = ["/tokens",
               "/organisations/rotate_key", "/reporting_periods?label=FY25"
               "&start_date=2025-01-01&end_date=2025-12-31"]
     for path in probes:
