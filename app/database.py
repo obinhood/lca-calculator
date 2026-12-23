@@ -2,7 +2,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker, declarative_base
 
@@ -81,6 +81,27 @@ def savepoint(session):
     if isinstance(raw, sqlite3.Connection) and not raw.in_transaction:
         conn.exec_driver_sql("BEGIN")
     return session.begin_nested()
+
+
+def lock_organisation(session, organisation_id: int) -> None:
+    """Take the organisation's write lock, held until the session commits or rolls back.
+
+    For a write decided by a look: insert only if no such row is there yet. Two requests
+    in flight at once (on two workers, or on one now that every handler runs in the
+    threadpool) can each look before either commits, and both insert. Whichever asks
+    second waits here until the first's transaction ends, then looks at what it committed.
+
+    It is a WRITE that changes nothing, because every database locks what an UPDATE
+    touches: the organisation's row on PostgreSQL (FOR NO KEY UPDATE, which does not stop
+    the key-share locks that inserts referencing the organisation take), the whole
+    database on SQLite. So hold it only around the look and the write. `SELECT ... FOR
+    UPDATE` would say this more quietly on PostgreSQL and not at all on SQLite, whose
+    dialect drops the clause: a lock that silently is not one. `name`, not the key: on
+    SQLite an UPDATE that sets a parent key makes every foreign key that references it
+    scan its child table.
+    """
+    session.execute(text("UPDATE organisations SET name = name WHERE id = :id"),
+                    {"id": organisation_id})
 
 
 @contextmanager
