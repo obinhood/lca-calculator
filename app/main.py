@@ -3995,7 +3995,10 @@ def put_pact_recipient(client_id: str, body: PactRecipientBody,
     `token_url` its OAuth2 token endpoint (PACT puts it at `{auth-base}/auth/token`);
     `recipient_client_id` and `recipient_client_secret` are the credentials THE PARTNER
     issued to this tenant. Both URLs must be https with no credentials, query or
-    fragment; they are resolved and vetted again at every delivery.
+    fragment, and a host that is an IP literal or a valid DNS name (labels of 1-63
+    letters, digits, hyphens or underscores, 253 characters at most; an internationalised
+    name in its xn-- form): one no resolver could ever be asked for is refused with 400
+    here, not retried for two days. They are resolved and vetted again at every delivery.
 
     The secret is stored ENCRYPTED with the key in `PACT_OUTBOUND_SECRET_KEY`. Without a
     usable key this answers 503 and stores nothing. The secret is never returned — not
