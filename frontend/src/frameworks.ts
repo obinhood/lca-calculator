@@ -157,7 +157,7 @@ export const FRAMEWORKS: Framework[] = [
     path: "/reports/removals", params: [] },
   { key: "neutrality", label: "Carbon neutrality", full: "ISO 14068-1 (supersedes PAS 2060)",
     category: "Inventory & assurance", needs: "run",
-    blurb: "Checks retired credits against the period's footprint. Whether you reduced first is not tested, so ISO 14068 conformance shows as not determined.",
+    blurb: "Checks retired credits against the period's footprint. Whether you reduced first is not tested, so ISO 14068 conformance is never shown as met: 'not determined', or 'not conformant' when a criterion it tests fails.",
     path: "/reports/neutrality", params: [
       { name: "basis", label: "Basis", def: "location", options: ["location", "market"] } ] },
   { key: "assurance_readiness", label: "Assurance readiness", full: "ISO 14064-1 / ISAE 3410",

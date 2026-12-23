@@ -296,3 +296,11 @@ def test_a_footprint_of_zero_quantity_records_carries_no_claim(api, kwh):
     assert any("ZERO quantity" in b for b in n["blockers"]), n["blockers"]
     assert rm["disclosure_ready"] is False
     assert any("ZERO quantity" in b for b in rm["blockers"]), rm["blockers"]
+
+
+def test_the_spa_blurb_says_conformance_is_never_shown_as_met():
+    """'Shows as not determined' was only half of it: a failed criterion shows false."""
+    src = pathlib.Path("frontend/src/frameworks.ts").read_text()
+    entry = src[src.index('key: "neutrality"'):]
+    blurb = re.search(r'blurb:\s*"([^"]+)"', entry).group(1)
+    assert "never shown as met" in blurb and "not conformant" in blurb, blurb
