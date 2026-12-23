@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, Settings } from "../api";
+import { Access, api, readOnly, Settings } from "../api";
 import type { Page } from "../App";
 
 type Test = {
@@ -140,8 +140,9 @@ function Card({ r }: { r: Result }) {
   );
 }
 
-export default function Obligations({ settings, go, version }:
-    { settings: Settings; go: (p: Page) => void; version: number }) {
+export default function Obligations({ settings, go, version, access }:
+    { settings: Settings; go: (p: Page) => void; version: number; access: Access | null }) {
+  const ro = readOnly(access);
   const [a, setA] = useState<Assessment | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -181,9 +182,15 @@ export default function Obligations({ settings, go, version }:
               Missing: {a.profile_missing.join(", ")}. These are <i>unanswered</i>, not ruled
               out — an unknown is never a "no".
             </div>
-            <button className="primary" style={{ marginTop: 10 }} onClick={() => go("settings")}>
-              Complete your entity profile
-            </button>
+            {ro ? (
+              <div className="muted" style={{ marginTop: 10 }}>
+                Completing the entity profile needs a credential with write access.
+              </div>
+            ) : (
+              <button className="primary" style={{ marginTop: 10 }} onClick={() => go("settings")}>
+                Complete your entity profile
+              </button>
+            )}
           </div>
         )}
 

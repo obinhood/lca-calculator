@@ -63,9 +63,10 @@ export default function Review({ settings, version, onChanged, access }:
       {error && <p className="bad">{error}</p>}
       {loaded && page && page.has_more && (
         <p className="muted">
-          Showing {page.returned} of {page.total_matched} activities awaiting review.
-          Clearing this page does not empty the queue — the next {page.total_matched - page.returned} are
-          at offset {page.next_offset}.
+          Showing {page.returned} of {page.total_matched} activities awaiting review.{" "}
+          {ro ? `The other ${page.total_matched - page.returned} are at offset ${page.next_offset}.`
+            : `Clearing this page does not empty the queue — the next `
+              + `${page.total_matched - page.returned} are at offset ${page.next_offset}.`}
         </p>
       )}
       {loadError ? (

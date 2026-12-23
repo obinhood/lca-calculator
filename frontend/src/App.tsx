@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Access, accessFrom, api, loadSettings, onSessionGone, saveSettings, Settings,
+  Access, accessFrom, api, loadSettings, onSessionGone, readOnly, saveSettings, Settings,
 } from "./api";
 import Landing from "./components/Landing";
 import SignIn, { signedOutNotice } from "./components/SignIn";
@@ -35,11 +35,17 @@ const NAV: { group: string; items: { key: Page; label: string; ico: string }[] }
       { key: "reports", label: "Reports", ico: "📄" } ] },
 ];
 
-const TITLES: Record<Page, { title: string; sub: string }> = {
-  home: { title: "Get started", sub: "Your setup progress and what to do next" },
-  data: { title: "Activity data", sub: "Upload the energy, travel and waste data behind your footprint" },
-  review: { title: "Review queue", sub: "Approve factor matches that need a human decision" },
-  crosswalks: { title: "Chart-of-accounts crosswalks", sub: "Map your own ledger codes to UNSPSC, CPC, NAICS and other schemes" },
+// `roSub`: the same page described to a read-only credential, for a `sub` that tells the
+// reader to do something only a credential with write access can do.
+const TITLES: Record<Page, { title: string; sub: string; roSub?: string }> = {
+  home: { title: "Get started", sub: "Your setup progress and what to do next",
+          roSub: "Where this workspace's setup stands" },
+  data: { title: "Activity data", sub: "Upload the energy, travel and waste data behind your footprint",
+          roSub: "The energy, travel and waste data behind this footprint" },
+  review: { title: "Review queue", sub: "Approve factor matches that need a human decision",
+            roSub: "Factor matches that await a human decision" },
+  crosswalks: { title: "Chart-of-accounts crosswalks", sub: "Map your own ledger codes to UNSPSC, CPC, NAICS and other schemes",
+                roSub: "This organisation's ledger codes mapped to UNSPSC, CPC, NAICS and other schemes" },
   footprint: { title: "Carbon footprint", sub: "Your emissions inventory by scope, with coverage and data quality" },
   audit: { title: "Audit trail", sub: "Trace every number back to its source record and emission factor" },
   obligations: { title: "What applies to you", sub: "Which disclosure regimes compel a filing from your entity, and which merely apply" },
@@ -238,6 +244,7 @@ export default function App() {
   }
 
   const t = TITLES[page];
+  const ro = readOnly(access);
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -274,7 +281,7 @@ export default function App() {
         <header className="topbar">
           <div>
             <h1>{t.title}</h1>
-            <div className="sub">{t.sub}</div>
+            <div className="sub">{ro && t.roSub ? t.roSub : t.sub}</div>
           </div>
           <div className="spacer" />
           {hasRun && page !== "home" && (
@@ -310,8 +317,12 @@ export default function App() {
                        access={access} />
           )}
           {page === "audit" && <Lineage settings={settings} runId={runId} version={version} />}
-          {page === "obligations" && <Obligations settings={settings} go={go} version={version} />}
-          {page === "reports" && <Reports settings={settings} runId={runId} go={go} hasRun={hasRun} />}
+          {page === "obligations" && (
+            <Obligations settings={settings} go={go} version={version} access={access} />
+          )}
+          {page === "reports" && (
+            <Reports settings={settings} runId={runId} go={go} hasRun={hasRun} access={access} />
+          )}
           {page === "settings" && (
             <SettingsPage settings={settings} onChange={scoped(update)} onSaved={changed}
                           access={access} meError={meError} />

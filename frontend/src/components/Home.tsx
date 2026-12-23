@@ -109,7 +109,9 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
       {reviewCount > 0 && (
         <div className="callout warn" style={{ marginBottom: 16 }}>
           <b>{reviewCount} {reviewCount === 1 ? "item needs" : "items need"} review.</b>{" "}
-          They are excluded from your totals until you approve a factor match.{" "}
+          {ro ? "They are excluded from your totals until someone with write access "
+                + "approves a factor match."
+              : "They are excluded from your totals until you approve a factor match."}{" "}
           <button className="link" onClick={() => go("review")}>Open the review queue →</button>
         </div>
       )}

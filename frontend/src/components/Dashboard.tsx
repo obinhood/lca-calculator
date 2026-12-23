@@ -16,6 +16,11 @@ const periodLabel = (p: ReportingPeriod) =>
   `${p.label}${p.start_date ? ` · ${p.start_date} → ${p.end_date ?? "?"}` : ""}` +
   (p.frozen ? " · frozen" : "");
 
+// For a reader who cannot pick a period: every period, with its dates and whether it is
+// frozen or still open, which the picker's labels say only for a writer.
+const periodLine = (p: ReportingPeriod) =>
+  `${p.label} · ${p.start_date ?? "no start date"} → ${p.end_date ?? "no end date"} · `
+  + (p.frozen ? "frozen" : "open");
 
 // A 401 anywhere on this page is App's (it signs out, with the server's reason).
 export default function Dashboard({ settings, runId, onSelectRun, version, onChanged, go,
@@ -32,6 +37,8 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [periods, setPeriods] = useState<ReportingPeriod[]>([]);
+  // Whether `periods` was READ: until then an empty list says nothing about the workspace.
+  const [periodsRead, setPeriodsRead] = useState(false);
   // "" = nothing chosen yet, which DISABLES the run button. Deliberately not
   // pre-selected: silently choosing for the preparer is how the unscoped run became
   // universal in the first place.
@@ -57,7 +64,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
     api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
       .catch((e) => { if (live) setError(e.message); });
     api.reportingPeriods(settings)
-      .then((r) => { if (live) setPeriods(r.items); })
+      .then((r) => { if (live) { setPeriods(r.items); setPeriodsRead(true); } })
       .catch((e) => { if (live) setError(e.message); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
@@ -109,8 +116,8 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
         <div className="row">
           {ro ? (
             <span className="muted">
-              Read-only: you can view every run; a new calculation run or reporting period
-              needs a credential with write access.
+              Read-only: you can view this workspace's runs and reporting periods; a new
+              calculation run or reporting period needs a credential with write access.
             </span>
           ) : (<>
           <label className="muted">Reporting period</label>
@@ -149,6 +156,16 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
           </select>
           <span className="muted">runs are immutable — recomputing creates a new one</span>
         </div>
+        {ro && periodsRead && (
+          <div className="muted" style={{ marginTop: 10 }}>
+            {periods.length === 0 ? "No reporting periods have been recorded." : (<>
+              Reporting periods:
+              <ul style={{ margin: "4px 0 0" }}>
+                {periods.map((p) => <li key={p.id}>{periodLine(p)}</li>)}
+              </ul>
+            </>)}
+          </div>
+        )}
         {newPeriod && !ro && (
           <div className="row" style={{ alignItems: "flex-end", gap: 10, marginTop: 10 }}>
             <label className="field">Label

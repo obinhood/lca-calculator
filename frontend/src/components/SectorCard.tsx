@@ -110,6 +110,17 @@ export default function SectorCard({ settings, onSaved, access }:
 
       {err && <div className="notice warn" style={{ marginTop: 10 }}>{err}</div>}
 
+      {/* A read-only credential is told FIRST, and gets the form disabled rather than a
+          form it can fill in and never save: a value typed here would read as the
+          profile while the stored one, which decides what applies, says otherwise. */}
+      {ro && (
+        <div style={{ marginTop: 12 }}>
+          <ReadOnlyNote access={ro} cannot={"Changing the industry or the entity profile " +
+            "needs a credential with write access."} />
+        </div>
+      )}
+
+      <fieldset disabled={!!ro} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
       <div className="row" style={{ marginTop: 12, alignItems: "flex-end" }}>
         <label className="field" style={{ maxWidth: 380 }}>Industry
           <select value={chosen} onChange={(e) => { setChosen(e.target.value); setSaved(null); }}>
@@ -148,8 +159,11 @@ export default function SectorCard({ settings, onSaved, access }:
 
       <h3 style={{ margin: "20px 0 6px" }}>Size, territory and listing</h3>
       <p className="lead" style={{ marginTop: 0 }}>
-        These decide which disclosure regimes legally compel a filing from you. Leave a
-        field blank if you don't know it — blank means "unanswered", never "not required".
+        {ro ? "These decide which disclosure regimes legally compel a filing from this "
+              + "organisation. A blank field is \"unanswered\", never \"not required\"."
+          : "These decide which disclosure regimes legally compel a filing from you. Leave a "
+            + "field blank if you don't know it — blank means \"unanswered\", never \"not "
+            + "required\"."}
       </p>
 
       <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
@@ -188,8 +202,9 @@ export default function SectorCard({ settings, onSaved, access }:
           <div style={{ marginTop: 14 }}>
             <div className="muted">
               Listed anywhere? Several regimes catch listed entities at any size, so
-              leaving this blank leaves those unanswered. If you are unlisted, click one
-              then click it again to record that explicitly.
+              leaving this blank leaves those unanswered.
+              {!ro && " If you are unlisted, click one then click it again to record that "
+                     + "explicitly."}
             </div>
             <div className="row" style={{ marginTop: 6, flexWrap: "wrap", gap: 6 }}>
               {Object.entries(vocab.listing_markets).map(([k, label]) => (
@@ -201,13 +216,9 @@ export default function SectorCard({ settings, onSaved, access }:
           </div>
         </>
       )}
+      </fieldset>
 
-      {ro ? (
-        <div style={{ marginTop: 16 }}>
-          <ReadOnlyNote access={ro} cannot={"Saving the industry and entity profile needs " +
-            "a credential with write access."} />
-        </div>
-      ) : (
+      {!ro && (
         <div className="row" style={{ marginTop: 16 }}>
           <button className="primary" onClick={save} disabled={busy}>
             {busy ? "Saving…" : "Save profile"}
