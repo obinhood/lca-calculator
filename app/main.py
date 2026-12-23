@@ -4195,7 +4195,8 @@ def pact_events(request: Request, db: Session = Depends(get_db),
       zone (`2027-01-01T00:00:00Z`), matched as `GET /3/footprints` matches them; `status`
       the string `Active` or `Deprecated`, in any case — a non-empty array of those is
       accepted too, and matches either. A filter that is absent or null filters nothing.
-      Any other value, `""` too, is `400` `BadRequest` naming the field; nothing is queued.
+      Any other value, `""` too, or a filter named twice, is `400` `BadRequest` naming the
+      field; nothing is queued.
     * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
       body is returned at all; a client that read the former `callback` description will
       find nothing, and must wait for the event instead.
@@ -4281,9 +4282,8 @@ def pact_events(request: Request, db: Session = Depends(get_db),
 
     Not yet verified against the official conformance tool.
     """
-    from .services.pact_host import (
-        EVENT_TYPES, error, is_cloudevents_media_type, resolve_token, validate_event,
-    )
+    from .services.pact_host import (EVENT_TYPES, error, event_object,
+                                     is_cloudevents_media_type, resolve_token, validate_event)
     from .services.pact_outbound import accept_request_created
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
@@ -4295,7 +4295,7 @@ def pact_events(request: Request, db: Session = Depends(get_db),
                   "media type application/cloudevents+json"),
             status_code=400)
     try:
-        body = _json.loads(raw)
+        body = _json.loads(raw, object_pairs_hook=event_object)
     except ValueError:
         return JSONResponse(error("BadRequest", "event body is not valid JSON"),
                             status_code=400)

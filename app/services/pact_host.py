@@ -294,6 +294,22 @@ def is_cloudevents_media_type(content_type: Optional[str]) -> bool:
     return content_type.split(";")[0].strip().lower() == CLOUDEVENTS_MEDIA_TYPE
 
 
+class _Object(dict):
+    """A JSON object of an event, and how often it named each name it named more than once."""
+    repeated: dict = {}
+
+
+def event_object(pairs: list) -> dict:
+    """`json.loads` object_pairs_hook for an event body: each object as JSON reads it, the
+    last value of a name named twice, with the names it repeated, so that `request_filters`
+    can refuse a filter named twice, as GET refuses a date filter given twice."""
+    obj = _Object(pairs)
+    if len(obj) < len(pairs):
+        names = [k for k, _ in pairs]
+        obj.repeated = {k: names.count(k) for k in obj if names.count(k) > 1}
+    return obj
+
+
 def validate_event(body) -> dict:
     """Validate an inbound CloudEvent against the base envelope and its type."""
     if not isinstance(body, dict):
@@ -357,6 +373,7 @@ def validate_event(body) -> dict:
 _ARRAY_FILTERS = (("productId", "product_ids"), ("companyId", "company_ids"),
                   ("geography", "geographies"), ("classification", "classifications"))
 _STATUSES = {"active": "Active", "deprecated": "Deprecated"}
+_FILTER_NAMES = {k for k, _ in _ARRAY_FILTERS + DATE_FILTERS} | {"status"}
 
 
 def request_filters(data: dict) -> dict:
@@ -376,10 +393,14 @@ def request_filters(data: dict) -> dict:
 
     Nothing else is read as a filter. A `status` of 5 or {} was dropped, answering the
     request unfiltered; a bare-string `productId` was read as its characters, matching
-    nothing; `status` [1], or an array in a validity bound, raised inside `matches`.
+    nothing; `status` [1], or an array in a validity bound, raised inside `matches`. A
+    filter named twice was read as its last value; it is refused (`event_object`).
     """
     if not isinstance(data, dict):
         raise ValueError("event data must be an object")
+    for key, times in getattr(data, "repeated", {}).items():
+        if key in _FILTER_NAMES:
+            raise ValueError(f"data.{key} is one filter, and it was given {times} times")
     out = {}
     for key, kw in _ARRAY_FILTERS:
         value = data.get(key)

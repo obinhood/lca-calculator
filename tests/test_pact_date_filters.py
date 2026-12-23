@@ -18,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main as main_mod
-from app.services.pact_host import EVENT_TYPES
+from app.services.pact_host import CLOUDEVENTS_MEDIA_TYPE, EVENT_TYPES
 from tests.pact_outbound_util import env, _bearer, _configure, _rows, _send  # noqa: F401
 from tests.test_pact_host import _doc
 
@@ -150,6 +150,39 @@ def test_a_date_filter_given_twice_is_refused(held, values):
                            headers={"Authorization": f"Bearer {_bearer(held)}"})
     assert r.status_code == 400 and r.json()["code"] == "BadRequest", r.text
     assert "validOn is one date-time, and it was given 2 times" in r.json()["message"]
+
+
+@pytest.mark.parametrize("twice", [
+    '"validOn": "garbage", "validOn": "2028-06-01T00:00:00Z"',   # only the last was read
+    '"validOn": "2028-06-01T00:00:00Z", "validOn": "garbage"',   # and the first never was
+    '"validBefore": "2028-06-01T00:00:00Z", "validBefore": "2028-06-01T00:00:00Z"',
+    '"productId": ["urn:a"], "productId": ["urn:b"]',
+    '"status": "Deprecated", "status": "Active"',
+])
+def test_a_filter_named_twice_in_an_event_is_refused_as_on_get(held, twice):
+    """JSON reads an object that names a member twice as its last value, and never reads
+    the first. GET refuses a date filter given twice; a RequestCreatedEvent whose data
+    named a filter twice was answered from whichever came last, or refused for it. It is
+    refused naming the filter, and nothing is queued. Control: the same event naming it
+    once."""
+    name, once = twice.split('"')[1], twice.split(", ", 1)[1]
+
+    def post(data, event_id):
+        return held["client"].post("/3/events", headers={
+            "Authorization": f"Bearer {_bearer(held)}",
+            "Content-Type": CLOUDEVENTS_MEDIA_TYPE}, content=(
+            '{"type": "%s", "specversion": "1.0", "id": "%s", "source": '
+            '"//partner.example/3/events", "time": "2027-02-01T10:00:00Z", "data": {%s}}'
+            % (EVENT_TYPES["request_created"], event_id, data)))
+    queued = len(_rows(held))
+    r = post(twice, "dates/twice")
+    assert r.status_code == 400 and r.json() == {
+        "code": "BadRequest",
+        "message": f"data.{name} is one filter, and it was given 2 times"}, r.text
+    assert len(_rows(held)) == queued
+    if "garbage" not in once:
+        assert post(once, "dates/once").status_code == 200
+        assert len(_rows(held)) == queued + 1
 
 
 @pytest.mark.parametrize("key", ["validOn", "validAfter", "validBefore"])
