@@ -140,7 +140,8 @@ def _energy_org(db, with_omitted_carrier: bool):
         # Energy-denominated, emitting, and outside the reported carrier set — the exact
         # case _energy_kwh records in carriers_omitted.
         act("district_heating", 500, "kWh", factor("district_heating", "kWh", 0.21))
-    return org, compute_co2e(db, org.id)
+    from tests.scope3_util import make_period     # ESOS is period-bound
+    return org, compute_co2e(db, org.id, reporting_period_id=make_period(db, org.id).id)
 
 
 def test_esos_refuses_to_call_an_incomplete_figure_the_total(db):
@@ -215,15 +216,22 @@ def test_no_renderer_certifies_an_energy_total_it_could_not_measure(db):
     org, run = assumed_scope_run(db)
 
     # The mechanism, on ONE run read two ways. Unscoped, the reader EXAMINES all three
-    # lines and measures all three as omitted carriers. Scope-filtered, it examines none.
+    # lines: the steam, recorded in kWh, is an omitted carrier; the 12 kg and the 3,000 L
+    # under categories this build does not know may or may not be fuels, so they are
+    # unclassified rather than asserted to carry energy (tests/test_energy_carriers.py).
+    # Scope-filtered, it examines none.
     unscoped = _energy_kwh(db, run)
-    assert set(unscoped["carriers_omitted"]) == set(ASSUMED_CATEGORIES), (
+    assert set(unscoped["carriers_omitted"]) == {"purchased_steam_site_a"}, (
         "fixture must have energy-denominated carriers to omit once they ARE examined")
+    assert set(unscoped["carriers_unclassified"]) == {"r410a_topup", "site_generator_fuel"}
+    assert (set(unscoped["carriers_omitted"]) | set(unscoped["carriers_unclassified"])
+            == set(ASSUMED_CATEGORIES))
     scoped = _energy_kwh(db, run, scopes=("1", "2"), consolidated=True)
     assert scoped["total_kwh"] == 0.0
     assert not scoped.get("carriers_omitted"), (
         "no row matched the Scope 1/2 filter, so nothing could be recorded as omitted — "
         "this empty dict is the absence of a measurement, not a measurement of zero")
+    assert not scoped.get("carriers_unclassified")
     assert scoped["determinable"] is False
     assert scoped["complete"] is None, (
         f"complete={scoped['complete']!r} over 0.0 kWh: the same run reports "
@@ -265,8 +273,10 @@ def test_a_declared_scope_makes_the_same_energy_figure_measurable_again(db):
     scoped = _energy_kwh(db, run, scopes=("1", "2"), consolidated=True)
     # Identical carrier verdict on both runs once the rows are examined: the pair differs
     # in the scope mechanism alone.
-    assert set(scoped["carriers_omitted"]) == set(ASSUMED_CATEGORIES)
+    assert set(scoped["carriers_omitted"]) == {"purchased_steam_site_a"}
+    assert set(scoped["carriers_unclassified"]) == {"r410a_topup", "site_generator_fuel"}
     assert scoped["carriers_omitted"] == _energy_kwh(db, run_a)["carriers_omitted"]
+    assert scoped["carriers_unclassified"] == _energy_kwh(db, run_a)["carriers_unclassified"]
     assert scoped["determinable"] is True
     assert scoped["complete"] is False, (
         "every line was examined and three carriers were measured as omitted — that is a "

@@ -79,9 +79,12 @@ def _factors(Session):
         s.close()
 
 
-def _gas_line_after_binding(env, factor_id, unit="kWh", category="Fuels", tag="gas bill"):
+def _gas_line_after_binding(env, factor_id, unit="kWh", category="Fuels", tag="gas bill",
+                            period=False):
     """Upload a 10,000 <unit> gas bill, bind it to `factor_id` by hand, run under AR5
-    (the set DESNZ publishes in), and return (the gas line's co2e or None, exclusions)."""
+    (the set DESNZ publishes in), and return (the gas line's co2e or None, exclusions).
+    With `period`, the run is scoped to calendar 2024, as an annual energy statement
+    (ESOS's reference period) must be."""
     client, Session, hdr = env
     csv = ("date,category,subcategory,description,quantity,unit,geo\n"
            f"2024-03-01,{category},Gaseous fuels / Natural gas,{tag},10000,{unit},GB\n")
@@ -95,7 +98,13 @@ def _gas_line_after_binding(env, factor_id, unit="kWh", category="Fuels", tag="g
         s.close()
     assert client.post(f"/mappings/{gas_id}/override", headers=hdr,
                        params={"factor_id": factor_id}).status_code == 200
-    run = client.post("/calculate/run", headers=hdr, params={"gwp_set": "AR5"})
+    params = {"gwp_set": "AR5"}
+    if period:
+        p = client.post("/reporting_periods", headers=hdr, params={
+            "label": "2024", "start_date": "2024-01-01", "end_date": "2024-12-31"})
+        assert p.status_code == 200, p.text
+        params["reporting_period_id"] = p.json()["id"]
+    run = client.post("/calculate/run", headers=hdr, params=params)
     assert run.status_code == 200, run.text
     body = run.json()
     lineage = client.get(f"/runs/{body['run']['id']}/lineage", headers=hdr).json()
@@ -240,11 +249,11 @@ def test_a_refusal_that_is_not_about_the_basis_is_not_called_one(a, b):
 
 def _energy_after_binding(env, factor_unit, unit, category):
     """One 10,000 <unit> gas line in <category>, bound by hand to the <factor_unit> row and
-    run; then (its co2e, SECR's energy_use_kwh, the ESOS report)."""
+    run over 2024; then (its co2e, SECR's energy_use_kwh, the ESOS report)."""
     client, Session, hdr = env
     _, by_unit = _factors(Session)
     co2e, exclusions = _gas_line_after_binding(env, by_unit[factor_unit], unit=unit,
-                                               category=category)
+                                               category=category, period=True)
     assert exclusions == []
     secr = client.get("/reports/secr", headers=hdr)
     esos = client.get("/reports/esos", headers=hdr)
@@ -254,7 +263,9 @@ def _energy_after_binding(env, factor_unit, unit, category):
 
 @pytest.mark.parametrize("category, why", [
     ("gas", "NET calorific-value basis"),                     # the reason it has no kWh here
-    ("Fuels", "energy-denominated activities outside the reported carriers (fuels)")])
+    ("Fuels", "lines that carry energy (fuels) are NOT in this kWh total"),
+    # A category no rule classifies is judged by its unit, and a net-CV kWh is energy.
+    ("site_boiler", "lines that carry energy (site_boiler) are NOT in this kWh total")])
 def test_a_priced_net_cv_line_is_never_certified_into_the_gross_energy_figure(env, category,
                                                                              why):
     """SECR and ESOS state energy on the GROSS basis, the plain kWh of UK bills. A line

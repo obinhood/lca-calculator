@@ -5,7 +5,9 @@ REPRODUCTION CONTRACT: this reads ONLY what the run froze —
 ``run_scope3_declarations``. It never joins ActivityRecord, EmissionFactor, or
 the live declaration ledger, so re-rendering a filed run years later returns the
 same statement even after activities are re-mapped, factors are corrected, or the
-screen is edited.
+screen is edited. The gates `scope3_inventory_report` puts beside the statement are the
+exception, by design: whether a run is stale, or its boundary has moved, is a comparison
+with the live state, so they read it.
 
 This is the artifact behind ESRS E1 AR 46(i) and IFRS S2 ¶29(a)(vi).
 """
@@ -15,6 +17,8 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import EmissionLineItem, RunScope3Declaration, RunFinancedLine
+from ..services.boundary import boundary_completeness
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.ghgp import (
     CATEGORIES, GHGP_TAXONOMIES, UNASSIGNED_SOURCES, scope3_completeness,
@@ -393,6 +397,33 @@ def disclosed_totals_incl_financed(s: dict, run) -> dict:
     }
 
 
+def _run_integrity_blockers(db: Session, organisation_id: int, run) -> list:
+    """Why the run under the statement cannot be filed: the gates issb_s2_report applies.
+
+    A run that left activities out (PARTIAL), whose activity data moved after it froze
+    (STALE), or whose organisational boundary is unresolved or has been edited since is
+    not the run a 15-category statement can be disclosed from. This report published all
+    three as ready: an unpriced Cat 6 hotel stay at 75% coverage left Cat 6 at the flight
+    alone, and nothing in the payload said so.
+
+    These read LIVE state, because staleness and a moved boundary are a comparison with
+    it. The statement body above them still reads only what the run froze.
+    """
+    from .summary import summary
+    s = summary(db, organisation_id=organisation_id, run_id=run.id)
+    cov = s["coverage"]
+    out = []
+    if s.get("partial"):
+        out.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
+    if cov["stale"]:
+        out.append("run is STALE relative to current activity data — recompute first")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        out.append(_coverage)
+    out.extend(boundary_completeness(db, run).get("blockers", []))
+    return out
+
+
 def scope3_inventory_report(db: Session, organisation_id: int,
                             run_id: Optional[int] = None) -> dict:
     """The disclosure-facing wrapper: the 15-row statement + its gate."""
@@ -433,6 +464,7 @@ def scope3_inventory_report(db: Session, organisation_id: int,
     # whether the denominator it is measured against was guessed.
     blockers = list(blockers)
     blockers.extend(scope_declaration_completeness(db, run).get("blockers", []))
+    blockers.extend(_run_integrity_blockers(db, organisation_id, run))
     return {
         "framework": "GHG Protocol Scope 3 (15-category inventory)",
         "disclosure_ready": bool(body.get("assessable")) and not blockers,

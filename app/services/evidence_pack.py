@@ -78,7 +78,10 @@ from ..models import (
 # band's reproducibility names its propagation version. No frozen figure moves. Section
 # 8 is inside content_hash, so the hash of an unchanged run moves once, here. Old packs
 # keep evp-v11.
-PACK_VERSION = "evp-v12"
+# evp-v13: section 7's Scope 3 completeness refuses a Cat 15 declared included that froze
+# no financed position, and section 9's B8 counts a routed category only when it holds a
+# figure, so both alter the content_hash of an unchanged run. Old packs keep evp-v12.
+PACK_VERSION = "evp-v13"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own

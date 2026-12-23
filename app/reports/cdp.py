@@ -20,6 +20,7 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
@@ -44,9 +45,9 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
         blockers.append("run is STALE relative to current activity data — recompute first")
-    if cov["coverage_pct"] < 100.0:
-        blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
-                        f"resolve unmapped/errored activities or document exclusions")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        blockers.append(_coverage)
     denom_ok = (intensity_denominator is not None
                 and math.isfinite(intensity_denominator) and intensity_denominator > 0)
     if not denom_ok:

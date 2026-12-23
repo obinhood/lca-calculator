@@ -17,7 +17,9 @@ Deliberately NOT produced (fail-closed on honesty, not just on numbers):
   * the non-carbon parts of Environment (water, waste, biodiversity beyond the
     TNFD module, product end-of-life).
 Policy/certification/report-publication inputs are SELF-ATTESTED by the caller
-and labelled as such — the platform cannot verify them.
+and labelled as such — the platform cannot verify them. So is a target's
+SBTi-validation flag: a target records no validation evidence, so the flag is never
+stated as a validation.
 """
 from typing import Optional
 
@@ -25,11 +27,12 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun, EmissionsTarget, MarketInstrument, AssuranceEngagement
 from ..services.boundary import boundary_completeness, boundary_comparable
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.finite import ratio as _ratio, shown as _shown
 from ..services.residual_mix import residual_mix_comparable
 from ..services.run_integrity import stale_run_blocker
-from ..services.comparability import (period_comparable, period_payload,
+from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
                                       cross_run_gates,
                                       denominator_period_comparable)
 from .summary import summary
@@ -86,6 +89,11 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # free-text evidence that states each scope's tonnage to an assessor. An
     # assumed scope zeroes the first two and makes the third a guess in prose.
     blockers.extend(scope_declaration_completeness(db, run).get("blockers", []))
+    # The Results pillar states the year's emissions and energy. An unscoped run covers the
+    # whole uploaded history, and only an intensity denominator used to catch that.
+    blockers.extend(period_scope_gate(
+        db, run, framework="EcoVadis",
+        requirement="the Results-pillar emissions and energy KPIs"))
 
     by_scope = {r["scope"]: r["co2e"] for r in s["by_scope"]}
     scope1 = by_scope.get("1", 0.0)
@@ -131,6 +139,12 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             f"energy KPI is INCOMPLETE: {', '.join(sorted(energy['carriers_omitted']))} "
             f"carry energy that the kWh total excludes, while their emissions are in the "
             f"Scope 1/2 figures reported beside it")
+    if energy.get("carriers_unclassified"):
+        results_gaps.append(
+            f"energy KPI completeness cannot be determined: "
+            f"{', '.join(sorted(energy['carriers_unclassified']))} are recorded as a mass "
+            f"or volume under a category this build does not classify, so whether they "
+            f"carry energy the kWh total leaves out is not known")
     if scope3 <= 0:
         results_gaps.append("no Scope 3 emissions reported — value-chain emissions are "
                             "expected for a strong Environment score")
@@ -149,8 +163,9 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
         results_gaps.append("no intensity metric — supply an intensity_denominator "
                             "(e.g. revenue, FTE) for a normalised KPI")
     cov = s["coverage"]["coverage_pct"]
-    if cov < 100:
-        results_gaps.append(f"inventory coverage is {cov}% of activities (count-based)")
+    _coverage = coverage_blocker(s["coverage"])
+    if _coverage:
+        results_gaps.append(_coverage)
 
     # --- ACTIONS: measures actually taken -------------------------------------
     actions_evidence, actions_gaps = [], []
@@ -234,18 +249,26 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     policies_evidence, policies_gaps = [], []
     targets = db.query(EmissionsTarget).filter(
         EmissionsTarget.organisation_id == organisation_id).order_by(EmissionsTarget.id).all()
+    # `sbti_validated` is whatever POST /targets was sent: no reference and no validation
+    # date is asked for, and a target has no field to hold one. Printed as "SBTi
+    # VALIDATED", it stated a third-party validation as fact and dropped the gap below.
     for t in targets:
         policies_evidence.append(
             f"{t.target_type} target '{t.name}': {round(t.target_reduction_pct * 100, 1)}% "
             f"reduction on scopes {t.scope_coverage} by {t.target_year} vs {t.base_year}"
             + (f" (ambition {t.ambition})" if t.ambition else "")
-            + (" — SBTi VALIDATED" if t.sbti_validated else " — not SBTi-validated"))
+            + (" — SBTi validation SELF-ATTESTED (no validation evidence is recorded on "
+               "the target)" if t.sbti_validated else " — not SBTi-validated"))
     if not targets:
         policies_gaps.append("no quantified emissions-reduction target set — EcoVadis expects "
                              "a public, time-bound, quantified commitment")
-    elif not any(t.sbti_validated for t in targets):
-        policies_gaps.append("no SBTi-validated target — external validation strengthens the "
-                             "Policies pillar")
+    else:
+        # No target can carry validation evidence yet, so none is evidenced as validated.
+        flagged = [t.name for t in targets if t.sbti_validated]
+        policies_gaps.append(
+            "no SBTi-validated target — external validation strengthens the Policies pillar"
+            + (f"; the validation flagged on {flagged} is self-attested, and the platform "
+               f"records no evidence of it" if flagged else ""))
     if has_environmental_policy:
         policies_evidence.append("Formal environmental/climate policy in place (SELF-ATTESTED)")
     else:
@@ -312,6 +335,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             "energy_basis": energy["basis"],
             "energy_carriers_reported": energy["carriers_reported"],
             "energy_carriers_omitted": energy.get("carriers_omitted"),
+            "energy_carriers_unclassified": energy.get("carriers_unclassified"),
             # The shared verdict, not a local re-derivation of it. `not carriers_omitted`
             # read an EMPTY measurement as a complete inventory: on a run whose scope was
             # assumed, the Scope 1/2 filter matched no rows, so no carrier could be
@@ -338,5 +362,6 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
         ],
         "note": "Evidence pack for the carbon/energy portion of the EcoVadis Environment "
                 "theme, assembled from the org's immutable inventory. Policy, ISO 14001 and "
-                "report-publication inputs are SELF-ATTESTED and unverifiable by the platform.",
+                "report-publication inputs, and a target's SBTi-validation flag, are "
+                "SELF-ATTESTED and unverifiable by the platform.",
     }

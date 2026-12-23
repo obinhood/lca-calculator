@@ -106,9 +106,9 @@ def test_full_evidence_pack(db):
     assert "zero-carbon electricity contract" in actions
     assert "reduces market-based Scope 2 by 0.500 tCO2e" in actions
 
-    # Policies: the SBTi-validated target
+    # Policies: the target, its SBTi flag shown as the caller's own statement
     policies = " ".join(r["pillars"]["policies"]["evidence"])
-    assert "SBTi VALIDATED" in policies and "50.0% reduction" in policies
+    assert "SBTi validation SELF-ATTESTED" in policies and "50.0% reduction" in policies
 
     # Reporting & verification: concluded assurance
     rv = " ".join(r["pillars"]["reporting_and_verification"]["evidence"])
@@ -214,7 +214,8 @@ def client():
                             subcategory="", description="", quantity=1000, unit="kWh",
                             geo="GB", factor_id=f.id))
     seed.commit()
-    compute_co2e(seed, org.id)
+    from tests.scope3_util import make_period     # the Results KPIs are the year's
+    compute_co2e(seed, org.id, reporting_period_id=make_period(seed, org.id).id)
     seed.close()
     yield c, {"X-API-Key": key}
     main_mod.app.dependency_overrides.clear()

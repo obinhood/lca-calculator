@@ -25,6 +25,7 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness, boundary_comparable
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.finite import ratio as _ratio
 from ..services.residual_mix import (
@@ -64,9 +65,9 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
         blockers.append(stale_run_blocker(db, run))
-    if cov["coverage_pct"] < 100.0:
-        blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
-                        f"resolve unmapped/errored activities or document exclusions")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        blockers.append(_coverage)
 
     denom_ok = (intensity_denominator is not None
                 and math.isfinite(intensity_denominator) and intensity_denominator > 0)
@@ -177,6 +178,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         "basis": energy["basis"],
         "carriers_reported": energy["carriers_reported"],
         "carriers_omitted": energy.get("carriers_omitted"),
+        # Why `complete` is null when it is: the lines whose category is unclassified.
+        "carriers_unclassified": energy.get("carriers_unclassified"),
         "complete": energy["complete"],
         "determinable": energy["determinable"],
         "notes": energy["notes"],

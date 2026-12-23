@@ -293,6 +293,31 @@ def test_the_plain_text_summary_never_prints_inf(fenv, monkeypatch, litres):
         assert "\nNOT STATED: " in got.text and _inf_tokens(got.text) == []
 
 
+def test_the_plain_text_summary_sums_no_line_it_cannot_state(fenv_both, monkeypatch):
+    """Under each split the text says what the printed lines sum to, and over lines that
+    are not finite there is no such sum: over a legacy run holding +inf in one scope and
+    -inf in another, adding them was a 500 (decimal.InvalidOperation), and over NaN the
+    text printed nan and called the total mismatched. NOT STATED says why instead."""
+    e = fenv_both
+    pid, f = period(e), factor(e, value=2.5)
+    for _ in range(2):
+        activity(e, f, 1e308)
+    with monkeypatch.context() as m:
+        m.setattr(calc, "guard_run", _NoGuard, raising=False)
+        _run(e, pid)                          # committed as the unguarded engine did
+    (lid,), _ = stored(e, "select id from emission_line_items where method = 'location' "
+                          "order by id")
+    with e.Session() as s:
+        s.execute(text("update emission_line_items set scope = '2', co2e = :v where id = :i"),
+                  {"v": -math.inf, "i": lid})
+        s.commit()
+    assert sorted(stored(e, "select scope, co2e from emission_line_items "
+                            "where method = 'location'")) == [("1", math.inf), ("2", -math.inf)]
+    got = e.c.get("/reports/summary.txt", headers=e.hdr)
+    assert got.status_code == 200, got.text[:300]
+    assert "\nNOT STATED: " in got.text and "sum to" not in got.text, got.text
+
+
 @pytest.mark.parametrize("litres", [5.0, 1e308])
 @pytest.mark.parametrize("key", sorted(WAS_READY))
 def test_a_verdict_ready_over_a_finite_run_is_not_over_its_inf_counterpart(fenv, monkeypatch,

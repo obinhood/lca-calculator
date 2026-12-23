@@ -26,6 +26,7 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
@@ -74,9 +75,9 @@ def sb253_report(db: Session, organisation_id: int, run_id: Optional[int] = None
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
         blockers.append("run is STALE relative to current activity data — recompute first")
-    if cov["coverage_pct"] < 100.0:
-        blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
-                        f"resolve unmapped/errored activities or document exclusions")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        blockers.append(_coverage)
     if assurance_level not in _ASSURANCE_LEVELS:
         blockers.append(f"assurance_level must be one of {_ASSURANCE_LEVELS}")
     elif assurance_level == "none":

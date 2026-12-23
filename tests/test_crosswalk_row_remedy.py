@@ -255,6 +255,8 @@ _CLAUSES_BY_PACK_VERSION = {
     "evp-v11": "0453ab3ad9f5422a05e57c14da50a1cb72b1186c5bd12674f648750c810f7768",
     # evp-v12 moved section 8 (the pedigree compilation of its bands), not these words.
     "evp-v12": "0453ab3ad9f5422a05e57c14da50a1cb72b1186c5bd12674f648750c810f7768",
+    # Unchanged: evp-v13 moved the Scope 3 and boundary gates, not these words.
+    "evp-v13": "0453ab3ad9f5422a05e57c14da50a1cb72b1186c5bd12674f648750c810f7768",
 }
 
 

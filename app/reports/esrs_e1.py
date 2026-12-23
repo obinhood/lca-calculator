@@ -35,6 +35,7 @@ from .scope3 import disclosed_totals_incl_financed
 from .secr import _energy_kwh
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
@@ -217,9 +218,9 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
         blockers.append(stale_run_blocker(db, run))
-    if cov["coverage_pct"] < 100.0:
-        blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
-                        f"resolve unmapped/errored activities or document exclusions")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        blockers.append(_coverage)
     if (not net_revenue_millions or not math.isfinite(net_revenue_millions)
             or net_revenue_millions <= 0):
         blockers.append("net_revenue_millions required: E1-6 mandates GHG intensity "
@@ -312,6 +313,8 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         "complete": energy_kwh["complete"],
         "determinable": energy_kwh["determinable"],
         "carriers_omitted": energy_kwh.get("carriers_omitted"),
+        # Why `complete` is null when it is: the lines whose category is unclassified.
+        "carriers_unclassified": energy_kwh.get("carriers_unclassified"),
         "basis": "entity-share weighted (GHG Protocol Ch.3), the same basis as total_mwh "
                  "and the E1-6 emissions — so the renewable share reconciles",
         "renewable_lines_without_frozen_share": renew["lines_without_share"],

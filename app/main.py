@@ -1993,6 +1993,7 @@ def get_run_uncertainty(run_id: int,
 def get_plain_report(run_id: Optional[int] = None,
                      org: Organisation = Depends(current_org),
                      db: Session = Depends(get_db)):
+    from .services.printed_sum import sum_note
     s = summary(db, organisation_id=org.id, run_id=run_id)
     kg, lost = _finite.kg, _finite.sanitise(s).get("non_finite_figures")
     lines = [f"Total (location-based): {kg(s['total_co2e'])}"]
@@ -2004,6 +2005,8 @@ def get_plain_report(run_id: Optional[int] = None,
     lines.append("\nBy scope:")
     for row in s["by_scope"]:
         lines.append(f"  Scope {row['scope']}: {kg(row['co2e'])}")
+    if not lost:    # a figure not stated cannot be summed; NOT STATED says why
+        lines.extend(sum_note(s["total_co2e"], [row["co2e"] for row in s["by_scope"]]))
     # This renderer PRINTS the scope split, so it must print the caveat when part of that
     # split was guessed from an unrecognised category — otherwise the plain-text report is
     # the one place the assumption becomes invisible.
@@ -2016,6 +2019,8 @@ def get_plain_report(run_id: Optional[int] = None,
     lines.append("\nBy category:")
     for row in s["by_category"]:
         lines.append(f"  {row.get('category','?')}: {kg(row.get('co2e', 0.0))}")
+    if not lost:    # a figure not stated cannot be summed; NOT STATED says why
+        lines.extend(sum_note(s["total_co2e"], [row.get("co2e", 0.0) for row in s["by_category"]]))
     cov = s.get("coverage")
     if cov:
         lines.append(f"\nCoverage: {cov['coverage_pct']}% ({cov['coverage_basis']}); "
@@ -3139,7 +3144,8 @@ def get_ecovadis_readiness(run_id: Optional[DbInt] = None,
     """EcoVadis Environment-theme readiness: evidence pack + gap list.
 
     NOT a score or medal (only EcoVadis issues those) and NOT the Labour/Ethics/
-    Procurement themes. Policy/ISO-14001/report flags are self-attested.
+    Procurement themes. Policy/ISO-14001/report flags, and a target's sbti_validated, are
+    self-attested.
 
     `intensity_denominator_period_days` is the span the denominator covers. The intensity
     gate has always required it and this route never took it, so a report given a
