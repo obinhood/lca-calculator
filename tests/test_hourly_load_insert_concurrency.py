@@ -20,14 +20,26 @@ from what the statement returns, with no savepoint at all.
 The first test forces the window by storing the hours from inside it; the second holds
 each upload after its first statement until the other has made its own. Each runs on
 SQLite too, where one writer at a time holds the database: there they are controls.
+
+The same nesting held a lock per point in a Green Button import's registration of its
+meters (database.savepoint, one per point): 60 points another request registered while
+the import ran, each refused under its savepoint, then 40 it registered, left it holding
+61 transaction locks. A savepoint is now released whatever happens under it.
 """
 import io
 import threading
 from datetime import datetime, timedelta
 
+import pytest
 from sqlalchemy import event, text
 
+import app.services.green_button_import as gbi
+import app.services.green_button_register as gbr
 import app.services.hourly_load_store as hls
+from app.services.calc import _utcnow_iso
+from app.services.hourly_meter_register import add
+from tests.green_button_util import URL, feed
+from tests.test_green_button_meter_register import _day
 from tests.test_hourly_load_uniqueness import api  # noqa: F401  (fixture)
 
 T0 = datetime(2027, 1, 1)
@@ -51,6 +63,11 @@ def _held(env):
             "GROUP BY hour_start ORDER BY hour_start"))]
 
 
+def _locks(db):
+    return db.execute(text("SELECT COUNT(*) FROM pg_locks WHERE pid = pg_backend_pid() "
+                           "AND locktype = 'transactionid'")).scalar()
+
+
 def test_hours_another_upload_stored_meanwhile_take_no_lock_each(api, monkeypatch):
     """300 hours of one file, every one stored by another upload after this one looked:
     each is reported already stored, and on PostgreSQL the request holds a bounded
@@ -70,9 +87,7 @@ def test_hours_another_upload_stored_meanwhile_take_no_lock_each(api, monkeypatc
             other.commit()
         refused = real(db, rows)
         if db.get_bind().dialect.name == "postgresql":
-            seen["locks"] = db.execute(text(
-                "SELECT COUNT(*) FROM pg_locks WHERE pid = pg_backend_pid() "
-                "AND locktype = 'transactionid'")).scalar()
+            seen["locks"] = _locks(db)
         return refused
     monkeypatch.setattr(hls, "insert_new_rows", insert)
 
@@ -139,3 +154,36 @@ def test_two_uploads_of_one_meter_in_opposite_orders_both_answer(api):
     assert sum(s["rejected"] for s in stored) == 2000
     held = _held(api)
     assert len(held) == 2000 and {n for _, n, _ in held} == {1}
+
+
+@pytest.mark.parametrize("api", ["postgresql"], indirect=True)   # SQLite: one writer
+def test_meters_registered_meanwhile_take_no_lock_each(api, monkeypatch):
+    """A file of 100 usage points imported with register_meters: 60 of the points are
+    registered by another request after the import read the register, so each is refused
+    under its savepoint, and the import registers the other 40."""
+    raw, seen = feed(*[_day(f"UP{i:03d}", hours=1) for i in range(100)]), {}
+    real_start, real_after = gbr._refuse_a_start_after_the_load, gbi.after_import
+
+    def start(todo, hours, active_from):
+        with api["Session"]() as other:
+            for p in todo[:60]:
+                add(other, api["org_id"], metering_point=p, entity_id=None, label=None,
+                    active_from=None, active_to=None, reason="registered meanwhile",
+                    actor="test", actor_user_id=None, now=_utcnow_iso())
+            other.commit()
+        seen["todo"] = len(todo)
+        return real_start(todo, hours, active_from)
+
+    def after(db, *a, **k):
+        out = real_after(db, *a, **k)
+        seen["locks"] = _locks(db)
+        return out
+    monkeypatch.setattr(gbr, "_refuse_a_start_after_the_load", start)
+    monkeypatch.setattr(gbi, "after_import", after)
+    r = api["client"].post(URL, headers=api["hdr"],
+                           params={"grid_region": "GB", "register_meters": "true"},
+                           files={"file": ("gb.xml", raw, "application/atom+xml")})
+    assert seen.get("todo") == 100, "the other request did not run inside the window"
+    assert r.status_code == 200, r.text
+    assert len(r.json()["meter_register"]["registered_by_this_import"]) == 40
+    assert seen["locks"] <= 2, f"{seen['locks']} transaction locks for 60 refused points"
