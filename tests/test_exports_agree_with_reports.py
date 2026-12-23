@@ -471,22 +471,29 @@ def test_the_spa_opens_every_input_on_the_api_s_own_default():
     and EcoVadis documents stamped DISCLOSURE-READY on a ratio nobody supplied, a
     leakage of 0 told ISO 14064-2 an assessment had found none, a CBAM price of 80 and
     a revenue of 10 million cleared gates that ask for the preparer's own figure, and a
-    "false" high-income country answered SBTi v2's question for the preparer."""
+    "false" high-income country answered SBTi v2's question for the preparer. An input
+    the API requires is the question the form asks, so it opens unanswered: CBAM's year
+    opened on 2026 and the EU Taxonomy's on 2025, a declaration's year nobody chose."""
     from fastapi.dependencies.utils import request_params_to_args
     from tests.test_spa_report_requests import _record
     plan = {"baseUrl": "http://testserver", "apiKey": "k", "runId": 1, "assessmentId": "1"}
     keys = [c["key"] for c in _record({**plan, "cases": "*"})]
     routes = {r.path: r for r in main_mod.app.routes
               if isinstance(r, APIRoute) and "GET" in r.methods}
-    compared, failures = 0, []
+    compared, required, failures = 0, set(), []
     for case in _record({**plan, "cases": [{"key": k, "vals": {}} for k in keys]}):
         route = routes.get(case["path"]) or routes.get(case["path"] + "/{assessment_id}")
         declared = {f.name: f for f in _fields(route)} if route else {}
         for name in case["params"]:
             field, opens = declared.get(name), case["vals"][name]
-            # A narrative input is no GET's (its body model defaults it to nothing), and
-            # a required one (a year, a target) is the question the form must ask.
-            if field is None or field.required:
+            # A narrative input is no GET's (its body model defaults it to nothing).
+            if field is None:
+                continue
+            if field.required:              # a year, a target: the API assumes nothing
+                required.add(f"{case['key']}.{name}")
+                if opens != "":
+                    failures.append(f"{case['key']}.{name}: the API requires it, and the "
+                                    f"form answers it with {opens!r}")
                 continue
             compared += 1
             if name in case["choices"] and opens not in case["choices"][name]:
@@ -498,4 +505,5 @@ def test_the_spa_opens_every_input_on_the_api_s_own_default():
                 failures.append(f"{case['key']}.{name}: the form opens on {opens!r}, "
                                 f"the API assumes {field.default!r}")
     assert compared >= 45, compared
+    assert {"cbam.year", "eu_taxonomy.reporting_year", "sbti.target_id"} <= required, required
     assert failures == [], "\n".join(failures)

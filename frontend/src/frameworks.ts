@@ -188,7 +188,7 @@ export const FRAMEWORKS: Framework[] = [
     category: "Compliance & carbon pricing", needs: "year",
     blurb: "Importer declaration of embedded emissions for steel, cement, aluminium and more.",
     path: "/reports/cbam", runScoped: false, params: [
-      { name: "year", label: "Reporting year", def: "2026", width: 100 },
+      { name: "year", label: "Reporting year", def: "", width: 100 },
       { name: "ets_price_eur_per_t", label: "EU ETS price (EUR/t)", def: "", width: 210,
         help: "the allowance price the certificate estimate uses" } ] },
   { key: "ets_mrv", label: "EU / UK ETS", full: "Emissions Trading System — MRV",
@@ -205,7 +205,7 @@ export const FRAMEWORKS: Framework[] = [
     category: "Compliance & carbon pricing", needs: "year",
     blurb: "Turnover / CapEx / OpEx alignment with the climate objectives.",
     path: "/reports/eu_taxonomy", runScoped: false, params: [
-      { name: "reporting_year", label: "Reporting year", def: "2025", width: 110 } ] },
+      { name: "reporting_year", label: "Reporting year", def: "", width: 110 } ] },
   { key: "csddd", label: "EU CSDDD", full: "Corporate Sustainability Due Diligence Directive",
     category: "Compliance & carbon pricing", needs: "run",
     blurb: "Readiness of the carbon inputs to an Article 22 climate transition plan.",
