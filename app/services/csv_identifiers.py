@@ -16,10 +16,12 @@ hourly matcher summed both: one meter's day, re-sent in a file with one blank me
 cell, read 48.5 kWh and complete where 24.5 kWh was used.
 
 READ AS TEXT
-`read_csv_keeping_text` reads the named columns as the text in the file — dtype str, no
-spelling read as missing — and every other column exactly as pandas always has, so a
-blank kWh is still missing and a number still parses as one. A genuinely blank
-identifier cell reads as "", which each caller maps as it always has.
+`read_upload_csv`, the one reader every CSV upload route uses, reads the named columns
+as the text in the file — dtype str, no spelling read as missing — and every other
+column exactly as pandas always has, so a blank kWh is still missing and a number still
+parses as one. A genuinely blank identifier cell reads as "", which each caller maps as
+it always has. A file it would misread is refused before a row of it is read: a NUL
+byte, a column named twice, or a header without the columns the caller requires.
 
 WHAT AN EARLIER UPLOAD MAY HAVE STORED
 A row written before this cannot be re-read: the file is gone, and so is which upload
@@ -27,11 +29,12 @@ wrote which id. `could_be_misread` says whether one id could be pandas' rewrite 
 another, so the hourly matcher can withhold an hour two such ids both hold rather than
 sum them. Nothing here rewrites a stored id: "007" and "7" may be two real meters.
 """
+import csv
 import io
 import math
 import re
 from bisect import bisect_left, bisect_right
-from typing import Iterable
+from typing import Iterable, Mapping, Optional
 
 import pandas as pd
 
@@ -69,25 +72,148 @@ _PARSER_DIGITS = 17
 _PARSER_SLACK_ULPS = 4
 
 
-def read_csv_keeping_text(raw: bytes, text_columns: Iterable[str]) -> pd.DataFrame:
-    """`raw` as a DataFrame in which `text_columns` hold the text in the file.
+class UploadRefused(ValueError):
+    """An uploaded file refused before a row of it is read, because the reader would
+    misread it. `context` is the structure behind the message, for `error.context`."""
 
-    A column is matched by its header after strip().lower(), the normalisation every
-    caller applies. Those columns are read as str with no missing-value spellings:
-    "007" stays "007", "NA" stays "NA", and a blank cell is "". Every other column is
-    read with pandas' default missing values, as it always was.
+    def __init__(self, message: str, **context):
+        super().__init__(message)
+        self.context = context
+
+
+def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterable[str],
+                    renames: Optional[Mapping[str, str]] = None) -> pd.DataFrame:
+    """`raw` as a DataFrame whose columns are its header's names after strip().lower()
+    and `renames`, in which `text_columns` hold the text in the file. THE reader of an
+    uploaded CSV: every CSV upload route reads its file here, and the header once.
+
+    Refuses (UploadRefused) a file it would misread, before any row of it is returned:
+      * a NUL byte anywhere, naming the first row that holds one. pandas' C parser ends
+        a cell at one: the quantity "1<NUL>000" was stored as 1.0, and the meter
+        "M1<NUL>-spare" read as "M1" and replaced M1's stored hour.
+      * a header naming one column twice, once normalised and renamed. pandas renamed a
+        second "quantity" to "quantity.1" and the upload kept the first figure.
+      * a header without every `required` column. A semicolon- or tab-delimited file
+        reads as ONE column, and stored a blank activity for each of its rows.
+      * a first row with more cells than the header has columns. pandas reads its
+        leading cells as an index and every other cell under the wrong column:
+        "2025-05-01,diesel,5,L," under four columns was stored as category "5".
+    `text_columns` are read as str with no missing-value spellings: "007" stays "007",
+    "NA" stays "NA", and a blank cell is "". Every other column is read with pandas'
+    default missing values, as it always was. A blank header cell (a trailing comma) is
+    a column named "unnamed: <position>", as pandas has always named it.
     """
+    _refuse_nul(raw)
+    renames = renames or {}
+    first = pd.read_csv(io.BytesIO(raw), header=None, nrows=1, dtype=str,
+                        keep_default_na=False)
+    written = [str(c) for c in first.iloc[0]] if len(first) else []
+    names = []
+    for i, w in enumerate(written):
+        n = w.strip().lower()
+        names.append(renames.get(n, n) or f"unnamed: {i}")
+    spellings = {}
+    for n, w in zip(names, written):
+        spellings.setdefault(n, []).append(w)
+    duplicated = {n: s for n, s in spellings.items() if len(s) > 1}
+    if duplicated:
+        said = "; ".join(f"{n!r} as {' and '.join(repr(s) for s in sp)}"
+                         for n, sp in duplicated.items())
+        raise UploadRefused(
+            f"the header names a column more than once ({said}), so which of its figures "
+            f"to keep would be a guess: nothing in this file was stored. Name each "
+            f"column once.", duplicated=duplicated)
+    missing = sorted({c.strip().lower() for c in required} - set(names))
+    if missing:
+        raise UploadRefused(
+            f"CSV is missing required column(s): {missing}. Its header reads as "
+            f"{len(written)} column(s), {written!r}{_delimiter_hint(written)}. Nothing in "
+            f"this file was stored.", missing=missing, header=written)
     wanted = {c.strip().lower() for c in text_columns}
-    header = pd.read_csv(io.BytesIO(raw), nrows=0).columns
-    text = [c for c in header if str(c).strip().lower() in wanted]
-    missing = sorted(PANDAS_DEFAULT_NA)
-    return pd.read_csv(io.BytesIO(raw), dtype={c: str for c in text},
-                       keep_default_na=False,
-                       na_values={c: missing for c in header if c not in text})
+    text = [n for n in names if n in wanted]
+    blank = sorted(PANDAS_DEFAULT_NA)
+    df = pd.read_csv(io.BytesIO(raw), header=0, names=names,
+                     dtype={c: str for c in text}, keep_default_na=False,
+                     na_values={c: blank for c in names if c not in text})
+    if not isinstance(df.index, pd.RangeIndex):
+        wide = _first_record(raw, lambda record: len(record) > len(names))
+        row, line, cells = (wide[0], wide[1], len(wide[2])) if wide else (0, None, None)
+        at = f" (line {line} of the file)" if line else ""
+        raise UploadRefused(
+            f"row {row}{at} has {cells or 'more'} cells where the header names "
+            f"{len(names)} columns, so its cells would be read under the wrong columns: "
+            f"nothing in this file was stored. Give every row the header's columns (a "
+            f"trailing comma on a row is a cell), or name the extra column in the header.",
+            row=row, line=line, cells=cells, columns=len(names))
+    return df
+
+
+def _delimiter_hint(written) -> str:
+    for sep, name in ((";", "semicolon"), ("\t", "tab")):
+        if any(sep in w for w in written):
+            return (f": a header holding {sep!r} reads as one column, because the file "
+                    f"looks {name}-delimited and only a comma separates columns here. "
+                    f"Save it as a comma-separated CSV")
+    return ""
+
+
+_LINE_END = re.compile(rb"\r\n|\r|\n")
+_HEADER = -1
+
+
+def _refuse_nul(raw: bytes) -> None:
+    """Refuse `raw` if it holds a NUL byte, naming the first row (or the header) holding
+    one, counted as check_records counts rows: from 0, the first row under the header."""
+    at = raw.find(b"\x00")
+    if at < 0:
+        return
+    line = len(_LINE_END.findall(raw, 0, at)) + 1
+    found = _first_record(raw, lambda record: any("\x00" in cell for cell in record))
+    row = found[0] if found else None
+    if row == _HEADER:
+        where, context = f"the header (line {line} of the file)", {"row": None}
+    elif row is None:
+        where, context = f"line {line} of the file", {}
+    else:
+        where, context = (f"row {row} (line {line} of the file; rows are counted from 0, "
+                          f"the first row under the header)", {"row": row})
+    if raw[:4] == b"PK\x03\x04":
+        hint = " The file is a ZIP archive, as an .xlsx workbook is: save it as 'CSV UTF-8'."
+    elif raw[:2] in (b"\xff\xfe", b"\xfe\xff") or raw[:200].count(b"\x00") * 4 >= len(raw[:200]):
+        hint = (" The file looks UTF-16 encoded (Excel's 'Unicode Text'): save it as "
+                "'CSV UTF-8'.")
+    else:
+        hint = " Remove the NUL byte from the cell, or re-export the file as 'CSV UTF-8'."
+    raise UploadRefused(
+        f"the file holds a NUL byte (0x00) in {where}. A CSV reader ends a cell at one, "
+        f"so the cell would be stored cut short: nothing in this file was "
+        f"stored.{hint}", line=line, **context)
+
+
+def _first_record(raw: bytes, holds):
+    """(row, line, cells) of the first record of `raw` that `holds` is true of, counted as
+    check_records counts rows (from 0, the first row under the header; _HEADER is the
+    header), with the file line it ends on. None if none is, or the file is unreadable.
+
+    Read with the csv module, which keeps a NUL inside a cell and a quoted newline inside
+    its row, over a latin-1 decoding (one character per byte, so a UTF-8 file splits into
+    the same cells). A blank line, or one of only whitespace, is no row: pandas skips it."""
+    try:
+        reader = csv.reader(io.StringIO(raw.decode("latin-1"), newline=""))
+        row = _HEADER - 1
+        for record in reader:
+            if not record or (len(record) == 1 and not record[0].strip()):
+                continue
+            row += 1
+            if holds(record):
+                return row, reader.line_num, record
+    except csv.Error:
+        return None
+    return None
 
 
 def text_cell(value) -> str:
-    """A cell of a column read by read_csv_keeping_text, stripped; "" when the column is
+    """A cell of a column read by read_upload_csv, stripped; "" when the column is
     absent. No spelling means blank: "NA" and "None" are ids like any other."""
     return "" if value is None else str(value).strip()
 

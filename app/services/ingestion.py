@@ -2,7 +2,7 @@ from typing import Tuple
 
 import pandas as pd
 
-from .csv_identifiers import read_csv_keeping_text
+from .csv_identifiers import read_upload_csv
 
 CANON_COLUMNS = [
     "date","category","subcategory","description","quantity","unit","geo","source_file"
@@ -39,22 +39,22 @@ class CoverageWindowRefused(ValueError):
 
 # The columns a factor is matched on, read as the text in the file (csv_identifiers).
 # Inferred, a geography "NA" (Namibia) was read as missing and stored as the default,
-# GB; a NAICS code beside a blank cell became "111110.0"; SIC "01" became "1". The
-# headers are matched before the mapping below renames country/region to geo.
-IDENTIFIER_COLUMNS = {"category", "subcategory", "geo", "country", "region"}
+# GB; a NAICS code beside a blank cell became "111110.0"; SIC "01" became "1".
+IDENTIFIER_COLUMNS = {"category", "subcategory", "geo"}
+# Other header names read as a canonical column. Two names for one column in a header
+# ("quantity" and "amount") refuse the file: which figure to keep would be a guess.
+HEADER_RENAMES = {"amount": "quantity", "qty": "quantity", "country": "geo", "region": "geo"}
+# The columns the upload page marks required. A file without them is refused rather than
+# stored as a blank activity per row: a semicolon-delimited file reads as one column.
+REQUIRED_COLUMNS = ("date", "category", "quantity", "unit")
+
 
 def parse_csv(file_bytes: bytes, filename: str) -> pd.DataFrame:
-    df = read_csv_keeping_text(file_bytes, IDENTIFIER_COLUMNS)
-    # Normalise headers
-    df.columns = [c.strip().lower() for c in df.columns]
-    # Minimal mapping heuristics
-    mapping = {
-        "amount":"quantity",
-        "qty":"quantity",
-        "country":"geo",
-        "region":"geo",
-    }
-    df = df.rename(columns={k:v for k,v in mapping.items() if k in df.columns})
+    """The activity rows of an uploaded CSV. Raises csv_identifiers.UploadRefused for a
+    file the reader would misread, and CoverageWindowRefused for a row whose window
+    cannot be stored as written."""
+    df = read_upload_csv(file_bytes, text_columns=IDENTIFIER_COLUMNS,
+                         required=REQUIRED_COLUMNS, renames=HEADER_RENAMES)
 
     for col in CANON_COLUMNS + COVERAGE_COLUMNS:
         if col not in df.columns:
