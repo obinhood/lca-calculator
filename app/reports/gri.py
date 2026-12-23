@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
@@ -180,6 +181,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                 "inputs individually correct — so both spans are stated here.",
     }
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "GRI 305 Emissions / GRI 302 Energy",
         "disclosure_ready": not blockers,
@@ -205,7 +207,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         # GRI 305-1/2/3 each ask for biogenic CO2 separately; this run computes one
         # undifferentiated pool, so it is disclosed once with its basis stated rather
         # than assigned to a scope it may not belong to.
-        "biogenic_co2_tco2_all_scopes": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+        "biogenic_co2_tco2_all_scopes": _biogenic.tco2,
+        **_biogenic.reason_entry("biogenic_co2_tco2_all_scopes_reason"),
         "gri_305_2_scope2": {
             "location_based_tco2e": round(s["scope2"]["location_based"] / 1000.0, 6),
             "market_based_tco2e": round(s["scope2"]["market_based"] / 1000.0, 6),

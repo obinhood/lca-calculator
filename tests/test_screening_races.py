@@ -8,80 +8,48 @@ and so does the erasure), so the erasure waits for it, then deletes the findings
 row; a run that meets an erasure is computed again from what is committed now
 (pact_withdrawal.compute_current).
 
-The real app over the real migration, on SQLite and, where TEST_POSTGRES_URL names a
-server whose user may create databases, on PostgreSQL. A statement hook starts the
+The real app over the real migration, on SQLite and on PostgreSQL: a database of its own
+migrated by alembic, which fails under CI without a server rather than skipping
+(tests/postgres_util.py). A statement hook starts the
 erasure on a thread of its own at the moment named, and waits until it has committed or
 one of its statements has waited a second for a lock. Each case is paired with its
 control: the same erasure committed before the request starts.
 """
-import os
-import pathlib
-import subprocess
-import sys
 import threading
 import time
-import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import event
 from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
 from app.database import _make_engine
 from app.models import ActivityFinding, ActivityRecord, CalculationRun, EmissionFactor
+from tests.postgres_util import BACKENDS
 from tests.screening_env import NOTE, alembic, org, upload
 
-_PG = os.environ.get("TEST_POSTGRES_URL")
-ROOT = pathlib.Path(__file__).resolve().parents[1]
 ROWS = [("2025-01-15", "electricity", "Site", 8000),
         ("2025-02-15", "electricity", "Feb invoice", 100),
         ("2025-02-15", "electricity", "Feb invoice", 100)]
 
 
-def _pg(sql, database=None):
-    url = _PG if database is None else make_url(_PG).set(database=database)
-    e = _make_engine(url, isolation_level="AUTOCOMMIT")
-    try:
-        with e.connect() as c:
-            c.execute(text(sql))
-    finally:
-        e.dispose()
-
-
 @pytest.fixture(scope="module")
-def templates(tmp_path_factory):
+def migrated(tmp_path_factory):
+    """A SQLite file migrated to head once, copied for each case."""
     path = tmp_path_factory.mktemp("races") / "head.db"
     alembic(path, "upgrade", "head")
-    built = {"sqlite": path}
-    if _PG:
-        name = f"races_tmpl_{uuid.uuid4().hex[:8]}"
-        _pg(f'CREATE DATABASE "{name}"')
-        url = make_url(_PG).set(database=name).render_as_string(hide_password=False)
-        done = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], cwd=ROOT,
-                              env={**os.environ, "DATABASE_URL": url}, capture_output=True,
-                              text=True, timeout=600)
-        assert done.returncode == 0, done.stderr[-2000:]
-        built["postgresql"] = name
-    yield built
-    if "postgresql" in built:
-        _pg(f'DROP DATABASE IF EXISTS "{built["postgresql"]}" WITH (FORCE)')
+    return path
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
-def live(request, templates, tmp_path):
-    dropped = None
+@pytest.fixture(params=BACKENDS)
+def live(request, tmp_path):
     if request.param == "sqlite":
         path = tmp_path / "app.db"
-        path.write_bytes(templates["sqlite"].read_bytes())
+        path.write_bytes(request.getfixturevalue("migrated").read_bytes())
         engine = _make_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
     else:
-        if not _PG:
-            pytest.skip("TEST_POSTGRES_URL names no PostgreSQL server")
-        dropped = f"races_{uuid.uuid4().hex[:8]}"
-        _pg(f'CREATE DATABASE "{dropped}" TEMPLATE "{templates["postgresql"]}"')
-        engine = _make_engine(make_url(_PG).set(database=dropped), pool_pre_ping=True)
+        engine = request.getfixturevalue("postgres_engine")
     Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     with Session() as s:
         s.add(EmissionFactor(source="TEST", version="1", geography="GB", year=2024,
@@ -108,8 +76,6 @@ def live(request, templates, tmp_path):
     finally:
         main_mod.app.dependency_overrides.pop(main_mod.get_db, None)
         engine.dispose()
-        if dropped:
-            _pg(f'DROP DATABASE IF EXISTS "{dropped}" WITH (FORCE)')
 
 
 class _Erasure:

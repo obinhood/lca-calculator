@@ -22,10 +22,9 @@ import subprocess
 import sys
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.schema import CreateIndex
 
 from app import main as main_mod
 from app.database import Base, _make_engine
@@ -34,6 +33,8 @@ from tests.test_pact_factor import _doc
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INDEX = "uq_factor_pact_footprint"
+# Upgraded TO, never to head: a later revision is head in its turn, and these tests read
+# this one's.
 MIGRATION, PREVIOUS = "c96455801a7e", "a3e1c07f5b92"
 WANT_DDL = (f"CREATE UNIQUE INDEX {INDEX} ON emission_factors "
             f"(organisation_id, source, version) WHERE source = 'PACT'")
@@ -184,14 +185,13 @@ def _current(db):
         return [r[0] for r in c.execute("SELECT version_num FROM alembic_version")]
 
 
-def test_upgrade_head_builds_the_index_with_its_where_clause_and_both_columns(tmp_path):
-    """`alembic check` does not compare a partial index's WHERE clause, so read it."""
+def test_the_upgrade_builds_the_index_with_its_where_clause_and_both_columns(tmp_path):
+    """`alembic check` does not compare a partial index's WHERE clause, so read it. This
+    revision's index, byte-wise on version; 475c1d8c7c00 rebuilds it on lower(version), as
+    the model now declares it (tests/test_pact_pfid_case.py)."""
     db = tmp_path / "head.db"
-    _alembic(db, "upgrade", "head")
+    _alembic(db, "upgrade", MIGRATION)
     assert _ddl(db, INDEX) == WANT_DDL
-    model = next(i for i in EmissionFactor.__table__.indexes if i.name == INDEX)
-    assert _ddl(db, INDEX) == " ".join(
-        str(CreateIndex(model).compile(create_engine("sqlite://"))).split())
     # (type, notnull, default)
     assert _columns(db, "pact_recipient_endpoints")["config_version"] == ("INTEGER", 1, "1")
     assert _columns(db, "pact_outbound_events")["endpoint_version"] == ("INTEGER", 0, None)
@@ -212,7 +212,7 @@ def test_the_upgrade_stops_over_stored_duplicates_names_them_and_changes_nothing
                           (6, 1, "DEFRA_DEMO", "2024.1", 2.0),
                           (7, 1, "PACT", "pf-x", 4.2),
                           (8, None, "PACT", "pf-z", 1.0), (9, None, "PACT", "pf-z", 1.0)])
-    run = _alembic_run(db, "upgrade", "head")
+    run = _alembic_run(db, "upgrade", MIGRATION)
     assert run.returncode != 0, "the upgrade built over two factors for one footprint"
     assert "organisation 1, pf_id 'pf-x': factor ids 1, 2, 7" in run.stderr
     assert "1 (organisation, pf_id) pair" in run.stderr
@@ -237,7 +237,7 @@ def test_the_upgrade_stops_over_stored_duplicates_names_them_and_changes_nothing
 
 def test_the_migration_downgrades_and_upgrades_again(tmp_path):
     db = tmp_path / "round.db"
-    _alembic(db, "upgrade", "head")
+    _alembic(db, "upgrade", MIGRATION)
     with sqlite3.connect(db) as c:
         c.execute("INSERT INTO organisations (id, name) VALUES (1, 'A')")
         c.execute("INSERT INTO pact_clients (id, organisation_id, client_id, "

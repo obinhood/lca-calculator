@@ -1,7 +1,7 @@
 """screening passes, a finding's disposition history, and the pass a run's statement used
 
 Revision ID: 3f311891de35
-Revises: c96455801a7e
+Revises: d41c7a9e2b10
 Create Date: 2026-12-23 12:00:00.000000
 
 screening_passes (new table)
@@ -43,7 +43,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '3f311891de35'
-down_revision: Union[str, None] = 'c96455801a7e'
+down_revision: Union[str, None] = 'd41c7a9e2b10'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

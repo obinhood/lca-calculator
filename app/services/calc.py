@@ -30,6 +30,7 @@ from .crosswalk import activity_verdict as crosswalk_verdict
 from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
+from .biogenic import factor_biogenic
 
 # GHG Protocol scope by activity category. Purchased energy carriers (electricity,
 # heat, steam, cooling) are Scope 2; on-site fuel combustion and fugitive/process
@@ -698,6 +699,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         total = 0.0          # location-based total (headline)
         total_market = 0.0   # dual reporting: Scope 2 swapped to market basis
         total_biogenic = 0.0 # ISO 14067: separate pool, never netted into totals
+        biogenic_undetermined = 0  # lines whose share of that pool is unknown
         dq_weighted_sum = 0.0  # emissions-weighted data-quality accumulator
         _p_start = _parse_iso_date(period.start_date) if period else None
         _p_end = _parse_iso_date(period.end_date) if period else None
@@ -876,20 +878,33 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # with a raw convert() of the recorded spend. Across currencies that is not
             # merely a different number: convert() has no rate for GBP->USD and raises,
             # and the comment claiming it "cannot fail here" was reasoning about the
-            # NON-spend path only. Latent today (nothing loads a spend factor carrying
-            # kg_co2_biogenic) and wrong the moment one does.
-            if a.factor.kg_co2_biogenic is not None and math.isfinite(a.factor.kg_co2_biogenic):
+            # NON-spend path only. It was latent while no loader could store
+            # kg_co2_biogenic; the generic loader's column now loads one on any factor.
+            #
+            # A factor of biogenic origin with NO figure (services/biogenic) leaves the
+            # line's share unknown, and with it the pool: never 0.0, which would say the
+            # fuel burned released no biogenic CO2. The reason is frozen on the line.
+            _bio_per_unit, _bio_reason = factor_biogenic(a.factor)
+            if _bio_per_unit is not None:
                 if spend_steps is not None:
                     qty_fu = spend_steps["amount_in_factor_currency"]
                 else:
                     qty_fu = convert(_qty, a.unit, a.factor.unit)
                 # Weighted too, or the ISO 14067 biogenic pool would sit on a different
                 # (gross) basis from the consolidated total reported beside it.
-                biogenic_gross = qty_fu * a.factor.kg_co2_biogenic
+                biogenic_gross = qty_fu * _bio_per_unit
                 biogenic = biogenic_gross * _w
                 detail["biogenic_co2e_gross"] = biogenic_gross
                 detail["biogenic_co2e"] = biogenic
                 total_biogenic += biogenic
+            elif _bio_reason is not None:
+                detail["biogenic_co2e_gross"] = None
+                detail["biogenic_co2e_reason"] = _bio_reason
+                # 0 x an unknown is exactly 0: a line weighted out of the consolidation
+                # adds nothing to the consolidated pool, whatever its figure.
+                detail["biogenic_co2e"] = 0.0 if _w == 0 else None
+                if _w != 0:
+                    biogenic_undetermined += 1
 
             # Scope classification: explicit declaration > category rule > flagged default.
             # An unrecognised category defaults to Scope 3 but records scope_source
@@ -982,6 +997,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 # appear twice across the location+market lineage pair.
                 market_detail.pop("biogenic_co2e", None)
                 market_detail.pop("biogenic_co2e_gross", None)
+                market_detail.pop("biogenic_co2e_reason", None)
                 is_electricity = (a.category or "").lower() == "electricity"
                 # NOT `and instruments`: an org holding ZERO contractual instruments is
                 # exactly the population whose ENTIRE market figure was the location
@@ -1017,6 +1033,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                         market_detail = {**detail, **alloc}
                         market_detail.pop("biogenic_co2e", None)
                         market_detail.pop("biogenic_co2e_gross", None)
+                        market_detail.pop("biogenic_co2e_reason", None)
                         # The grid rate is frozen for the FIRST time here: it was derived
                         # and thrown away before, which is exactly why the understatement
                         # a legacy run carries cannot be quantified after the fact.
@@ -1108,7 +1125,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         db.add_all(line_items)
         run.total_co2e = total
         run.total_co2e_market = total_market
-        run.total_biogenic_co2e = total_biogenic
+        run.total_biogenic_co2e = None if biogenic_undetermined else total_biogenic
         # Emissions-weighted data-quality score (1 best .. 5 worst); 0.0 = no data.
         run.data_quality_score = round(dq_weighted_sum / total, 3) if total else 0.0
         run.notes = json.dumps(errors)

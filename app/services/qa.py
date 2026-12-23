@@ -6,6 +6,7 @@ Now every row is KEPT and surfaced as an issue; the fail-closed calc engine
 routes bad quantities/units into visible data/unit-error buckets instead.
 """
 from typing import List, Tuple
+import numpy as np
 import pandas as pd
 
 
@@ -16,7 +17,19 @@ def check_records(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
         r = df[mask].index.tolist()
         return f"{r[:10]}{'...' if len(r) > 10 else ''}"
 
-    negative = df["quantity"].notna() & (df["quantity"] < 0)
+    # pandas reads "inf", "Infinity", "+inf" (any case, either sign) as infinity: no
+    # measured amount, and stored as one it made every later read of the tenant's
+    # activities answer 500 (JSON has no infinity). Reported once, as non-finite, and
+    # returned with no quantity — the masks below are all taken before that, so the row
+    # is neither a "negative" -inf nor a quantity the file left blank.
+    quantity = pd.to_numeric(df["quantity"], errors="coerce")
+    non_finite = quantity.notna() & ~np.isfinite(quantity)
+    if non_finite.any():
+        issues.append(f"Non-finite quantities in rows: {_rows(non_finite)} "
+                      f"(kept; excluded from totals as data errors, and stored with no "
+                      f"quantity: infinity is not an amount)")
+
+    negative = df["quantity"].notna() & (df["quantity"] < 0) & ~non_finite
     if negative.any():
         issues.append(f"Negative quantities in rows: {_rows(negative)} "
                       f"(kept; excluded from totals as data errors)")
@@ -50,4 +63,7 @@ def check_records(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
         issues.append(f"Possible duplicate rows (same date/category/subcategory/"
                       f"quantity/unit): {_rows(dup)} (kept; review before reporting)")
 
+    if non_finite.any():
+        df = df.copy()
+        df.loc[non_finite, "quantity"] = np.nan
     return df, issues

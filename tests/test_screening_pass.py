@@ -401,7 +401,7 @@ def test_a_statement_frozen_at_scr_v1_reads_as_it_did_after_the_migration(tmp_pa
     (its evidence pack hashes this section). A finding created before the history kept
     reads None, not [], and the pass table starts empty: nothing is invented."""
     path = tmp_path / "v1.db"
-    alembic(path, "upgrade", "c96455801a7e")
+    alembic(path, "upgrade", "d41c7a9e2b10")        # the revision this branch's revises
     engine = create_engine(f"sqlite:///{path}")
     with engine.begin() as c:
         c.execute(text("INSERT INTO organisations (id, name, api_key_hash, "

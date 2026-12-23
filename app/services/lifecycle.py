@@ -387,6 +387,12 @@ def _hard_delete_activity(db: Session, activity: ActivityRecord,
     from ..models import ActivityFinding, MappingAuditEvent
     aid = activity.id
     org_id = activity.organisation_id
+    # The row first, on PostgreSQL: a mapping pass or a person's decision that wrote it and
+    # has not committed holds it, and the journal DELETE below would miss the event it is
+    # about to commit, then the row's DELETE wait for it and fail on the foreign key. Locked,
+    # the delete waits, then deletes the journal as committed. SQLite drops the clause and
+    # admits one writer: there the first DELETE below waits for the commit instead.
+    db.query(ActivityRecord.id).filter(ActivityRecord.id == aid).with_for_update().all()
     findings = db.query(ActivityFinding).filter(
         ActivityFinding.activity_id == aid).delete(synchronize_session=False)
     events = db.query(MappingAuditEvent).filter(
@@ -454,11 +460,10 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
             "remedy": "mode=redact",
         }
     else:
+        from .erasure_record import kept_row_note
         out = redact_activity(db, activity, reason, now)
         out["blocking_runs"] = blockers
-        out["note"] = ("hard delete was not available: {} filed run(s) froze this "
-                       "activity, so its free text was erased and the row kept so those "
-                       "runs stay reproducible".format(len(blockers)))
+        out["note"] = kept_row_note(out, len(blockers))      # only the erasure that happened
 
     # Declared once, at the one exit every success takes, rather than per outcome: a hard
     # delete and a row found already redacted each returned 200 without it.
@@ -622,8 +627,13 @@ def retention_apply(db: Session, organisation_id: int, retention_days: int,
     Recomputes the candidate set rather than taking it from the caller: a preview the
     client replayed later could act on a row a run has frozen in the meantime.
     """
+    from .mapping_pass import hold_rows
     plan = retention_candidates(db, organisation_id, retention_days, as_of)
     exclusions = exclusion_index(db, organisation_id)
+    # Every row it writes, locked first in id order, as the mapping pass locks its rows.
+    # Locked as each write reached it, a delete's lock on a later row was held while the
+    # redaction of an earlier one waited for a pass holding it: a deadlock on PostgreSQL.
+    hold_rows(db, plan["would_hard_delete"] + plan["would_redact"])
     deleted, redacted = [], []
     for aid in plan["would_hard_delete"]:
         a = _own_activity(db, organisation_id, aid)
@@ -1143,17 +1153,13 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         {c.name: getattr(org, c.name) for c in md.tables["organisations"].columns}
     ) if org is not None else None
 
-    redacted = db.query(func.count(ActivityRecord.id)).filter(
-        ActivityRecord.organisation_id == organisation_id,
-        ActivityRecord.redacted_at.isnot(None)).scalar() or 0
+    from .erasure_record import EXPORT_NOTE, redaction_counts
 
     notes = [
         "Credential columns are omitted ({}): they are secrets, not inventory, and "
         "an export file gets copied and mailed. The plaintext API key was never "
         "stored at all.".format(", ".join(sorted(NEVER_SERIALISE))),
-        "Rows whose free text was erased carry a [redacted ...] tombstone and a "
-        "redacted_at timestamp; redacted_activities counts them, so a reader can "
-        "tell erased text from text that was never recorded.",
+        EXPORT_NOTE,
         "The platform's global emission factor catalogue is NOT included: it is "
         "reference data shared by every tenant. Figures already computed are "
         "reproducible from the frozen `details` on each emission line item.",
@@ -1182,7 +1188,7 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         "exported_at": now,
         "organisation": org_row,
         "counts": counts,
-        "redacted_activities": int(redacted),
+        **redaction_counts(db, organisation_id),     # redacted_activities, erased_activities
         "excluded": {**EXPORT_EXCLUDED, **withheld},
         "notes": notes,
         "data": data,

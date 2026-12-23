@@ -203,7 +203,8 @@ def test_the_endpoint_is_reachable_and_org_scoped(client):
     assert body["framework"].startswith("RICS Whole Life Carbon")
     key2 = c.post("/organisations", params={"name": "Rival"}).json()["api_key"]
     r2 = c.get(f"/reports/rics/{aid}", headers={"X-API-Key": key2})
-    assert r2.json()["disclosure_ready"] is False
+    assert r2.status_code == 404          # another org's id answers as a missing one does
+    assert r2.json()["detail"] == "assessment not found for this organisation"
 
 
 def test_an_assessment_with_no_upfront_carbon_blocks(db):
