@@ -303,6 +303,22 @@ def test_an_lca_item_refuses_a_superseded_footprint(env, superseded):
     _assert_names_the_correction(r, fp)
 
 
+def test_an_lca_report_excludes_an_item_whose_footprint_was_withdrawn_since(env):
+    c, hdr = env["client"], env["hdr"]
+    a = _import(env, _doc())
+    fid = c.post(f"/pact/footprints/{a['id']}/materialise", headers=hdr).json()["factor_id"]
+    assessment = _lca(env)
+    assert _lca_item(env, assessment, fid).status_code == 200
+    before = c.get(f"/reports/lca/{assessment}", headers=hdr).json()
+    assert before["total_co2e_kg"] == pytest.approx(420.0) and before["complete"] is True
+    b = _import(env, _doc(precedingPfIds=[a["pf_id"]]))
+    after = c.get(f"/reports/lca/{assessment}", headers=hdr).json()
+    assert after["total_co2e_kg"] == pytest.approx(0.0), after
+    assert after["complete"] is False
+    (ex,) = after["excluded"]
+    assert a["pf_id"] in ex["error"] and b["pf_id"] in ex["error"], ex
+
+
 # --- every caller that computes a run looks first --------------------------------------
 
 def test_every_caller_that_computes_a_run_releases_withdrawn_bindings_first():
