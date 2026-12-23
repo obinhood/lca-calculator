@@ -3571,11 +3571,14 @@ async def declare_crosswalk_chain(request: Request,
     is asked to include it.
 
     Explicit `activity_ids` are ALL OR NOTHING (`_named_activity_ids`): one that is not
-    this organisation's activity is 404, and nothing is updated.
+    this organisation's activity is 404, and nothing is updated. So is the chain: a hop
+    whose from_scheme, from_code or to_scheme is not a non-empty string, or whose
+    table_version or factor_source is not a string, is 400 naming the hop's index and
+    the key (`error.context.bad_hops`), and nothing is declared.
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
-    from .services.crosswalk import chain_uncertainty
+    from .services.crosswalk import MalformedChain, chain_uncertainty, check_chain
     org = principal.org
     try:
         hops = _json.loads(await request.body())
@@ -3584,6 +3587,10 @@ async def declare_crosswalk_chain(request: Request,
     if not isinstance(hops, list) or not hops:
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
+    try:
+        hops = check_chain(hops)
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was declared")
     if not (activity_ids or category or source_file):
         raise HTTPException(
             status_code=400,
@@ -3601,13 +3608,14 @@ async def declare_crosswalk_chain(request: Request,
 
     rows = q.all()
     _refuse_ids_excluded(ids, rows)
+    # Show the caller what they are committing to, resolved now: built BEFORE the commit,
+    # so a preview that cannot be built leaves nothing declared.
+    preview = chain_uncertainty(db, hops, org.id)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.crosswalk_chain = _json.dumps(hops)
         stamp_declaration(a, "crosswalk_chain", who, now)
     db.commit()
-    # Show the caller what they just committed to, resolved now.
-    preview = chain_uncertainty(db, hops, org.id)
     return JSONResponse({
         "activities_updated": len(rows),
         "activity_ids": [a.id for a in rows],
@@ -3645,8 +3653,9 @@ async def resolve_crosswalk_chain(request: Request,
                                   org: Organisation = Depends(current_org),
                                   db: Session = Depends(get_db)):
     """Combine a chain of hops. Body is a JSON array of
-    {from_scheme, from_code, to_scheme, table_version?}."""
-    from .services.crosswalk import chain_uncertainty
+    {from_scheme, from_code, to_scheme, table_version?}. A malformed hop is 400 naming
+    its index and key, as at declaration."""
+    from .services.crosswalk import MalformedChain, chain_uncertainty
     try:
         hops = _json.loads(await request.body())
     except ValueError:
@@ -3654,7 +3663,16 @@ async def resolve_crosswalk_chain(request: Request,
     if not isinstance(hops, list) or not hops:
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
-    return JSONResponse(chain_uncertainty(db, hops, org.id))
+    try:
+        return JSONResponse(chain_uncertainty(db, hops, org.id))
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was resolved")
+
+
+def _refuse_malformed_chain(exc, outcome: str):
+    """400 for a chain with a hop the resolver cannot read, naming every problem."""
+    _refuse(400, f"{exc}; {outcome}", bad_hops=exc.problems[:100],
+            bad_hop_count=len(exc.problems))
 
 
 # --- PACT v3 HOST side: serving the network ----------------------------------

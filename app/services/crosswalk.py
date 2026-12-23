@@ -356,14 +356,88 @@ def hop_uncertainty(db: Session, *, from_scheme: str, from_code: str,
     }
 
 
+# --- a declared chain: every hop checked before anything reads it -----------------------
+
+HOP_REQUIRED_KEYS = ("from_scheme", "from_code", "to_scheme")     # non-empty strings
+HOP_OPTIONAL_KEYS = ("table_version", "factor_source")            # absent, null or a string
+
+
+def _kind(value) -> str:
+    """What a JSON value is, for a refusal that expected a string."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true/false"
+    if isinstance(value, (int, float)):
+        shown = repr(value)
+        return f"the number {shown if len(shown) <= 24 else shown[:21] + '...'}"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, str):
+        return "a string" if value.strip() else "blank"
+    return type(value).__name__
+
+
+class MalformedChain(ValueError):
+    """A chain with a hop the resolver cannot read. `problems` names each problem as
+    {index, key, problem}; `key` is None when the hop itself is not an object."""
+
+    def __init__(self, problems: list):
+        self.problems = problems
+        first = problems[0]
+        more = (f" ({len(problems)} problems in all, each in error.context.bad_hops)"
+                if len(problems) > 1 else "")
+        super().__init__(f"malformed hop at index {first['index']}: {first['problem']}"
+                         f"{more}")
+
+
+def check_chain(hops: list) -> list:
+    """The hops as they are resolved and stored, or MalformedChain naming every problem.
+
+    A hop is an object whose from_scheme, from_code and to_scheme are non-empty strings
+    and whose table_version and factor_source are absent, null or strings. Anything else
+    used to reach the resolver unread: a GL code sent as the JSON number 6100 failed
+    `.strip()`, a table_version sent as an array failed in the database driver, and
+    either, once declared, failed every calculation run of the organisation with a 500.
+    Checked here, before any query: on PostgreSQL a failed statement aborts the whole
+    transaction, so a bad value cannot be caught once it has reached the database.
+
+    Scheme names are not checked against SCHEMES: a hop through an unknown scheme is
+    unresolved, which the chain reports.
+    """
+    problems, out = [], []
+    for i, h in enumerate(hops):
+        if not isinstance(h, dict):
+            problems.append({"index": i, "key": None,
+                             "problem": f"a hop must be a JSON object, not {_kind(h)}"})
+            continue
+        for k in HOP_REQUIRED_KEYS:
+            if k not in h:
+                problems.append({"index": i, "key": k, "problem": f"{k} is missing"})
+            elif not isinstance(h[k], str) or not h[k].strip():
+                problems.append({"index": i, "key": k, "problem":
+                                 f"{k} must be a non-empty string, not {_kind(h[k])}"})
+        for k in HOP_OPTIONAL_KEYS:
+            if h.get(k) is not None and not isinstance(h[k], str):
+                problems.append({"index": i, "key": k, "problem":
+                                 f"{k} must be a string when given, not {_kind(h[k])}"})
+        out.append(h)
+    if problems:
+        raise MalformedChain(problems)
+    return out
+
+
 def chain_uncertainty(db: Session, hops: list,
                       org_id: Optional[int] = None, row_authors: bool = False) -> dict:
     """Combine a chain of hops, e.g. chart of accounts -> UNSPSC -> CPC -> ISIC.
 
     Variances add on the log scale. An UNRESOLVABLE hop makes the whole chain
     unquantifiable rather than contributing zero — a chain is only as citable as
-    its weakest link.
+    its weakest link. A malformed hop raises MalformedChain before any query.
     """
+    hops = check_chain(hops)
     results, total_var = [], 0.0
     unresolved, uncitable, unmeasurable = [], [], []
     for h in hops:
@@ -461,6 +535,11 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
         # without activity_verdict's callers having to pass anything.
         out = chain_uncertainty(db, hops, getattr(activity, "organisation_id", None),
                                 row_authors=True)
+    except MalformedChain as exc:
+        # Declaration now refuses such a chain, but one stored before it did is still
+        # here. Reported on the line, never raised: raised, it failed every run of the
+        # organisation with a 500.
+        return {"declared": True, "quantifiable": False, "reason": str(exc)}
     except (KeyError, TypeError) as exc:
         return {"declared": True, "quantifiable": False,
                 "reason": f"malformed hop: {exc}"}
