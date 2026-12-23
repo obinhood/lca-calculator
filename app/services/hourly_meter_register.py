@@ -54,6 +54,10 @@ a write (`live_duplicate`) only lets the 409 name the registration already there
 requests can both pass it, and every writer turns the database's refusal into an answer,
 never a 500: register and the correction a 409, a Green Button import a point reported
 as already registered (`registered_meanwhile` names the registration where it can).
+Only a refusal by one of those indexes means "registered" (`refused_as_live_duplicate`),
+and only while the registration it met is still live: an entity deleted after the check
+fails the row's foreign key, and is the 404 a request after the deletion gets
+(`insert_refusal`). Anything else is raised as it came: a reason is never guessed.
 
 REGISTERED AS PART OF SOMETHING ELSE
 `add` registers a meter, with its `registered` revision, WITHOUT committing: a Green
@@ -76,7 +80,7 @@ from .hourly_inputs import meter_of, unplaced_meters
 from .hourly_load_store import point_refusal
 from .hourly_meter_wording import (
     NO_METER_IN_PERIOD, NOT_VERIFIED, READ_NOTE, REGISTER_INCOMPLETE, SET_NOTE, VERIFIED,
-    _name, _outside_text, _silent_text, _unplaced_text, block_note,
+    _name, _outside_text, _silent_text, _unplaced_text, block_note, dates_remedy,
 )
 
 log = logging.getLogger("app.hourly_meters")
@@ -186,6 +190,49 @@ def registered_meanwhile(db: Session, organisation_id: int, point: str,
         f"live registration"))
 
 
+# The live-point indexes (models.HourlyMeter): PostgreSQL names the one that refused a
+# row; SQLite names its columns instead.
+LIVE_POINT_INDEXES = ("uq_hourly_meter_live_point", "uq_hourly_meter_live_point_no_entity")
+_SQLITE_LIVE_POINT = tuple(f"UNIQUE constraint failed: {columns}" for columns in (
+    "hourly_meters.organisation_id, hourly_meters.entity_id, hourly_meters.metering_point",
+    "hourly_meters.organisation_id, hourly_meters.metering_point"))
+
+
+def refused_as_live_duplicate(exc: IntegrityError) -> bool:
+    """Whether the database refused a write to hourly_meters because a live registration
+    of the same (point, entity) exists: one of the live-point unique indexes, and nothing
+    else (a foreign key, a CHECK, another key)."""
+    said = str(getattr(exc, "orig", exc))
+    return (any(f'"{name}"' in said for name in LIVE_POINT_INDEXES)
+            or said.strip() in _SQLITE_LIVE_POINT)
+
+
+def no_longer_live(point: str, entity_id: Optional[int], then: str) -> RegisterRefused:
+    """The 409 for a live-point refusal whose registration is no longer live (withdrawn
+    since): there is none to name, and the meter is not "already registered"."""
+    return RegisterRefused(409, (
+        f"the database refused the registration: another request made a live "
+        f"registration of {_name(point, entity_id)} while this one ran, and there may be "
+        f"only one. That registration is no longer live; {then}"))
+
+
+def insert_refusal(db: Session, exc: IntegrityError, organisation_id: int, point: str,
+                   entity_id: Optional[int]) -> Exception:
+    """What to raise once the database refused a new registration (rolled back), with the
+    true reason: a live registration of (point, entity) another request made (named while
+    it is live), or an entity deleted since the check (the 404 a request after the
+    deletion gets). Anything else is raised as it came: a reason is never guessed."""
+    if refused_as_live_duplicate(exc):
+        return (registered_meanwhile(db, organisation_id, point, entity_id)
+                or no_longer_live(point, entity_id, "nothing was registered: repeat the "
+                                                    "registration if it still applies."))
+    try:
+        valid_entity(db, organisation_id, entity_id)
+    except RegisterRefused as gone:
+        return gone
+    return exc
+
+
 def own_meter(db: Session, organisation_id: int, meter_id: int) -> HourlyMeter:
     """This organisation's meter, or 404: another organisation's id is the same 404 as an
     id that does not exist."""
@@ -245,11 +292,9 @@ def register(db: Session, organisation_id: int, *, metering_point: Optional[str]
                 label=label, active_from=active_from, active_to=active_to, reason=None,
                 actor=actor, actor_user_id=actor_user_id, now=now)
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        point = text_cell(metering_point)
-        raise registered_meanwhile(db, organisation_id, point, entity_id) or \
-            RegisterRefused(409, f"{_name(point, entity_id)} is already registered")
+        raise insert_refusal(db, exc, organisation_id, text_cell(metering_point), entity_id)
     db.refresh(m)
     log.info("hourly meter registered", extra={"fields": {
         "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor}})
@@ -355,16 +400,26 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
     unregistered = listed(outside, lambda p, e: standing[(p, e)])
     unplaced_out = listed(doubtful, lambda p, e: OTHER_DATES if (p, e) in registered
                           else NOT_REGISTERED)
+    # A meter registered for other dates cannot be registered again: its remedy is the
+    # end of its active days the period falls past.
+    calls = {}
+    for u in unregistered:
+        if u["register"] == OTHER_DATES:
+            m = registered[(u["metering_point"], u["entity_id"])]
+            first, last = _parse_stored(m.active_from), _parse_stored(m.active_to)
+            calls[(u["metering_point"], u["entity_id"])] = dates_remedy(
+                u["registered_as"], first is not None and start < first,
+                last is not None and end > last + timedelta(days=1))
     # Nothing expected and nothing outside is no check at all, not a verified one.
     status = (REGISTER_INCOMPLETE if outside or doubtful
               else VERIFIED if expected else NO_METER_IN_PERIOD)
     reason = _silent_text(silent, len(expected), unread) if silent else None
     return {"held": held, "status": status, "standing": standing,
             "block": _block(status, rows, expected, silent, unregistered, unplaced_out,
-                            changed),
+                            changed, calls),
             "reason": reason,
             "warning": " ".join(filter(None, (
-                reason, _outside_text(unregistered), _unplaced_text(unplaced_out))))
+                reason, _outside_text(unregistered, calls), _unplaced_text(unplaced_out))))
             or None}
 
 
@@ -403,8 +458,8 @@ def annotate(meters: list, reg: dict) -> None:
         m["register"] = reg["standing"][(m["metering_point"], m["entity_id"])]
 
 
-def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> dict:
-    refused = sum(1 for u in unregistered + unplaced if "metering_point_refused" in u)
+def _block(status, rows, expected, silent, unregistered, unplaced, changed,
+           calls=None) -> dict:
     return {
         "status": status,
         "registered_meters": len(rows),
@@ -415,7 +470,7 @@ def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> d
         "with_load_not_in_register": unregistered[:_LISTED],
         "unreadable_load_not_in_register_count": len(unplaced),
         "unreadable_load_not_in_register": unplaced[:_LISTED],
-        "note": block_note(status, len(unregistered), len(unplaced), refused),
+        "note": block_note(status, unregistered, unplaced, calls),
         # The report is live: say which register it read, and when that last changed.
         "register_read_as": "as_it_stands_now",
         "register_last_changed_at": changed,

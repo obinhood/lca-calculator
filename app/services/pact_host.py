@@ -43,7 +43,6 @@ The three date filters are date-times in both, checked alike and compared as ins
 import base64
 import hashlib
 import json
-import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Optional
@@ -53,6 +52,7 @@ from sqlalchemy.orm import Session
 
 from ..models import (Organisation, PactClient, PactToken, ProductFootprint,
                       organisation_accepts_credentials)
+from .pact import _UUID_RE  # one rule for what an id is: the whole string
 from .pact_validity import DATE_FILTERS, filter_instant, valid_for
 
 PACT_API_VERSION = "3"
@@ -75,9 +75,6 @@ EVENT_TYPES = {
 }
 CLOUDEVENTS_MEDIA_TYPE = "application/cloudevents+json"
 BASE_EVENT_REQUIRED = ("type", "specversion", "id", "source", "time", "data")
-
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
 def error(code: str, message: str) -> dict:

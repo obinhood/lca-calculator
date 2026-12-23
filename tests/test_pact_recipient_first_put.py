@@ -32,6 +32,27 @@ A_BODY = {"events_url": EVENTS_URL, "token_url": TOKEN_URL,
 B_BODY = {"events_url": B_EVENTS, "token_url": B_TOKEN,
           "recipient_client_id": "b-at-other", "recipient_client_secret": "b-secret"}
 INSERT = "INSERT INTO PACT_RECIPIENT_ENDPOINTS"
+LOOK = "FROM PACT_RECIPIENT_ENDPOINTS"
+# Where a PUT that has looked starts to write: `database.savepoint` opens the transaction
+# with BEGIN IMMEDIATE on SQLite, taking the write lock before the INSERT, so a PUT can
+# only be overtaken before that. A connection already in a transaction goes straight on.
+STARTS_WRITING = ("BEGIN IMMEDIATE", "SAVEPOINT", INSERT)
+
+
+def _past_its_look():
+    """A `before_cursor_execute` test: True once per connection, at the statement where a
+    PUT that has looked for the endpoint starts to write."""
+    looked, fired = set(), set()
+
+    def test(conn, statement):
+        sql, key = statement.lstrip().upper(), id(conn.connection.dbapi_connection)
+        if sql.startswith("SELECT") and LOOK in sql:
+            looked.add(key)
+        elif key in looked and key not in fired and sql.startswith(STARTS_WRITING):
+            fired.add(key)
+            return True
+        return False
+    return test
 
 
 @pytest.fixture
@@ -82,10 +103,10 @@ def _shown(response):
 
 def test_the_put_that_loses_the_insert_replaces_the_winners_row(api):
     """PUT B runs whole between PUT A's look (no endpoint yet) and A's INSERT."""
-    inner = []
+    inner, at_write = [], _past_its_look()
 
     def b_inserts_first(conn, cursor, statement, params, context, many):
-        if statement.lstrip().upper().startswith(INSERT) and not inner:
+        if at_write(conn, statement) and not inner:
             inner.append("B is running")                 # B's own INSERT must not recurse
             inner[0] = _put(api, B_BODY)
     event.listen(api["engine"], "before_cursor_execute", b_inserts_first)
@@ -105,19 +126,21 @@ def test_the_put_that_loses_the_insert_replaces_the_winners_row(api):
 
 
 def test_two_first_puts_in_flight_at_once_are_versions_1_and_2(api):
-    """Two threads, each past its look and at its INSERT before either writes. The loser's
-    INSERT waits on the winner's write lock, is refused once the winner commits, and becomes
-    the replacement: no 500, no shared version, and what is stored is the later one whole."""
+    """Two threads, each past its look and about to write before either writes. The loser
+    waits on the winner's write lock, its INSERT is refused once the winner commits, and it
+    becomes the replacement: no 500, no shared version, and what is stored is the later one
+    whole."""
     at_insert = threading.Barrier(2, timeout=30)
-    seen, lock = [], threading.Lock()
+    seen, lock, at_write = [], threading.Lock(), _past_its_look()
 
     def both_looked(conn, cursor, statement, params, context, many):
-        if statement.lstrip().upper().startswith(INSERT):
-            with lock:
+        with lock:
+            starts = at_write(conn, statement)
+            if starts:
                 seen.append(1)
-                first_two = len(seen) <= 2
-            if first_two:
-                at_insert.wait()
+            first_two = starts and len(seen) <= 2
+        if first_two:
+            at_insert.wait()
     out = {}
 
     def put(name, body):
@@ -133,7 +156,7 @@ def test_two_first_puts_in_flight_at_once_are_versions_1_and_2(api):
             t.join(60)
     finally:
         event.remove(api["engine"], "before_cursor_execute", both_looked)
-    assert len(seen) == 2, "both PUTs reached their INSERT"
+    assert len(seen) == 2, "both PUTs looked, and reached their write"
     assert [out[n].status_code for n in "AB"] == [200, 200], \
         [(out[n].status_code, out[n].text[:120]) for n in "AB"]
     shown = sorted(_shown(out[n]) for n in "AB")
