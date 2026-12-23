@@ -7,27 +7,36 @@ THE UNIT SIGNATURE, ROW BY ROW (UNC-04). The check compared only the smallest an
 largest quantity of a group, so a December keyed 1.05 (its MWh figure) among eleven kWh
 months was missed: Feb / Dec is exactly 1000, but max / min was 1200 / 1.05 = 1143, 14%
 off it. Now a group of three or more is read against its MEDIAN, the series' own level,
-taken on the log scale because the constants are ratios (for an odd count it is the
-middle row; for an even one, the geometric mean of the middle two, so half a group keyed
-in one unit and half in another blames neither half rather than the smaller one).
-A row standing at least MIN_DIAGNOSTIC_RATIO from it is compared with every sibling on
-the median's side of it, against every constant, and the best match is filed: the two
-rows, with the far one named as the row probably in the wrong unit, since it is the one
-off the series' level and the sibling is the evidence. Rows within 3x of the median are
-never tested, so a seasonal series (winter 1100, summer 290: 3.79x end to end, the US
-gallon<->litre constant) raises no prompt, where comparing the extremes raised one. Two
-rows alone keep the pair rule, and cannot say which of them is wrong, so that finding
-names both and blames neither. Its key is unchanged, so a disposition still attaches.
+taken on the log scale because the constants are ratios: for an odd count the middle row,
+for an even one the geometric mean of the middle two, and the finding names the two, so a
+reader can recompute it. A row standing at least MIN_DIAGNOSTIC_RATIO from it is compared
+with every sibling on the median's side of it, against every constant, and the best match
+is filed: the two rows, with the far one named as the row probably in the wrong unit, since
+it is the one off the series' level and the sibling is the evidence. That needs a level:
+most of the group's rows within 3x of the median. Half a group keyed in one unit and half
+in another has none (the median falls between the halves), and naming the farther row
+blamed one half in one pair and the other half in the next, so there each pair names both
+rows and blames neither. Rows within 3x of the median are never tested, so a seasonal
+series (winter 1100, summer 290: 3.79x end to end, the US gallon<->litre constant) raises
+no prompt, where comparing the extremes raised one. Two rows alone keep the pair rule, and
+cannot say which of them is wrong, so that finding names both and blames neither. Its key
+is unchanged, so a disposition still attaches; and where a row's defect fits several pairs,
+one the register already holds is filed again, so a disposition stays attached when the
+group grows or the rule changes which pair it would pick.
 
 ONE DEFECT, ONE COST (UNC-06, UNC-07). The effect of a finding is the emissions at risk
 on the rows it names. For most checks one row is wrong, so it is the largest of them.
-For duplicate_row it is every copy beyond the first, sum - max: n copies of one invoice
-overstate the run by n - 1 of them, and the run's own total moves by one copy per copy.
-Every finding is still filed, but the ledger accumulates each defect once. Where two
-findings name the same rows (a duplicated bill with a window is a duplicate_row and an
+For duplicate_row it is every copy but the smallest, sum - min: n copies of one invoice
+overstate the run by n - 1 of them, and the run's own total moves by one copy per copy;
+where the copies are costed differently (bound to different factors) which is the extra
+one is not known, so the larger are taken, as the pair's larger row was before.
+Every finding is still filed, but the ledger accumulates each defect once. A copy stands
+for the first row of its group: a finding naming a copy names that row's defect again (an
+overlap between a copy and a third bill is the first row's overlap with it), and one
+naming two copies of a group is those same copies, already costed by the group. Then where
+two findings name the same rows (a duplicated bill with a window is a duplicate_row and an
 overlapping_coverage_window; one bill keyed twice, once in MWh, is an overlap and a unit
-signature), the set counts once, at the larger effect. And an overlap between two copies
-of one duplicate group is those same copies again, already costed by the group.
+signature), the set counts once, at the larger effect.
 
 A RE-DETECTED CORRECTION RE-OPENS (UNC-05). A finding marked corrected that a later
 screen finds again was not corrected: the run still counts what it describes. It re-opens
@@ -37,7 +46,6 @@ never discarded (ISAE 3410 para 69).
 import bisect
 import json
 import math
-import statistics
 from collections import defaultdict
 from typing import Optional
 
@@ -47,8 +55,11 @@ _TIE = 1e-9
 
 # --- the unit signature -------------------------------------------------------------
 
-def check_unit_signature(acts: list) -> list:
-    """Every row of a group that a conversion constant ties to a sibling, as findings."""
+def check_unit_signature(acts: list, held=frozenset()) -> list:
+    """Every row of a group that a conversion constant ties to a sibling, as findings.
+
+    `held` is the keys of findings the register holds live: a pair among them is chosen
+    before any other pair that fits as well."""
     from .screening import _norm
     groups = defaultdict(list)
     for a in acts:
@@ -64,7 +75,7 @@ def check_unit_signature(acts: list) -> list:
         if len(rows) == 2:
             out.extend(_pair(rows))
         elif len(rows) > 2:
-            out.extend(_group(rows))
+            out.extend(_group(rows, held))
     return out
 
 
@@ -90,22 +101,42 @@ def _pair(rows: list) -> list:
     return [_finding(lo, hi, None, ratio, const, label, threshold, "")]
 
 
-def _group(rows: list) -> list:
-    from .screening import MIN_DIAGNOSTIC_RATIO, UNIT_SIGNATURE_TOLERANCE, UNIT_SIGNATURES
+def _median(qs: list) -> tuple:
+    """(median, as the finding writes it) of sorted positive quantities, on the log scale:
+    the middle one for an odd count, the geometric mean of the middle two for an even one,
+    named with both, so the figure can be recomputed from the rows."""
+    n = len(qs)
+    if n % 2:
+        return qs[n // 2], f"{qs[n // 2]:g}"
+    a, b = qs[n // 2 - 1], qs[n // 2]
+    m = math.sqrt(a * b)
+    return m, f"{m:g}, with an even count the geometric mean of the middle two, {a:g} and {b:g}"
+
+
+def _group(rows: list, held=frozenset()) -> list:
+    from .screening import (MIN_DIAGNOSTIC_RATIO, UNIT_SIGNATURE_TOLERANCE, UNIT_SIGNATURES,
+                            finding_key)
     tol = UNIT_SIGNATURE_TOLERANCE
-    median = math.exp(statistics.median(math.log(r.quantity) for r in rows))
-    first = {}
+    median, written = _median(sorted(r.quantity for r in rows))
+    at = defaultdict(list)
     for r in sorted(rows, key=lambda r: r.id):
-        first.setdefault(r.quantity, r)          # the earliest row carrying each level
-    levels = sorted(first)
+        at[r.quantity].append(r)                 # every row carrying each level
+    levels = sorted(at)
 
     def far(q):
         return abs(math.log(q / median))
 
+    def off(q):
+        return max(q / median, median / q) >= MIN_DIAGNOSTIC_RATIO
+
+    # The series has a level only when most of its rows stand within the diagnostic ratio
+    # of the median; only then is the row off it the one in the wrong unit.
+    level = 2 * sum(1 for r in rows if not off(r.quantity)) > len(rows)
+
     out, filed = [], set()
     for r in sorted(rows, key=lambda r: r.id):
         q = r.quantity
-        if max(q / median, median / q) < MIN_DIAGNOSTIC_RATIO:
+        if not off(q):
             continue
         best = None
         for const, label in UNIT_SIGNATURES.items():
@@ -113,21 +144,25 @@ def _group(rows: list) -> list:
             # kWh months is a thousand times below them.
             lo_q, hi_q = ((q * const * (1 - tol), q * const * (1 + tol)) if q < median
                           else (q / (const * (1 + tol)), q / (const * (1 - tol))))
-            for level in levels[bisect.bisect_left(levels, lo_q):
-                                bisect.bisect_right(levels, hi_q)]:
-                s = first[level]
-                ratio = max(q, level) / min(q, level)
+            for lvl in levels[bisect.bisect_left(levels, lo_q):
+                              bisect.bisect_right(levels, hi_q)]:
+                ratio = max(q, lvl) / min(q, lvl)
                 if abs(ratio - const) > const * tol:
                     continue
-                rank = (abs(ratio - const) / const, far(level), s.id)
-                if best is None or rank < best[0]:
-                    best = (rank, s, const, label, ratio)
+                for s in at[lvl]:
+                    # A pair the register holds first: the same defect stays one finding,
+                    # with its disposition, when another pair would fit as well.
+                    known = bool(held) and \
+                        finding_key("unit_signature", [r.id, s.id], f"{const}") in held
+                    rank = (not known, abs(ratio - const) / const, far(lvl), s.id)
+                    if best is None or rank < best[0]:
+                        best = (rank, s, const, label, ratio)
         if best is None:
             continue
         _, s, const, label, ratio = best
         if far(q) < far(s.quantity) - _TIE:
             continue        # the sibling is the one off the series' level: its own turn
-        culprit = r if far(q) > far(s.quantity) + _TIE else None
+        culprit = r if level and far(q) > far(s.quantity) + _TIE else None
         ids = (min(r.id, s.id), max(r.id, s.id))
         if (ids, const) in filed:
             continue
@@ -136,8 +171,11 @@ def _group(rows: list) -> list:
         threshold = (f"a row standing >= {MIN_DIAGNOSTIC_RATIO}x from the median of its "
                      f"group, with |ratio to a sibling - {const}| <= {tol:.0%} of {const}")
         context = (f"; activity {r.id} ({q:g}) stands {max(q / median, median / q):.1f}x "
-                   f"{'below' if q < median else 'above'} the median ({median:g}) of the "
+                   f"{'below' if q < median else 'above'} the median ({written}) of the "
                    f"{len(rows)} rows in its group")
+        if not level:
+            context += (", and no level holds most of them, so which of the two is in the "
+                        "wrong unit cannot be told")
         out.append(_finding(lo, hi, culprit, ratio, const, label, threshold, context))
     return out
 
@@ -176,7 +214,8 @@ def finding_effect(check_code: str, effects: list):
     known = [e for e in effects if e is not None]
     unquantifiable = len(known) < len(effects)
     if check_code == "duplicate_row":
-        effect = sum(known) - max(known) if len(known) >= 2 else None
+        # n - 1 copies; which is the extra one is not known, so the largest n - 1.
+        effect = sum(known) - min(known) if len(known) >= 2 else None
     else:
         effect = max(known) if known else None
     return effect, unquantifiable
@@ -188,21 +227,28 @@ def _rows_named(r) -> tuple:
 
 
 def accumulated_effect(rows: list) -> float:
-    """The accumulated misstatement of quantified findings, each defect once: every SET of
-    activities at the largest effect any finding gives it, and no overlap between two
-    copies of a duplicate group, whose cost is the group's."""
-    group_of = {}
+    """The accumulated misstatement of quantified findings, each defect once.
+
+    A copy in a duplicate group stands for the group's first row, so the rows a finding
+    names are read with each copy as that row: a finding naming a copy is the same defect
+    as one naming the first row, and a finding naming two copies of one group is the
+    group's own cost again. The group's finding keeps its rows, its cost (the copies but
+    one) a defect of its own. Then every SET of rows counts once, at the largest effect
+    any finding gives it."""
+    first = {}
     for r in rows:
         if r.check_code == "duplicate_row":
-            for i in _rows_named(r):
-                group_of[i] = r.id
+            ids = _rows_named(r)
+            for i in ids:
+                first[i] = ids[0]
     per_set = {}
     for r in rows:
         ids = _rows_named(r)
-        if r.check_code == "overlapping_coverage_window" and len(ids) == 2 \
-                and group_of.get(ids[0]) is not None \
-                and group_of.get(ids[0]) == group_of.get(ids[1]):
-            continue
+        if r.check_code != "duplicate_row" and ids[0] != "finding":
+            same = tuple(sorted({first.get(i, i) for i in ids}))
+            if len(same) < len(ids):
+                continue            # two copies of one group: the group's cost
+            ids = same
         per_set[ids] = max(per_set.get(ids, 0.0), r.estimated_effect_kg)
     return sum(per_set.values())
 

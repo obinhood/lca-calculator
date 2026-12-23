@@ -6,12 +6,16 @@ written beside it. ISAE 3410 para 51(b) and ISSA 5000 para 161 accumulate the
 misstatement the figures carry: n copies of one invoice overstate them by n - 1 copies,
 and one duplicated invoice is one misstatement however many checks describe it.
 """
+import json
+import math
+
 import pytest
 
+from app.models import ActivityFinding
 from app.services.screening import finding_key
 from tests.screening_env import (  # noqa: F401  (fixtures)
-    ELEC, activity_ids, client, dispose, findings, migrated, org, run, screen, statement,
-    upload,
+    ELEC, NOTE, activity_ids, client, dispose, findings, migrated, org, org_factor, rebind,
+    run, screen, statement, upload,
 )
 
 MONTHS = [1000, 1050, 980, 1100, 1020, 990, 1200, 1150, 1010, 1080, 970]
@@ -102,6 +106,120 @@ def test_an_ordinary_seasonal_series_raises_no_unit_prompt(client, migrated):
                          for i, q in enumerate(qs)])
     screen(client, hdr)
     assert _signatures(client, hdr) == []
+
+
+@pytest.mark.parametrize("quantities,pairs,blamed", [
+    ([1.0, 1.02, 1000, 1020], [(0, 2), (1, 3)], None),   # half in MWh, half in kWh
+    ([1000, 1010, 1020, 1.0], [(0, 3)], 3),             # the control: one MWh row
+])
+def test_a_row_is_blamed_only_where_its_group_has_a_level(client, migrated, quantities,
+                                                          pairs, blamed):
+    """Two rows keyed in MWh and two in kWh: the median, sqrt(1.02 x 1000) = 31.94, sits
+    between them, and naming the row farther from it blamed the 1.0 row in one pair and
+    the 1020 row in the other, two rows that cannot both be the wrong ones. Neither half
+    holds the group's level, so each pair names both rows and blames neither. With three of
+    the four rows within 3x of the median (the control), the MWh row is named."""
+    hdr, oid = org(client, f"N3 {quantities}")
+    upload(client, hdr, [(f"2025-{i + 1:02d}-15", "electricity", "HQ meter", q)
+                         for i, q in enumerate(quantities)])
+    ids = activity_ids(migrated, oid)
+    screen(client, hdr)
+    sig = _signatures(client, hdr)
+    assert sorted(f["related_activity_ids"] for f in sig) == \
+        [[ids[i], ids[j]] for i, j in pairs]
+    for f in sig:
+        a, b = f["related_activity_ids"]
+        if blamed is None:
+            assert f"one of activities {a} and {b} is probably recorded in the wrong unit" \
+                in f["observed"]
+            assert "no level holds most of them" in f["observed"]
+            assert f"activity {a} is probably" not in f["observed"]
+            assert f"activity {b} is probably" not in f["observed"]
+        else:
+            assert f"activity {ids[blamed]} is probably recorded in the wrong unit" \
+                in f["observed"]
+            assert "no level holds" not in f["observed"]
+
+
+def test_the_median_a_finding_cites_is_one_a_reader_can_recompute(client, migrated):
+    """Twelve months with December keyed 1.05: an even count, so the median is the
+    geometric mean of the middle two, sqrt(1010 x 1020) = 1014.99. The text said 'the
+    median (1014.99)', where the median of the twelve figures is 1015: it now names the two
+    figures and how they are combined."""
+    hdr, _ = _series(client, migrated, "N3 median text", 1.05)
+    screen(client, hdr)
+    (f,) = _signatures(client, hdr)
+    median = math.sqrt(1010 * 1020)
+    assert f"{median:g}" == "1014.99"
+    assert (f"stands {median / 1.05:.1f}x below the median (1014.99, with an even count "
+            f"the geometric mean of the middle two, 1010 and 1020) of the 12 rows in its "
+            f"group") in f["observed"], f["observed"]
+
+
+def test_a_disposition_stays_on_its_pair_when_the_group_grows(client, migrated):
+    """Jan 1010 and Mar 1.0 kWh, two rows: one finding, accepted. February's 1000 arrives,
+    and the group of three reaches Mar from both 1000 (exact) and 1010 (1% off): the screen
+    filed the exact pair as a new open finding and superseded the accepted one, its
+    decision left on a dead row. A pair the register holds is kept while it still fits."""
+    hdr, oid = org(client, "N6 the group grows")
+    upload(client, hdr, [("2025-01-15", "electricity", "HQ meter", 1010),
+                         ("2025-03-15", "electricity", "HQ meter", 1.0)])
+    jan, mar = activity_ids(migrated, oid)
+    screen(client, hdr)
+    (pair,) = _signatures(client, hdr)
+    dispose(client, hdr, pair["id"], "accepted", "genuine_operational_change")
+    upload(client, hdr, [("2025-02-15", "electricity", "HQ meter", 1000)], fname="feb.csv")
+    out = screen(client, hdr)
+    assert (out["findings_created"], out["findings_superseded"]) == (0, 0)
+    (kept,) = _signatures(client, hdr)
+    assert (kept["id"], kept["related_activity_ids"], kept["status"]) == \
+        (pair["id"], [jan, mar], "accepted")
+    assert kept["disposition"]["reason_code"] == "genuine_operational_change"
+
+
+def test_the_same_three_rows_screened_at_once_file_the_exact_pair(client, migrated):
+    """The control: the three rows with no finding held. The exact constant is filed."""
+    hdr, oid = org(client, "N6 control")
+    upload(client, hdr, [("2025-01-15", "electricity", "HQ meter", 1010),
+                         ("2025-03-15", "electricity", "HQ meter", 1.0),
+                         ("2025-02-15", "electricity", "HQ meter", 1000)])
+    _, mar, feb = activity_ids(migrated, oid)
+    screen(client, hdr)
+    assert [f["related_activity_ids"] for f in _signatures(client, hdr)] == [[mar, feb]]
+
+
+def test_a_pair_the_old_screen_filed_keeps_its_disposition(client, migrated):
+    """Before scr-v2 the screen compared a group's smallest and largest rows, the largest
+    being the last of equal ones: for Jan 1000, Mar 1.0 and Apr 1000 it filed (Mar, Apr).
+    The median rule reached Mar from Jan, the first row at that level, so after the upgrade
+    the accepted (Mar, Apr) was superseded and an open (Jan, Mar) filed in its place. Every
+    row at a level is a sibling now, and the pair the register holds is kept."""
+    hdr, oid = org(client, "N6 filed before the upgrade")
+    upload(client, hdr, [("2025-01-15", "electricity", "HQ meter", 1000),
+                         ("2025-03-15", "electricity", "HQ meter", 1.0),
+                         ("2025-04-15", "electricity", "HQ meter", 1000)])
+    _, mar, apr = activity_ids(migrated, oid)
+    s = migrated()      # the finding as the old screen filed it, accepted, with no history
+    try:
+        old = ActivityFinding(
+            organisation_id=oid, activity_id=mar, related_activity_ids=json.dumps([mar, apr]),
+            finding_key=finding_key("unit_signature", [mar, apr], "1000.0"),
+            check_code="unit_signature", severity="high", status="accepted",
+            expectation="e", threshold="t", observed="o", estimated_effect_kg=200.0,
+            effect_quantifiable=True, disposition_reason_code="genuine_operational_change",
+            disposition_note=NOTE["note"], dispositioned_at="2026-11-01T00:00:00",
+            screening_version="scr-v1", detected_at="2026-11-01T00:00:00",
+            created_at="2026-11-01T00:00:00")
+        s.add(old)
+        s.commit()
+        held = old.id
+    finally:
+        s.close()
+    out = screen(client, hdr)
+    assert (out["findings_created"], out["findings_superseded"]) == (0, 0)
+    (kept,) = _signatures(client, hdr)
+    assert (kept["id"], kept["related_activity_ids"], kept["status"]) == \
+        (held, [mar, apr], "accepted")
 
 
 # --- UNC-05: a 'corrected' finding that a re-screen finds again re-opens -------------
@@ -216,6 +334,30 @@ def test_a_duplicate_group_costs_every_copy_beyond_the_first(client, migrated, c
     assert any("materiality threshold" in b for b in st["blockers"]) is (copies > 2)
 
 
+def test_copies_bound_to_different_factors_cost_all_but_the_smallest(client, migrated):
+    """Two copies of a 1000 kWh invoice, the second re-bound to a 0.3 factor: 200 and
+    300 kg, and the run counts both, (25000 + 1000) x 0.2 + 1000 x 0.3 = 5500 kg. One copy
+    is the extra one and which is not known, so the group costs the larger, 300 kg, as the
+    screen did before scr-v2; every copy but the largest cost the smaller, 200 kg, below a
+    materiality of 5% of 5500 = 275 kg that the larger exceeds."""
+    hdr, oid = org(client, "N2 copies on two factors")
+    upload(client, hdr, [("2025-01-15", "electricity", "Site", 25000),
+                         ("2025-02-15", "electricity", "Feb invoice", 1000),
+                         ("2025-02-15", "electricity", "Feb invoice", 1000)])
+    _, _, second = activity_ids(migrated, oid)
+    rebind(client, hdr, second, org_factor(migrated, oid, 0.3))
+    led = screen(client, hdr)["misstatement_ledger"]
+    (dup,) = findings(client, hdr, "duplicate_row")[1]
+    assert dup["estimated_effect_kg"] == pytest.approx(1000 * 0.3)
+    assert led["accumulated_uncorrected_effect_kg"] == pytest.approx(300.0)
+    assert led["materiality_kg"] == pytest.approx(275.0)
+    assert led["exceeds_materiality"] is True
+    res = run(client, hdr)
+    assert res["total_co2e"] == pytest.approx(26000 * ELEC + 1000 * 0.3)
+    assert any("misstatement of 300.0 kgCO2e exceeds" in b
+               for b in statement(client, hdr, res["run"]["id"])["blockers"])
+
+
 # --- UNC-07: one defect is accumulated once, however many checks describe it --------
 
 @pytest.mark.parametrize("window", [("", ""), ("2025-01-01", "2025-01-31")])
@@ -275,3 +417,31 @@ def test_two_checks_naming_the_same_rows_are_accumulated_once(client, migrated):
     assert all(f["estimated_effect_kg"] == pytest.approx(1050 * ELEC) for f in live)
     assert led["accumulated_uncorrected_effect_kg"] == pytest.approx(1050 * ELEC)
     assert led["uncorrected_findings"] == 2
+
+
+def test_an_overlap_with_a_copy_is_the_originals_overlap_again(client, migrated):
+    """A January bill uploaded twice (a, b) and another bill c whose window overlaps
+    January. b is a copy of a, so b's overlap with c is a's overlap with c again: one
+    defect, max(1000, 500) x 0.2 = 200 kg, beside the copy's own 200 kg. Counting both
+    overlaps gave 600 kg against a materiality of 5% of (40000 + 2000 + 500) x 0.2 =
+    425 kg, a blocker the figures do not carry; it is 400 kg."""
+    hdr, oid = org(client, "U7 overlap with a copy")
+    jan = ("2025-01-01", "2025-01-31")
+    upload(client, hdr, [("2025-03-15", "electricity", "Site A", 40000),
+                         ("2025-02-05", "electricity", "Jan bill", 1000, jan),
+                         ("2025-02-05", "electricity", "Jan bill", 1000, jan),
+                         ("2025-02-20", "electricity", "Jan bill", 500,
+                          ("2025-01-15", "2025-02-14"))])
+    _, a, b, c = activity_ids(migrated, oid)
+    led = screen(client, hdr)["misstatement_ledger"]
+    _, live = findings(client, hdr)
+    assert sorted((f["check_code"], tuple(f["related_activity_ids"])) for f in live) == [
+        ("duplicate_row", (a, b)), ("overlapping_coverage_window", (a, b)),
+        ("overlapping_coverage_window", (a, c)), ("overlapping_coverage_window", (b, c))]
+    assert led["accumulated_uncorrected_effect_kg"] == pytest.approx(400.0)
+    assert led["materiality_kg"] == pytest.approx(425.0)
+    assert led["exceeds_materiality"] is False
+    res = run(client, hdr)
+    assert res["total_co2e"] == pytest.approx(42500 * ELEC)
+    assert not any("materiality" in b
+                   for b in statement(client, hdr, res["run"]["id"])["blockers"])

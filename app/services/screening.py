@@ -60,10 +60,10 @@ from sqlalchemy.orm import Session
 from ..models import ActivityFinding, ActivityRecord, EmissionFactor
 
 # The version of the screening STATEMENT a run freezes, and of the ledger it carries. scr-v2
-# (December 2026): duplicate groups cost every copy beyond the first, one set of rows is
-# accumulated once, a re-detected correction re-opens, and a run freezes the screening pass
-# its ledger was judged against (services/screening_rules.py, screening_pass.py). A run
-# frozen at scr-v1 keeps its statement, and completeness() reads it exactly as before.
+# (December 2026): duplicate groups cost every copy but one, one set of rows is accumulated
+# once, a re-detected correction re-opens, and a run freezes the screening pass its ledger
+# was judged against (services/screening_rules.py, screening_pass.py). A run frozen at
+# scr-v1 keeps its statement, and completeness() reads it exactly as before.
 SCREENING_VERSION = "scr-v2"
 # What a finding's KEY is hashed with. Deliberately not bumped with the statement: every
 # key would change, every finding would be superseded and created again, and each
@@ -290,7 +290,7 @@ def _check_duplicates(acts: list) -> list:
     return out
 
 
-def _check_unit_signature(acts: list) -> list:
+def _check_unit_signature(acts: list, held=frozenset()) -> list:
     """Rows whose quantities differ from a sibling's by a conversion constant.
 
     The highest-precision check in the set. A generic "this is 40x the others"
@@ -298,9 +298,10 @@ def _check_unit_signature(acts: list) -> list:
     1000x the other, which is the kWh<->MWh constant" is a near-certain diagnosis
     that names its own remedy and can be re-performed by an assuror by hand. Every
     row of a group is tested, not only its extremes: services/screening_rules.py.
+    `held` is the keys of the live findings, kept where another pair would also fit.
     """
     from .screening_rules import check_unit_signature
-    return check_unit_signature(acts)
+    return check_unit_signature(acts, held)
 
 
 def _overlaps(a: ActivityRecord, b: ActivityRecord) -> bool:
@@ -361,9 +362,12 @@ def screen(db: Session, organisation_id: int, *,
     acts = db.query(ActivityRecord).filter(
         ActivityRecord.organisation_id == organisation_id).order_by(
         ActivityRecord.id).all()
+    existing = {f.finding_key: f for f in db.query(ActivityFinding).filter(
+        ActivityFinding.organisation_id == organisation_id).all()}
+    held = frozenset(k for k, f in existing.items() if f.status != "superseded")
 
     raw = (_check_row_level(acts) + _check_duplicates(acts)
-           + _check_unit_signature(acts) + _check_coverage_overlap(acts))
+           + _check_unit_signature(acts, held) + _check_coverage_overlap(acts))
 
     by_id = {a.id: a for a in acts}
     inventory_kg = 0.0
@@ -374,14 +378,12 @@ def screen(db: Session, organisation_id: int, *,
     trivial_floor_kg = inventory_kg * trivial_floor_pct / 100.0
     materiality_kg = inventory_kg * materiality_pct / 100.0
 
-    existing = {f.finding_key: f for f in db.query(ActivityFinding).filter(
-        ActivityFinding.organisation_id == organisation_id).all()}
     seen = set()
     created = reopened = 0
 
     for f in raw:
         # The effect at risk: the largest of the activities the finding names, or for a
-        # duplicate group every copy beyond the first (services/screening_rules.py).
+        # duplicate group every copy but the smallest (services/screening_rules.py).
         effect, unquantifiable = finding_effect(
             f["check_code"],
             [_effect_kg(db, by_id[i]) for i in f["activity_ids"] if i in by_id])
@@ -516,11 +518,12 @@ def summary(db: Session, organisation_id: int, *,
             "note": "Uncorrected = open OR explicitly accepted. A finding whose "
                     "effect could not be quantified is counted separately and is "
                     "NEVER treated as nil — an unquantified misstatement is exactly "
-                    "the kind an assuror most wants raised. Each set of activities is "
-                    "accumulated once: where two findings name the same rows, the "
-                    "larger effect counts, not both, and an overlapping window between "
-                    "two copies of one duplicate group is not counted again, the "
-                    "group's effect (every copy beyond the first) already being them. "
+                    "the kind an assuror most wants raised. Each defect is accumulated "
+                    "once: a copy in a duplicate group stands for the group's first "
+                    "row, so a finding naming a copy names that row's defect again, "
+                    "and one naming two copies of a group is the group's own cost "
+                    "(every copy but the smallest); then where two findings name the "
+                    "same rows, the larger effect counts, not both. "
                     "Materiality and the trivial floor are those of the latest "
                     "screening pass. Mirrors ISAE 3410 "
                     "paras 50-56 / ISSA 5000 paras 153-161.",

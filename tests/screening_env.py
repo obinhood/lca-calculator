@@ -87,6 +87,28 @@ def upload(c, hdr, rows, fname="acts.csv"):
     return r.json()
 
 
+def org_factor(Session, org_id, value):
+    """A GB electricity factor of `value` kg/kWh that only `org_id` can see, so binding a row
+    to it by hand (POST /mappings/{id}/override) leaves every other test's mapping alone."""
+    s = Session()
+    try:
+        f = EmissionFactor(organisation_id=org_id, source="TEST", version=f"own {value}",
+                           geography="GB", year=2025, category="electricity",
+                           subcategory="", unit="kWh", gwp_set="AR6", value=value,
+                           method_type="average_data")
+        s.add(f)
+        s.commit()
+        return f.id
+    finally:
+        s.close()
+
+
+def rebind(c, hdr, activity_id, factor_id):
+    r = c.post(f"/mappings/{activity_id}/override", headers=hdr,
+               params={"factor_id": factor_id})
+    assert r.status_code == 200, r.text
+
+
 def activity_ids(Session, org_id):
     s = Session()
     try:
