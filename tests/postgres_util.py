@@ -41,6 +41,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 URL = os.environ.get("TEST_POSTGRES_URL")
 BACKENDS = ["sqlite", "postgresql"]
 LOCK_TIMEOUT_MS = 60_000
+BUILD_TIMEOUT_S = 600
 
 _BUILD = {
     "migrated": [sys.executable, "-m", "alembic", "upgrade", "head"],
@@ -89,21 +90,40 @@ def _drop(name: str):
     _admin_do(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
+def _build(kind: str, name: str):
+    """Why building the `kind` template into database `name` failed, or None."""
+    command = " ".join(_BUILD[kind])
+    try:
+        run = subprocess.run(_BUILD[kind], cwd=ROOT, capture_output=True, text=True,
+                             env={**os.environ, "DATABASE_URL": url_of(name)},
+                             timeout=BUILD_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return (f"the {kind} template database did not finish building in "
+                f"{BUILD_TIMEOUT_S} s: {command}")
+    if run.returncode:
+        return (f"the {kind} template database could not be built: {command} exited "
+                f"{run.returncode}:\n{run.stderr[-3000:]}")
+    return None
+
+
 class Templates:
-    """The session's template databases, each built on first use and dropped at the end."""
+    """The session's template databases, each built on first use and dropped at the end.
+    A build that fails fails every test that asks for that template, with what it said:
+    a copy of a database it left unbuilt is no database to test on."""
 
     def __init__(self):
-        self.built = {}
+        self.built, self.failed = {}, {}
 
     def __call__(self, kind: str) -> str:
         if kind not in self.built:
             name = f"lca_test_tmpl_{kind}_{uuid.uuid4().hex[:8]}"
             _admin_do(f'CREATE DATABASE "{name}"')
             self.built[kind] = name             # recorded first: a failed build is dropped
-            run = subprocess.run(_BUILD[kind], cwd=ROOT, capture_output=True, text=True,
-                                 env={**os.environ, "DATABASE_URL": url_of(name)},
-                                 timeout=600)
-            assert run.returncode == 0, (kind, run.stderr[-3000:])
+            why = _build(kind, name)
+            if why:
+                self.failed[kind] = why
+        if kind in self.failed:
+            pytest.fail(self.failed[kind], pytrace=False)
         return self.built[kind]
 
     def drop_all(self):

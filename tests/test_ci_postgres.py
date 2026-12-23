@@ -16,8 +16,12 @@ import pathlib
 import re
 import subprocess
 import sys
+from xml.etree import ElementTree
 
+import pytest
 from sqlalchemy.engine import make_url
+
+from tests.postgres_util import require_server
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -167,3 +171,41 @@ def test_under_ci_a_postgresql_case_with_no_server_fails_rather_than_skips():
 def test_the_control_outside_ci_the_same_case_skips():
     code, summary = _run_pg_case(ci=False)
     assert code == 0 and re.search(r"\b1 skipped\b", summary), summary
+
+
+# --- a template that fails to build -------------------------------------------------------
+
+_BROKEN = {     # how the migration chain fails, and what each test that asks must be told
+    "exits": ("import sys; sys.exit('the migration chain failed: probe')",
+              "the migration chain failed: probe"),
+    "hangs": ("import time; time.sleep(20)", "did not finish building in 2 s"),
+}
+
+
+@pytest.mark.parametrize("how", sorted(_BROKEN))
+def test_a_template_that_failed_to_build_fails_every_test_that_asks_for_it(tmp_path, how):
+    """The session builds each template once. A failed build was kept as if built: the
+    first test to ask errored with what the build said, and each later one was handed a
+    copy of a database nobody had migrated, so a test that writes failed on a missing
+    table, far from the cause, and one that does not passed. Each now errors with the
+    build's own words, or with how long it ran without finishing."""
+    require_server()
+    code, told = _BROKEN[how]
+    (tmp_path / "conftest.py").write_text(
+        "import sys\n"
+        "from tests import postgres_util\n"
+        "from tests.postgres_util import postgres_engine, postgres_templates  # noqa\n"
+        f"postgres_util._BUILD['migrated'] = [sys.executable, '-c', {code!r}]\n"
+        "postgres_util.BUILD_TIMEOUT_S = 2\n")
+    (tmp_path / "test_two.py").write_text(
+        "def test_first(postgres_engine):\n    pass\n\n\n"
+        "def test_second(postgres_engine):\n    pass\n")
+    report = tmp_path / "report.xml"
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                    f"--junitxml={report}", "test_two.py"], cwd=tmp_path,
+                   env={**os.environ, "PYTHONPATH": str(ROOT)}, capture_output=True,
+                   timeout=300)
+    told_each = {case.get("name"): [told in (e.get("message", "") + (e.text or ""))
+                                    for e in case.iter("error")]
+                 for case in ElementTree.parse(report).getroot().iter("testcase")}
+    assert told_each == {"test_first": [True], "test_second": [True]}, told_each
