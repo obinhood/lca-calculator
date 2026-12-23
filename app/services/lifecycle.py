@@ -387,6 +387,12 @@ def _hard_delete_activity(db: Session, activity: ActivityRecord,
     from ..models import ActivityFinding, MappingAuditEvent
     aid = activity.id
     org_id = activity.organisation_id
+    # The row first, on PostgreSQL: a mapping pass or a person's decision that wrote it and
+    # has not committed holds it, and the journal DELETE below would miss the event it is
+    # about to commit, then the row's DELETE wait for it and fail on the foreign key. Locked,
+    # the delete waits, then deletes the journal as committed. SQLite drops the clause and
+    # admits one writer: there the first DELETE below waits for the commit instead.
+    db.query(ActivityRecord.id).filter(ActivityRecord.id == aid).with_for_update().all()
     findings = db.query(ActivityFinding).filter(
         ActivityFinding.activity_id == aid).delete(synchronize_session=False)
     events = db.query(MappingAuditEvent).filter(

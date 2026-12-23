@@ -5,9 +5,9 @@ proposes. These pin what the first round of that left open: what the upload says
 rows its pass left alone; a binding the pass made, released by a supplier's withdrawal,
 with nothing as good to bind it to; a person whose request read the line before a pass
 wrote it; how long the pass's writes keep SQLite's one writer to itself, and an erasure
-mid-pass; and on PostgreSQL, the order the pass and a person lock rows in. Same harness:
-the real app, on a file database the migrations built, behind the engine the app builds.
-Where a case has a control, it differs in the cause alone.
+mid-pass; and on PostgreSQL, the order rows are locked in, by the pass, by a person and by
+a hard delete. Same harness: the real app, on a file database the migrations built, behind
+the engine the app builds. Where a case has a control, it differs in the cause alone.
 """
 import math
 import re
@@ -346,3 +346,28 @@ def test_a_pass_and_a_decision_lock_their_rows_in_id_order_on_postgresql(live, m
         assert not locks, passed
         assert not any(s.endswith(("FOR UPDATE", "UPDATE")) for s in reads), decided
         assert org_lock, decided
+
+
+@pytest.mark.parametrize("mode", ["hard", "redact"], ids=["hard_delete", "control_redaction"])
+def test_a_hard_delete_waits_for_whoever_is_journalling_the_row_on_postgresql(live, mode):
+    """A hard delete deletes the row's journal, then the row. On PostgreSQL a pass, or a
+    person, that wrote the row and has not committed holds it: the journal DELETE missed the
+    event about to be committed, the row's DELETE waited for it, then failed on the foreign
+    key, a 500 (reproduced on PostgreSQL 16). The delete now locks the row first, and
+    deletes the journal as committed. SQLite admits one writer and drops the clause: there
+    the first DELETE waits. Control: a redaction deletes nothing and locks nothing."""
+    _upload(live, "S", "2025-01-01,steel,,the row,5,kg,GB")
+    aid = _id(live, "the row")
+    with _as_postgresql_receives_them(live) as erased:
+        r = live["client"].delete(f"/activities/{aid}", headers=live["hdr"],
+                                  params={"mode": mode})
+    assert r.status_code == 200, r.text
+    assert r.json()["action"] == ("deleted" if mode == "hard" else "redacted"), r.text
+    locks = [i for i, s in enumerate(erased) if s.startswith("SELECT activities.id ")
+             and "FROM activities WHERE activities.id =" in s and s.endswith("FOR UPDATE")]
+    journal = [i for i, s in enumerate(erased)
+               if s.startswith("DELETE FROM mapping_audit_events")]
+    if mode == "hard":
+        assert locks and journal and locks[0] < journal[0], erased
+    else:
+        assert not locks and not journal, erased
