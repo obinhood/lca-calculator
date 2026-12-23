@@ -207,8 +207,9 @@ def _forbidden(raw: str) -> bool:
 def default_resolver(host: str, port: int) -> List[str]:
     """Every address `host` resolves to. Raises ResolutionFailed, or DestinationRefused for
     a name the IDNA codec cannot encode for a query at all (a UnicodeError, raised before
-    any I/O): no retry changes that, so it is configuration, not a transient failure. The
-    shape check refuses such a URL when it is saved; this is for one saved before it did."""
+    any I/O): no retry changes that, so it is configuration, not a transient failure.
+    `vet_destination` never asks this for such a name: its shape check refuses the URL
+    first, one saved before PUT checked hosts included. This is for any other caller."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except UnicodeError:
