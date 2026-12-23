@@ -37,6 +37,10 @@ import math
 import re
 from typing import Optional
 
+from .pact_schema import (  # noqa: F401  (parse_decimal: imported from here too)
+    _is_decimal_string, _iso_datetime, _nonempty_str_list, check_quantities, check_types,
+    parse_decimal)
+
 PACT_SPEC_MAJOR = 3
 SUPPORTED_SPEC_VERSIONS = ("3.0.0", "3.0.1", "3.0.2", "3.0.3")
 
@@ -90,46 +94,6 @@ GEOGRAPHY_FIELDS = ("geographyRegionOrSubregion", "geographyCountry",
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.I)
 _URN_RE = re.compile(r"^urn:", re.I)
-_DECIMAL_RE = re.compile(r"^-?(?:\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?$")
-
-
-def parse_decimal(raw) -> Optional[float]:
-    """A PACT decimal string to float, or None if it is not one.
-
-    The spec types every quantity as a STRING. A JSON number is tolerated on read
-    (real-world senders emit them) but flagged, because emitting one is a spec
-    violation on our side and would fail a conformance test.
-    """
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    if not isinstance(raw, str) or not _DECIMAL_RE.match(raw.strip()):
-        return None
-    try:
-        return float(raw.strip())
-    except ValueError:
-        return None
-
-
-def _is_decimal_string(raw) -> bool:
-    return isinstance(raw, str) and bool(_DECIMAL_RE.match(raw.strip()))
-
-
-def _nonempty_str_list(v) -> bool:
-    return isinstance(v, list) and len(v) > 0 and all(
-        isinstance(x, str) and x.strip() for x in v)
-
-
-def _iso_datetime(v) -> bool:
-    """A permissive ISO-8601 instant check — enough to reject prose, not a parser."""
-    if not isinstance(v, str) or len(v) < 10:
-        return False
-    head = v[:10]
-    return (head[4:5] == "-" and head[7:8] == "-"
-            and head.replace("-", "").isdigit())
 
 
 def spec_version_verdict(raw) -> dict:
@@ -206,7 +170,8 @@ def validate(doc: dict) -> dict:
     is False whenever any error was raised — a document that fails is never stored
     as though it had passed. Warnings do not block: a conditional or recommended
     field being absent is information for the reader, not grounds to reject a
-    supplier's data.
+    supplier's data. Each property present is checked against its type too
+    (`pact_schema`).
     """
     errors, warnings = [], []
 
@@ -250,6 +215,8 @@ def validate(doc: dict) -> dict:
         elif isinstance(v, list) and any(not _URN_RE.match(x) for x in v if isinstance(x, str)):
             warnings.append({"field": f, "severity": "warning",
                              "message": f"{f} entries should be URNs (urn:...)"})
+
+    check_types(doc, errors)
 
     pre = doc.get("precedingPfIds")
     if pre is not None:
@@ -296,23 +263,7 @@ def validate(doc: dict) -> dict:
                            "message": f"declaredUnitOfMeasurement must be one of "
                                       f"{list(DECLARED_UNITS)}; got {unit!r}"})
 
-        for f in ("declaredUnitAmount", "productMassPerDeclaredUnit",
-                  "pcfExcludingBiogenicUptake", "pcfIncludingBiogenicUptake",
-                  "fossilCarbonContent", "fossilGhgEmissions",
-                  "exemptedEmissionsPercent", "primaryDataShare"):
-            raw = cf.get(f)
-            if raw is None:
-                continue
-            if not _is_decimal_string(raw):
-                if parse_decimal(raw) is not None:
-                    warnings.append({
-                        "field": f"pcf.{f}", "severity": "warning",
-                        "message": f"{f} is a JSON number; the spec types every quantity "
-                                   f"as a decimal STRING. Accepted on read, but emitting "
-                                   f"it this way would fail conformance."})
-                else:
-                    errors.append({"field": f"pcf.{f}", "severity": "error",
-                                   "message": f"{f} must be a decimal string"})
+        check_quantities(cf, errors, warnings)
 
         amt = parse_decimal(cf.get("declaredUnitAmount"))
         if amt is not None and amt <= 0:
