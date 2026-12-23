@@ -1,8 +1,9 @@
 """Deliver due PACT v3 outbound events. Meant for cron.
 
-Each run attempts every outbox row that is due (at most --limit), records every attempt,
-and prints a one-line JSON summary. Overlapping runs are safe: a row is claimed before it
-is attempted, so two runs never send it concurrently.
+Each run attempts every outbox row that is due (at most --limit), records every attempt on
+its row, and prints a one-line JSON summary. Overlapping runs are safe: a row is claimed
+before it is attempted, so two runs never send it concurrently. A row its tenant deleted
+during the attempt is counted `row_gone`, its attempt recorded nowhere, and the run goes on.
 
     # every minute, from the application directory, with the same environment as the API
     * * * * *  cd /app && python -m scripts.deliver_pact_events
