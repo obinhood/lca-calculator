@@ -105,13 +105,6 @@ def test_every_input_a_blocker_names_is_one_the_form_offers(w):  # noqa: F811
 
 
 
-# Stale since the ESOS share was renamed `share_of_reported_carriers_pct` for the
-# denominator it uses. Pointing the row at that field would count a share over a total
-# the engine knows is short as "present", so which field (if any) shows the areas of
-# significant consumption is a decision, not a rename. Held here so it cannot rot: the
-# test fails when the path starts to resolve.
-_UNDECIDED = {("esos", "significant_energy_use_pct")}
-
 
 def _structure(v):
     """The payload with every value present, so a path resolves iff its field exists."""
@@ -138,8 +131,8 @@ def test_every_field_a_checklist_reads_is_one_its_route_reports(w):  # noqa: F81
             if req["source"] != "platform":
                 continue
             read += 1
-            if not any(_resolve(_structure(p), req["path"]) is not None for p in payloads):
-                absent.add((key, req["path"]))
+            for path in filter(None, (req["path"], req.get("unless"))):
+                if not any(_resolve(_structure(p), path) is not None for p in payloads):
+                    absent.add((key, path))
     assert read >= 40, read               # the guard: the checklists were read
-    assert absent - _UNDECIDED == set()
-    assert _UNDECIDED <= absent, "an undecided row now resolves: decide it and drop it here"
+    assert absent == set(), sorted(absent)

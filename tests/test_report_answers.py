@@ -134,3 +134,33 @@ def test_every_input_a_builder_refuses_is_refused_on_all_three(w):  # noqa: F811
             if said != {(400, True)}:
                 failures.append(f"{key}.{name}={value!r}: {sorted(said)}")
     assert failures == [], "\n".join(failures)
+
+
+def test_the_esos_checklist_grades_the_total_by_what_it_totals(db):
+    """ESOS assesses TOTAL energy consumption. Its checklist's platform rows read the
+    total, and a "95% of total" row from a field the report stopped publishing when
+    its share was renamed for the denominator it uses: always MISSING, so no ESOS
+    checklist was ever data-complete. Which areas are significant is the preparer's
+    finding (the platform knows kWh by carrier, not by area: see THRESHOLDS in
+    compliance.py), so it is a preparer row. That leaves the total, which is published
+    with a blocker when carriers are omitted; graded "present" there, the checklist
+    would call a figure the report refuses to call the total complete."""
+    from app.reports.compliance import evaluate
+    from app.reports.compliance_extra import esos_report
+    from tests.test_unknown_never_zero import _energy_org
+    graded = {}
+    for omitted in (False, True):
+        org, run = _energy_org(db, with_omitted_carrier=omitted)
+        payload = esos_report(db, org.id, run_id=run.id)
+        assert bool(payload["carriers_omitted"]) is omitted
+        check = evaluate("esos", payload)
+        graded[omitted] = (sorted((f["source"], f["requirement"], f.get("status"))
+                                  for f in check["requirements"]
+                                  if "95%" in f["requirement"] or f["source"] == "platform"),
+                           check["data_fields_missing"], check["data_complete"])
+    areas = "Areas of significant energy consumption (95% of total)"
+    total = "Total energy consumption across buildings, transport and processes"
+    assert graded[False][:2] == ([("platform", total, "present"),
+                                  ("preparer", areas, "preparer_must_supply")], 0)
+    assert graded[True] == ([("platform", total, "missing"),
+                             ("preparer", areas, "preparer_must_supply")], 1, False)
