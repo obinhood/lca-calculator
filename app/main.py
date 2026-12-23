@@ -33,7 +33,8 @@ from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJ
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
                                      ReportInputInvalid as _ReportInputInvalid,
                                      ReportObjectNotFound as _ReportObjectNotFound)
-from .services.request_boundary import boundary_route as _boundary_route
+from .services.request_boundary import (body_framed as _body_framed,
+                                        boundary_route as _boundary_route)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
@@ -247,13 +248,10 @@ def _refuse_get_body(request: Request, *names: str) -> None:
     the same GET: GET /export/sb253 then answered 200 with the assurance provider dropped
     from the filed CSV. Whether a body came is read from the message framing (RFC 9112
     §6.3: a Content-Length above zero, or any Transfer-Encoding), never from the body.
-    `names` are the narrative keys of this report, which its POST form takes.
+    `names` are the narrative keys of this report, which its POST form takes. Every other
+    route that reads no body refuses one at its boundary (services.request_boundary).
     """
-    try:
-        sized = int(request.headers.get("content-length") or 0) > 0
-    except ValueError:
-        sized = True                     # framing it cannot read is not "no body"
-    if not sized and "transfer-encoding" not in request.headers:
+    if not _body_framed(request):
         return
     post, path = _post_form(request), request.url.path
     if names and post:
@@ -271,7 +269,8 @@ def _refuse_get_body(request: Request, *names: str) -> None:
 
 # Every route below is declared with the boundary's route class, which holds each request
 # to one set of rules before its handler reads it (services/request_boundary.py).
-app.router.route_class = _boundary_route(raw_body=_request_body)
+app.router.route_class = _boundary_route(raw_body=_request_body, form_body=_request_form,
+                                         refuses_own_body=_refuse_get_body)
 
 
 def _page_args(limit=None, offset=None):

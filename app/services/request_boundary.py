@@ -23,6 +23,10 @@ route, before:
   and an upload's multipart body without its boundary 400. The body is read ahead of
   FastAPI here, and its refusal raised only once the route's dependencies, the credential
   among them, have run: FastAPI's own 422 json_invalid, or its 400.
+- A BODY ON A ROUTE THAT READS NONE. Dropped in silence: POST /calculate/run sent
+  {"reporting_period_id": 1} computed an all-time run. Refused with 400, after the
+  credential. A report GET that refuses one itself, naming the POST form that takes its
+  narrative (main._refuse_get_body), is left to.
 
 The PACT host (/3/...) checks its bearer token in its handler, first, and decodes its own
 body (CloudEvents, its own media type): its body is left to it. Its query and path are not.
@@ -89,6 +93,17 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
         subtype == "json" or subtype.endswith("+json"))
 
 
+def body_framed(request: Request) -> bool:
+    """Whether a body came, read from the message framing (RFC 9112 6.3: a Content-Length
+    above zero, or any Transfer-Encoding), never from the body itself. A Content-Length
+    that cannot be read is not 'no body'."""
+    try:
+        sized = int(request.headers.get("content-length") or 0) > 0
+    except ValueError:
+        sized = True
+    return sized or "transfer-encoding" in request.headers
+
+
 def _children(loc: tuple, value):
     """(loc, key, value) for each member of a JSON object or array, keys shown escaped."""
     if isinstance(value, dict):
@@ -143,6 +158,17 @@ def _url_places(request: Request, query_checked_by_route: bool) -> list:
         if isinstance(value, str) and unstorable(value):
             out.append((("path", key), value, False))
     return out[:MAX_PLACES]
+
+
+def refuse_unread_body(request: Request, query_names: list) -> None:
+    """400 for a body sent to a route that reads none: it would have been dropped."""
+    where = f" Its inputs go in the query string: {', '.join(query_names)}." if query_names \
+        else ""
+    raise HTTPException(status_code=400, detail={
+        "message": f"{request.method} {request.url.path} reads no request body, so what "
+                   f"this one carries would be ignored. Send the request without one."
+                   + where,
+        "remedy": "send no request body", "body_keys": [], "query_parameters": query_names})
 
 
 # --- integer parameters -------------------------------------------------------------------
@@ -235,9 +261,12 @@ async def _parse_form_ahead(request: Request) -> None:
             HTTPException(status_code=400, detail="There was an error parsing the body")
 
 
-def boundary_route(*, raw_body: Callable) -> type:
-    """The app's route class. `raw_body` is the dependency through which a handler takes
-    its body undecoded (main._request_body), which the boundary reads as well."""
+def boundary_route(*, raw_body: Callable, form_body: Callable,
+                   refuses_own_body: Callable) -> type:
+    """The app's route class. `raw_body` and `form_body` are the only dependencies through
+    which a handler may read its body undecoded (main._request_body, main._request_form:
+    tests/test_handlers_off_event_loop.py); `refuses_own_body` is the refusal a report GET
+    makes itself (main._refuse_get_body), so a handler that calls it is left to."""
 
     class BoundaryRoute(APIRoute):
         def __init__(self, path: str, endpoint: Callable, **kwargs):
@@ -274,12 +303,21 @@ def boundary_route(*, raw_body: Callable) -> type:
                      if (m, self.path_format, w) in CHECKED_BY_THE_ROUTE}
             calls = {d.call for d in _dependants(self.dependant)}
             raw = raw_body in calls
+            reads = self._decodes_json() or raw or form_body in calls or bool(self.body_field)
             pact_host = self.path_format.startswith("/3/")
+            code = getattr(self.endpoint, "__code__", None)
+            own_refusal = refuses_own_body.__name__ in getattr(code, "co_names", ())
+            queries = sorted({f.alias for d in _dependants(self.dependant)
+                              for f in d.query_params})
 
             def checked(request: Request) -> None:
                 places = _url_places(request, "query" in where)
                 if places:
                     _refuse_places(places)
+                if not reads:
+                    if body_framed(request) and not own_refusal:
+                        refuse_unread_body(request, queries)
+                    return
                 refusal = request.scope.pop(_REFUSAL, None)
                 if refusal is not None:
                     raise refusal

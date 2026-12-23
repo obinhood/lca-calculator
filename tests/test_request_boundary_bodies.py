@@ -6,11 +6,17 @@ Measured before:
   parses itself, where no key, a bad key or a read-only token on a write should decide
   401 or 403, and a malformed upload 400. Only the routes that take their body undecoded
   (`main._narrative_body`) checked the credential first.
+- A body sent to a route that reads none was dropped: POST /calculate/run with
+  {"reporting_period_id": 1} computed and stored an all-time run, and GET /reports/secr
+  answered 200, while GET /export/{key} and three report GETs refused one.
 """
+import json
+
 import pytest
 
 from app.database import Base, _make_engine
-from tests.request_boundary_util import api, operations
+from app.models import CalculationRun
+from tests.request_boundary_util import REFUSE_THEIR_OWN_BODY, api, operations, refusal
 
 MALFORMED = b'{"x": '
 NOT_TEXT = b'{"x": "\xff"}'          # not UTF-8: no text to decode
@@ -102,3 +108,68 @@ def test_a_well_formed_body_is_still_read(env):
     r = env.c.post("/users", headers=env.owner,
                    json={"email": "ann@acme.test", "role": "member", "name": "Ann"})
     assert r.status_code == 200 and r.json()["name"] == "Ann", r.text[:300]
+
+
+# --- BND-14: a body sent to a route that reads none -----------------------------------------
+
+def test_a_body_on_a_route_that_reads_none_is_refused_not_dropped(env):
+    """Every operation that reads no body refuses one, before it acts, once the caller
+    has been checked: 400 saying the route reads none. The four report GETs refuse it
+    themselves, naming the POST form that takes their narrative."""
+    failures, asked = [], 0
+    for op in operations():
+        if op.reads_body:
+            continue
+        asked += 1
+        r = _send(env, op, env.every(), json.dumps({"probe": 1}).encode())
+        status, message, _ = refusal(r)
+        own = op.method == "GET" and op.path in REFUSE_THEIR_OWN_BODY
+        if status != 400 or ("reads no request body" not in message and not own):
+            failures.append(f"{op.method} {op.path}: {status} {message[:120]}")
+        if op.credential in ("tenant", "admin"):
+            r = _send(env, op, {}, json.dumps({"probe": 1}).encode())
+            if r.status_code != 401:
+                failures.append(f"{op.method} {op.path} [no credential]: {r.status_code}")
+    assert asked > 120, asked
+    assert failures == [], f"{len(failures)} of {asked}:\n" + "\n".join(failures)
+
+
+def _runs(env):
+    with env.Session() as s:
+        return [(r.id, r.reporting_period_id) for r in s.query(CalculationRun)]
+
+
+@pytest.mark.parametrize("framing", ["content-length", "chunked"])
+def test_a_run_sent_its_period_in_a_body_is_refused_and_computes_nothing(env, framing):
+    """Measured before: 200, and an all-time run stored with reporting_period_id None."""
+    p = env.c.post("/reporting_periods", headers=env.owner,
+                   params={"label": "FY25", "start_date": "2025-01-01",
+                           "end_date": "2025-12-31"}).json()["id"]
+    raw = json.dumps({"reporting_period_id": p}).encode()
+    r = env.c.post("/calculate/run", headers={**env.owner, "Content-Type": "application/json"},
+                   content=raw if framing == "content-length" else iter([raw]))
+    status, message, _ = refusal(r)
+    assert status == 400 and message.startswith("POST /calculate/run reads no request body"), \
+        r.text[:300]
+    assert "reporting_period_id" in message, message      # where its inputs go instead
+    assert _runs(env) == []
+    # The control: the same value in the query string scopes the run.
+    ok = env.c.post("/calculate/run", headers=env.owner, params={"reporting_period_id": p})
+    assert ok.status_code == 200 and _runs(env) == [(ok.json()["run"]["id"], p)], ok.text[:300]
+
+
+def test_an_empty_body_is_no_body(env):
+    for method, path in (("POST", "/calculate/run"), ("GET", "/runs"), ("GET", "/reports/secr")):
+        r = env.c.request(method, path, headers={**env.owner, "Content-Length": "0"},
+                          content=b"")
+        assert r.status_code == 200, (method, path, r.text[:200])
+
+
+def test_a_report_get_sent_a_body_is_refused(env):
+    """Measured before: GET /reports/secr with a JSON body answered 200."""
+    r = env.c.request("GET", "/reports/secr", headers={**env.owner,
+                      "Content-Type": "application/json"}, content=b'{"run_id": 1}')
+    status, message, _ = refusal(r)
+    assert status == 400 and message.startswith("GET /reports/secr reads no request body"), \
+        r.text[:300]
+    assert r.json()["error"]["context"]["remedy"] == "send no request body"
