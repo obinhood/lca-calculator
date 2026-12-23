@@ -5,6 +5,8 @@ A review found, and a second reviewer reproduced by execution:
     number 6100, a table_version sent as an array) was STORED behind a 500, and then
     failed every calculation run of the organisation with a 500.
   * Rows were added, with a 200, to a table retired while they were being added.
+  * POST /crosswalks/own read `source` (who prepared the mapping), `licence` and `url`
+    from the URL, which the access log keeps verbatim.
 
 Each test drives the real app over HTTP and FAILS on a tree without its fix by assertion:
 new keys are read with `.get()`, and nothing new is imported at the top. A table that is
@@ -28,6 +30,8 @@ from tests.test_tenant_crosswalks import (  # noqa: F401  (env is a fixture)
     COA, UNSPSC, _add, _platform, _register, _resolve, env)
 
 GOOD = {"from_scheme": COA, "from_code": "6100", "to_scheme": UNSPSC}
+WHO = "Jane Doe (Finance), FY27 ledger extract she reconciled by hand"
+CODES = {"from_scheme": COA, "to_scheme": UNSPSC, "table_version": "fy27"}
 
 
 def _ctx(r) -> dict:
@@ -258,3 +262,39 @@ def test_the_control_retiring_another_version_meanwhile_lets_the_rows_in(race, m
     assert retired.status_code == 200 and retired.json().get("retired") is True
     assert r.status_code == 200 and r.json().get("added") == 1, r.text[:300]
     assert _rows(Session, ids["fy27"]) == [("6100", "U1")]
+
+
+# --- who prepared a mapping never travels in the URL --------------------------------------
+
+@pytest.mark.parametrize("in_url", [("source",), ("licence",), ("url",),
+                                    ("licence", "source", "url")])
+def test_source_licence_and_url_are_refused_in_the_url(env, in_url):
+    """The access log keeps URLs verbatim. A narrative field in the query string is
+    refused, naming it, even when the body carries it too; nothing is registered."""
+    values = {"source": WHO, "licence": "internal", "url": "https://share.test/jane/gl"}
+    r = env.c.post("/crosswalks/own", headers=env.preparer,
+                   params={**CODES, **{k: values[k] for k in in_url}}, json={"source": WHO})
+    assert r.status_code == 400, r.text[:300]
+    assert _ctx(r).get("moved_parameters") == sorted(in_url)
+    assert env.c.get("/crosswalks/own", headers=env.hdr_a).json().get("items") == []
+
+
+def test_source_licence_and_url_are_read_from_the_json_body(env):
+    r = env.c.post("/crosswalks/own", headers=env.preparer, params=CODES,
+                   json={"source": WHO, "licence": "internal", "url": "https://x.test/gl"})
+    assert r.status_code == 200, r.text[:300]
+    b = r.json()
+    assert (b.get("source"), b.get("licence"), b.get("url"), b.get("table_version")) == \
+        (WHO, "internal", "https://x.test/gl", "fy27")
+    assert "Jane" not in str(r.request.url)
+    # A misspelt key is refused, not ignored; no body at all is told what to send; a
+    # body without a source is refused as a blank one is. Nothing more is registered.
+    fy28 = {**CODES, "table_version": "fy28"}
+    for kwargs, status, named in (({"json": {"sauce": WHO}}, 422, "sauce"),
+                                  ({}, 422, "source"), ({"json": {}}, 400, "source"),
+                                  ({"json": {"source": "  "}}, 400, "source")):
+        r = env.c.post("/crosswalks/own", headers=env.preparer, params=fy28, **kwargs)
+        assert r.status_code == status, (kwargs, r.text[:300])
+        assert named in r.json()["detail"], (kwargs, r.text[:300])
+    listed = env.c.get("/crosswalks/own", headers=env.hdr_a).json()["items"]
+    assert [t["table_version"] for t in listed] == ["fy27"]

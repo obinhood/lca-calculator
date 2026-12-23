@@ -41,8 +41,8 @@ KINDS = ("judgements", "by_a_named_person", "by_an_impersonal_credential", "by_t
 def _table(e, version="fy25"):
     """The organisation's own table, registered with its key: a table is not a row."""
     r = e.c.post("/crosswalks/own", headers=e.admin, params={
-        "from_scheme": COA, "to_scheme": UNSPSC, "source": "our ledger",
-        "table_version": version})
+        "from_scheme": COA, "to_scheme": UNSPSC, "table_version": version},
+        json={"source": "our ledger"})
     assert r.status_code == 200, r.text
     return r.json()["id"]
 

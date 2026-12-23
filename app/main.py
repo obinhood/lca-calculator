@@ -22,6 +22,7 @@ from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
     CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
+    CrosswalkRegistrationBody,
     Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
@@ -3443,11 +3444,11 @@ async def _json_body(request: Request):
 
 
 @app.post("/crosswalks/own")
-def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
+def register_own_crosswalk(request: Request,
+                           from_scheme: Optional[str] = Query(None),
                            to_scheme: Optional[str] = Query(None),
-                           source: Optional[str] = Query(None),
                            table_version: Optional[str] = Query(None),
-                           licence: Optional[str] = None, url: Optional[str] = None,
+                           body: Optional[CrosswalkRegistrationBody] = None,
                            principal: "Principal" = Depends(current_principal),
                            db: Session = Depends(get_db)):
     """Register a version of this organisation's OWN chart of accounts mapped to another
@@ -3460,16 +3461,22 @@ def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
     against its own tables only, and a pinned version it lacks is unresolved rather than
     answered by a platform table. Re-registering a version it has is idempotent.
     Same write gate as every POST: a read-only token or an auditor is 403.
+
+    The schemes and `table_version` are codes and stay in the query. `source` (who
+    prepared the mapping, REQUIRED), `licence` and `url` travel in the JSON body: the
+    access log keeps URLs verbatim, so any of them in the query string is refused.
     """
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, register_own
+    _reject_narrative_query_params(request, "source", "licence", "url")
+    body = _require_body(body, "source", "licence (optional)", "url (optional)")
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(register_own(
             db, principal.org.id, from_scheme=from_scheme, to_scheme=to_scheme,
-            source=source, table_version=table_version, licence=licence, url=url,
-            actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso()))
+            source=body.source, table_version=table_version, licence=body.licence,
+            url=body.url, actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso()))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
 
