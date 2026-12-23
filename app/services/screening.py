@@ -475,7 +475,7 @@ def summary(db: Session, organisation_id: int, *,
     the data has changed. `judged_against` is the pass (default: the latest).
     """
     from . import screening_pass
-    from .screening_rules import accumulated_effect
+    from .screening_rules import accumulated_effect, materiality_verdict
     last = (screening_pass.latest(db, organisation_id) if judged_against is _NOW
             else judged_against)
     if data_digest is _NOW:
@@ -502,10 +502,12 @@ def summary(db: Session, organisation_id: int, *,
     # from the figures.
     uncorrected = [r for r in live if r.status in ("open", "accepted")
                    or (unmade and r.status == "corrected")]
-    quantified = [r for r in uncorrected
-                  if r.effect_quantifiable and r.estimated_effect_kg is not None]
-    unquantified = [r for r in uncorrected if r not in quantified]
-    accumulated = accumulated_effect(quantified)
+    unquantified = [r for r in uncorrected
+                    if not r.effect_quantifiable or r.estimated_effect_kg is None]
+    # The part of an effect that could be quantified counts, a lower bound: dropped as nil,
+    # three copies one of them unpriced added nothing, and the gate said no over them.
+    accumulated = accumulated_effect([r for r in uncorrected
+                                      if r.estimated_effect_kg is not None])
 
     inventory_kg = 0.0
     for a in db.query(ActivityRecord).filter(
@@ -535,15 +537,19 @@ def summary(db: Session, organisation_id: int, *,
             "materiality_kg": round(materiality_kg, 6),
             "materiality_pct": materiality_pct,
             "trivial_floor_pct": trivial_floor_pct,
-            "exceeds_materiality": (materiality_kg > 0
-                                    and accumulated > materiality_kg),
+            "exceeds_materiality": materiality_verdict(
+                materiality_kg > 0 and accumulated > materiality_kg, len(unquantified)),
             "note": "Uncorrected = open OR explicitly accepted, and marked corrected "
                     "while the activity data is still the data the latest screening "
                     "pass found the finding in (corrected_counted_as_uncorrected): the "
                     "correction has not reached the figures. A finding whose "
-                    "effect could not be quantified is counted separately and is "
+                    "effect could not be wholly quantified is counted separately and is "
                     "NEVER treated as nil — an unquantified misstatement is exactly "
-                    "the kind an assuror most wants raised. Each defect is accumulated "
+                    "the kind an assuror most wants raised: the part that could be "
+                    "quantified is accumulated, so the total is a lower bound, and "
+                    "exceeds_materiality is null (cannot be determined) while such a "
+                    "finding remains and that bound does not exceed materiality. Each "
+                    "defect is accumulated "
                     "once: a copy in a duplicate group stands for the group's first "
                     "row, so a finding naming a copy names that row's defect again, "
                     "and one naming two copies of a group is the group's own cost "
@@ -626,7 +632,7 @@ def completeness(db: Session, run) -> dict:
             f"{st.materiality_pct}% materiality threshold "
             f"({st.materiality_kg:.1f} kgCO2e) — ISAE 3410 para 51(b) has the "
             f"practitioner revise the plan at this point")
-    if st.uncorrected_unquantifiable > 0:
+    if st.uncorrected_unquantifiable > 0 and st.screening_version == "scr-v1":
         warnings.append(
             f"{st.uncorrected_unquantifiable} uncorrected finding(s) have an effect "
             f"that could not be quantified and are therefore NOT in the accumulated "
@@ -638,7 +644,8 @@ def completeness(db: Session, run) -> dict:
     extra = {}
     if st.screening_version != "scr-v1":
         from .screening_pass import statement_checks
-        more, extra = statement_checks(st, run.reporting_period_id)
+        more_blockers, more, extra = statement_checks(st, run.reporting_period_id)
+        blockers.extend(more_blockers)
         warnings.extend(more)
 
     return {"assessable": True, "legacy": False, "blockers": blockers,
@@ -696,6 +703,8 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
         materiality_kg=led["materiality_kg"],
         materiality_pct=led["materiality_pct"],
         trivial_floor_pct=led["trivial_floor_pct"],
+        # NOT NULL: None (cannot be determined) is stored False beside the unquantifiable
+        # count, and completeness() reads it back (screening_rules.materiality_verdict).
         exceeds_materiality=bool(led["exceeds_materiality"]),
         frozen_at=now,
         **screening_pass.freeze_fields(last, count, dig)))

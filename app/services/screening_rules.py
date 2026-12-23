@@ -210,7 +210,9 @@ def finding_effect(check_code: str, effects: list):
     """(effect_kg, unquantifiable) for a finding whose named rows put `effects` at risk.
 
     None in `effects` is a row whose effect could not be determined. A duplicate group
-    with fewer than two known copies has no determinable overstatement: None, not 0."""
+    with fewer than two known copies has no determinable overstatement: None, not 0.
+    Where some rows are known and some not, the effect is what the known rows put at risk,
+    a lower bound of the whole, and it is accumulated as one (screening.summary)."""
     known = [e for e in effects if e is not None]
     unquantifiable = len(known) < len(effects)
     if check_code == "duplicate_row":
@@ -251,6 +253,20 @@ def accumulated_effect(rows: list) -> float:
             ids = same
         per_set[ids] = max(per_set.get(ids, 0.0), r.estimated_effect_kg)
     return sum(per_set.values())
+
+
+def materiality_verdict(exceeds: bool, unquantifiable: int) -> Optional[bool]:
+    """Whether the accumulated uncorrected misstatement exceeds materiality, from scr-v2.
+
+    The accumulated figure counts the part of each effect that could be quantified, so
+    where `unquantifiable` findings remain it is a lower bound. True once that bound
+    `exceeds` materiality; while it does not, None, since what could not be quantified may
+    carry it over: unknown is never a no. False only when every finding was quantified.
+    The live ledger and the frozen statement (which stores None as False beside the count)
+    both read it here."""
+    if exceeds:
+        return True
+    return None if unquantifiable else False
 
 
 # --- re-opening --------------------------------------------------------------------

@@ -168,9 +168,10 @@ def _remedy(period_id: Optional[int]) -> str:
 
 
 def statement_checks(st, period_id: Optional[int]) -> tuple:
-    """(warnings, statement keys) a statement frozen from scr-v2 on adds. `period_id` is
-    the run's reporting period, which the remedy names."""
+    """(blockers, warnings, statement keys) a statement frozen from scr-v2 on adds.
+    `period_id` is the run's reporting period, which the remedy names."""
     remedy = _remedy(period_id)
+    blockers, verdict = _materiality(st, remedy)
     corrected_counted = 0
     if st.screening_pass_id is None:
         screened_against = None
@@ -204,7 +205,14 @@ def statement_checks(st, period_id: Optional[int]) -> tuple:
                 f"uncorrected in the accumulated total: this run was computed from the "
                 f"data the screening pass of {st.screened_at} found them in, so no "
                 f"correction has reached it. Correct the activity data. {remedy}")
-    return warnings, {
+    if st.uncorrected_unquantifiable:
+        warnings.insert(0, (
+            f"{st.uncorrected_unquantifiable} uncorrected finding(s) have an effect that "
+            f"could not be wholly quantified: only the part that could is in the "
+            f"accumulated total, so the true uncorrected effect is at least the stated "
+            f"figure"))
+    return blockers, warnings, {
+        "exceeds_materiality": verdict,
         "trivial_floor_pct": st.trivial_floor_pct,
         "screening_pass_id": st.screening_pass_id,
         "activities_screened": st.activities_screened,
@@ -214,3 +222,25 @@ def statement_checks(st, period_id: Optional[int]) -> tuple:
         "screened_against_run_data": screened_against,
         "corrected_counted_as_uncorrected": corrected_counted,
     }
+
+
+def _materiality(st, remedy: str) -> tuple:
+    """(blockers, verdict) of the materiality gate, from scr-v2: the stored exceedance read
+    back through the shared rule. An exceedance is completeness()'s own blocker; one that
+    cannot be determined blocks too, since a gate that passes over an unknown figure fails
+    open."""
+    from .screening_rules import materiality_verdict
+    verdict = materiality_verdict(st.exceeds_materiality, st.uncorrected_unquantifiable)
+    if verdict is not None:
+        return [], verdict
+    return [
+        f"whether the accumulated UNCORRECTED misstatement exceeds the "
+        f"{st.materiality_pct}% materiality threshold ({st.materiality_kg:.1f} kgCO2e) "
+        f"cannot be determined: {st.uncorrected_unquantifiable} uncorrected finding(s) "
+        f"have an effect that could not be quantified, and the "
+        f"{st.accumulated_uncorrected_effect_kg:.1f} kgCO2e that could does not exceed it "
+        f"alone — ISAE 3410 para 51(b). GET /activities/findings names their rows: approve "
+        f"a row's suggested factor (POST /mappings/{{activity_id}}/approve) or bind one "
+        f"(POST /mappings/{{activity_id}}/override?factor_id={{factor_id}}), or erase a row "
+        f"whose quantity or unit cannot be priced (DELETE /activities/{{activity_id}}) and "
+        f"upload it corrected (POST /activities/upload_csv). {remedy}"], None

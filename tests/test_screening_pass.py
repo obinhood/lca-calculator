@@ -17,7 +17,7 @@ from app.models import ActivityRecord
 from app.services import calc, screening
 from app.services.screening import SCREENING_VERSION
 from tests.screening_env import (  # noqa: F401  (fixtures)
-    ELEC, activity_ids, alembic, client, dispose, findings, migrated, org, org_factor,
+    ELEC, HEAD, activity_ids, alembic, client, dispose, findings, migrated, org, org_factor,
     rebind, run, screen, statement, upload,
 )
 
@@ -70,6 +70,67 @@ def test_the_latest_screen_sets_the_thresholds(client, migrated):
     st = statement(client, hdr, run(client, hdr)["run"]["id"])["statement"]
     assert (st["materiality_pct"], st["materiality_kg"]) == (2.0, pytest.approx(32.8))
     assert st.get("trivial_floor_pct") == 0.2
+
+
+# --- an effect not wholly quantified: its known part counts, and the rest is unknown --
+
+def _copies_one_unbound(c, migrated, name, plant_kwh):
+    """HQ's 1000 kWh invoice three times and a plant, in FR, which no factor covers: each
+    row waits for review on the GB factor's suggestion. The plant and two copies are
+    approved onto it (0.2 kg/kWh), the third copy left with no factor."""
+    hdr, oid = org(c, name)
+    rows = [("HQ invoice", 1000)] * 3 + [("Plant", plant_kwh)]
+    body = "".join(f"2025-01-15,electricity,,{d},{q},kWh,FR,,\n" for d, q in rows)
+    r = c.post("/activities/upload_csv", headers=hdr,
+               files={"file": ("fr.csv", (HEAD + body).encode(), "text/csv")})
+    assert r.status_code == 200 and r.json()["mapping"]["needs_review"] == 4, r.text
+    first, second, third, plant = activity_ids(migrated, oid)
+    for aid in (first, second, plant):
+        assert c.post(f"/mappings/{aid}/approve", headers=hdr).status_code == 200
+    return hdr, third
+
+
+@pytest.mark.parametrize("plant_kwh,verdict", [(10000, True), (100000, None)])
+def test_an_effect_not_wholly_quantified_counts_what_is_known(client, migrated,
+                                                              plant_kwh, verdict):
+    """Two priced copies cost 1000 x 0.2 = 200 kg; the third has no factor, so the
+    group's cost is at least 200 kg and not wholly known. Dropped as if nil, the ledger
+    read 0 and the gate said no, though 200 kg exceeds 5% of (2000 + 10000) x 0.2 =
+    120 kg. Against 5% of (2000 + 100000) x 0.2 = 1020 kg the known 200 kg does not, and
+    the unknown copy might: neither yes nor no, and the gate does not pass."""
+    hdr, _ = _copies_one_unbound(client, migrated, f"Lower bound {plant_kwh}", plant_kwh)
+    led = screen(client, hdr)["misstatement_ledger"]
+    (dup,) = findings(client, hdr, "duplicate_row")[1]
+    assert (dup["estimated_effect_kg"], dup["effect_quantifiable"]) == (200.0, False)
+    materiality = (2000 + plant_kwh) * ELEC * 0.05
+    assert led["materiality_kg"] == pytest.approx(materiality)
+    assert led["accumulated_uncorrected_effect_kg"] == pytest.approx(200.0)
+    assert led["uncorrected_unquantifiable"] == 1
+    assert led["exceeds_materiality"] is verdict
+
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])
+    assert st["statement"]["accumulated_uncorrected_effect_kg"] == pytest.approx(200.0)
+    assert st["statement"]["exceeds_materiality"] is verdict
+    exceeded = [b for b in st["blockers"] if "misstatement of 200.0 kgCO2e exceeds" in b]
+    unknown = [b for b in st["blockers"] if "cannot be determined" in b]
+    assert (len(exceeded), len(unknown)) == ((1, 0) if verdict else (0, 1)), st["blockers"]
+    assert any("at least the stated figure" in w for w in st["warnings"]), st["warnings"]
+    if unknown:
+        assert f"({materiality:.1f} kgCO2e)" in unknown[0]
+        assert "POST /mappings/{activity_id}/override" in unknown[0]
+
+
+def test_the_same_copies_wholly_priced_say_no(client, migrated):
+    """The control varies the cause alone: the third copy approved too. Two copies at
+    risk, 400 kg, against 5% of (3000 + 100000) x 0.2 = 1030 kg: a determined no."""
+    hdr, third = _copies_one_unbound(client, migrated, "Wholly priced", 100000)
+    assert client.post(f"/mappings/{third}/approve", headers=hdr).status_code == 200
+    led = screen(client, hdr)["misstatement_ledger"]
+    assert (led["accumulated_uncorrected_effect_kg"], led["uncorrected_unquantifiable"],
+            led["exceeds_materiality"]) == (pytest.approx(400.0), 0, False)
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])
+    assert st["statement"]["exceeds_materiality"] is False
+    assert not any("materiality" in b for b in st["blockers"]), st["blockers"]
 
 
 # --- UNC-09: every screen is a pass, and a run says whether its data was screened -----
