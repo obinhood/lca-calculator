@@ -43,7 +43,8 @@ from typing import Optional
 from ..models import HourlyLoad
 from .green_button import SOURCE_FORMAT, parse_green_button
 from .green_button_register import after_import
-from .hourly_load_store import hours_not_stored_once, point_refusal, store_load_row
+from .hourly_load_store import (hours_not_stored_once, insert_new_rows, point_refusal,
+                                stored_meanwhile_reason, store_load_row)
 from .hourly_meter_register import RegisterRefused
 from .hourly_meter_wording import DELETE_LOAD
 
@@ -216,7 +217,7 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
     rejected = list(parsed["rejected_hours"])
     stored, refused_sources, decided = [], [], {}
     replaced = changed = 0
-    spellings = {}
+    spellings, new_rows, outcomes = {}, [], []
     for row in parsed["rows"]:
         point, hour, ref = row["metering_point"], row["hour_start"], row["source_ref"]
         if (point, ref) not in decided:
@@ -229,15 +230,27 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
         if point not in spellings:
             spellings[point] = hours_not_stored_once(db, organisation_id, point)
         if decided[(point, ref)]:
-            rejection = {"reason": decided[(point, ref)]}
-        else:
-            # The store refuses an hour held under another spelling or more than once;
-            # the scan of this meter is done once per import, not once per hour.
-            rejection, previous = store_load_row(
-                db, organisation_id, hour_start=hour, kwh=row["kwh"],
-                grid_region=grid_region, metering_point=point, source_file=filename,
-                source_format=SOURCE_FORMAT, estimated_kwh=row["estimated_kwh"],
-                source_ref=ref, spellings=spellings[point])
+            outcomes.append((row, {"reason": decided[(point, ref)]}, None, None))
+            continue
+        # The store refuses an hour held under another spelling or more than once; the
+        # scan of this meter is done once per import, not once per hour.
+        queued = len(new_rows)
+        rejection, previous = store_load_row(
+            db, organisation_id, hour_start=hour, kwh=row["kwh"],
+            grid_region=grid_region, metering_point=point, source_file=filename,
+            source_format=SOURCE_FORMAT, estimated_kwh=row["estimated_kwh"],
+            source_ref=ref, spellings=spellings[point], new_rows=new_rows)
+        outcomes.append((row, rejection, previous,
+                         queued if len(new_rows) > queued else None))
+
+    # A new hour is stored once the database takes it: another upload may have stored
+    # it since this one looked (hourly_load_store.insert_new_rows).
+    refused = insert_new_rows(db, new_rows)
+    for row, rejection, previous, new in outcomes:
+        point, hour = row["metering_point"], row["hour_start"]
+        if new is not None and new in refused:
+            rejection = {"reason": stored_meanwhile_reason(
+                "Import the file again to replace it.")}
         if rejection is None:
             stored.append(row)
             if previous is not None:

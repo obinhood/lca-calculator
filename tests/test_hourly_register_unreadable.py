@@ -44,10 +44,11 @@ def env():
 
 
 def _unreadable(env, point, n=1, entity_id=None):
+    # n distinct spellings: the database holds one row per meter and hour_start as stored.
     with env["Session"]() as s:
         s.add_all(HourlyLoad(organisation_id=env["org_id"], metering_point=point,
                              entity_id=entity_id, kwh=5.0, grid_region="GB",
-                             hour_start=f"2027-01-02T{h % 24:02d}:00:00+02:00:00")
+                             hour_start=f"2027-01-02T{h % 24:02d}:{h // 24:02d}:00+02:00:00")
                   for h in range(n))
         s.commit()
 

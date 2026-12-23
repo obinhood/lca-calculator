@@ -195,9 +195,13 @@ def test_a_csv_overwrite_of_an_imported_hour_rewrites_its_provenance(env):
 def test_no_ingestion_path_constructs_a_load_row_outside_the_shared_rule():
     """One gated rule, N partial copies: a second writer of HourlyLoad would carry its
     own copy of the row checks. Only the shared store (and the demo seed, which writes
-    fixed literals) may construct one."""
+    fixed literals) may construct one. The store inserts new hours with one Core
+    statement (insert_new_rows), so a Core insert of the table counts as constructing
+    one: a guard blind to that form passes over any writer that uses it."""
     import pathlib
+    writes = re.compile(r"(?<!class )\bHourlyLoad\(|\bHourlyLoad\.__table__\.insert\b"
+                        r"|\binsert\(\s*HourlyLoad\b|\binsert\(\s*[\"']?hourly_loads\b")
     writers = sorted(
         str(p) for p in pathlib.Path("app").rglob("*.py")
-        if re.search(r"(?<!class )\bHourlyLoad\(", p.read_text(encoding="utf-8")))
+        if writes.search(p.read_text(encoding="utf-8")))
     assert writers == ["app/services/demo_seed.py", "app/services/hourly_load_store.py"]
