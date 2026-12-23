@@ -24,7 +24,6 @@ not with a first-pass run and some of its rows.
 """
 import logging
 from contextlib import contextmanager
-from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -125,32 +124,28 @@ def _step(name: str):
         raise _StepFailed(name) from exc
 
 
-def ensure_period(db: Session, organisation_id: int) -> ReportingPeriod:
-    """The reporting year the demo activities fall in."""
-    label = f"FY{DEMO_YEAR}"
+def _ensure_year(db: Session, organisation_id: int, year: int) -> ReportingPeriod:
+    """The calendar year `year` as a reporting period labelled FY<year>, made if absent."""
+    label = f"FY{year}"
     row = db.query(ReportingPeriod).filter(
         ReportingPeriod.organisation_id == organisation_id,
         ReportingPeriod.label == label).first()
     if row is None:
         row = ReportingPeriod(organisation_id=organisation_id, label=label,
-                              start_date=f"{DEMO_YEAR}-01-01",
-                              end_date=f"{DEMO_YEAR}-12-31", frozen=False)
+                              start_date=f"{year}-01-01", end_date=f"{year}-12-31",
+                              frozen=False)
         db.add(row); db.commit(); db.refresh(row)
     return row
+
+
+def ensure_period(db: Session, organisation_id: int) -> ReportingPeriod:
+    """The reporting year the demo activities fall in."""
+    return _ensure_year(db, organisation_id, DEMO_YEAR)
 
 
 def ensure_prior_period(db: Session, organisation_id: int) -> ReportingPeriod:
     """A prior year, so period-over-period screening has something to compare against."""
-    label = f"FY{DEMO_YEAR - 1}"
-    row = db.query(ReportingPeriod).filter(
-        ReportingPeriod.organisation_id == organisation_id,
-        ReportingPeriod.label == label).first()
-    if row is None:
-        row = ReportingPeriod(organisation_id=organisation_id, label=label,
-                              start_date=f"{DEMO_YEAR - 1}-01-01",
-                              end_date=f"{DEMO_YEAR - 1}-12-31", frozen=False)
-        db.add(row); db.commit(); db.refresh(row)
-    return row
+    return _ensure_year(db, organisation_id, DEMO_YEAR - 1)
 
 
 def _sample_certificates(organisation_id: int, period_id: int) -> dict:
@@ -397,6 +392,12 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
             return _load(s, organisation_id, activities)
     except _StepFailed as failed:
         cause = failed.__cause__
+        from .pact_withdrawal import WithdrawnMeanwhile
+        if isinstance(cause, WithdrawnMeanwhile):
+            # Every attempt priced a supplier figure withdrawn as it computed: the same
+            # 503 as POST /calculate/run, naming the figures, with nothing loaded.
+            raise SampleDataNotLoaded(503, str(cause), failed_step=failed.step,
+                                      withdrawn=cause.withdrawn) from cause
         if isinstance(cause, CertificateReferenceTaken):
             raise SampleDataNotLoaded(409, cause.message(), failed_step=failed.step,
                                       certificates=cause.refs) from cause
@@ -435,7 +436,9 @@ def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
 
 
 def _load(db: Session, organisation_id: int, activities) -> dict:
-    from . import calc
+    # As POST /calculate/run: each run releases lines resting on a withdrawn PACT figure
+    # first, and looks again as it commits.
+    from .pact_withdrawal import compute_current, reproposable
     from .resolver import auto_map_activity
     with _step("the sample activities"):
         _one_load_at_a_time(db, organisation_id)
@@ -459,28 +462,27 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
                     ActivityRecord.organisation_id == organisation_id,
                     ActivityRecord.factor_id.is_(None),
                     ActivityRecord.mapping_status.in_(
-                        ["unmapped", "needs_review", None])).all():
+                        ["unmapped", "needs_review", None]),
+                    reproposable()).all():
                 auto_map_activity(db, a)
             db.flush()
+    # A run that priced a PACT figure withdrawn while it computed is discarded and
+    # computed again (pact_withdrawal.compute_current), by a rollback that returns to the
+    # last savepoint. Release this one first, so a retry discards that run and its
+    # release, not the sample the run prices or the lock above.
+    db.commit()
 
-    # Screen-then-compute, which is the realistic workflow: a first pass shows which
-    # Scope 3 categories actually carry lines, the screen is declared against that, and
-    # the final run freezes the screen. Guessing the set instead produced a category
-    # declared "included" with no lines — the demo shipping the defect the product
-    # exists to catch.
+    # Screen-then-compute (`seed_all`): a first pass shows which Scope 3 categories carry
+    # lines, the screen is declared against that, and the final run freezes the screen.
     with _step("the first-pass calculation"):
-        first_pass = calc.compute_co2e(db, organisation_id, gwp_set="AR6")
-    # Everything the demo used to omit: a reporting period, an hourly day with
-    # certificates, series keys, and a Scope 3 screen. Without them the demo showed a
-    # spend-and-energy calculator and none of the rest of the product — and since the
-    # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
-    # all refuse, which is a worse advert than no demo at all.
+        first_pass = compute_current(db, organisation_id, gwp_set="AR6")
+    # Everything the demo used to omit, and why it needs it: the module docstring.
     extras = seed_all(db, organisation_id, run=first_pass)
     # Always (re)compute so a run exists for the reports to read — SCOPED to the demo
     # reporting period, which is what every intensity ratio needs.
     with _step("the final calculation"):
-        run = calc.compute_co2e(db, organisation_id, gwp_set="AR6",
-                                reporting_period_id=extras["reporting_period"]["id"])
+        run = compute_current(db, organisation_id, gwp_set="AR6",
+                              reporting_period_id=extras["reporting_period"]["id"])
         return {
             "seeded_activities": seeded,
             "already_had_activities": existing > 0,

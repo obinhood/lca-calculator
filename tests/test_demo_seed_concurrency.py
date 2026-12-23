@@ -274,3 +274,32 @@ def test_the_seed_locks_its_organisation_before_reading_what_it_holds(api):
     assert "FROM activities " in said[-1], said
     assert any("FROM organisations WHERE organisations.id = " in s
                and s.endswith(" FOR NO KEY UPDATE") for s in said[:-1]), said
+
+
+@pytest.mark.parametrize("api", ["sqlite"], indirect=True)
+def test_a_run_computed_again_for_a_withdrawn_figure_keeps_the_sample_it_prices(
+        api, monkeypatch):
+    """The seed computes through POST /calculate/run's wrapper, pact_withdrawal.
+    compute_current, which discards a run that priced a PACT figure withdrawn while it
+    computed, by a rollback to the last savepoint, and computes it again. Inside the seed's
+    one transaction that savepoint must open after the sample is written: one opened
+    before it made the retry discard the sample too, and the seed answered 200 with
+    seeded_activities the sample's size over runs that priced none of it, the
+    organisation left without the activities it was told were loaded."""
+    from app.services import pact_withdrawal
+    engine = api
+    org_id, hdr = _org(_client(), "Alpha")
+    real, met = pact_withdrawal._withdrawn_lines, []
+
+    def once(db, organisation_id, run_ids):
+        if not met:                     # the first run's last look meets a withdrawal
+            met.append(run_ids)
+            return [{"factor_id": None, "pf_id": "a-footprint", "reason": "withdrawn"}]
+        return real(db, organisation_id, run_ids)
+    monkeypatch.setattr(pact_withdrawal, "_withdrawn_lines", once)
+    r = _client().post("/demo/seed", headers=hdr)
+    assert met, "the first run's last look never looked"
+    assert r.status_code == 200, r.text
+    assert r.json()["seeded_activities"] == _SAMPLE["activities"]
+    assert _rows(engine, org_id) == _SAMPLE
+    assert r.json()["total_co2e_kg"] > 0

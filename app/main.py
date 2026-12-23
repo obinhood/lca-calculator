@@ -30,7 +30,7 @@ from .services import applicability
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
-from .services.calc import compute_co2e, ReportingPeriodError, _parse_iso_date
+from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
@@ -1143,11 +1143,13 @@ def upload_activities(file: UploadFile = File(...),
     # needs_review rows are RE-proposed so a later, better catalog entry (e.g. a
     # new exact factor) upgrades or refreshes stale suggestions.
     statuses = {"auto": 0, "needs_review": 0, "unmapped": 0}
+    from .services.pact_withdrawal import reproposable
     try:
         for a in db.query(ActivityRecord).filter(
                 ActivityRecord.organisation_id == org.id,
                 ActivityRecord.factor_id.is_(None),
-                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None])).all():
+                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None]),
+                reproposable()).all():
             statuses[auto_map_activity(db, a)] += 1
         db.commit()
     except Exception:
@@ -1295,6 +1297,24 @@ def _visible_factor(db: Session, org: Organisation, factor_id: int) -> EmissionF
     return f
 
 
+def _refuse_a_withdrawn_footprint(db: Session, factor: Optional[EmissionFactor]) -> None:
+    """409 when `factor` carries a PACT figure its supplier has since withdrawn
+    (services/pact_factor.withdrawn_footprint), naming what replaced it.
+
+    Call it with the binding SET and not yet committed: it flushes, then looks, so the look
+    is taken under this transaction's write (`withdrawn_footprint(lock=True)`). A correction
+    committing meanwhile is then either seen here, or waits for this commit and has its own
+    release see the binding. On refusal the binding is rolled back. (add_lca_item looks
+    before it writes: an assessment re-checks every item each time it is computed.)
+    """
+    from .services.pact_factor import withdrawn_footprint
+    db.flush()
+    w = withdrawn_footprint(db, factor, lock=True)
+    if w is not None:
+        db.rollback()
+        _refuse(409, w["reason"], **{k: v for k, v in w.items() if k != "reason"})
+
+
 @app.post("/mappings/{activity_id}/approve")
 def approve_mapping(activity_id: int,
                     principal: "Principal" = Depends(current_principal),
@@ -1308,12 +1328,19 @@ def approve_mapping(activity_id: int,
     """
     org = principal.org
     a = _get_own_activity(db, org, activity_id)
-    if a.mapping_status != "needs_review" or a.suggested_factor_id is None:
+    if a.mapping_status != "needs_review":
         raise HTTPException(status_code=400, detail="activity is not awaiting review")
+    if a.suggested_factor_id is None:        # in the queue, with nothing to approve
+        from .services.pact_withdrawal import nothing_to_approve
+        _refuse(400, nothing_to_approve(a), activity_id=a.id, mapping_status=a.mapping_status,
+                mapping_basis=a.mapping_basis, suggested_factor_id=None)
+    suggested = a.suggested_factor
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = a.suggested_factor_id
     a.mapping_status = "approved"
+    # Suggested while its footprint was Active; approving it now would bind a withdrawn figure.
+    _refuse_a_withdrawn_footprint(db, suggested)
     _audit(db, a, "approved", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)
@@ -1330,10 +1357,14 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     a = _get_own_activity(db, org, activity_id)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
+    from .services.pact_withdrawal import WITHDRAWN_BASIS
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
+    if a.mapping_basis == WITHDRAWN_BASIS:  # why it was queued, not how this factor matched
+        a.mapping_basis = None
+    _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)
@@ -1479,12 +1510,21 @@ def run_calculation(gwp_set: str = Query("AR6"),
                             detail=f"gwp_set must be one of {list(SUPPORTED_GWP_SETS)}")
     if financed_as_of is not None and _parse_iso_date(financed_as_of) is None:
         raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
+    # A line still resting on a PACT figure its supplier has withdrawn goes to review
+    # before the run counts it, and the run looks again as it commits: one that priced a
+    # figure withdrawn meanwhile is computed again (services/pact_withdrawal).
+    from .services.pact_withdrawal import WithdrawnMeanwhile, compute_current
     try:
-        run = compute_co2e(db, org.id, gwp_set=gwp_set, reporting_period_id=reporting_period_id,
-                           include_financed=include_financed, financed_as_of=financed_as_of,
-                           financed_include_scope3=financed_include_scope3)
+        run = compute_current(db, org.id, gwp_set=gwp_set,
+                              reporting_period_id=reporting_period_id,
+                              include_financed=include_financed, financed_as_of=financed_as_of,
+                              financed_include_scope3=financed_include_scope3)
     except ReportingPeriodError as exc:
+        db.rollback()                   # the release goes with the refused run
         raise HTTPException(status_code=400, detail=str(exc))
+    except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
+        db.rollback()
+        _refuse(503, str(exc), withdrawn=exc.withdrawn)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 
@@ -1974,6 +2014,7 @@ def add_lca_item(assessment_id: int, request: Request, stage: str = Query(...),
     if not (0.0 <= allocation_factor <= 1.0):
         raise HTTPException(status_code=400, detail="allocation_factor must be in [0, 1]")
     factor = _visible_factor(db, org, factor_id)
+    _refuse_a_withdrawn_footprint(db, factor)
     it = LcaItem(assessment_id=a.id, stage=stage, description=description, quantity=quantity,
                  unit=unit, factor_id=factor_id, allocation_factor=allocation_factor)
     db.add(it); db.commit(); db.refresh(it)
@@ -4572,6 +4613,9 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
                              actor_user_id=_p.user.id if _p.user else None)
     if result.get("reason") and result["bound"] == 0 and "not a materialised" in result["reason"]:
         raise HTTPException(status_code=404, detail=result["reason"])
+    if result.get("withdrawn"):
+        _refuse(409, result["reason"],
+                **{k: v for k, v in result["withdrawn"].items() if k != "reason"})
     if result["skipped"]:
         _refuse(400, result["reason"], skipped=result["skipped"][:50],
                 not_bound=len(result["skipped"]))
