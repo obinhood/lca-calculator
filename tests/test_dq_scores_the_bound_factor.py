@@ -71,7 +71,7 @@ def _journal(api, hdr, activity_id):
 
 # --- UNC-02: an override is scored on the factor the reviewer chose ---------------------
 
-def test_an_override_drops_the_basis_of_the_rejected_suggestion(api):
+def test_an_override_does_not_score_the_basis_of_the_rejected_suggestion(api):
     api.load_factors([_grid("GB", 0.2)])
     hdr = api.org("Override")
     api.upload(hdr, ROW_FR)
@@ -88,8 +88,10 @@ def test_an_override_drops_the_basis_of_the_rejected_suggestion(api):
     assert dq["indicators"]["technological"] == 2       # a person verified the match
     assert dq["sigma_log"] == _sigma(2, 1)               # 0.0597, not 0.3508
     assert dq["rating"] == "high"
-    # The journal records the override as what it was, not as a category-only match.
-    assert _journal(api, hdr, queued["activity_id"])[-1]["basis"] is None
+    # The journal records the override as what it was: the reviewer rejected a
+    # category-only suggestion, which is not how the factor bound matched.
+    assert _journal(api, hdr, queued["activity_id"])[-1]["basis"] == \
+        "rejected:category_only"
 
 
 def test_an_override_away_from_an_exact_binding_does_not_keep_exact(api):
@@ -126,6 +128,84 @@ def test_an_override_to_the_suggestion_itself_scores_as_approving_it(api):
     assert scores["override"]["indicators"] == scores["approve"]["indicators"]
     assert scores["override"]["indicators"]["technological"] == 5
     assert scores["override"]["sigma_log"] == _sigma(5, 4)
+
+
+FR_HEAT = ("heat", "", "kWh", 0.05, "FR", 2024, "AR6", "average_data", "combustion")
+FR_RENEWABLE = ("electricity", "renewable", "kWh", 0.03, "FR", 2024, "AR6", "average_data",
+                "generation")
+
+
+@pytest.mark.parametrize("catalogue,basis,cells", [
+    # A GB factor for an FR row: category only (technological 5), geographical 4.
+    ([_grid("GB", 0.2)], "category_only", (5, 4)),
+    # An FR factor of another subcategory: category and geography (technological 4).
+    ([FR_RENEWABLE], "category_geo", (4, 1)),
+])
+def test_an_override_back_to_the_suggestion_scores_as_approving_it(api, catalogue, basis,
+                                                                    cells):
+    """The detour: override to another factor, then back to the suggestion. The line ends
+    on the factor approving would have bound, so it scores as approving it, whatever the
+    route. The category_geo case keeps a missing basis from passing as 'poor' (5)."""
+    api.load_factors(catalogue + [FR_HEAT])
+    heat = api.factor_id("FR", "heat")
+    scores = {}
+    for how in ("approve", "detour"):
+        hdr = api.org(f"Back{how}{basis}")
+        api.upload(hdr, ROW_FR)
+        (queued,) = api.c.get("/mappings/review", headers=hdr).json()["activities"]
+        aid, suggested = queued["activity_id"], queued["suggested_factor"]["id"]
+        assert queued["mapping_basis"] == basis
+        if how == "approve":
+            r = api.c.post(f"/mappings/{aid}/approve", headers=hdr)
+            assert r.status_code == 200, r.text
+        else:
+            _override(api, hdr, aid, heat)
+            _override(api, hdr, aid, suggested)
+        scores[how] = _frozen_dq(api, hdr)
+    tech, geo = cells
+    for factor_id, dq in scores.values():
+        assert (dq["indicators"]["technological"], dq["indicators"]["geographical"]) == \
+            cells
+        assert dq["sigma_log"] == _sigma(tech, geo)
+    assert scores["detour"] == scores["approve"]
+    # The override away kept the suggestion's basis only as the record of what was
+    # rejected; the override back restored it.
+    assert [e["basis"] for e in _journal(api, hdr, aid)][-2:] == [f"rejected:{basis}", basis]
+
+
+def test_a_second_override_away_scores_as_the_human_decision_it_is(api):
+    """Away from the suggestion twice: the suggestion's basis describes the second factor
+    no more than the first, so it stays only the record of the rejection, and the FR
+    grid factor finally bound scores as a person's choice (technological 2, same
+    geography: 0.0597), not on the GB suggestion's category-only basis (5: 0.3508)."""
+    api.load_factors([_grid("GB", 0.2), FR_HEAT])
+    hdr = api.org("TwiceAway")
+    api.upload(hdr, ROW_FR)
+    (queued,) = api.c.get("/mappings/review", headers=hdr).json()["activities"]
+    assert queued["mapping_basis"] == "category_only"
+    api.load_factors([_grid("FR", 0.05)], version="2")
+    fr = api.factor_id("FR")
+    _override(api, hdr, queued["activity_id"], api.factor_id("FR", "heat"))
+    _override(api, hdr, queued["activity_id"], fr)
+    factor_id, dq = _frozen_dq(api, hdr)
+    assert factor_id == fr
+    assert (dq["indicators"]["technological"], dq["indicators"]["geographical"]) == (2, 1)
+    assert dq["sigma_log"] == _sigma(2, 1)
+    assert [e["basis"] for e in _journal(api, hdr, queued["activity_id"])][-2:] == \
+        ["rejected:category_only"] * 2
+
+
+def test_a_withdrawn_footprints_basis_describes_no_factor():
+    """The release clears the suggestion with the binding, so through the API a released
+    line has nothing its basis could describe. Should any line carry that basis beside a
+    suggestion, an override still keeps none of it: it says why the line was queued."""
+    from app.models import ActivityRecord
+    from app.services.mapping_decision import override_basis
+    from app.services.pact_withdrawal import WITHDRAWN_BASIS
+    for status in ("needs_review", "overridden"):
+        a = ActivityRecord(mapping_basis=WITHDRAWN_BASIS, mapping_status=status,
+                           suggested_factor_id=5, factor_id=5)
+        assert (override_basis(a, 5), override_basis(a, 6)) == (None, None)
 
 
 def test_an_override_to_the_factor_already_bound_changes_no_score(api):
