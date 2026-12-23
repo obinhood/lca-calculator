@@ -5,8 +5,10 @@ and POST /retention/preview then answered 500: "days=1000000000; must have magni
 999999999", "Python int too large to convert to C int", or, from 739973 days on (today
 2026-12-23), "date value out of range". as_of=0001-01-01 was a 500 as well. The period
 is now 1..36500 days (100 years) at every surface that takes or reads it, and a cutoff
-before 0001-01-01 is a 400 naming the inputs.
+before 0001-01-01 is a 400 naming the inputs. A value past the INTEGER column is refused
+before the route, at the request boundary, with its 422 naming the field.
 """
+from app.services.request_boundary import INT4
 from tests.finite_util import (  # noqa: F401  (fixtures)
     body, detail, fenv, finite_migrated, stored)
 
@@ -26,8 +28,9 @@ def test_a_retention_period_outside_1_to_36500_days_is_refused_at_write(fenv):
     assert _set(fenv, 3650).status_code == 200
     for days in (MAX + 1, 739973, 10 ** 9, 2 ** 31, 2 ** 63 - 1, 0, -5):
         r = _set(fenv, days)
+        past_the_column = not INT4[0] <= days <= INT4[1]
         assert (r.status_code, "retention_days" in detail(r)) == (
-            400, True), (days, r.text)
+            422 if past_the_column else 400, True), (days, r.text)
     # Nothing was stored by a refusal: the period set before them still stands.
     assert stored(fenv, "select retention_days from organisations where id=:i",
                   i=fenv.org_id) == [(3650,)]

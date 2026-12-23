@@ -177,9 +177,10 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
     decls = {d.category: d for d in db.query(RunScope3Declaration)
              .filter(RunScope3Declaration.run_id == run.id).all()}
 
-    cats = {c: {"co2e_kg": 0.0, "line_count": 0, "method_mix_kg": {},
+    cats = {c: {"co2e_kg": 0.0, "line_count": 0, "method_mix_kg": {}, "primary_kg": 0.0,
                 "boundary_not_assessable_lines": 0, "boundary_failed_lines": 0}
             for c in CATEGORIES}
+    from ..services.pact_quality import primary_fraction
     unassigned = {"co2e_kg": 0.0, "line_count": 0, "by_activity_category": {},
                   "by_source": {}, "candidates": {}}
 
@@ -206,6 +207,9 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
         b["line_count"] += 1
         m = d.get("method_type") or "average_data"
         b["method_mix_kg"][m] = b["method_mix_kg"].get(m, 0.0) + kg
+        share = primary_fraction(d)
+        if share:           # none of the line is primary: adds none (inf x 0 is nan)
+            b["primary_kg"] += kg * share
         if d.get("ghgp_min_boundary_met") is None:
             b["boundary_not_assessable_lines"] += 1
         elif d.get("ghgp_min_boundary_met") is False:
@@ -217,8 +221,7 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
         t = tax.get(c, {})
         d = decls.get(c)
         total = b["co2e_kg"]
-        primary = (b["method_mix_kg"].get("supplier_specific", 0.0)
-                   + b["method_mix_kg"].get("hybrid", 0.0))
+        primary = b["primary_kg"]
         out[str(c)] = {
             "number": c,
             "name": t.get("name"),
@@ -243,9 +246,11 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
             } if (d and d.temporal_basis) else None,
             "calculation_tools": d.calculation_tools if d else None,
             "method_mix_kg": {k: round(v, 6) for k, v in b["method_mix_kg"].items()},
-            # AR 46(g): primary-data share, derived per category from frozen method_type.
+            # AR 46(g): primary-data share, derived per category from each frozen line:
+            # its method_type, and a PACT footprint's primaryDataShare (pact_quality).
             "primary_data_pct": (round(100.0 * primary / total, 2) if total else None),
-            "primary_data_basis": "method_type (supplier_specific + hybrid)",
+            "primary_data_basis": ("method_type (supplier_specific + hybrid), a PACT "
+                                   "footprint at its primaryDataShare"),
             "boundary_not_assessable_lines": b["boundary_not_assessable_lines"],
             "boundary_failed_lines": b["boundary_failed_lines"],
         }

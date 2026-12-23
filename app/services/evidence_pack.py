@@ -34,6 +34,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from .biogenic import run_pool as biogenic_pool
 from .frozen import corrupt_details, parse_detail, parse_list
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
@@ -70,7 +71,14 @@ from ..models import (
 # The stamp is inside content_hash, so the hash of every unchanged run moves once, here.
 # Old packs keep evp-v9.
 # evp-v11: the identity gap reads OPEN over hops no row answered or chains unread; was evp-v10.
-PACK_VERSION = "evp-v11"
+# evp-v12: section 8 names the pedigree compilation its bands rest on (pedigree_method)
+# and warns when it is not the current one, and both bands are drawn under propagation
+# mc-v2: an unscored line takes its category's all-poor sigma on its run's pedigree
+# scale and the seed covers the compilation, so every band is reseeded once, and each
+# band's reproducibility names its propagation version. No frozen figure moves. Section
+# 8 is inside content_hash, so the hash of an unchanged run moves once, here. Old packs
+# keep evp-v11.
+PACK_VERSION = "evp-v12"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
@@ -83,7 +91,12 @@ _detail = parse_detail
 
 
 def _s1_inventory_statement(db: Session, run: CalculationRun) -> dict:
-    """The figures being assured, on the bases the run actually computed."""
+    """The figures being assured, on the bases the run actually computed.
+
+    A biogenic pool the run froze as NOT DETERMINED carries its reason. The key is added
+    only for such a run, so the content_hash of every run frozen before is unchanged.
+    """
+    _biogenic = biogenic_pool(db, run)
     return {
         "run_id": run.id,
         "status": run.status,
@@ -92,6 +105,8 @@ def _s1_inventory_statement(db: Session, run: CalculationRun) -> dict:
         "total_co2e_kg_location_based": run.total_co2e,
         "total_co2e_kg_market_based": run.total_co2e_market,
         "biogenic_co2e_kg_reported_separately": run.total_biogenic_co2e,
+        **(_biogenic.reason_entry("biogenic_co2e_reason")
+           if _biogenic.undetermined_lines else {}),
         "total_co2e_kg_non_consolidated": run.total_co2e_non_consolidated,
         "note": "Biogenic CO2 is a separate pool under ISO 14067 and is never netted "
                 "into the totals above.",
@@ -436,10 +451,11 @@ def _crosswalk_disclosure(xw: dict, mc: dict, mcx: Optional[dict]) -> dict:
 
 def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
                                      summary_payload: dict, iterations: int) -> dict:
-    from .uncertainty import crosswalk_coverage, propagate
+    from .uncertainty import crosswalk_coverage, pedigree_compilation, propagate
     dq = summary_payload.get("data_quality") or {}
-    # PEDIGREE ONLY, exactly as every earlier pack drew it: same call, same keys, same
-    # seed. Packs already delivered are compared against this band, so it never moves.
+    # PEDIGREE ONLY, exactly as every earlier pack drew it: same call, same keys. Packs
+    # already delivered are compared against this band, so it moves only with the
+    # propagation version, which moves PACK_VERSION with it.
     mc = propagate(db, run.id, method="location", iterations=iterations)
     block = {
         "pedigree": {
@@ -456,6 +472,8 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
                                   .get("primary_data_share_pct"),
         "spend_based_share_pct": (summary_payload.get("method_split") or {})
                                  .get("spend_based_share_pct"),
+        # The scale every sigma in both bands is on, stated even when no band is drawn.
+        **pedigree_compilation(db, run, "location"),
     }
     if mc.get("available"):
         block["monte_carlo"] = {

@@ -11,7 +11,7 @@ from sqlalchemy.dialects import postgresql
 from app.models import ActivityRecord
 from app.services.resolver import auto_map_activity
 from tests.test_automap_transitions import (  # noqa: F401  (live, migrated: fixtures)
-    X, _add_factor, _id, _journal, _materialised, _row, _upload, live, migrated)
+    NAMED, X, _add_factor, _id, _journal, _materialised, _row, _upload, live, migrated)
 from tests.test_pact_withdrawn_footprint import _callers
 
 
@@ -19,25 +19,28 @@ def test_the_write_share_locks_the_footprint_on_postgresql(live):
     """SQLite admits one writer, so there the write's own look at the footprint is atomic.
     PostgreSQL locks rows: without FOR SHARE a correction could deprecate the footprint
     between the look and the commit. Control: the proposal's reads take no lock. And a
-    refreshed suggestion is written, but it moves neither binding nor status: no event."""
+    refreshed suggestion is written, but it moves neither binding nor status: no event.
+    The row names A's supplier, so once A is materialised its footprint is the suggestion,
+    in place of the coarse industry average the row was first offered."""
+    coarse = _add_factor(live, "polymer", "Global", "kg", 2.0, "virgin")
+    _upload(live, "R", NAMED)
+    assert _row(live, "named PP purchase")["suggested"] == coarse
     _, fa = _materialised(live, category="polymer")
-    _upload(live, "R", "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
-    _add_factor(live, "polymer", "GB", "kg", 1.5, "virgin")   # a better, still coarse, match
-    journal, seen = _journal(live)["coarse PP purchase"], []
+    journal, seen = _journal(live)["named PP purchase"], []
     with live["Session"]() as db:
-        a = db.get(ActivityRecord, _id(live, "coarse PP purchase"))
+        a = db.get(ActivityRecord, _id(live, "named PP purchase"))
         event.listen(db, "do_orm_execute", lambda state: seen.append(
             str(state.statement.compile(dialect=postgresql.dialect()))))
         assert auto_map_activity(db, a) == "needs_review"
-        assert a.suggested_factor_id != fa
+        assert (a.suggested_factor_id, a.factor_id) == (fa, None)
         db.commit()
     writes = [s for s in seen if s.startswith("UPDATE activities")]
     reads = [s for s in seen if s.startswith("SELECT") and "product_footprints" in s]
     assert writes and all("product_footprints" in s and "FOR SHARE" in s
                           for s in writes), writes
     assert reads and not any("FOR SHARE" in s for s in reads), reads
-    assert _row(live, "coarse PP purchase")["suggested"] not in (None, fa)
-    assert _journal(live)["coarse PP purchase"] == journal
+    assert _row(live, "named PP purchase")["suggested"] == fa
+    assert _journal(live)["named PP purchase"] == journal
     assert [e[0] for e in journal] == ["suggested"], journal
 
 

@@ -297,18 +297,21 @@ def test_every_whole_document_readiness_key_drives_the_pdf_banner():
     import io
     from pypdf import PdfReader
     from app.reports import export
-    # Measured on the page (the keys are filed_document.READINESS_KEYS, which
-    # finite.sanitise also reads): False under each key stamps DRAFT; unread, a payload
-    # with no blockers would print the grey INFORMATION REPORT.
+    from app.reports.compliance import report_readiness
+    # The banner reads the one readiness rule the required-data checklist and
+    # finite.sanitise read too, and the page shows it: False under each key stamps DRAFT;
+    # unread, a payload with no blockers would print the grey INFORMATION REPORT.
+    assert "report_readiness(payload)" in inspect.getsource(export.to_pdf)
     for key in ("report_ready", "declaration_ready", "assessment_ready", "submission_ready"):
+        assert report_readiness({key: False}) is False, (
+            f"to_pdf cannot stamp DRAFT for a payload keyed {key!r}")
         pdf = export.to_pdf({"framework": "X", key: False, "blockers": []},
                             framework_label="X", organisation="O",
                             generated_at="2026-01-01T00:00:00+00:00")
         text = PdfReader(io.BytesIO(pdf)).pages[0].extract_text()
         assert "DRAFT" in text, f"to_pdf cannot stamp DRAFT for a payload keyed {key!r}"
-    src = inspect.getsource(export.to_pdf)
     # Sub-verdicts must NOT drive a whole-document banner.
-    assert ".endswith(" not in src.split("blockers =")[0], (
+    assert ".endswith(" not in inspect.getsource(report_readiness), (
         "a suffix rule would promote tcfd/pef SUB-verdicts to whole-document verdicts")
 
 

@@ -25,6 +25,7 @@ UNHELD = "ffffffff-0000-4000-8000-000000000000"     # a footprint this tenant ne
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CASES = pytest.mark.parametrize("superseded", [True, False],
                                 ids=["superseded", "control_still_active"])
+NAMED = "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,100,kg,DE"   # names ACME
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ def _footprint(env, superseded, **materialise):
     m = c.post(f"/pact/footprints/{a['id']}/materialise", headers=hdr, params=materialise)
     assert m.status_code == 200, m.text
     second = _import(env, _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD],
-                               pcf={"pcfExcludingBiogenicUptake": "38.0"}))
+                               pcf={"pcfExcludingBiogenicUptake": "38.0", "fossilGhgEmissions": "37.2"}))
     with env["Session"]() as db:
         assert db.get(ProductFootprint, a["id"]).status == (
             "Deprecated" if superseded else "Active")
@@ -136,12 +137,13 @@ def _upload(env, line):
 
 @CASES
 def test_approve_refuses_a_suggestion_its_supplier_has_withdrawn_since(env, superseded):
-    """Suggested while Active (category_only: the only polymer factor), approved after."""
+    """Suggested while Active (the row names the supplier), approved after."""
     c, hdr = env["client"], env["hdr"]
     a = _import(env, _doc())
     fid = c.post(f"/pact/footprints/{a['id']}/materialise", headers=hdr,
                  params={"category": "polymer"}).json()["factor_id"]
-    mapping, aid = _upload(env, "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
+    mapping, aid = _upload(env, "2027-03-01,polymer,Acme Chemicals GmbH,named PP purchase,"
+                                "100,kg,GB")
     assert mapping["needs_review"] == 1 and _activity_row(env, aid)["suggested"] == fid
     b = _import(env, _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD]))
     r = c.post(f"/mappings/{aid}/approve", headers=hdr)
@@ -156,30 +158,30 @@ def test_approve_refuses_a_suggestion_its_supplier_has_withdrawn_since(env, supe
 @CASES
 def test_upload_does_not_auto_bind_a_superseded_footprint(env, superseded):
     fp = _footprint(env, superseded, category="polymer")
-    # An EXACT match for the factor A became: category, subcategory (the supplier) and geo.
-    mapping, aid = _upload(env, "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,"
-                                "100,kg,DE")
+    # A's key names the supplier (category, subcategory, geo): offered for review, never
+    # bound, as a footprint prices only what its buyer binds (pact-numbers-02).
+    mapping, aid = _upload(env, NAMED)
     row = _activity_row(env, aid)
     if not superseded:
-        assert (mapping["auto"], row["factor_id"], row["basis"]) == (1, fp["fid"], "exact")
+        assert (mapping["needs_review"], row["factor_id"], row["suggested"], row["basis"]) \
+            == (1, None, fp["fid"], "supplier_footprint"), (mapping, row)
         return
     assert row["factor_id"] != fp["fid"] and row["suggested"] != fp["fid"], row
-    # Nothing else in this tenant's catalogue is polymer: like a supersedes_id-superseded
-    # factor, the withdrawn one is simply not a candidate, and the row waits unmapped.
+    # Nothing else here is polymer: the withdrawn factor is no candidate, so it waits unmapped.
     assert mapping == {"auto": 0, "needs_review": 0, "unmapped": 1}
     run = _run(env)
     assert "supplier_specific" not in run["method_split"]["co2e_by_method"], run["method_split"]
 
 
-def test_upload_binds_the_correction_once_it_is_materialised(env):
-    """The resolver falls through to the chain's current footprint, not to nothing."""
+def test_upload_offers_the_correction_once_it_is_materialised(env):
+    """The chain's current footprint is offered for review, as A was; no upload binds it."""
     fp = _footprint(env, True, category="polymer")
-    b_row = fp["second"]["id"]
-    b_fid = env["client"].post(f"/pact/footprints/{b_row}/materialise", headers=env["hdr"],
-                               params={"category": "polymer"}).json()["factor_id"]
-    mapping, aid = _upload(env, "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,"
-                                "100,kg,DE")
-    assert mapping["auto"] == 1 and _activity_row(env, aid)["factor_id"] == b_fid
+    b = env["client"].post(f"/pact/footprints/{fp['second']['id']}/materialise",
+                           headers=env["hdr"], params={"category": "polymer"}).json()
+    mapping, aid = _upload(env, NAMED)
+    assert mapping == {"auto": 0, "needs_review": 1, "unmapped": 0}, mapping
+    assert _activity_row(env, aid) == {"factor_id": None, "status": "needs_review",
+                                       "basis": "supplier_footprint", "suggested": b["factor_id"]}
 
 
 # --- a line bound while the footprint was Active ----------------------------------------
@@ -195,7 +197,7 @@ def test_the_correction_releases_a_binding_made_while_the_footprint_was_active(
     assert c.post(f"/pact/factors/{fid}/bind", headers=hdr,
                   params={"activity_ids": str(bound)}).status_code == 200
     b = _import(env, _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD],
-                          pcf={"pcfExcludingBiogenicUptake": "38.0"}))
+                          pcf={"pcfExcludingBiogenicUptake": "38.0", "fossilGhgEmissions": "37.2"}))
     # An upload in between: its mapping pass re-proposes every row awaiting review, and
     # `bound` is an exact match for the 1.5 kg/kg industry factor it started on.
     mapping, new = _upload(env, "2027-04-01,steel,,unrelated purchase,5,kg,GB")
@@ -482,13 +484,11 @@ def test_the_whole_story_on_the_migrated_schema(migrated_db):
         assert _activity_row(env, bound)["status"] == "needs_review"
         assert c.post(f"/mappings/{bound}/override", headers=env["hdr"],
                       params={"factor_id": fid}).status_code == 409
-        mapping, new = _upload(env, "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,"
-                                    "100,kg,DE")
-        # The new line is offered the industry average, coarsely, for review; the withdrawn
-        # figure, an exact match, is not offered at all. `bound` is left waiting for a person.
+        mapping, new = _upload(env, NAMED)
+        # The new line is offered the industry average for review; the withdrawn figure is
+        # not offered, though the line names its supplier. `bound` waits for a person.
         assert mapping == {"auto": 0, "needs_review": 1, "unmapped": 0}
-        assert fid not in (_activity_row(env, new)["factor_id"],
-                           _activity_row(env, new)["suggested"])
+        assert fid not in map(_activity_row(env, new).get, ("factor_id", "suggested"))
         assert _activity_row(env, bound) == {"factor_id": None, "status": "needs_review",
                                              "basis": "pact_footprint_withdrawn",
                                              "suggested": None}

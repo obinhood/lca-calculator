@@ -52,6 +52,7 @@ from sqlalchemy.orm import Session
 
 from ..models import HourlyLoad
 from .csv_identifiers import text_cell
+from .hourly_bounds import load_kwh_refusal
 from .hourly_time import _hour_key, _parse_hour, _parse_instant, hour_start_key
 
 SOURCE_FORMAT_CSV = "csv"
@@ -90,6 +91,9 @@ def check_load_row(hour_start: str, kwh, grid_region: str, metering_point) -> tu
         return None, None, {"reason": "non-numeric kwh"}
     if not math.isfinite(value) or value < 0:
         return None, None, {"reason": "kwh must be finite and >= 0"}
+    too_much = load_kwh_refusal(value)
+    if too_much:
+        return None, None, {"reason": too_much}
     if not grid_region:
         return None, None, {"reason": "missing grid_region"}
     if point_refusal(metering_point):

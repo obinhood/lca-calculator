@@ -21,7 +21,7 @@ def _read_back_lists():
 
 def test_every_read_back_list_takes_the_limit_every_other_list_takes(fenv):
     paths = _read_back_lists()
-    assert len(paths) == 23, paths
+    assert len(paths) >= 23, paths          # the 23 there were; a list added since is held too
     # The reference: a paginated endpoint that already goes through the one gate.
     runs_over = fenv.c.get("/runs", headers=fenv.hdr, params={"limit": 1001})
     assert runs_over.status_code == 400

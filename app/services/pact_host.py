@@ -53,6 +53,7 @@ from sqlalchemy.orm import Session
 from ..models import (Organisation, PactClient, PactToken, ProductFootprint,
                       organisation_accepts_credentials)
 from .pact import _UUID_RE  # one rule for what an id is: the whole string
+from .pact_schema import wire_quantities
 from .pact_validity import DATE_FILTERS, filter_instant, valid_for
 
 PACT_API_VERSION = "3"
@@ -82,6 +83,19 @@ def error(code: str, message: str) -> dict:
     if code not in ERROR_CODES:
         code = "InternalError"
     return {"code": code, "message": message}
+
+
+def error_code_for(status: int) -> str:
+    """The code of a /3 refusal no handler chose one for. v3 pairs no code with a status:
+    section 5.4 asks for "an appropriate HTTP status code" and the Error of 4.13.1. A
+    method the path does not offer (405) is NotImplemented, which v2.3.3 section 8.9
+    defined as "functionality that is not implemented"; any other 4xx, the rate limiter's
+    429 and a credential refused as `resolve_token` refuses one (401) among them, is the
+    client's BadRequest. InternalError is the server's own failure, and only that."""
+    if status in (405, 501):
+        return "NotImplemented"
+    return {403: "AccessDenied", 404: "NotFound"}.get(
+        status, "BadRequest" if 400 <= status < 500 else "InternalError")
 
 
 def _hash(value: str) -> str:
@@ -143,7 +157,11 @@ def issue_token(db: Session, client_id: str, client_secret: str) -> dict:
     bearer tokens after `POST /organisations/revoke_key`.
     """
     from .calc import _utcnow_iso
-    row = db.query(PactClient).filter(PactClient.client_id == client_id).first()
+    from .crosswalk_chain import unstorable
+    # An id the database cannot store names no client, and is refused as one that does
+    # not exist: queried, NUL failed PostgreSQL's statement, a 500 from a credential.
+    row = None if unstorable(client_id) else db.query(PactClient).filter(
+        PactClient.client_id == client_id).first()
     if row is None or row.revoked or row.client_secret_hash != _hash(client_secret) \
             or not organisation_accepts_credentials(
                 db.get(Organisation, row.organisation_id)):
@@ -261,11 +279,13 @@ def served_document(row: ProductFootprint) -> dict:
     `status` the row's. Section 7.2: after creation a footprint MUST NOT change "EXCEPT
     for changing its status property to Deprecated", and 7.2.1: "The old PCF MUST have its
     status set to Deprecated". The stored document is kept verbatim, as received; serving
-    it verbatim served a superseded footprint as Active — under `status=Deprecated` too."""
+    it verbatim served a superseded footprint as Active — under `status=Deprecated` too.
+    A quantity stored as a JSON number, before a published import refused one, is served
+    as the decimal string section 4.3.1 requires (`wire_quantities`); a string verbatim."""
     doc = json.loads(row.document)
     if row.status in ("Active", "Deprecated"):
         doc["status"] = row.status
-    return doc
+    return wire_quantities(doc)
 
 
 def link_header(base_url: str, path: str, params: dict, next_offset: int) -> str:

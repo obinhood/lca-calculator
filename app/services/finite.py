@@ -83,7 +83,8 @@ def sanitise(payload: Any, *, document: bool = False) -> Any:
         return payload
     if not isinstance(clean, dict):
         return clean
-    from .filed_document import OWN_VERDICTS, READINESS_KEYS
+    from ..reports.compliance import READINESS_KEYS     # the PDF banner's and checklist's
+    from .filed_document import OWN_VERDICTS
     listed = ", ".join(found[:10]) + (" ..." if len(found) > 10 else "")
     reason = (f"{len(found)} figure(s) are not finite numbers (infinite, or not a number) "
               f"and are shown as null: {listed}. No such figure can be stated or filed: a "

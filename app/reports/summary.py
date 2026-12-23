@@ -5,12 +5,11 @@ from . import derivation as D
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from ..models import (
-    ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor, ReportingPeriod,
+    ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
-from ..services.calc import (
-    activities_fingerprint, activities_in_scope, FINGERPRINT_VERSION,
-)
+from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail, parse_list
+from ..services.run_integrity import run_staleness
 
 
 class RunNotFound(LookupError):
@@ -168,7 +167,9 @@ def _derivations(run, by_scope, scope2_location, scope2_market, method_split,
 
     if total_methods:
         out.append(D.ratio(
-            "Primary-data share", "Supplier-specific + hybrid (kgCO2e)", primary_kg,
+            "Primary-data share",
+            "Supplier-specific + hybrid, a PACT footprint at its primaryDataShare (kgCO2e)",
+            primary_kg,
             "All methods (kgCO2e)", total_methods, unit="fraction",
             stated_value=primary_kg / total_methods,
             note="Reported as a percentage in method_split; shown here as the underlying "
@@ -221,6 +222,10 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     # named) without the run itself changing at all.
     method_split, by_cat_kg, scope_assumed = {}, {}, {}
     _pre_freeze = []          # lines from runs computed before the category freeze
+    # Primary data, line by line: a PACT footprint's line counts at its primaryDataShare,
+    # any other supplier-specific or hybrid line whole (services/pact_quality).
+    from ..services.pact_quality import primary_fraction
+    primary_kg = 0.0
 
     def _bucket(cat, kg, assumed):
         cat = cat or "?"
@@ -233,6 +238,9 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         d = parse_detail(details)
         m = d.get("method_type") or "average_data"
         method_split[m] = method_split.get(m, 0.0) + (line_co2e or 0.0)
+        share = primary_fraction(d)
+        if share:       # none of the line is primary: it adds none, even at inf (inf x 0 is nan)
+            primary_kg += (line_co2e or 0.0) * share
         # Surface activities whose scope was ASSUMED (unrecognised category -> Scope 3),
         # so a silent mis-scoping of purchased energy (Scope 2) or a fugitive source
         # (Scope 1) is visible to the report consumer.
@@ -253,7 +261,6 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
             _bucket(_live.get(aid), kg, assumed)
     by_cat = sorted(by_cat_kg.items())          # deterministic order, was SQL GROUP BY
     total_methods = sum(method_split.values())
-    primary_kg = method_split.get("supplier_specific", 0.0) + method_split.get("hybrid", 0.0)
 
     scope2_location = next((v for s, v in by_scope if s == "2"), 0.0) or 0.0
     scope2_market = db.query(func.sum(li.co2e))\
@@ -286,6 +293,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     # Computed ONCE: three call sites used to load every line item separately, which was
     # ~a third of summary()'s runtime on a large run, paid by every renderer.
     _cat15_double = _cat15_double_declared(db, run)
+    _biogenic = biogenic_pool(db, run)
 
     return {
         "run": {
@@ -320,7 +328,9 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
                   if run.financed_co2e is not None else None)),
         "cat15_double_count_blocked": _cat15_double,
         # ISO 14067: biogenic CO2 reported separately, never netted into the above.
-        "biogenic_co2e_separate": run.total_biogenic_co2e or 0.0,
+        # None, with its reason, when a biogenic fuel carries no figure (services/biogenic).
+        "biogenic_co2e_separate": _biogenic.kg,
+        **_biogenic.reason_entry("biogenic_co2e_separate_reason"),
         # GHG Protocol Land Sector & Removals: the org's own removals, reported
         # SEPARATELY. total_co2e (gross) stays the headline; net is derived, never
         # stored. None when the dimension was not evaluated (distinct from 0.0).
@@ -663,17 +673,16 @@ def coverage(db: Session, run: CalculationRun):
     # in-period activities, so it must be re-checked against the same filtered set.
     # (Comparing against the org's whole activity list made every period run — the
     # normal annual-inventory case — perpetually STALE.)
-    period = (db.get(ReportingPeriod, run.reporting_period_id)
-              if run.reporting_period_id else None)
-    acts_now = activities_in_scope(db, run.organisation_id, period)
-    n_activities_now = len(acts_now)
-
+    #
     # Content fingerprint (not just count): catches re-mapping / edits at equal count.
     # A run stamped under an older fingerprint scheme can't be compared, so report
-    # "not assessable" rather than falsely STALE.
-    stored_fp = run.activities_fingerprint or ""
-    staleness_assessable = stored_fp.startswith(f"{FINGERPRINT_VERSION}:")
-    stale = (activities_fingerprint(acts_now) != stored_fp) if staleness_assessable else False
+    # "not assessable" rather than falsely STALE. The ONE definition lives in
+    # services.run_integrity, so the flag published here and the gate that refuses a
+    # claim over a stale run can never disagree.
+    _currency = run_staleness(db, run)
+    n_activities_now = _currency["activities_now"]
+    staleness_assessable = _currency["assessable"]
+    stale = _currency["stale"]
 
     # Factor drift: the run froze each line's factor value, so an IN-PLACE edit to a
     # factor (which should never happen — supersede instead) means the run no longer

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
@@ -30,6 +31,7 @@ from ..services.residual_mix import (
     scope2_residual_mix_completeness, residual_mix_comparable,
 )
 from ..services.instruments import over_declaration_gate
+from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (
     PERIOD_TOLERANCE_PCT, period_comparable, period_payload, period_info,
     denominator_period_comparable, cross_run_gates,
@@ -61,7 +63,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     if cov["coverage_pct"] < 100.0:
         blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
                         f"resolve unmapped/errored activities or document exclusions")
@@ -103,7 +105,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     # in the abatement. Four dimensions can move the delta on their own — GWP vintage,
     # residual-mix methodology, organisational boundary, and elapsed time — and each is
     # gated below. A delta that spans any of them is not a smaller reduction, it is not a
-    # reduction at all, so each is a blocker.
+    # reduction at all, so each is a blocker — except residual mix, which moves only the
+    # market-based reduction and so withholds that figure alone.
     reductions = None
     period_comparability = None
     if base_run_id is not None:
@@ -131,17 +134,30 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                     round((base.total_co2e - run.total_co2e) / 1000.0, 6),
                 "reduction_market_based_tco2e":
                     round((base.total_co2e_market - run.total_co2e_market) / 1000.0, 6),
+                "market_based_status": "computed",
                 "note": "Exact difference between two immutable calculation runs; "
-                        "positive = reduction. Valid only where the two runs share a GWP "
-                        "set, a residual-mix methodology, a consolidation approach and "
-                        "entity population, and a comparable period length — each gated "
-                        "as a blocker above, so read `blockers` before quoting this.",
+                        "positive = reduction. Valid only where the two runs are each "
+                        "sound and current, and share a GWP set, a consolidation "
+                        "approach and entity population, and a comparable period length "
+                        "— each gated as a blocker above, so read `blockers` before "
+                        "quoting this. A change in how uncovered Scope 2 load was priced "
+                        "(residual mix) moves the market-based reduction alone, which is "
+                        "then withheld with the reason rather than blocking the rest.",
             }
-            # Elapsed time — the dimension the arithmetic is blindest to, since both
-            # totals are correct for the span they cover.
-            blockers.extend(cross_run_gates(
-                db, base, run, label_a="base", label_b="reporting",
-                quantity="the 305-5 reduction", measures="abatement", prefix="305-5: "))
+            # Every reason the two runs cannot be subtracted, asked once with the
+            # market-based total and once without. What only the first returns bears on
+            # the market-based reduction alone — no residual mix moves the location-based
+            # one — so it withholds that figure and does not refuse the disclosure.
+            _ask = dict(label_a="base", label_b="reporting", quantity="the 305-5 reduction",
+                        measures="abatement", prefix="305-5: ", select_a="base_run_id")
+            _location = cross_run_gates(db, base, run, market_based=False, **_ask)
+            _market_only = [r for r in cross_run_gates(db, base, run, **_ask)
+                            if r not in _location]
+            blockers.extend(_location)
+            if _market_only:
+                reductions["reduction_market_based_tco2e"] = None
+                reductions["market_based_status"] = "cannot_determine"
+                reductions["market_based_reason"] = "; ".join(_market_only)
     energy = _energy_kwh(db, run, scopes=("1", "2"), consolidated=True)
     # 302-1/302-3 are a separate disclosure from 305-1/2/3, so the kWh figure's own
     # refusal is wired here rather than inferred from the emissions-split gate above.
@@ -181,6 +197,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                 "inputs individually correct — so both spans are stated here.",
     }
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "GRI 305 Emissions / GRI 302 Energy",
         "disclosure_ready": not blockers,
@@ -206,7 +223,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         # GRI 305-1/2/3 each ask for biogenic CO2 separately; this run computes one
         # undifferentiated pool, so it is disclosed once with its basis stated rather
         # than assigned to a scope it may not belong to.
-        "biogenic_co2_tco2_all_scopes": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+        "biogenic_co2_tco2_all_scopes": _biogenic.tco2,
+        **_biogenic.reason_entry("biogenic_co2_tco2_all_scopes_reason"),
         "gri_305_2_scope2": {
             "location_based_tco2e": round(s["scope2"]["location_based"] / 1000.0, 6),
             "market_based_tco2e": round(s["scope2"]["market_based"] / 1000.0, 6),

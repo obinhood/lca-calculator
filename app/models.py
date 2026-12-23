@@ -1,7 +1,7 @@
 from typing import Optional
 
 from sqlalchemy import Column, Integer, String, Float, Date, ForeignKey, Boolean, Text, UniqueConstraint, CheckConstraint, Index, or_, text
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, validates
 from .database import Base
 
 class Organisation(Base):
@@ -381,8 +381,11 @@ class EmissionFactor(Base):
     kg_co2 = Column(Float, nullable=True)
     kg_ch4 = Column(Float, nullable=True)
     kg_n2o = Column(Float, nullable=True)
-    # CH4 origin routes the correct GWP variant: "fossil" (combustion sources) or
-    # "biogenic" (landfill/organic). NULL falls back to the blended CH4 GWP.
+    # CH4 origin routes the GWP variant (services/gwp.gas_masses_for_factor). Per the
+    # GHG Protocol's methane instruction: "fossil" ONLY for fossil fugitive sources and
+    # industrial processes; "biogenic" selects the NON-FOSSIL value, which every other
+    # source takes — combustion of fossil fuels included — as do landfill and organic
+    # sources. NULL falls back to the platform-default bare CH4 key (not an IPCC value).
     ch4_origin = Column(String, nullable=True)
     # Biogenic CO2 (kg per unit) — ISO 14067: reported SEPARATELY, never netted
     # into the fossil total. Kept outside total_co2e and surfaced on its own.
@@ -745,10 +748,18 @@ class CarbonCredit(Base):
     __tablename__ = "carbon_credits"
     __table_args__ = (
         CheckConstraint("quantity_tco2e > 0", name="ck_credit_qty_pos"),
-        # A real registry serial is globally unique — the standard defence
-        # against a credit being double-held/double-retired (NULL serials, i.e.
-        # unserialised demo entries, are allowed to repeat under SQLite).
-        UniqueConstraint("registry", "serial_number", name="uq_credit_registry_serial"),
+        # A registry serial is globally unique — the standard defence against a credit
+        # being double-held/double-retired — compared as IDENTITY (registry_key,
+        # serial_key: services/credit_identity.py), so 'Puro' and 'puro ' are one
+        # registry, and only over the entries not voided: a voided entry holds no serial,
+        # so the credit's true holder can register it. NULL serials repeat freely here;
+        # a credit with no serial is identified by its submission hash instead.
+        Index("uq_credit_live_serial_key", "registry_key", "serial_key", unique=True,
+              sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
+        Index("uq_credit_live_submission", "organisation_id", "submission_hash",
+              unique=True, sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -764,6 +775,26 @@ class CarbonCredit(Base):
     retirement_date = Column(String, nullable=True)
     applied_to_run_id = Column(Integer, ForeignKey("calculation_runs.id"), nullable=True)
     created_at = Column(String)
+    # The registry and serial as identity compares them, kept by `_keep_identity`
+    # whenever either is set, whatever writes the row.
+    registry_key = Column(String, nullable=True)
+    serial_key = Column(String, nullable=True)
+    submission_hash = Column(String, nullable=True)   # a credit with no serial: its fields
+    # A void (POST /credits/{id}/void): the entry was a mistake. It counts toward no claim
+    # and holds no serial; a retirement stays recorded (`retired`), and the run it had
+    # been applied to is kept here, off `applied_to_run_id`.
+    voided_at = Column(String, nullable=True)
+    void_reason = Column(Text, nullable=True)
+    voided_actor = Column(String, nullable=True)
+    voided_actor_user_id = Column(Integer, nullable=True)
+    voided_applied_to_run_id = Column(Integer, nullable=True)
+
+    @validates("registry", "serial_number")
+    def _keep_identity(self, name, value):
+        from .services.credit_identity import identity_key
+        setattr(self, "registry_key" if name == "registry" else "serial_key",
+                identity_key(value))
+        return value
 
 
 class TaxonomyActivity(Base):
@@ -1187,6 +1218,11 @@ class RemovalRecord(Base):
                         name="ck_removal_category"),
         CheckConstraint("record_kind IN ('removal','reversal')", name="ck_removal_record_kind"),
         CheckConstraint("scope IN ('1','3')", name="ck_removal_scope"),
+        # One submission is one record (services/credit_identity.py), over the records
+        # not voided: a replayed POST is refused, and a voided record can be sent again.
+        Index("uq_removal_live_submission", "organisation_id", "submission_hash",
+              unique=True, sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -1215,6 +1251,13 @@ class RemovalRecord(Base):
     vintage_year = Column(Integer, nullable=True)
     as_of_date = Column(String, nullable=True)
     created_at = Column(String, nullable=True)
+    submission_hash = Column(String, nullable=True)
+    # A void (POST /removals/{id}/void): entered by mistake. The row stays, and no run
+    # counts it from then on; a run that froze it no longer matches the ledger (R5).
+    voided_at = Column(String, nullable=True)
+    void_reason = Column(Text, nullable=True)
+    voided_actor = Column(String, nullable=True)
+    voided_actor_user_id = Column(Integer, nullable=True)
 
 
 class RunRemovalLine(Base):
@@ -1644,7 +1687,8 @@ class GranularCertificate(Base):
     check: a certificate carries the ONE period it was retired against, and the
     matcher will not consider a certificate retired against a different period.
     (issuer, certificate_ref) is globally unique so the same certificate cannot be
-    loaded twice under two ids and matched twice.
+    loaded twice under two ids and matched twice: stored stripped and composed (NFC), and
+    the issuer compared without case (services.hourly_certificate_register).
 
     `kg_co2e_per_kwh` is usually 0 for renewables but is stored rather than
     assumed — a carbon-free-energy claim covering nuclear or biomass is not
@@ -1654,6 +1698,9 @@ class GranularCertificate(Base):
     __tablename__ = "granular_certificates"
     __table_args__ = (
         UniqueConstraint("issuer", "certificate_ref", name="uq_gc_issuer_ref"),
+        # And with the issuer in any letter case: migration 9b3e5d7c1a2f.
+        Index("uq_gc_issuer_lower_ref", text("lower(issuer)"), "certificate_ref",
+              unique=True),
         CheckConstraint("kwh > 0", name="ck_gc_kwh_pos"),
         CheckConstraint("kg_co2e_per_kwh >= 0", name="ck_gc_intensity_nonneg"),
         CheckConstraint("production_end > production_start", name="ck_gc_window"),
@@ -1674,6 +1721,42 @@ class GranularCertificate(Base):
     retired_at = Column(String, nullable=True)
     retired_for_period_id = Column(Integer, ForeignKey("reporting_periods.id"), nullable=True)
     created_at = Column(String)
+
+
+class GranularCertificateWithdrawal(Base):
+    """A certificate withdrawn from the register: what it was, and who withdrew it, when
+    and why (POST /hourly/certificates/{id}/withdraw).
+
+    The certificate's row is deleted, so no report reads it and its identity is free for
+    a correct registration; this record stays. `certificate_id` is the deleted row's id,
+    with no ForeignKey for that reason. A route withdraws only a certificate unretired or
+    retired for nothing (counting in no period). Migration 9b3e5d7c1a2f withdrew the
+    later copies of certificates registered twice under two spellings, `actor` 'engine',
+    a retired copy with its `retired_for_period_id` (no ForeignKey either: it is the
+    record of a claim, read as it was).
+    """
+    __tablename__ = "granular_certificate_withdrawals"
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    certificate_id = Column(Integer, nullable=False)
+    issuer = Column(String, nullable=False)
+    certificate_ref = Column(String, nullable=False)
+    production_start = Column(String, nullable=False)
+    production_end = Column(String, nullable=False)
+    kwh = Column(Float, nullable=False)
+    technology = Column(String, nullable=True)
+    grid_region = Column(String, nullable=False)
+    production_device_id = Column(String, nullable=True)
+    kg_co2e_per_kwh = Column(Float, nullable=True)
+    registered_at = Column(String, nullable=True)        # the certificate's created_at
+    retired_for_period_id = Column(Integer, nullable=True)
+    retired_at = Column(String, nullable=True)
+    reason = Column(Text, nullable=False)
+    actor = Column(String, nullable=False)
+    # No ForeignKey, as on every other `*_actor_user_id`: `actor` is the evidence.
+    actor_user_id = Column(Integer, nullable=True)
+    withdrawn_at = Column(String, nullable=False)        # ISO-8601 UTC
 
 
 class HourlyLoad(Base):
@@ -1997,9 +2080,43 @@ class ActivityFinding(Base):
     # See services/attribution.py.
     disposition_actor = Column(String, nullable=True)
     disposition_actor_user_id = Column(Integer, nullable=True)
+    # JSON list of the dispositions a re-opening cleared, oldest first, each with when and
+    # why (services/screening_rules.reopen). "[]" on every finding created since scr-v2;
+    # NULL on one created before, whose earlier clearings were discarded unrecorded.
+    disposition_history = Column(Text, nullable=True)
     screening_version = Column(String, nullable=False)
     detected_at = Column(String, nullable=True)
     created_at = Column(String)
+
+
+class ScreeningPass(Base):
+    """One run of POST /activities/screen: when, at what materiality, over which data.
+
+    The register used to remember only its findings, so a clean screen left no trace and
+    "screened, clean" read the same as "never screened"; and the materiality the
+    preparer screened at was used for that one response, then replaced by the default
+    everywhere else. A pass records both. `activities_fingerprint` hashes, in id order,
+    every activity column the screen reads (services/screening_pass.SCREENED_COLUMNS),
+    so a run computed after any of them changed, or after a row was added or deleted,
+    can say its data was not the data screened.
+    """
+    __tablename__ = "screening_passes"
+    __table_args__ = (
+        CheckConstraint("materiality_pct > 0 AND materiality_pct <= 100",
+                        name="ck_screening_pass_materiality"),
+        CheckConstraint("trivial_floor_pct >= 0", name="ck_screening_pass_trivial"),
+        CheckConstraint("activities_screened >= 0", name="ck_screening_pass_count"),
+    )
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    screened_at = Column(String, nullable=False)
+    screening_version = Column(String, nullable=False)
+    materiality_pct = Column(Float, nullable=False)
+    trivial_floor_pct = Column(Float, nullable=False)
+    activities_screened = Column(Integer, nullable=False)
+    max_activity_id = Column(Integer, nullable=True)     # NULL: no activities at all
+    activities_fingerprint = Column(String, nullable=False)
 
 
 class RunScreeningStatement(Base):
@@ -2034,6 +2151,19 @@ class RunScreeningStatement(Base):
     materiality_pct = Column(Float, nullable=False, default=5.0)
     exceeds_materiality = Column(Boolean, nullable=False, default=False)
     frozen_at = Column(String, nullable=False)
+    # Written from scr-v2 on, NULL on every statement frozen before. The pass the ledger
+    # was judged against (a plain id: the statement copies what it needs from the pass
+    # and never depends on the live row), its trivial floor, and the activity count and
+    # fingerprint the pass screened beside those of the data when this run was computed.
+    # screening_pass_id is NULL on a scr-v2 statement when no pass was recorded at all, and
+    # the count and fingerprint at freeze when the data changed while the run was computed,
+    # so which data it read cannot be told (services/screening_pass.run_data).
+    screening_pass_id = Column(Integer, nullable=True)
+    trivial_floor_pct = Column(Float, nullable=True)
+    activities_screened = Column(Integer, nullable=True)
+    screened_fingerprint = Column(String, nullable=True)
+    activities_at_freeze = Column(Integer, nullable=True)
+    fingerprint_at_freeze = Column(String, nullable=True)
 
 
 # --- PACT host side: OAuth2 client credentials and issued tokens -------------

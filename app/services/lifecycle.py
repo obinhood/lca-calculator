@@ -425,6 +425,11 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
     if reason not in REDACTION_REASONS:
         raise ValueError("reason must be one of {}".format(", ".join(REDACTION_REASONS)))
 
+    # The organisation's write lock first, as a screen takes it before it reads: erased
+    # while a screen wrote findings on it, the row was gone from under them. The erasure
+    # waits for the screen, then deletes those findings with the row.
+    from ..database import lock_organisation
+    lock_organisation(db, organisation_id)
     activity = _own_activity(db, organisation_id, activity_id)
     if activity is None:
         return {"action": "not_found", "activity_id": activity_id}
@@ -696,13 +701,15 @@ def retention_apply(db: Session, organisation_id: int, retention_days: int,
 TENANT_DIRECT = (
     "activities", "activity_findings", "api_tokens", "assurance_engagements",
     "carbon_credits", "cbam_goods", "calculation_runs", "deliverability_links",
-    "emissions_targets", "financed_positions", "granular_certificates", "hourly_loads",
+    "emissions_targets", "financed_positions", "granular_certificates",
+    "granular_certificate_withdrawals", "hourly_loads",
     "hourly_meters", "hourly_meter_revisions",
     "lca_assessments", "mapping_audit_events", "market_instruments", "nature_sites",
     "nature_targets", "pact_clients", "pact_footprint_holdings", "pact_outbound_events",
     "pact_recipient_endpoints", "pact_tokens", "product_footprints",
     "removal_records", "reporting_entities", "reporting_periods",
     "scope3_category_declarations", "taxonomy_activities", "users",
+    "screening_passes",
 )
 
 # TENANT_VIA: no organisation_id of its own; reached through a parent that has one.
@@ -1018,6 +1025,9 @@ EXPORT_TABLES = (
     "scope3_category_declarations", "assurance_engagements", "assurance_findings",
     "emissions_targets", "carbon_credits", "removal_records", "market_instruments",
     "granular_certificates", "hourly_loads", "deliverability_links",
+    # The certificates withdrawn as registered in error: what each was, who withdrew it and
+    # why. Their rows are gone, so this is the only record of them.
+    "granular_certificate_withdrawals",
     # The meters the tenant declared it has: what its hourly coverage is judged against.
     "hourly_meters",
     # Every change to those registrations, with who made it: the register is read live, so
@@ -1044,6 +1054,9 @@ EXPORT_TABLES = (
     # under own_crosswalks), each naming who added it. Scoped by the TENANT_VIA join, so a
     # platform concordance's rows stay out, as the platform tables do.
     "crosswalk_mappings",
+    # Each screen the tenant ran: when, at what materiality, over which data. What a run's
+    # frozen screening statement was judged against (models.ScreeningPass).
+    "screening_passes",
     # The tenant's own people. A churning customer must be able to see who had access and
     # with what role, and a data subject asking under Art. 15 is answered from here as
     # well as from `activities` — `users.email` and `users.name` are the only columns in
@@ -1139,8 +1152,10 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         name: reason for name, reason in ADMIN_ONLY_TABLES.items()
         if name in EXPORT_TABLES}
 
+    from .export_floats import note as _non_finite_note, null_non_finite
     data: Dict[str, list] = {}
     counts: Dict[str, int] = {}
+    non_finite: list = []
     for name in EXPORT_TABLES:
         if name in withheld:
             continue
@@ -1153,6 +1168,7 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
             inner = select(p.c[parent_pk]).where(p.c.organisation_id == organisation_id)
             stmt = select(t).where(t.c[fk_col].in_(inner))
         rows = [safe_row(r._mapping) for r in db.execute(stmt.order_by(t.c.id))]
+        non_finite += null_non_finite(name, rows)
         data[name] = rows
         counts[name] = len(rows)
 
@@ -1160,6 +1176,7 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         t = md.tables[name]
         own = [safe_row(r._mapping) for r in db.execute(
             select(t).where(t.c.organisation_id == organisation_id).order_by(t.c.id))]
+        non_finite += null_non_finite(f"own_{name}", own)
         data[f"own_{name}"] = own
         counts[f"own_{name}"] = len(own)
 
@@ -1191,6 +1208,8 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         notes.append(
             f"assurance_engagements: {unrecorded} engagement(s) have an assuror access "
             "grant whose access_granted_actor is NULL. " + GRANTED_BY_UNKNOWN_REASON)
+    if non_finite:
+        notes.append(_non_finite_note(non_finite))
     if withheld:
         notes.append(
             "This export is PARTIAL. The credential that requested it may not administer "

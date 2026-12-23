@@ -128,16 +128,35 @@ def binding_as_at(db: Session, activity_id: int, at: str) -> dict:
 
     The question an assuror actually asks, and the one an in-place status column
     cannot answer.
+
+    `at` and each decision's time are compared as UTC instants (services/dates.py),
+    never as text: "10:00+05:00" is 05:00Z, and the string comparison put it after
+    "09:00Z". An `at` that cannot be read is refused (DateRefused, a 400). A decision
+    whose own time cannot be read, journalled after the last one that can be placed,
+    leaves the binding then unknown.
     """
-    events = db.query(MappingAuditEvent).filter(
-        MappingAuditEvent.activity_id == activity_id,
-        MappingAuditEvent.at <= at).order_by(MappingAuditEvent.id).all()
+    from .dates import instant_utc, require_instant
+    t = require_instant(at, "at")
+    as_at = t.isoformat()
+    events, unplaced = [], []
+    for e in db.query(MappingAuditEvent).filter(
+            MappingAuditEvent.activity_id == activity_id).order_by(MappingAuditEvent.id):
+        when = instant_utc(e.at)
+        if when is None:
+            unplaced.append(e.id)
+        elif when <= t:
+            events.append(e)
+    later = [i for i in unplaced if not events or i > events[-1].id]
+    if later:
+        return {"determinable": False, "activity_id": activity_id, "as_at": as_at,
+                "reason": f"journalled decision(s) {later} carry a time that cannot be "
+                          f"read, so whether they had been made by then is UNKNOWN"}
     if not events:
-        return {"determinable": False, "activity_id": activity_id, "as_at": at,
+        return {"determinable": False, "activity_id": activity_id, "as_at": as_at,
                 "reason": "no journalled decision at or before that time — the "
                           "binding is UNKNOWN then, which is not the same as unmapped"}
     last = events[-1]
-    return {"determinable": True, "activity_id": activity_id, "as_at": at,
+    return {"determinable": True, "activity_id": activity_id, "as_at": as_at,
             "factor_id": last.to_factor_id, "status": last.to_status,
             "basis": last.basis, "action": last.action, "decided_at": last.at,
             # The assuror's actual question is "who bound this, and when" — answering
