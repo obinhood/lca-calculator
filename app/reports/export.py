@@ -22,6 +22,7 @@ from xml.sax.saxutils import escape as _escape
 from sqlalchemy.orm import Session
 
 from ..services.csv_cells import cell as _cell
+from ..services.finite import sanitise as _sanitise
 from ..services.report_inputs import (ReportInputError, owned, read_inputs,
                                       require_finite_positive, require_one_of)
 
@@ -220,13 +221,19 @@ BUILDERS: Dict[str, Callable[[Session, int, dict], dict]] = {
 }
 
 
+def render(key: str, db: Session, organisation_id: int, inputs: dict) -> dict:
+    """The report `key` over parsed `inputs`, as its route, export and checklist all give
+    it: a figure in it that is not finite is null, and the report says why and is not
+    ready (services/finite.sanitise), so no document prints inf or files over it."""
+    return _sanitise(BUILDERS[key](db, organisation_id, inputs), document=True)
+
+
 def build_report(db: Session, organisation_id: int, key: str, params: dict) -> dict:
     """The report for `params` as its route would read them (a query string, values as
     strings or already typed), rendered by the route's own renderer."""
-    builder = BUILDERS.get(key)
-    if builder is None:
+    if key not in BUILDERS:
         raise KeyError(key)
-    return builder(db, organisation_id, read_inputs(key, params))
+    return render(key, db, organisation_id, read_inputs(key, params))
 
 
 def build_with_compliance(db: Session, organisation_id: int, key: str, params: dict) -> dict:
@@ -382,9 +389,9 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     # artefact a human actually files. Not `endswith("_ready")`: tcfd.py and pef.py
     # publish top-level SUB-verdicts (one criterion each), which must not drive the
     # banner for a whole document.
+    from ..services.filed_document import READINESS_KEYS
     ready = None
-    for k in ("disclosure_ready", "filing_ready", "report_ready", "declaration_ready",
-              "assessment_ready", "submission_ready", "ok"):
+    for k in READINESS_KEYS:
         if isinstance(payload.get(k), bool):
             ready = payload[k]
             break

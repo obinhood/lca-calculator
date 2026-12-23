@@ -74,6 +74,11 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     # symmetrically: it can only ever forgive a rounding-scale residual, never a real one
     # (1e-9 relative on a megatonne is a single kilogram).
     neutrality_tolerance_t = max(1e-9, abs(gross_t) * 1e-9)
+    if not all(math.isfinite(x) for x in (gross_t, applied_total, residual_t)):
+        # inf <= inf: an infinite residual passed an infinite tolerance "within tolerance".
+        blockers = blockers + [
+            "the gross, credited or residual tCO2e is not a finite number (infinite, or "
+            "not a number): no neutrality verdict can rest on it"]
     neutral = None if blockers else residual_t <= neutrality_tolerance_t
     # True only when the verdict RESTS on the tolerance — surfaced so an assurer can see
     # that the claim was decided within rounding rather than with room to spare.

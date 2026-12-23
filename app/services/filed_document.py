@@ -37,6 +37,12 @@ OWN_VERDICTS: Dict[str, Tuple[str, str, str]] = {
               "ARTICLE 22 CARBON INPUTS READY", "ARTICLE 22 CARBON INPUTS NOT READY"),
 }
 
+# The top-level keys a whole document's readiness is read by, first found wins (the PDF
+# banner, and `finite.sanitise` when a figure is lost). Not `endswith("_ready")`: tcfd and
+# pef publish top-level SUB-verdicts, one criterion each.
+READINESS_KEYS = ("disclosure_ready", "filing_ready", "report_ready", "declaration_ready",
+                  "assessment_ready", "submission_ready", "ok")
+
 _KINDS = ("blocker", "warning")
 
 

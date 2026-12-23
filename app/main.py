@@ -8,7 +8,7 @@ import pandas as pd
 from fastapi import (FastAPI, UploadFile, File, Depends, Query, Header, HTTPException,
                      Request, Response, Body)
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy.orm import Session
 
@@ -29,6 +29,8 @@ from .schemas import (
 )
 from .services import applicability
 from .services import finite as _finite
+# Every JSON body, a figure that is not finite included, is served: as null, with why.
+from .services.finite import JSONResponse
 from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJSON,
                                         narrative_keys as _narrative_keys)
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
@@ -48,7 +50,8 @@ from .reports.framework_guidance import (
     FRAMEWORKS, list_frameworks, with_guidance,
 )
 
-app = FastAPI(title="Carbon Footprint MVP", version="0.3.0")
+app = FastAPI(title="Carbon Footprint MVP", version="0.3.0",
+              default_response_class=JSONResponse)
 
 # Browser SPA (frontend/) runs on a different origin in dev; restrict to
 # localhost by default, override with ALLOWED_ORIGINS for deployments.
@@ -724,8 +727,8 @@ def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
     """The report `key` for this route's parsed inputs, from the one renderer that also
     serves its export and its checklist: those two read the same query string with this
     route's own declaration (`services.report_inputs.read_inputs`)."""
-    from .reports.export import BUILDERS
-    return BUILDERS[key](db, org.id, inputs)
+    from .reports.export import render
+    return render(key, db, org.id, inputs)
 
 
 @app.exception_handler(NotFoundForThisOrganisation)    # services.tenant_ids, before a write
@@ -1883,13 +1886,16 @@ def get_plain_report(run_id: Optional[int] = None,
                      org: Organisation = Depends(current_org),
                      db: Session = Depends(get_db)):
     s = summary(db, organisation_id=org.id, run_id=run_id)
-    lines = [f"Total (location-based): {s['total_co2e']:.2f} kgCO2e"]
+    kg, lost = _finite.kg, _finite.sanitise(s).get("non_finite_figures")
+    lines = [f"Total (location-based): {kg(s['total_co2e'])}"]
     if s.get("run"):
-        lines.append(f"Total (market-based):   {s.get('total_co2e_market', 0.0):.2f} kgCO2e")
+        lines.append(f"Total (market-based):   {kg(s.get('total_co2e_market', 0.0))}")
         lines.append(f"(run #{s['run']['id']}, {s['run']['gwp_set']}, {s['run']['created_at']})")
+    if lost:
+        lines.append("NOT STATED: " + lost["reason"])
     lines.append("\nBy scope:")
     for row in s["by_scope"]:
-        lines.append(f"  Scope {row['scope']}: {row['co2e']:.2f} kgCO2e")
+        lines.append(f"  Scope {row['scope']}: {kg(row['co2e'])}")
     # This renderer PRINTS the scope split, so it must print the caveat when part of that
     # split was guessed from an unrecognised category — otherwise the plain-text report is
     # the one place the assumption becomes invisible.
@@ -1901,7 +1907,7 @@ def get_plain_report(run_id: Optional[int] = None,
         lines.append("  " + _sa["note"])
     lines.append("\nBy category:")
     for row in s["by_category"]:
-        lines.append(f"  {row.get('category','?')}: {row.get('co2e',0.0):.2f} kgCO2e")
+        lines.append(f"  {row.get('category','?')}: {kg(row.get('co2e', 0.0))}")
     cov = s.get("coverage")
     if cov:
         lines.append(f"\nCoverage: {cov['coverage_pct']}% ({cov['coverage_basis']}); "

@@ -1,4 +1,4 @@
-"""Every number a write stores, and a run commits, is finite.
+"""Every number a write stores, a run commits, and a document renders is finite.
 
 Python floats admit inf and nan, and so does nearly every way in: FastAPI reads "inf" and
 "nan" as float query values, `json.loads` reads NaN and Infinity (and 1e400 as inf), and a
@@ -6,15 +6,19 @@ product or sum of finite figures overflows (1e308 L of diesel). No disclosure ca
 one and JSON cannot carry one (RFC 8259 §6). Starlette refuses to render it, so a stored
 inf made every read of it a 500, and SQLite stores a bound NaN as NULL, a silent nothing.
 
-Two gates over one rule (`math.isfinite`):
+Three gates over one rule (`math.isfinite`):
 - write: `number` and `loads` refuse the value, a 400 naming the field;
 - run: `guard_run` refuses a line, pool or ratio that is not finite as it is flushed, a
-  422 naming the activity, position or removal, so no such run is ever committed.
+  422 naming the activity, position or removal, so no such run is ever committed;
+- render: `sanitise` shows a figure that is not finite as null, says why, and marks the
+  document not ready; `JSONResponse` does it for any body that would have been a 500, so
+  a run stored before the guard existed is still served.
 """
 import json
 import math
 from typing import Any, List
 
+from fastapi.responses import JSONResponse as _StarletteJSON
 from sqlalchemy import Float, Text, event, inspect
 
 
@@ -66,6 +70,66 @@ def _walk(obj: Any, path: str, found: List[str]) -> Any:
     if isinstance(obj, (list, tuple)):
         return [_walk(v, f"{path}[{i}]", found) for i, v in enumerate(obj)]
     return obj
+
+
+def sanitise(payload: Any, *, document: bool = False) -> Any:
+    """`payload` unchanged when every figure in it is finite. Otherwise each figure that
+    is not is null, `non_finite_figures` says which and why, every whole-document verdict
+    that said ready says not ready, and a `document` (a report) carries the reason as a
+    blocker, so neither its JSON nor its PDF or CSV can be filed as if nothing was lost."""
+    found: List[str] = []
+    clean = _walk(payload, "", found)
+    if not found:
+        return payload
+    if not isinstance(clean, dict):
+        return clean
+    from .filed_document import OWN_VERDICTS, READINESS_KEYS
+    listed = ", ".join(found[:10]) + (" ..." if len(found) > 10 else "")
+    reason = (f"{len(found)} figure(s) are not finite numbers (infinite, or not a number) "
+              f"and are shown as null: {listed}. No such figure can be stated or filed: a "
+              f"run holding one predates the check that now refuses it, so compute a new "
+              f"run; otherwise correct the input it is computed from.")
+    clean["non_finite_figures"] = {"count": len(found), "paths": found[:100], "reason": reason}
+    for key in READINESS_KEYS + tuple(v[0] for v in OWN_VERDICTS.values()):
+        if clean.get(key) is True:
+            clean[key] = False
+    if document and isinstance(clean.get("blockers", []), list):
+        clean["blockers"] = list(clean.get("blockers") or []) + [reason]
+    return clean
+
+
+class JSONResponse(_StarletteJSON):
+    """Starlette's JSONResponse, except that a body holding a non-finite float is served
+    with it as null and the reason (`sanitise`) instead of failing as a 500; a body with a
+    top-level `blockers` list is a gated document, and carries the reason there too."""
+
+    def render(self, content: Any) -> bytes:
+        try:
+            return super().render(content)
+        except ValueError as exc:            # json.dumps(allow_nan=False)
+            if "Out of range float" not in str(exc):
+                raise
+            gated = isinstance(content, dict) and isinstance(content.get("blockers"), list)
+            return super().render(sanitise(content, document=gated))
+
+
+_PROSE = {"t": (".3f", "tCO2e"), "kWh": (".0f", "kWh")}
+
+
+def shown(value, unit: str) -> str:
+    """A figure in a sentence, as the report printed it ("0.013 tCO2e", "50 kWh"), or "not
+    a finite number" where it is infinite or not a number: never "inf tCO2e"."""
+    spec, label = _PROSE[unit]
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return f"{value:{spec}} {label}"
+    return "not a finite number"
+
+
+def kg(value) -> str:
+    """A figure for plain text, in kgCO2e, or that it is not stated: None, inf or nan."""
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return f"{value:.2f} kgCO2e"
+    return "not stated (not a finite number)" if value is not None else "not stated"
 
 
 class NonFiniteRun(Exception):
