@@ -112,6 +112,26 @@ def test_a_cbam_line_whose_embedded_emissions_overflow_is_unresolvable_with_the_
     assert out.status_code == 200 and _inf_tokens(out.text) == []
 
 
+def test_the_cbam_blocker_names_why_its_lines_are_unresolvable(fenv):
+    """It said "(no emissions basis or unparseable import date)" for a line whose basis
+    is there and whose date parses, and whose embedded emissions overflow. The control
+    varies the cause: CN 99999999 has no default value and the line no verified actuals."""
+    _cbam(fenv, 1e308)
+    rep = body(fenv.c.get("/reports/cbam", headers=fenv.hdr, params={"year": 2026}))
+    said = [b for b in rep["blockers"] if "unresolvable" in b]
+    assert said == ["1 goods line(s) unresolvable (embedded emissions that are not a "
+                    "finite number): each line's reason is in line_errors"], rep["blockers"]
+    r = fenv.c.post("/cbam/goods", headers=fenv.hdr, params={
+        "cn_code": "99999999", "quantity_tonnes": 10, "origin_country": "CN",
+        "import_date": "2026-03-01"})
+    assert r.status_code == 200, r.text
+    rep = body(fenv.c.get("/reports/cbam", headers=fenv.hdr, params={"year": 2026}))
+    said = [b for b in rep["blockers"] if "unresolvable" in b]
+    assert said == ["2 goods line(s) unresolvable (embedded emissions that are not a "
+                    "finite number; no emissions basis): each line's reason is in "
+                    "line_errors"], rep["blockers"]
+
+
 def _position(e, outstanding, denominator):
     """At 100 t of Scope 1 and data-quality score 5. Each figure below finances more kg
     than a float holds, so POST /finance/positions now refuses it: the position is one
