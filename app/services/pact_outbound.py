@@ -40,6 +40,11 @@ delivery of that SAME answer (same CloudEvents id, same bytes) with a fresh retr
 and a fresh 72-hour window. So a 200 always means an answer is queued or was delivered:
 never "acknowledged, and nothing will ever be sent".
 
+A resend is checked first, like any event (`pact_host.validate_event`): one that fails a
+check is refused with 400 and re-arms nothing, even if its request was accepted before the
+check existed. Section 5.8 makes an invalid event a 4xx, and no request data is kept to
+tell it from a new malformed event under that id. Corrected, the resend re-arms as usual.
+
 ABANDONED AFTER 72 HOURS
 ------------------------
 Section 5.8 says a data owner SHOULD abandon an event 72 hours after it was triggered.

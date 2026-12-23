@@ -3889,7 +3889,11 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       was already delivered. Resending the same request (same `id`, same client) is
       acknowledged again with 200 and is NOT answered a second time — except that if
       delivery of its answer had been given up on, the resend re-arms delivery of that
-      same answer (same CloudEvents `id`, same bytes).
+      same answer (same CloudEvents `id`, same bytes). A resend is checked first, like
+      any event: one that fails a check is answered `400` and re-arms nothing, even when
+      the request it repeats was accepted before that check existed (a validity bound
+      given as a date with no time, say). Resent under the same `id` with the field
+      corrected, it re-arms that same answer.
     * The answer is POSTed ASYNCHRONOUSLY, by a separate delivery worker, to the events
       URL the data owner configured for YOUR client (`PUT /pact/clients/{id}/recipient`)
       — never to the event's `source` or any other address taken from the event. The

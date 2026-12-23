@@ -14,12 +14,13 @@ And a status list was narrowed to its first element, so a footprint whose status
 one was left out of an answer that read as complete.
 """
 import json
+import re
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import main as main_mod
-from app.models import PactClient
+from app.models import PactClient, PactOutboundEvent
 from app.services import pact_outbound as O
 from app.services.pact_host import EVENT_TYPES, validate_event
 from tests.pact_outbound_util import env, _bearer, _configure, _rows, _send  # noqa: F401
@@ -236,3 +237,56 @@ def test_the_service_refuses_unvalidated_filters_and_writes_nothing(three):
     assert (out["accepted"], out.get("code")) == (False, "BadRequest"), out
     assert "data.validOn" in out["message"]
     assert _rows(three) == []
+
+
+# --- a resend is an event like any other ----------------------------------------------------
+
+def _row_state(env) -> dict:
+    """Every column of the one outbox row there is."""
+    (row,) = _rows(env)
+    return {c.name: getattr(row, c.name) for c in PactOutboundEvent.__table__.columns}
+
+
+def test_a_refused_resend_re_arms_nothing_and_a_corrected_one_re_arms_the_same_answer(three):
+    """A request accepted before its filters were checked (a date-only `validOn` was, and
+    was compared as text), whose answer died, resent unchanged. It is an invalid event, and
+    section 5.8: a host "MUST validate the event and return an HTTP 4xx status code if the
+    event is invalid". So it is refused, and its dead answer is left exactly as it was. No
+    request data is kept: the row is all the host has of either request, so it cannot tell
+    this resend from a new malformed event reusing the id, and to acknowledge one would be
+    to acknowledge both. Resent with the bound corrected, under the same id, it re-arms
+    that same answer, as any resend does."""
+    pid = three["docs"][1]["productIds"][0]
+    r, _ = _ask(three, {"productId": [pid], "validOn": "2026-06-01T00:00:00Z"}, "old-1")
+    assert r.status_code == 200, r.text
+    three["db"].query(PactOutboundEvent).update(
+        {PactOutboundEvent.status: "dead",
+         PactOutboundEvent.closed_at: "2027-03-01T11:00:00Z"})
+    three["db"].commit()
+    dead = _row_state(three)
+
+    r, _ = _ask(three, {"productId": [pid], "validOn": "2026-06-01"}, "old-1")
+    assert r.status_code == 400, f"HTTP {r.status_code} {r.text[:80]!r}"
+    assert r.json()["code"] == "BadRequest" and "data.validOn" in r.json()["message"]
+    assert _row_state(three) == dead, "a refused resend changed the answer it repeats"
+
+    r, _ = _ask(three, {"productId": [pid], "validOn": "2026-06-01T00:00:00Z"}, "old-1")
+    assert r.status_code == 200, r.text
+    again = _row_state(three)
+    assert (again["status"], again["closed_at"]) == ("pending", None)
+    assert [again[k] for k in ("id", "event_id", "payload")] == \
+        [dead[k] for k in ("id", "event_id", "payload")]
+
+
+def test_the_contract_a_partner_reads_says_a_refused_resend_re_arms_nothing(three):
+    """`POST /3/events`'s description is what a partner integrates against, served in the
+    OpenAPI document. It promised that resending a request re-arms its dead answer, with no
+    word of a resend that a check refuses: one accepted before the check, resent unchanged."""
+    r = three["client"].get("/openapi.json")
+    assert r.status_code == 200, r.text
+    text = " ".join(r.json()["paths"]["/3/events"]["post"]["description"].split())
+    resend = text[text.index("Resending the same request"):]
+    assert re.match(r".{0,400}?A resend is checked first, like any event: one that fails a "
+                    r"check is answered `400` and re-arms nothing", resend), resend[:700]
+    assert re.search(r"Resent under the same `id` with the field corrected, it re-arms "
+                     r"that same answer", resend), resend[:700]
