@@ -67,7 +67,9 @@ DECLARED_UNIT_MAP = {
     "ton kilometer": "tkm",
     "square meter": "m**2",
     "hour": "hour",
-    "megabit second": "Mb*s",
+    # A data quantity times a time. "Mb" is the megabarn, an AREA, to pint: "Mb*s" refused
+    # every data-transfer activity and priced a square-metre-second as 1e22 of the unit.
+    "megabit second": "Mbit*s",
     # A count, not a physical dimension: pint cannot convert it to anything else,
     # so an activity must be recorded in exactly this unit to match. That is
     # correct behaviour — "3 pieces" and "3 kg" are not interchangeable — but it

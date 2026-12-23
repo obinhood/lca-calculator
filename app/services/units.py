@@ -42,11 +42,21 @@ class QuantityError(UnitConversionError):
 
 
 def _build_registry() -> pint.UnitRegistry:
-    ureg = pint.UnitRegistry()
+    # Every definition below is deliberate, the one redefinition included, so pint is not
+    # asked to log a warning about it in every process that imports this module.
+    ureg = pint.UnitRegistry(on_redefinition="ignore")
     # Transport activity units are absent from pint's default registry.
     ureg.define("passenger = [passenger]")
     ureg.define("pkm = passenger * kilometer = passenger_kilometer")
     ureg.define("tkm = metric_ton * kilometer = tonne_kilometer")
+    # pint defines the bit as dimensionless, so a data quantity had no dimension of its
+    # own: an hour converted to "Mbit*s" (a PACT declared unit, megabit second) as 0.0036
+    # of one, silently. Information is a base dimension here, and the cache of the units
+    # pint derived from the old bit (byte, B, baud, bps) is rebuilt, so that 1 GB*s is
+    # 8000 Mbit*s and neither an hour nor an area-time converts to a data quantity
+    # (tests/test_pact_footprint_as_specified.py). pint 0.24.4, as pinned.
+    ureg.define("bit = [information]")
+    ureg._build_cache()
     return ureg
 
 
