@@ -12,8 +12,10 @@ character, never on what was wrong:
   past Latin-1      `destination_refused`, blaming the EVENT URL for the token
 
 Now each is `token_response_invalid`: configuration, the row undeliverable, nothing sent,
-the reason naming what the token held (never the token), and the row released by a
-re-PUT once the partner issues tokens that can be sent. A visible-ASCII token outside
+the reason naming what the token held (never the token) and what releases the row once
+the partner issues tokens that can be sent: a re-save of the endpoint and a requeue (a
+notice is also revived by the partner's next read after the re-save). The reason used to
+say a re-PUT alone released it, which released nothing (pact-3). A visible-ASCII token outside
 RFC 6750's narrower b64token still goes: refusing one a partner's server accepts would
 stop deliveries that work. The worker really runs, and one test sends its event leg
 through the production transport to a local TLS listener.
@@ -39,8 +41,10 @@ TOK = "tok-sentinel-9c2a"                   # inside every bad token: must never
 LATER = NOW + timedelta(minutes=5)
 FIX = ("it issued a token that cannot be sent, so the event was not sent: the partner's "
        "token endpoint must issue visible-ASCII tokens (RFC 6750 section 2.1); once it "
-       "does, or token_url is corrected, PUT /pact/clients/{client_id}/recipient again "
-       "to release what it held")
+       "does, or token_url is corrected, re-save the endpoint (PUT "
+       "/pact/clients/{client_id}/recipient) and requeue the row (POST "
+       "/pact/outbox/{id}/requeue); a notice is also revived by the partner's next read "
+       "after the re-save")
 
 BAD = {
     "crlf-then-header": (f"{TOK}\r\nX-Injected: 1", "a line break and a space"),
@@ -131,9 +135,35 @@ def test_through_the_real_transport_the_partner_receives_nothing(env, cert, serv
     assert t.calls == [TOKEN_URL] and seen["heads"] == []
 
 
-# --- released by a re-PUT once the partner issues tokens that can be sent ------------------
+# --- released as the reason says, once the partner issues tokens that can be sent ---------
 
-def test_a_held_notice_is_released_by_a_re_put_and_then_delivered(env, monkeypatch):
+@pytest.mark.parametrize("kind", ["answer", "notice"])
+def test_doing_exactly_what_the_reason_says_delivers_the_row(env, monkeypatch, kind):
+    """Re-save the endpoint, requeue the row, and the next run sends it. The reason used
+    to promise that the re-PUT alone released the row; it released nothing, and an answer
+    the partner already had a 200 for would never be asked for again."""
+    if kind == "answer":
+        _queued(env)                                         # a RequestFulfilledEvent
+        (row,) = _rows(env)
+    else:
+        assert _configure(env).status_code == 200
+        _d0, _n, row = _held_notice(env)
+    assert _deliver(env, Partner(_body(BAD["space"][0])))["undeliverable"] == 1
+    died = _state(env, row.id)
+    assert died["last_error"].endswith(FIX)
+    assert "again to release what it held" not in died["last_error"]
+    monkeypatch.setattr(O, "utcnow", lambda: LATER)
+    assert _configure(env).status_code == 200                # "re-save the endpoint"
+    assert _state(env, row.id) == died                       # which alone moves nothing
+    r = env["client"].post(f"/pact/outbox/{row.id}/requeue", headers=env["hdr"])
+    assert r.status_code == 200 and r.json()["status"] == "pending", r.text  # "requeue"
+    ok = Partner(_body("fixed-token"))
+    assert _deliver(env, ok, now=LATER)["delivered"] == 1
+    assert ok.calls[1]["headers"]["Authorization"] == "Bearer fixed-token"
+
+
+def test_a_held_notice_is_revived_by_a_read_after_a_re_save_and_then_delivered(
+        env, monkeypatch):
     assert _configure(env).status_code == 200
     d0, _n, row = _held_notice(env)
     assert _deliver(env, Partner(_body(BAD["crlf-then-header"][0])))["undeliverable"] == 1
