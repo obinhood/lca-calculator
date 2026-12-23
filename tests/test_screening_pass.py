@@ -1,0 +1,236 @@
+"""A screen is recorded as a pass, and a run's statement says what it was judged against.
+
+UNC-08: the materiality the preparer screened at is the one the register and the run's
+frozen statement use. UNC-09: a run never screened, or computed after its data changed,
+says so, where it used to freeze the statement of a clean screen. Driven through the real
+routes over the real migration (tests/screening_env.py), with electricity at 0.2 kg/kWh.
+"""
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from app import main as main_mod
+from app.services.screening import SCREENING_VERSION
+from tests.screening_env import (  # noqa: F401  (fixtures)
+    ELEC, activity_ids, alembic, client, findings, migrated, org, run, screen, statement,
+    upload,
+)
+
+SITE_AND_COPIES = [("2025-01-15", "electricity", "Site", 8000),
+                   ("2025-02-15", "electricity", "Feb invoice", 100),
+                   ("2025-02-15", "electricity", "Feb invoice", 100)]
+
+
+# --- UNC-08: the screen's thresholds are the register's and the run's -----------------
+
+@pytest.mark.parametrize("pct,floor,exceeds", [(1.0, 0.1, True), (5.0, 0.25, False)])
+def test_the_preparers_materiality_reaches_the_register_and_the_run(client, migrated,
+                                                                    pct, floor, exceeds):
+    """(8000 + 2 x 100) kWh x 0.2 = 1640 kg of inventory; the extra copy is 100 x 0.2 =
+    20 kg. Screened at 1%, materiality is 16.4 kg and 20 kg exceeds it; at 5% (the
+    control, which varies only the threshold screened at) it is 82 kg and does not."""
+    hdr, _ = org(client, f"U8 screened at {pct}")
+    upload(client, hdr, SITE_AND_COPIES)
+    materiality = 1640 * pct / 100
+    out = screen(client, hdr, materiality_pct=pct, trivial_floor_pct=floor)
+    for led in (out["misstatement_ledger"], findings(client, hdr)[0]["misstatement_ledger"]):
+        assert (led["materiality_pct"], led["trivial_floor_pct"]) == (pct, floor)
+        assert led["materiality_kg"] == pytest.approx(materiality)
+        assert led["accumulated_uncorrected_effect_kg"] == pytest.approx(100 * ELEC)
+        assert led["exceeds_materiality"] is exceeds
+
+    res = run(client, hdr)
+    assert res["total_co2e"] == pytest.approx(8200 * ELEC)
+    st = statement(client, hdr, res["run"]["id"])
+    assert st["statement"]["materiality_pct"] == pct
+    assert st["statement"]["materiality_kg"] == pytest.approx(materiality)
+    assert st["statement"]["exceeds_materiality"] is exceeds
+    blocker = (f"misstatement of 20.0 kgCO2e exceeds the {pct}% materiality threshold "
+               f"({materiality:.1f} kgCO2e)")
+    assert any(blocker in b for b in st["blockers"]) is exceeds, st["blockers"]
+    assert st["statement"].get("trivial_floor_pct") == floor
+
+
+def test_the_latest_screen_sets_the_thresholds(client, migrated):
+    """Screened at 1%, then at 2% (neither the 5% default): the register reads 2%, so
+    1640 x 0.02 = 32.8 kg, which the 20 kg copy does not exceed, and the run agrees."""
+    hdr, _ = org(client, "U8 rescreened")
+    upload(client, hdr, SITE_AND_COPIES)
+    screen(client, hdr, materiality_pct=1.0, trivial_floor_pct=0.1)
+    screen(client, hdr, materiality_pct=2.0, trivial_floor_pct=0.2)
+    led = findings(client, hdr)[0]["misstatement_ledger"]
+    assert (led["materiality_pct"], led["trivial_floor_pct"]) == (2.0, 0.2)
+    assert led["materiality_kg"] == pytest.approx(32.8)
+    assert led["exceeds_materiality"] is False
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])["statement"]
+    assert (st["materiality_pct"], st["materiality_kg"]) == (2.0, pytest.approx(32.8))
+    assert st.get("trivial_floor_pct") == 0.2
+
+
+# --- UNC-09: every screen is a pass, and a run says whether its data was screened -----
+
+def test_every_screen_records_a_pass(client, migrated):
+    hdr, oid = org(client, "U9 passes")
+    upload(client, hdr, SITE_AND_COPIES)
+    first = screen(client, hdr, materiality_pct=2.0, trivial_floor_pct=0.1)
+    second = screen(client, hdr)
+    p, q = first.get("screening_pass"), second.get("screening_pass")
+    assert p is not None and q is not None, sorted(first)
+    assert q["id"] > p["id"]
+    assert (p["screened_at"], p["materiality_pct"], p["trivial_floor_pct"]) == \
+        (first["screened_at"], 2.0, 0.1)
+    assert p["activities_screened"] == 3 and p["screening_version"] == SCREENING_VERSION
+    s = migrated()
+    try:
+        top = s.execute(text("SELECT MAX(id) FROM activities WHERE organisation_id = :o"),
+                        {"o": oid}).scalar()
+        passes = s.execute(text("SELECT COUNT(*) FROM screening_passes "
+                                "WHERE organisation_id = :o"), {"o": oid}).scalar()
+    finally:
+        s.close()
+    assert p["max_activity_id"] == top and passes == 2
+
+
+def test_a_run_never_screened_says_its_data_was_not_screened(client, migrated):
+    """A duplicate and a -400 kWh row, never screened. The statement used to read as a
+    clean screen: no blocker, no warning, screened_at null, findings_total 0."""
+    hdr, _ = org(client, "U9 never screened")
+    upload(client, hdr, SITE_AND_COPIES + [("2025-03-15", "electricity", "Refund", -400)])
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])
+    assert any("no screening pass was recorded" in w for w in st["warnings"]), st
+    assert st["statement"]["screened_at"] is None
+    assert st["statement"]["screening_pass_id"] is None
+    assert st["statement"]["screened_against_run_data"] is None
+
+
+def test_a_clean_screen_is_a_fact_on_the_run(client, migrated):
+    """The control: screened clean, data unchanged. The statement names the pass, says
+    the run's data is the data screened, and carries no warning about either."""
+    hdr, _ = org(client, "U9 screened clean")
+    upload(client, hdr, [("2025-01-15", "electricity", "Site", 8000)])
+    out = screen(client, hdr)
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])
+    assert st["blockers"] == [] and st["warnings"] == []
+    assert st["statement"]["screened_at"] == out["screened_at"]
+    assert st["statement"].get("screened_against_run_data") is True, st["statement"]
+    assert st["statement"]["screening_pass_id"] == out["screening_pass"]["id"]
+    assert (st["statement"]["activities_screened"], st["statement"]["activities_at_freeze"]) \
+        == (1, 1)
+
+
+def _declare_window(c, hdr, aid):
+    r = c.post("/activities/coverage_window", headers=hdr, params={
+        "coverage_start": "2025-01-01", "coverage_end": "2025-01-31",
+        "activity_ids": str(aid)})
+    assert r.status_code == 200, r.text
+
+
+def _declare_series(c, hdr, aid):
+    r = c.post("/activities/series_key", headers=hdr,
+               params={"series_key": "site-meter", "activity_ids": str(aid)})
+    assert r.status_code == 200, r.text
+
+
+def _delete(c, hdr, aid):
+    assert c.delete(f"/activities/{aid}", headers=hdr).status_code == 200
+
+
+def _upload_more(c, hdr, aid):
+    upload(c, hdr, [("2025-03-15", "electricity", "Refund", -400)], fname="later.csv")
+
+
+@pytest.mark.parametrize("change,stale,count", [
+    (_upload_more, True, 3),          # a row added: the -400 kWh the screen never saw
+    (_declare_window, True, 2),       # a column the screen reads (the window) changed
+    (_delete, True, 1),               # a row deleted
+    (_declare_series, False, 2),      # the control: a column the screen never reads
+])
+def test_a_run_after_its_data_changed_says_it_was_not_screened(client, migrated, change,
+                                                               stale, count):
+    hdr, oid = org(client, f"U9 stale {change.__name__}")
+    upload(client, hdr, [("2025-01-15", "electricity", "Site", 8000),
+                         ("2025-02-15", "electricity", "Feb bill", 900)])
+    out = screen(client, hdr)
+    change(client, hdr, activity_ids(migrated, oid)[-1])
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])
+    warned = [w for w in st["warnings"] if "after the screening pass of" in w]
+    assert bool(warned) is stale, st["warnings"]
+    assert st["statement"].get("screened_against_run_data") is (not stale)
+    assert (st["statement"]["activities_screened"], st["statement"]["activities_at_freeze"]) \
+        == (2, count)
+    if stale:
+        assert f"({2} activities screened; {count} when this run was computed)" in warned[0]
+        assert out["screened_at"] in warned[0]
+
+
+# --- the version stamp: a statement frozen before scr-v2 is read exactly as it was ----
+
+def test_a_statement_frozen_at_scr_v1_reads_as_it_did_after_the_migration(tmp_path):
+    """Planted at the previous revision, as the old code froze it, then migrated: the
+    report is the scr-v1 one, key for key, and no pass warning is added to a filed run
+    (its evidence pack hashes this section). A finding created before the history kept
+    reads None, not [], and the pass table starts empty: nothing is invented."""
+    path = tmp_path / "v1.db"
+    alembic(path, "upgrade", "c96455801a7e")
+    engine = create_engine(f"sqlite:///{path}")
+    with engine.begin() as c:
+        c.execute(text("INSERT INTO organisations (id, name, api_key_hash, "
+                       "api_key_revoked) VALUES (1, 'Legacy', :h, 0)"),
+                  {"h": main_mod._hash_key("legacykey")})
+        c.execute(text("INSERT INTO activities (id, organisation_id, date, category, "
+                       "quantity, unit) VALUES (1, 1, '2025-01-15', 'electricity', 5, "
+                       "'kWh')"))
+        c.execute(text("INSERT INTO calculation_runs (id, organisation_id, status, "
+                       "total_co2e, screening_version) VALUES (1, 1, 'complete', 1.0, "
+                       "'scr-v1')"))
+        c.execute(text(
+            "INSERT INTO run_screening_statements (run_id, screening_version, screened_at, "
+            "findings_total, findings_open, findings_corrected, findings_accepted, "
+            "open_blocking, accumulated_uncorrected_effect_kg, uncorrected_unquantifiable, "
+            "materiality_kg, materiality_pct, exceeds_materiality, frozen_at) VALUES "
+            "(1, 'scr-v1', NULL, 1, 1, 0, 0, 0, 0.0, 0, 3.0, 5.0, 0, '2026-11-01T00:00:00')"))
+        c.execute(text(
+            "INSERT INTO activity_findings (organisation_id, activity_id, "
+            "related_activity_ids, finding_key, check_code, severity, status, expectation, "
+            "threshold, observed, effect_quantifiable, screening_version) VALUES (1, 1, "
+            "'[1]', 'k1', 'zero_on_metered_category', 'informational', 'open', 'e', 't', "
+            "'o', 1, 'scr-v1')"))
+    engine.dispose()
+    alembic(path, "upgrade", "head")
+
+    engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+    Session = sessionmaker(bind=engine)
+
+    def override():
+        s = Session()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    main_mod.app.dependency_overrides[main_mod.get_db] = override
+    try:
+        c = TestClient(main_mod.app)
+        hdr = {"X-API-Key": "legacykey"}
+        r = c.get("/reports/screening", headers=hdr, params={"run_id": 1})
+        assert r.status_code == 200, r.text
+        report = r.json()
+        listed = c.get("/activities/findings", headers=hdr).json()["findings"]
+    finally:
+        main_mod.app.dependency_overrides.pop(main_mod.get_db, None)
+    assert [f.get("disposition_history", "absent") for f in listed] == [None]
+    with engine.connect() as conn:
+        passes = conn.execute(text("SELECT COUNT(*) FROM screening_passes")).scalar()
+    engine.dispose()
+    assert report == {
+        "assessable": True, "legacy": False, "blockers": [],
+        "warnings": ["1 finding(s) were still open and undispositioned when this run was "
+                     "computed"],
+        "statement": {
+            "screening_version": "scr-v1", "screened_at": None, "findings_total": 1,
+            "findings_open": 1, "findings_corrected": 0, "findings_accepted": 0,
+            "open_blocking": 0, "accumulated_uncorrected_effect_kg": 0.0,
+            "uncorrected_unquantifiable": 0, "materiality_kg": 3.0, "materiality_pct": 5.0,
+            "exceeds_materiality": False, "frozen_at": "2026-11-01T00:00:00"}}
+    assert passes == 0

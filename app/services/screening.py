@@ -61,8 +61,9 @@ from ..models import ActivityFinding, ActivityRecord, EmissionFactor
 
 # The version of the screening STATEMENT a run freezes, and of the ledger it carries. scr-v2
 # (December 2026): duplicate groups cost every copy beyond the first, one set of rows is
-# accumulated once, and a re-detected correction re-opens (services/screening_rules.py).
-# A run frozen at scr-v1 keeps its statement.
+# accumulated once, a re-detected correction re-opens, and a run freezes the screening pass
+# its ledger was judged against (services/screening_rules.py, screening_pass.py). A run
+# frozen at scr-v1 keeps its statement, and completeness() reads it exactly as before.
 SCREENING_VERSION = "scr-v2"
 # What a finding's KEY is hashed with. Deliberately not bumped with the statement: every
 # key would change, every finding would be superseded and created again, and each
@@ -347,8 +348,13 @@ def screen(db: Session, organisation_id: int, *,
     gone away is marked superseded rather than deleted. ISAE 3410 para 69 forbids
     discarding engagement documentation, and a register that silently drops
     cleared items cannot answer "what did you know on the day you signed".
+
+    Every call records a screening pass (services/screening_pass.py): when it ran, the
+    thresholds it applied, and a fingerprint of the data it read. A clean screen is
+    thereby a fact, and the ledger is read at this materiality until the next screen.
     """
     from .calc import _utcnow_iso
+    from . import screening_pass
     from .screening_rules import finding_effect, reopen
     now = now or _utcnow_iso()
 
@@ -426,6 +432,8 @@ def screen(db: Session, organisation_id: int, *,
             row.status = "superseded"
             superseded += 1
 
+    screening_pass.record(db, organisation_id, now=now, materiality_pct=materiality_pct,
+                          trivial_floor_pct=trivial_floor_pct)
     db.commit()
     return summary(db, organisation_id,
                    materiality_pct=materiality_pct,
@@ -439,16 +447,25 @@ def screen(db: Session, organisation_id: int, *,
 
 
 def summary(db: Session, organisation_id: int, *,
-            materiality_pct: float = DEFAULT_MATERIALITY_PCT,
-            trivial_floor_pct: float = DEFAULT_TRIVIAL_FLOOR_PCT) -> dict:
+            materiality_pct: Optional[float] = None,
+            trivial_floor_pct: Optional[float] = None) -> dict:
     """The misstatement ledger: what was found, what was cleared, what remains.
 
     The figure that matters is `accumulated_uncorrected_effect_kg` — ISAE 3410
     para 51(b) has the practitioner revise the plan when accumulated misstatements
     approach materiality, and ISSA 5000 para 160 requires the same evaluation. A
     platform that hands that total over pre-computed has removed real fieldwork.
+
+    Evaluated at the thresholds of the latest screening pass, the preparer's own, unless
+    the caller names others; the defaults only where no pass was ever recorded.
     """
+    from . import screening_pass
     from .screening_rules import accumulated_effect
+    last = screening_pass.latest(db, organisation_id)
+    if materiality_pct is None:
+        materiality_pct = last.materiality_pct if last else DEFAULT_MATERIALITY_PCT
+    if trivial_floor_pct is None:
+        trivial_floor_pct = last.trivial_floor_pct if last else DEFAULT_TRIVIAL_FLOOR_PCT
     rows = db.query(ActivityFinding).filter(
         ActivityFinding.organisation_id == organisation_id).order_by(
         ActivityFinding.id).all()
@@ -481,6 +498,7 @@ def summary(db: Session, organisation_id: int, *,
 
     return {
         "screening_version": SCREENING_VERSION,
+        "screening_pass": screening_pass.view(last),
         "findings_total": len(live),
         "by_status": dict(by_status),
         "by_severity": dict(by_severity),
@@ -503,7 +521,8 @@ def summary(db: Session, organisation_id: int, *,
                     "larger effect counts, not both, and an overlapping window between "
                     "two copies of one duplicate group is not counted again, the "
                     "group's effect (every copy beyond the first) already being them. "
-                    "Mirrors ISAE 3410 "
+                    "Materiality and the trivial floor are those of the latest "
+                    "screening pass. Mirrors ISAE 3410 "
                     "paras 50-56 / ISSA 5000 paras 153-161.",
         },
         "open_blocking": len(blocking_open),
@@ -542,7 +561,10 @@ def completeness(db: Session, run) -> dict:
     A run frozen before screening existed returns the LEGACY branch and is never
     retroactively blocked — the same anti-cliff rule the residual-mix and Scope 3
     temporal gates use. A NULL version means "this predates the requirement", and
-    it is never back-filled.
+    it is never back-filled. A statement frozen at scr-v1 is read exactly as it was,
+    so its evidence pack keeps its content hash; from scr-v2 the statement also says
+    which screening pass it was judged against and whether the run's data is the data
+    that pass screened, and warns when there was none or it is not.
     """
     from ..models import RunScreeningStatement
     version = getattr(run, "screening_version", None)
@@ -585,6 +607,11 @@ def completeness(db: Session, run) -> dict:
         warnings.append(
             f"{st.findings_open} finding(s) were still open and undispositioned when "
             f"this run was computed")
+    extra = {}
+    if st.screening_version != "scr-v1":
+        from .screening_pass import statement_checks
+        more, extra = statement_checks(st)
+        warnings.extend(more)
 
     return {"assessable": True, "legacy": False, "blockers": blockers,
             "warnings": warnings,
@@ -602,7 +629,7 @@ def completeness(db: Session, run) -> dict:
                 "materiality_pct": st.materiality_pct,
                 "exceeds_materiality": st.exceeds_materiality,
                 "frozen_at": st.frozen_at,
-            }}
+            } | extra}
 
 
 def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
@@ -615,17 +642,19 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
     trade from "failing soft is only defensible when something is counting". The
     blockers are reported at DISCLOSURE time by completeness(), where a reader can
     see both the figure and the reason to doubt it.
+
+    The ledger is evaluated at the latest screening pass's materiality, and the pass is
+    frozen beside a fingerprint of the data the run was computed from
+    (services/screening_pass.py). `screened_at` is the pass's time, NULL when none was
+    ever recorded: it was the newest finding's detection time, so a clean screen had none.
     """
     from ..models import RunScreeningStatement
+    from . import screening_pass
     s = summary(db, organisation_id)
     led = s["misstatement_ledger"]
-    latest = db.query(ActivityFinding).filter(
-        ActivityFinding.organisation_id == organisation_id).order_by(
-        ActivityFinding.detected_at.desc()).first()
     db.add(RunScreeningStatement(
         run_id=run.id,
         screening_version=SCREENING_VERSION,
-        screened_at=(latest.detected_at if latest else None),
         findings_total=s["findings_total"],
         findings_open=s["by_status"].get("open", 0),
         findings_corrected=s["by_status"].get("corrected", 0),
@@ -635,8 +664,11 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
         uncorrected_unquantifiable=led["uncorrected_unquantifiable"],
         materiality_kg=led["materiality_kg"],
         materiality_pct=led["materiality_pct"],
+        trivial_floor_pct=led["trivial_floor_pct"],
         exceeds_materiality=bool(led["exceeds_materiality"]),
-        frozen_at=now))
+        frozen_at=now,
+        **screening_pass.freeze_fields(db, organisation_id,
+                                       screening_pass.latest(db, organisation_id))))
     run.screening_version = SCREENING_VERSION
 
 
