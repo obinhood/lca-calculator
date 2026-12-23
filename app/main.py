@@ -3895,8 +3895,9 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       hours after the first) when your endpoint answers 408, 429 or 5xx or cannot be
       reached; a 401 is answered with one resend under a freshly issued token; any other
       4xx from your events endpoint ends delivery. Your TOKEN endpoint refusing the token
-      request (any 4xx but 408 and 429) does not: no event was sent, and the token is not
-      per event, so it is filed as a configuration for the data owner to correct. A
+      request (any 4xx but 408 and 429) does not: the token is not per event — it is
+      asked for before the event is sent, or anew after a 401 — so it is filed as a
+      configuration for the data owner to correct. A
       redirect (3xx) is NOT followed: it too is filed as a configuration for the data
       owner to correct — the data owner sees only the scheme and host of your
       `Location`, never its path or query. Once the data owner has re-saved your

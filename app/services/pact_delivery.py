@@ -38,10 +38,12 @@ CLASSIFICATION (an HTTP status at the token or event stage)
                               Recorded: status, media type, length and what was missing,
                               NEVER the body or a token (pact_tokens.read_token_response).
   408, 429, 5xx               retry, on BACKOFF_SECONDS
-  401 at the event stage      fresh token, one more send; 401 again -> `undeliverable`
-  any other 4xx at the token  `undeliverable`. No event has been sent, and the token is
-  stage                       fetched per recipient, not per event: nothing the token
-                              endpoint refuses is the event. 400 or 401
+  401 at the event stage      fresh token, one more send; 401 again -> `undeliverable`. If
+                              that fresh token fails, its reason starts by saying the
+                              events endpoint answered 401: that event WAS sent.
+  any other 4xx at the token  `undeliverable`. The token is fetched per recipient, not per
+  stage                       event: nothing the token endpoint refuses is the event, which
+                              was not sent (or, after a 401, not sent again). 400 or 401
                               (`credentials_rejected`): the recipient refuses the
                               credentials it issued. Any other (`token_endpoint_refused`):
                               almost always a token_url that names nothing (404, 405). No
@@ -143,6 +145,10 @@ HOLD_RECHECK_SECONDS = 900          # a held row (organisation revoked) is re-ch
 # The `endpoint_version` an attempt records when no recipient endpoint is configured. Every
 # endpoint's `config_version` is 1 or more, so any endpoint configured since differs.
 NO_ENDPOINT_VERSION = 0
+# What a token-stage reason says of the event. The token is fetched before the event is
+# sent — except the fresh one asked for after the events endpoint's 401 (`_attempt`).
+NOT_SENT, NOT_SENT_AGAIN = "so the event was not sent", "so the event was not sent again"
+AFTER_401 = "events endpoint answered 401, so a fresh token was requested: "
 HELD_REASON = ("held, nothing sent: this organisation's access is revoked (POST "
                "/organisations/revoke_key). It goes once that is lifted, or is abandoned "
                "72 hours after acceptance.")
@@ -174,19 +180,19 @@ class _Stop(Exception):
         self.detail, self.status_code = detail, status_code
 
 
-def _http_stop(stage: str, resp, request_url: str) -> _Stop:
+def _http_stop(stage: str, resp, request_url: str, unsent: str = NOT_SENT) -> _Stop:
     code = resp.status
     if stage == "token" and isinstance(code, int) and 400 <= code <= 499 \
             and classify_status(code) == "permanent":
-        # Not the event: none has been sent, and a token is per recipient, not per event.
+        # Not the event: a token is per recipient, not per event.
         if code in (400, 401):
             return _Stop(stage, "configuration", "credentials_rejected",
                          f"token endpoint answered {code}: it refuses the client "
-                         f"credentials configured for it, so no event was sent: correct "
+                         f"credentials configured for it, {unsent}: correct "
                          f"recipient_client_id and recipient_client_secret, or token_url "
                          f"(PUT /pact/clients/{{client_id}}/recipient)", code)
         return _Stop(stage, "configuration", "token_endpoint_refused",
-                     f"token endpoint answered {code}, so no event was sent: correct this "
+                     f"token endpoint answered {code}, {unsent}: correct this "
                      f"partner's token_url (PUT /pact/clients/{{client_id}}/recipient)",
                      code)
     outcome = classify_status(code)
@@ -225,15 +231,17 @@ def _vet(stage: str, url: str, resolver):
         raise _Stop("preflight", "retry", "dns", f"{stage} URL: {exc}") from None
 
 
-def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tuple:
-    """(access_token, expires_in or None), or _Stop."""
+def _fetch_token(transport, dest, recipient_client_id: str, secret: str,
+                 unsent: str = NOT_SENT) -> tuple:
+    """(access_token, expires_in or None), or _Stop. `unsent` is what a refusal says of
+    the event: NOT_SENT_AGAIN when it has been sent once already (`_attempt`)."""
     resp = _post(transport, "token", dest,
                  {"Authorization": basic_credentials(recipient_client_id, secret),
                   "Content-Type": "application/x-www-form-urlencoded",
                   "Accept": "application/json"},
                  b"grant_type=client_credentials")
     if classify_status(resp.status) != "delivered":
-        raise _http_stop("token", resp, dest.url)
+        raise _http_stop("token", resp, dest.url, unsent)
     if getattr(resp, "body_error", None):
         raise _Stop("token", "retry", "token_response_incomplete",
                     f"token endpoint answered {resp.status} but its body failed "
@@ -243,15 +251,15 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tupl
     except TokenResponseUnusable as bad:       # the body and any token stay unrecorded
         size = f"{'more than ' if resp.truncated else ''}{len(resp.body)} bytes"
         ctype = media_type(getattr(resp, "content_type", None))
-        fix = (("it issued a token that cannot be sent, so the event was not sent: the "
-                "partner's token endpoint must issue visible-ASCII tokens (RFC 6750 "
-                "section 2.1); once it does, or token_url is corrected, re-save the "
-                "endpoint (PUT /pact/clients/{client_id}/recipient) and requeue the row "
-                "(POST /pact/outbox/{id}/requeue); a notice is also revived by the "
-                "partner's next read after the re-save")
+        fix = ((f"it issued a token that cannot be sent, {unsent}: the partner's token "
+                "endpoint must issue visible-ASCII tokens (RFC 6750 section 2.1); once it "
+                "does, or token_url is corrected, re-save the endpoint (PUT "
+                "/pact/clients/{client_id}/recipient) and requeue the row (POST "
+                "/pact/outbox/{id}/requeue); a notice is also revived by the partner's "
+                "next read after the re-save")
                if bad.unsendable else
-               ("it issued no bearer token, so the event was not sent: correct this "
-                "partner's token_url (PUT /pact/clients/{client_id}/recipient)"))
+               (f"it issued no bearer token, {unsent}: correct this partner's token_url "
+                "(PUT /pact/clients/{client_id}/recipient)"))
         raise _Stop("token", "configuration", "token_response_invalid",
                     f"token endpoint answered {resp.status} with {ctype} and {size}, "
                     f"{bad.missing}; {fix}", resp.status) from None
@@ -315,15 +323,21 @@ def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
                      {"Authorization": f"Bearer {token}",
                       "Content-Type": EVENT_CONTENT_TYPE}, payload)
 
-    def fresh_token():
-        token, expires_in = _fetch_token(transport, token_dest, recipient_id, secret)
+    def fresh_token(unsent=NOT_SENT):
+        token, expires_in = _fetch_token(transport, token_dest, recipient_id, secret,
+                                         unsent)
         tokens.put(key, token, expires_in, clock())
         return token
 
     resp = send(tokens.get(key, clock()) or fresh_token())
     if resp.status == 401:
         tokens.drop(key)
-        resp = send(fresh_token())
+        try:
+            token = fresh_token(NOT_SENT_AGAIN)
+        except _Stop as stop:       # the event WAS sent: say so, never that it was not
+            raise _Stop(stop.stage, stop.outcome, stop.error_class,
+                        AFTER_401 + stop.detail, stop.status_code) from None
+        resp = send(token)
         if resp.status == 401:
             raise _Stop("event", "configuration", "credentials_rejected",
                         "events endpoint answered 401 to a token its own token endpoint "

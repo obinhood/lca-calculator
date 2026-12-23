@@ -14,7 +14,9 @@ Now a 4xx at the token stage other than 408 and 429 (which are retried) is
 configuration: `undeliverable`, `credentials_rejected` for 400 and 401 and
 `token_endpoint_refused` for the rest, its reason naming the PUT that fixes it, and
 revived like any `undeliverable` row once the endpoint is configured anew. A 4xx from the
-EVENTS endpoint still means the partner refused the event: `failed`.
+EVENTS endpoint still means the partner refused the event: `failed`. A token is fetched
+before the event is sent, except the fresh one asked for after the events endpoint's 401:
+a reason for that one says the event was sent and answered 401, and not sent again.
 """
 import json
 from datetime import timedelta
@@ -22,9 +24,10 @@ from datetime import timedelta
 import pytest
 
 from app.services import pact_outbound as O
+from app.services.outbound_http import TransportResponse
 from tests.pact_outbound_util import (  # noqa: F401  (env is a fixture)
     EVENTS_URL, NOW, TOKEN_URL, FakeTransport, env, _attempts, _configure, _deliver,
-    _queued, _rows,
+    _queued, _request, _rows,
 )
 from tests.test_pact_published_event import _get
 from tests.test_pact_refused_notice import _held_notice, _state
@@ -52,8 +55,8 @@ def test_a_4xx_from_the_token_endpoint_is_undeliverable_and_revived_once_reconfi
     assert (died["status"], died["last_error_class"], died["last_status_code"]) == (
         "undeliverable", "token_endpoint_refused", code)
     assert died["last_error"] == (
-        f"token endpoint answered {code}, so no event was sent: correct this partner's "
-        f"token_url {PUT}")
+        f"token endpoint answered {code}, so the event was not sent: correct this "
+        f"partner's token_url {PUT}")
     (a,) = _attempts(env, row.id)
     assert (a.stage, a.outcome, a.status_code, a.error_class) == (
         "token", "configuration", code, "token_endpoint_refused")
@@ -81,7 +84,7 @@ def test_a_400_or_401_from_the_token_endpoint_names_the_credentials_and_the_fix(
         "undeliverable", "credentials_rejected", code)
     assert row.last_error == (
         f"token endpoint answered {code}: it refuses the client credentials configured "
-        f"for it, so no event was sent: correct recipient_client_id and "
+        f"for it, so the event was not sent: correct recipient_client_id and "
         f"recipient_client_secret, or token_url {PUT}")
     assert [c["url"] for c in t.calls] == [TOKEN_URL]
 
@@ -131,3 +134,80 @@ def test_a_4xx_from_the_events_endpoint_is_still_the_partner_refusing_the_event(
     assert _get(env, env["creds"], d0).status_code == 200
     assert _state(env, row.id) == died
     assert _deliver(env, t, now=LATER)["attempted"] == 0
+
+
+# --- the token fetched again after the events endpoint's 401: that event WAS sent -----------
+
+class RefusedOnRefetch(FakeTransport):
+    """The token endpoint issues one token, then answers every later request with
+    `refetch` (status, body). The events endpoint answers `events` in turn, the last one
+    for ever: the partner stops accepting our token after the first event."""
+
+    def __init__(self, refetch, events=(200, 401)):
+        super().__init__(events=events)
+        self.refetch = refetch
+
+    def post(self, url, *, headers, body, connect_ip):
+        if url == TOKEN_URL and any(c["url"] == TOKEN_URL for c in self.calls):
+            self.calls.append({"url": url, "headers": dict(headers), "body": body,
+                               "connect_ip": connect_ip})
+            return TransportResponse(*self.refetch, False)
+        return super().post(url, headers=headers, body=body, connect_ip=connect_ip)
+
+
+AFTER_401 = "events endpoint answered 401, so a fresh token was requested: "
+HTML = b"<html>Sign in</html>"
+REFETCH = {
+    "credentials": ((401, b""), "credentials_rejected",
+                    "token endpoint answered 401: it refuses the client credentials "
+                    "configured for it, so the event was not sent again: correct "
+                    f"recipient_client_id and recipient_client_secret, or token_url {PUT}"),
+    "not-found": ((404, b""), "token_endpoint_refused",
+                  "token endpoint answered 404, so the event was not sent again: correct "
+                  f"this partner's token_url {PUT}"),
+    "no-token": ((200, HTML), "token_response_invalid",
+                 f"token endpoint answered 200 with no Content-Type and {len(HTML)} "
+                 "bytes, not JSON; it issued no bearer token, so the event was not sent "
+                 f"again: correct this partner's token_url {PUT}"),
+}
+
+
+@pytest.mark.parametrize("refetch,error_class,reason", list(REFETCH.values()),
+                         ids=list(REFETCH))
+def test_a_refused_token_after_a_401_never_says_the_event_was_not_sent(
+        env, refetch, error_class, reason):
+    """Two answers in one run. The first goes under a fresh token, which the run caches;
+    the second is SENT under it, the events endpoint answers 401, and the token endpoint
+    refuses the fresh token asked for. That event reached the partner: its reason said
+    "no event was sent", and nothing else on the row says one was."""
+    assert _configure(env).status_code == 200
+    pid = env["docs"][0]["productIds"][0]
+    for ev in ("req/1", "req/2"):
+        assert _request(env, [pid], event_id=ev).status_code == 200
+    t = RefusedOnRefetch(refetch)
+    s = _deliver(env, t)
+    assert (s["delivered"], s["undeliverable"]) == (1, 1)
+    assert [c["url"] for c in t.calls] == [TOKEN_URL, EVENTS_URL, EVENTS_URL, TOKEN_URL]
+    second = _rows(env)[1]
+    assert (second.status, second.last_error_class, second.last_status_code) == (
+        "undeliverable", error_class, refetch[0])
+    assert second.last_error == AFTER_401 + reason
+    (a,) = _attempts(env, second.id)
+    assert (a.stage, a.outcome, a.detail) == ("token", "configuration", second.last_error)
+
+
+@pytest.mark.parametrize("refetch,status,reason", [
+    ((404, b""), "undeliverable", REFETCH["not-found"][2]),
+    ((503, b""), "pending", "token endpoint answered 503"),
+], ids=["refused", "retried"])
+def test_a_token_fetched_again_after_a_401_to_a_fresh_one_says_so_too(
+        env, refetch, status, reason):
+    """Nothing cached: the token is fetched, the event sent and answered 401, and the
+    fresh token asked for is refused or fails. Whatever the outcome, the reason says the
+    events endpoint answered 401 first."""
+    _queued(env)
+    t = RefusedOnRefetch(refetch, events=(401,))
+    _deliver(env, t)
+    assert [c["url"] for c in t.calls] == [TOKEN_URL, EVENTS_URL, TOKEN_URL]
+    (row,) = _rows(env)
+    assert (row.status, row.last_error) == (status, AFTER_401 + reason)
