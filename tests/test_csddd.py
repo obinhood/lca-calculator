@@ -273,3 +273,54 @@ def test_a_long_term_assessment_missing_a_criterion_is_not_alignment(db, monkeyp
             "article_22_carbon_inputs"]["science_based_targets"]
         assert t["meets_1p5c_minimum"] is want, (crit, t)
         assert t["ready"] is (want is True), (crit, t)
+
+
+def _near_term_csddd(c, hdr, run, pct):
+    r = c.post("/targets", headers=hdr, params={
+        "name": f"NT {pct}", "target_type": "near_term", "base_run_id": run,
+        "base_year": 2025, "target_year": 2030, "target_reduction_pct": pct,
+        "scope_coverage": "1+2", "ambition": "1.5C"})
+    assert r.status_code == 200, r.text
+    tid = r.json()["id"]
+    r = c.get("/reports/csddd", headers=hdr, params={"run_id": run, "target_id": tid})
+    assert r.status_code == 200, r.text
+    sb = c.get("/reports/sbti", headers=hdr, params={"target_id": tid}).json()
+    crit = {x["id"]: x for x in sb["ambition_assessment"]["criteria"]}
+    return r.json()["article_22_carbon_inputs"]["science_based_targets"], crit
+
+
+def test_a_near_term_rate_just_under_the_floor_is_not_aligned(client):
+    """20.99% over 2025-2030 is 4.198%/yr. The published rate is rounded to 4 dp (0.042),
+    and CSDDD compared the rounded figure: aligned and ready, while SBTi's own ambition
+    criterion judged the same target below 4.2%/yr. One comparison for both."""
+    c, _hdr, Session = client
+    hdr, run = _api_run(c, Session, "JustUnder", [("gas", "kWh", 0.184, 10_000)])
+    t, crit = _near_term_csddd(c, hdr, run, 0.2099)
+    assert crit["ambition"]["met"] is False, crit["ambition"]
+    assert t["meets_1p5c_minimum"] is False and t["ready"] is False, t
+    # Control: 21% is exactly 4.2%/yr, at the floor for both.
+    t2, crit2 = _near_term_csddd(c, hdr, run, 0.21)
+    assert crit2["ambition"]["met"] is True, crit2["ambition"]
+    assert t2["meets_1p5c_minimum"] is True and t2["ready"] is True, t2
+
+
+def test_a_named_target_that_is_not_found_is_not_a_no(client):
+    """A target_id that is missing, or another tenant's, read as 'not aligned'. Nothing was
+    judged: the alignment is unknown, with the reason, and the two ids answer alike."""
+    c, _hdr, Session = client
+    hdr, run = _api_run(c, Session, "Asker", [("gas", "kWh", 0.184, 10_000)])
+    hdr2, run2 = _api_run(c, Session, "Other", [("gas", "kWh", 0.184, 10_000)])
+    theirs = c.post("/targets", headers=hdr2, params={
+        "name": "theirs", "target_type": "near_term", "base_run_id": run2, "base_year": 2025,
+        "target_year": 2030, "target_reduction_pct": 0.42, "scope_coverage": "1+2",
+        "ambition": "1.5C"}).json()["id"]
+    seen = []
+    for tid in (theirs, theirs + 1000):
+        r = c.get("/reports/csddd", headers=hdr, params={"run_id": run, "target_id": tid})
+        assert r.status_code == 200, r.text
+        t = r.json()["article_22_carbon_inputs"]["science_based_targets"]
+        assert t["present"] is False and t["ready"] is False, t
+        assert t["meets_1p5c_minimum"] is None, f"an unread target read as not aligned: {t}"
+        assert "not found" in (t.get("meets_1p5c_reason") or ""), t
+        seen.append({k: v for k, v in t.items() if k != "blockers"})
+    assert seen[0] == seen[1]

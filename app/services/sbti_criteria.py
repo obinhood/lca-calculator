@@ -159,6 +159,14 @@ def _long_term_target_year(target_year: int) -> dict:
               f"sets an earlier year, which is not assessed here")
 
 
+def clears_rate_floor(rate: Optional[float], floor: float) -> Optional[bool]:
+    """THE comparison of an implied linear rate with a floor, for every consumer: the
+    unrounded rate, within _TOL; None when there is no rate. The published
+    implied_annual_linear_rate is rounded to 4 dp for display, and compared with the
+    floor it passed 20.99% over five years (4.198%/yr) as 4.2%/yr."""
+    return None if rate is None else rate + _TOL >= floor
+
+
 def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
     """The SBTi minimum for each scope covered. The target's own label is not read here:
     it is judged by `_declared_ambition`, which is not an SBTi clause."""
@@ -180,10 +188,10 @@ def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
     if scopes is None:
         # Which floor binds depends on scopes nobody stated: a rate at or above the
         # strictest passes any of them, one under the loosest fails all of them.
-        if rate + _TOL >= hi:
+        if clears_rate_floor(rate, hi):
             return _c(cid, name, clause, True, f"{rate:.2%}/yr clears the strictest "
                       f"floor, {hi:.1%}/yr", minimum_annual_rate=hi, **extra)
-        if rate + _TOL < lo:
+        if not clears_rate_floor(rate, lo):
             return _c(cid, name, clause, False, f"{rate:.2%}/yr is under every floor "
                       f"that could apply; the loosest is {lo:.1%}/yr",
                       minimum_annual_rate=lo, **extra)
@@ -201,7 +209,7 @@ def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
         why.append("a combined target's percentage applies to each scope it combines, "
                    "and each portion must meet its own minimum (C20 fn 23), so the "
                    "Scope 1 and 2 floor binds")
-    ok = rate + _TOL >= floor
+    ok = clears_rate_floor(rate, floor)
     return _c(cid, name, clause, ok,
               f"{rate:.2%}/yr linear is {'at or above' if ok else 'below'} the "
               f"{floor:.1%}/yr floor ({'; '.join(why)})", minimum_annual_rate=floor,
@@ -225,7 +233,7 @@ def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Option
     if rate is None:
         return _c(cid, name, clause, None, "the target year is not after the base year, "
                   "so there is no annual rate to judge", **extra)
-    ok = rate + _TOL >= floor
+    ok = clears_rate_floor(rate, floor)
     return _c(cid, name, clause, ok,
               f"{rate:.2%}/yr linear is {'at or above' if ok else 'below'} the "
               f"{floor:.1%}/yr floor of the {ambition} ambition the target declares. "
