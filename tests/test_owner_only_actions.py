@@ -318,6 +318,64 @@ def test_each_tenant_wide_refusal_names_its_own_action(env, who):
         assert named == [stem], f"refusing '{action}' names {named}: {detail}"
 
 
+def _suspend_owner2(e):
+    assert _set_status(e, e.hdr["org_key"], "owner2", "suspended").status_code == 200
+
+
+def _revoke_owner2s_token(e):
+    r = e.c.post(f"/tokens/{e.token_ids['owner2']}/revoke", headers=e.hdr["org_key"])
+    assert r.status_code == 200 and r.json()["already_revoked"] is False, r.text
+
+
+def _take_an_email(e):
+    r = e.c.post("/users", headers=e.hdr["org_key"],
+                 json={"email": "taken@acme.test", "role": "member"})
+    assert r.status_code == 200, r.text
+
+
+# A state of an owner that the OWNER is told about, how to put the tenant in it, the act
+# that meets it, and the owner's own answer to that act: a 409, or the idempotent 200.
+OWNER_STATE = {
+    "suspending the last active owner": (
+        _suspend_owner2,
+        lambda e, h: _set_status(e, h, "owner", "suspended"),
+        409),
+    "issuing a token to a suspended owner": (
+        _suspend_owner2,
+        lambda e, h: _mint(e, h, "p", scopes="admin", user_id=e.user_ids["owner2"]),
+        409),
+    "revoking an owner's token that is already revoked": (
+        _revoke_owner2s_token,
+        lambda e, h: e.c.post(f"/tokens/{e.token_ids['owner2']}/revoke", headers=h),
+        200),
+    "creating an owner with an email already taken": (
+        _take_an_email,
+        lambda e, h: e.c.post("/users", headers=h,
+                              json={"email": "taken@acme.test", "role": "owner"}),
+        409),
+}
+
+
+@pytest.mark.parametrize("state", list(OWNER_STATE))
+@pytest.mark.parametrize("who", ["admin", "userless_admin"])
+def test_a_non_owner_is_refused_before_it_learns_an_owners_state(env, who, state):
+    """Authority before state. The owner meets each state with an answer of its own: "this
+    is the last active owner — promote another owner first" (an act an admin may not do),
+    a suspended owner, "already_revoked", an email in use. A credential that may not act
+    on an owner gets the SAME 403 whether the state holds or not, so the refusal tells it
+    nothing about the owner. Reordering any of those checks above the owner's left this
+    file green."""
+    put_in_state, act, owners_answer = OWNER_STATE[state]
+    before = act(env, env.hdr[who])
+    assert before.status_code == 403, f"{who}: {before.status_code} {before.text[:200]}"
+    put_in_state(env)
+    owner = act(env, env.hdr["owner"])
+    assert owner.status_code == owners_answer, f"the state is not real: {owner.text[:200]}"
+    after = act(env, env.hdr[who])
+    assert (after.status_code, after.json()) == (before.status_code, before.json()), (
+        f"{who} learned that {state}: {after.status_code} {after.text[:200]}")
+
+
 @pytest.mark.parametrize("who", ["admin", "userless_admin", "member"])
 def test_a_tenant_wide_refusal_comes_before_the_request_is_validated(env, who):
     """The tenant-wide owner gate is a dependency, not a check in the handler, so it
