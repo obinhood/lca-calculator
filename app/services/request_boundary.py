@@ -12,11 +12,20 @@ route, before:
   with any narrower range it declares itself: a 422 naming it, and the range stated in the
   OpenAPI document. An id `services.tenant_ids.own` resolves is left to it: it answers any
   id past the column as the id that exists nowhere it is (RESOLVED_AS_MISSING).
+- TEXT THE DATABASE CANNOT STORE. A lone surrogate (JSON's '\\ud800') answered 500 from the
+  routes that store or print it, and NUL failed PostgreSQL's statement. Refused wherever
+  it arrives, in a query parameter's name or value, a path parameter, or anywhere in a
+  JSON body, key or value: a 422 naming each place, through
+  `crosswalk_chain.unstorable_problem`. The crosswalk routes refuse it themselves, naming
+  the hop or row that holds it (CHECKED_BY_THE_ROUTE).
 - MALFORMED JSON BEFORE THE CREDENTIAL. FastAPI decodes a body it parses itself before any
   dependency runs, so a caller with no key got 422 where the credential decides 401 or 403,
   and an upload's multipart body without its boundary 400. The body is read ahead of
   FastAPI here, and its refusal raised only once the route's dependencies, the credential
   among them, have run: FastAPI's own 422 json_invalid, or its 400.
+
+The PACT host (/3/...) checks its bearer token in its handler, first, and decodes its own
+body (CloudEvents, its own media type): its body is left to it. Its query and path are not.
 """
 import copy
 import email.message
@@ -26,13 +35,15 @@ import typing
 from typing import Callable, Optional
 
 from annotated_types import Ge, Le
-from fastapi import HTTPException, Request, params
+from fastapi import Depends, HTTPException, Request, params
 from fastapi._compat import ModelField
 from fastapi.dependencies.utils import get_dependant
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .crosswalk_chain import named_text, unstorable, unstorable_problem
 
 INT4 = (-(2 ** 31), 2 ** 31 - 1)      # PostgreSQL integer: every Integer column
 INT8 = (-(2 ** 63), 2 ** 63 - 1)      # bigint: SQL LIMIT and OFFSET (and SQLite's INTEGER)
@@ -46,8 +57,22 @@ RESOLVED_AS_MISSING = frozenset({("POST", "/calculate/run", "reporting_period_id
                                  ("POST", "/removals", "entity_id"),
                                  ("POST", "/removals", "reverses_record_id")})
 
+# (method, path, where) whose route refuses text the database cannot store itself, through
+# the same rule, naming the hop or the row that holds it (bad_hops, bad_rows): the crosswalk
+# routes (tests/test_crosswalk_input_boundaries.py pins each answer).
+CHECKED_BY_THE_ROUTE = frozenset({
+    ("POST", "/crosswalks", "query"), ("GET", "/crosswalks/resolve", "query"),
+    ("POST", "/crosswalks/own", "body"),
+    ("POST", "/crosswalks/own/{crosswalk_id}/retire", "body"),
+    ("POST", "/crosswalks/own/{crosswalk_id}/mappings", "body"),
+    ("POST", "/crosswalks/{crosswalk_id}/mappings", "body"),
+    ("POST", "/crosswalks/chain", "body"), ("POST", "/activities/crosswalk_chain", "body")})
+
+MAX_PLACES = 20                       # places one refusal names
+
 _UNREAD = object()                    # what FastAPI is handed for JSON refused later
-_REFUSAL = "lca.boundary.body_refusal"     # a request.scope key
+_REFUSAL = "lca.boundary.body_refusal"     # request.scope keys
+_DECODED = "lca.boundary.body_json"
 
 
 # --- the shared rules ---------------------------------------------------------------------
@@ -62,6 +87,62 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
     subtype = message.get_content_subtype()
     return message.get_content_maintype() == "application" and (
         subtype == "json" or subtype.endswith("+json"))
+
+
+def _children(loc: tuple, value):
+    """(loc, key, value) for each member of a JSON object or array, keys shown escaped."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield loc + (named_text(k) if isinstance(k, str) else k,), k, v
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield loc + (i,), None, v
+
+
+def unstorable_places(value, root: tuple) -> list:
+    """(loc, text, is_key) for each string of decoded JSON `value`, key or value, holding a
+    character the database cannot store, in document order, at most MAX_PLACES. Walked
+    without recursion: json decodes deeper than the stack a recursive walk would have."""
+    found, stack = [], [iter([(root, None, value)])]
+    while stack and len(found) < MAX_PLACES:
+        entry = next(stack[-1], None)
+        if entry is None:
+            stack.pop()
+            continue
+        loc, key, v = entry
+        if isinstance(key, str) and unstorable(key):
+            found.append((loc, key, True))
+        if isinstance(v, str):
+            if unstorable(v):
+                found.append((loc, v, False))
+        elif isinstance(v, (dict, list)):
+            stack.append(_children(loc, v))
+    return found[:MAX_PLACES]
+
+
+def _refuse_places(places: list) -> None:
+    """The 422 naming every place, as a validation error names an input: the place is
+    its `loc`, so the sentence says only what is wrong there."""
+    raise RequestValidationError([
+        {"type": "string_unstorable", "loc": loc,
+         "msg": unstorable_problem(**{"the key" if is_key else "the text": text})}
+        for loc, text, is_key in places])
+
+
+def _url_places(request: Request, query_checked_by_route: bool) -> list:
+    """Each query parameter name or value, and each path parameter, the database cannot
+    store. A URL cannot carry a lone surrogate (%ED%A0%80 decodes to U+FFFD): it is NUL."""
+    out = []
+    if not query_checked_by_route:
+        for key, value in request.query_params.multi_items():
+            if unstorable(key):
+                out.append((("query", named_text(key)), key, True))
+            elif unstorable(value):
+                out.append((("query", named_text(key)), value, False))
+    for key, value in request.path_params.items():
+        if isinstance(value, str) and unstorable(value):
+            out.append((("path", key), value, False))
+    return out[:MAX_PLACES]
 
 
 # --- integer parameters -------------------------------------------------------------------
@@ -139,6 +220,7 @@ def _decode_ahead(request: Request, raw: bytes) -> None:
                                                 detail="There was an error parsing the body")
     else:
         request._json = decoded
+        request.scope[_DECODED] = decoded
 
 
 async def _parse_form_ahead(request: Request) -> None:
@@ -153,8 +235,9 @@ async def _parse_form_ahead(request: Request) -> None:
             HTTPException(status_code=400, detail="There was an error parsing the body")
 
 
-def boundary_route() -> type:
-    """The app's route class."""
+def boundary_route(*, raw_body: Callable) -> type:
+    """The app's route class. `raw_body` is the dependency through which a handler takes
+    its body undecoded (main._request_body), which the boundary reads as well."""
 
     class BoundaryRoute(APIRoute):
         def __init__(self, path: str, endpoint: Callable, **kwargs):
@@ -187,10 +270,35 @@ def boundary_route() -> type:
             return read_ahead
 
         def _boundary_check(self) -> Callable:
+            where = {w for m in self.methods for w in ("query", "body")
+                     if (m, self.path_format, w) in CHECKED_BY_THE_ROUTE}
+            calls = {d.call for d in _dependants(self.dependant)}
+            raw = raw_body in calls
+            pact_host = self.path_format.startswith("/3/")
+
             def checked(request: Request) -> None:
+                places = _url_places(request, "query" in where)
+                if places:
+                    _refuse_places(places)
                 refusal = request.scope.pop(_REFUSAL, None)
                 if refusal is not None:
                     raise refusal
-            return checked
+                decoded = request.scope.pop(_DECODED, _UNREAD)
+                if "body" not in where and decoded is not _UNREAD:
+                    places = unstorable_places(decoded, ("body",))
+                    if places:
+                        _refuse_places(places)
+
+            if not raw or "body" in where or pact_host:
+                return checked
+
+            def checked_raw(request: Request, body: bytes = Depends(raw_body)) -> None:
+                if body:
+                    try:
+                        request.scope[_DECODED] = json.loads(body)
+                    except Exception:
+                        pass              # the handler answers a body it cannot decode
+                checked(request)
+            return checked_raw
 
     return BoundaryRoute

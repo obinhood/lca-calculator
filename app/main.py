@@ -271,7 +271,7 @@ def _refuse_get_body(request: Request, *names: str) -> None:
 
 # Every route below is declared with the boundary's route class, which holds each request
 # to one set of rules before its handler reads it (services/request_boundary.py).
-app.router.route_class = _boundary_route()
+app.router.route_class = _boundary_route(raw_body=_request_body)
 
 
 def _page_args(limit=None, offset=None):

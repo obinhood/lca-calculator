@@ -1,15 +1,22 @@
-"""Every input a route takes in its path or query string is refused cleanly when no column
-could hold it, on every operation the OpenAPI document lists.
+"""Every input a route takes in its path, query string or JSON body is refused cleanly when
+no column could hold it, on every operation the OpenAPI document lists.
 
 Measured before: 2**63 in an integer parameter answered 500 'OverflowError: Python int
 too large to convert to SQLite INTEGER' on 60 operations, list offsets and id path
 parameters among them, and PostgreSQL's int4 columns answered 500 'integer out of range'
-for a year or a day count of 2**31.
+for a year or a day count of 2**31. A lone surrogate (JSON's '\\ud800') answered 500
+UnicodeEncodeError from each route measured that stores or prints it, POST /users and the
+SB 253 export's assurance provider among them, carried by the duplicate key that comes
+last too; and NUL failed PostgreSQL's statement. Only the crosswalk routes refused such
+text, through services.crosswalk_chain.unstorable.
 
-Now one mechanism holds every route to one rule: an integer parameter is held to its
-column's range (PostgreSQL's integer, or bigint for LIMIT and OFFSET), a 422 naming it.
-PostgreSQL's half is in tests/test_request_boundary_postgres.py.
+Now one mechanism holds every route to one rule each: an integer parameter is held to its
+column's range (PostgreSQL's integer, or bigint for LIMIT and OFFSET), a 422 naming it,
+and text the database cannot store is a 422 naming where it is. A surrogate cannot arrive
+in a URL (%ED%A0%80 decodes to U+FFFD), so in the path and the query string it is NUL.
+PostgreSQL's half of each rule is in tests/test_request_boundary_postgres.py.
 """
+import json
 from typing import Annotated, Optional
 
 import pytest
@@ -20,8 +27,11 @@ from app import main as main_mod
 from app.database import Base, _make_engine
 from app.services.report_inputs import DbInt
 from tests.request_boundary_util import (
-    INT4, INT8, RESOLVED_AS_MISSING, WINDOW, api, names_input, operations)
+    CHECKED_BY_THE_ROUTE, INT4, INT8, RESOLVED_AS_MISSING, WINDOW, api, names_input,
+    operations, refusal)
 from tests.write_inputs_util import temporary_write
+
+STORE = "which the database cannot store"
 
 
 @pytest.fixture
@@ -43,6 +53,11 @@ def _ask(env, op, where, name, value, body=None, headers=None):
     return env.c.request(op.method, url, headers=hdr,
                          params={name: value} if where == "query" else None,
                          content=body)
+
+
+def _raw(obj) -> bytes:
+    """JSON as a client writes it: a lone surrogate as the '\\ud800' escape, in ASCII."""
+    return json.dumps(obj).encode("ascii")
 
 
 def _bound(op, name):
@@ -163,3 +178,102 @@ def test_a_bound_a_parameter_declares_is_kept_and_a_wider_one_narrowed():
                     ("b", INT4[1]): 200, ("b", INT4[0] - 1): ["b"], ("c", 100): ["c"],
                     ("c", 99): 200, ("d", -5): ["d"], ("d", -4): 200,
                     ("d", INT4[1] + 1): ["d"]}, said
+
+
+# --- text the database cannot store --------------------------------------------------------
+
+def test_nul_in_any_query_parameter_is_refused_naming_it(env):
+    """NUL arrives in a query string as %00. Refused on every operation's every text
+    parameter; the routes that refuse it themselves (the crosswalk hop and registration
+    checks) still do, with their own 400."""
+    failures, asked = [], 0
+    for op in operations():
+        for name in op.params("query", "string"):
+            r = _ask(env, op, "query", name, "a\x00b")
+            asked += 1
+            status, message, _ = refusal(r)
+            if (op.method, op.path, "query") in CHECKED_BY_THE_ROUTE:
+                ok = 400 <= status < 500
+            else:
+                ok = names_input(r, op, name) and STORE in message and "U+0000" in message
+            if not ok:
+                failures.append(f"{op.method} {op.path} [{name}]: {status} {message[:120]}")
+    assert asked > 150, asked
+    assert failures == [], f"{len(failures)} of {asked}:\n" + "\n".join(failures)
+
+
+def test_nul_in_a_path_parameter_or_an_undeclared_query_key_is_refused(env):
+    failures = []
+    for op in operations():
+        for name in op.params("path", "string"):
+            r = _ask(env, op, "path", name, "a%00b")        # a URL carries NUL encoded
+            status, message, _ = refusal(r)
+            if not (names_input(r, op, name) and STORE in message):
+                failures.append(f"{op.method} {op.path} [{name}]: {status} {message[:120]}")
+    assert failures == [], "\n".join(failures)
+    # A report's export reads its inputs from the whole query string, declared or not.
+    r = env.c.get("/export/secr", headers=env.owner, params={"note\x00": "x"})
+    status, message, fields = refusal(r)
+    assert status == 422 and STORE in message and fields == ["note\\x00"], r.text[:300]
+
+
+def test_text_the_database_cannot_store_is_refused_anywhere_in_any_json_body(env):
+    """A lone surrogate as a value, as a key, and NUL, on every operation that reads a JSON
+    body: a 422 naming where it is, before the body's own model is read. A key is named
+    escaped: a surrogate in an answer would make the answer itself unencodable."""
+    failures, asked = [], 0
+    probes = (({"note": "a\ud800b"}, "note", "U+D800"),
+              ({"a\ud800": 1}, "a\\ud800", "U+D800"),
+              ({"note": "a\x00b"}, "note", "U+0000"),
+              ({"items": [{"x": 1}, {"note": "a\udfffb"}]}, "items.1.note", "U+DFFF"))
+    for op in operations():
+        if not op.json_body or op.pact_host:
+            continue
+        for body, named, char in probes:
+            r = _ask(env, op, None, None, None, body=_raw(body))
+            asked += 1
+            status, message, fields = refusal(r)
+            if (op.method, op.path, "body") in CHECKED_BY_THE_ROUTE:
+                ok = 400 <= status < 500
+            else:
+                ok = status == 422 and named in fields and char in message and STORE in message
+            if not ok:
+                failures.append(f"{op.method} {op.path} {body!r}: {status} {message[:100]}")
+    assert asked > 100, asked
+    assert failures == [], f"{len(failures)} of {asked}:\n" + "\n".join(failures)
+
+
+USER = '{"email":"%s@acme.test","role":"member","name":%s}'
+
+
+@pytest.mark.parametrize("body,named", [
+    (USER % ("ann", '"\\ud800"'), "name"),
+    ('{"email":"b\\ud800@acme.test","role":"member"}', "email"),
+    # json keeps the LAST of two keys; the first was the one any check had read.
+    ('{"email":"d@acme.test","role":"member","name":"Ann","name":"\\ud800"}', "name"),
+])
+def test_a_surrogate_in_a_new_user_is_refused_and_no_user_is_added(env, body, named):
+    """Measured before: 500 UnicodeEncodeError, from POST /users."""
+    before = env.c.get("/users", headers=env.owner).json()["items"]
+    r = env.c.post("/users", headers={**env.owner, "Content-Type": "application/json"},
+                   content=body.encode("ascii"))
+    status, message, fields = refusal(r)
+    assert (status, fields) == (422, [named]) and "U+D800" in message, r.text[:300]
+    assert env.c.get("/users", headers=env.owner).json()["items"] == before
+    # The control: the same request with the name written is a user.
+    ok = env.c.post("/users", headers={**env.owner, "Content-Type": "application/json"},
+                    content=(USER % ("ann", '"Ann"')).encode())
+    assert ok.status_code == 200, ok.text[:300]
+
+
+def test_a_surrogate_in_a_reports_narrative_is_refused(env):
+    """Measured before: POST /export/sb253 answered 500 for an assurance provider holding
+    one; the provider is printed in the filed CSV."""
+    run = env.c.post("/calculate/run", headers=env.owner).json()["run"]["id"]
+    for path in ("/export/sb253", "/reports/sb253", "/compliance/sb253"):
+        r = env.c.post(path, headers={**env.owner, "Content-Type": "application/json"},
+                       params={"run_id": run, "format": "csv"} if "export" in path
+                       else {"run_id": run},
+                       content=_raw({"assurance_provider": "Assure \ud800 LLP"}))
+        status, message, fields = refusal(r)
+        assert (status, fields) == (422, ["assurance_provider"]), (path, r.text[:300])

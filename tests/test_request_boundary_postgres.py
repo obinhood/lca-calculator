@@ -1,15 +1,21 @@
-"""The boundary's integer rule, on SQLite and on PostgreSQL migrated by alembic.
+"""The boundary's two storage rules, on SQLite and on PostgreSQL migrated by alembic.
 
-Measured before, on PostgreSQL 16: a year or a day count of 2**31 answered 500 'integer
-out of range' from the int4 column it was written to, and an offset of 2**63 answered 500
-'bigint out of range'. SQLite took 2**31. Each is now the same 422 naming the input on
-both, and the edge of each range is still taken.
+Measured before, on PostgreSQL 16: NUL answered 500 'A string literal cannot contain NUL
+(0x00) characters' from POST /reporting_periods label, GET /factors q, POST /users name
+and the selectors of POST /activities/crosswalk_chain; a year or a day count of 2**31
+answered 500 'integer out of range' from the int4 column it was written to; and an offset
+of 2**63 answered 500 'bigint out of range'. SQLite stored the NUL and took 2**31. Each
+is now the same 422 naming the input on both, and the edge of each range is still taken.
 """
+import json
+
 import pytest
 
 from app.database import Base, _make_engine
 from tests.postgres_util import BACKENDS
 from tests.request_boundary_util import INT4, INT8, api, refusal
+
+STORE = "which the database cannot store"
 
 
 @pytest.fixture(params=BACKENDS)
@@ -23,6 +29,41 @@ def env(request, tmp_path, monkeypatch):
     with api(engine, monkeypatch) as e:
         yield e
     engine.dispose()
+
+
+PERIOD = {"start_date": "2025-01-01", "end_date": "2025-12-31"}
+HOPS = json.dumps([{"from_scheme": "CHART_OF_ACCOUNTS", "from_code": "6100",
+                    "to_scheme": "UNSPSC"}]).encode()
+
+
+def _nul_cases(env, text):
+    """(label, request) with `text` where each route stores or matches it."""
+    c, h = env.c, env.owner
+    j = {**h, "Content-Type": "application/json"}
+    return [
+        ("label", lambda: c.post("/reporting_periods", headers=h,
+                                 params={"label": text, **PERIOD})),
+        ("q", lambda: c.get("/factors", headers=h, params={"q": text})),
+        ("name", lambda: c.post("/users", headers=j, content=json.dumps(
+            {"email": f"u{len(text)}@acme.test", "role": "member", "name": text}).encode())),
+        ("category", lambda: c.post("/activities/crosswalk_chain", headers=j,
+                                    params={"category": text}, content=HOPS)),
+    ]
+
+
+def test_nul_is_refused_before_the_database_reads_it(env):
+    failures = []
+    for name, ask in _nul_cases(env, "A\x00B"):
+        r = ask()
+        status, message, fields = refusal(r)
+        if not (status == 422 and fields == [name] and STORE in message):
+            failures.append(f"{name}: {status} {message[:150]}")
+    assert failures == [], "\n".join(failures)
+    # The control: the same requests without the NUL are taken.
+    for name, ask in _nul_cases(env, "AB"):
+        r = ask()
+        assert r.status_code < 300 or (name == "category" and r.status_code == 400
+                                       and "no activit" in r.text), (name, r.text[:200])
 
 
 @pytest.mark.parametrize("path,params,name", [
