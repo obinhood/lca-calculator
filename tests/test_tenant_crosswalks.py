@@ -376,6 +376,10 @@ def test_tenant_deletion_removes_its_own_tables_and_leaves_the_rest(env):
     assert body["verified_no_orphans"] is True
     assert body["rows_deleted"].get("crosswalks") == 1
     assert body["rows_deleted"].get("crosswalk_mappings") == 2
+    # The inventory taken before the deletion lists the own table it then deletes, as
+    # it lists that table's rows. It listed only the rows.
+    assert body["rows_before"].get("crosswalk_mappings") == 2
+    assert body["rows_before"].get("crosswalks") == 1, body["rows_before"]
     tables, rows = _crosswalk_rows(env)
     assert mine not in tables and tables == {pid: None, theirs: env.b.id}
     assert rows == sorted([pid, pid, theirs, theirs])

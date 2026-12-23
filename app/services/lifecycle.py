@@ -766,6 +766,25 @@ def _count_where(db: Session, metadata, table_name: str, organisation_id: int) -
     return int(db.execute(stmt).scalar() or 0)
 
 
+def _own_mixed_counts(db: Session, metadata, organisation_id: int) -> Dict[str, int]:
+    """{MIXED_TENANCY table: this org's OWN rows in it}, for each table where it has any.
+
+    THE count of those rows, read by delete_tenant's pre-deletion inventory and by
+    orphan_scan's verdict. When only orphan_scan counted them, the inventory a deletion
+    logs and returns as `rows_before` left out the tenant's own crosswalk tables and
+    contributed factors, while `rows_deleted` beside it reported removing them. The
+    platform's rows (organisation_id NULL) are reference data and never counted.
+    """
+    out: Dict[str, int] = {}
+    for name in MIXED_TENANCY:
+        t = metadata.tables[name]
+        n = int(db.execute(select(func.count()).select_from(t).where(
+            t.c.organisation_id == organisation_id)).scalar() or 0)
+        if n:
+            out[name] = n
+    return out
+
+
 def parent_id_snapshot(db: Session, organisation_id: int) -> Dict[str, List[int]]:
     """{parent table: this org's row ids}, captured BEFORE a deletion.
 
@@ -824,12 +843,7 @@ def orphan_scan(db: Session, organisation_id: int,
             n = _count_where(db, md, name, organisation_id)
         if n:
             remaining[name] = n
-    for name in MIXED_TENANCY:
-        t = md.tables[name]
-        own = db.execute(select(func.count()).select_from(t).where(
-            t.c.organisation_id == organisation_id)).scalar() or 0
-        if own:
-            remaining[name] = int(own)
+    remaining.update(_own_mixed_counts(db, md, organisation_id))
     org_rows = db.query(func.count(Organisation.id)).filter(
         Organisation.id == organisation_id).scalar() or 0
     scanned = _org_scoped_tables(md)
@@ -869,12 +883,14 @@ def delete_tenant(db: Session, organisation_id: int, org_name: str, now: str) ->
 
     # Both captured BEFORE anything is deleted, and both are load-bearing: the counts
     # are what the deletion must account for, and the parent ids are the only way the
-    # after-scan can tell an emptied TENANT_VIA table from an orphaned one.
+    # after-scan can tell an emptied TENANT_VIA table from an orphaned one. The counts
+    # include the tenant's own rows of each MIXED_TENANCY table, which it deletes too.
     before = {}
     for name in _org_scoped_tables(md):
         n = _count_where(db, md, name, organisation_id)
         if n:
             before[name] = n
+    before.update(_own_mixed_counts(db, md, organisation_id))
     parent_ids = parent_id_snapshot(db, organisation_id)
 
     log.warning("tenant deletion starting", extra={"fields": {

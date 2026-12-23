@@ -822,6 +822,21 @@ _FILL_OVERRIDES = {
 _MIXED_TENANCY_PARENTS = ("emission_factors", "crosswalks")
 
 
+def _own_mixed_row_counts(db, org_id: int) -> dict:
+    """This org's OWN rows of each mixed-tenancy table, counted directly rather than
+    through the module under test. The platform's rows (organisation_id NULL) are not
+    this org's and are not counted."""
+    md = Base.metadata
+    out = {}
+    for name in _MIXED_TENANCY_PARENTS:
+        t = md.tables[name]
+        n = int(db.execute(select(func.count()).select_from(t).where(
+            t.c.organisation_id == org_id)).scalar() or 0)
+        if n:
+            out[name] = n
+    return out
+
+
 def _fill_every_tenant_table(db, org_id: int) -> dict:
     """Insert one row into EVERY org-scoped table, driven by the metadata.
 
@@ -925,25 +940,43 @@ def test_tenant_deletion_covers_every_table(env):
     The strong form of the orphan check: not "the dozen tables I thought of" but every
     table the classification claims to cover, including the run children and the
     self-referential removal_records chain.
+
+    And the inventory taken BEFORE the deletion (`rows_before`) accounts for every row
+    the deletion then removed, table by table. It left out the tenant's own rows of the
+    mixed-tenancy tables (its own crosswalk tables, the factors it contributed) while
+    `rows_deleted` beside it reported deleting them.
     """
     S = env["Session"]
     db = S()
     oid = env["org_a"]
     _fill_every_tenant_table(db, oid)
     before = _org_row_counts(db, oid)
+    own_mixed = _own_mixed_row_counts(db, oid)
     db.close()
 
     tenant_tables = set(L._org_scoped_tables(Base.metadata))
     assert set(before) == tenant_tables, (
         "the generic filler did not populate every table it should: missing "
         f"{sorted(tenant_tables - set(before))}")
+    assert set(own_mixed) == set(_MIXED_TENANCY_PARENTS), own_mixed
 
     r = env["client"].request(
         "DELETE", "/organisations/self",
         params={"confirm_org_name": "A", "confirm_irreversible": True},
         headers=env["hdr_a"])
     assert r.status_code == 200, r.text
-    assert r.json()["verified_no_orphans"] is True
+    body = r.json()
+    assert body["verified_no_orphans"] is True
+    # Control, against counts this test took itself: the deletion removed exactly what
+    # the tenant held. Without it, the comparison below would pass with both sides
+    # short of the same table.
+    assert body["rows_deleted"] == {**before, **own_mixed}
+    disagree = {k: (body["rows_before"].get(k), body["rows_deleted"].get(k))
+                for k in set(body["rows_before"]) | set(body["rows_deleted"])
+                if body["rows_before"].get(k) != body["rows_deleted"].get(k)}
+    assert body["rows_before"] == body["rows_deleted"], (
+        f"the pre-deletion inventory disagrees with what was deleted "
+        f"(table: (rows_before, rows_deleted)): {disagree}")
 
     db = S()
     after = _org_row_counts(db, oid)
@@ -1079,15 +1112,40 @@ def test_tenant_deletion_requires_authentication(env):
 
 
 def test_tenant_deletion_is_logged_with_its_confirmation(env, caplog):
+    """The starting record's rows_by_table is the record of what the deletion must
+    account for: every table it then deletes from, with the count it deletes. It left
+    out the tenant's own rows of the mixed-tenancy tables.
+
+    Read from the line AS EMITTED, through the production JSON formatter. A LogRecord
+    holds `fields` by reference, so reading `record.fields` after the request shows the
+    dict as it ended up, not as it was logged: a count added after the log call would
+    pass that check and still be missing from the production line.
+    """
     import logging
+    from app.observability import JsonFormatter
+    db = env["Session"]()
+    _fill_every_tenant_table(db, env["org_a"])
+    db.close()
+    caplog.handler.setFormatter(JsonFormatter())
+    caplog.clear()
     with caplog.at_level(logging.INFO, logger="app.lifecycle"):
-        env["client"].request(
+        r = env["client"].request(
             "DELETE", "/organisations/self",
             params={"confirm_org_name": "A", "confirm_irreversible": True},
             headers=env["hdr_a"])
-    msgs = [r.message for r in caplog.records]
+    assert r.status_code == 200, r.text
+    msgs = [rec.message for rec in caplog.records]
     assert "tenant deletion starting" in msgs
     assert "tenant deletion complete" in msgs
+    lines = [json.loads(line) for line in caplog.text.splitlines()]
+    starting = [x for x in lines if x.get("msg") == "tenant deletion starting"]
+    assert len(starting) == 1, starting
+    deleted = r.json()["rows_deleted"]
+    assert set(_MIXED_TENANCY_PARENTS) <= set(deleted), deleted
+    assert starting[0].get("rows_by_table") == deleted, (
+        "the logged pre-deletion inventory omits or miscounts tables the deletion "
+        "removed rows from: missing "
+        f"{sorted(set(deleted) - set(starting[0].get('rows_by_table') or {}))}")
 
 
 def test_erasure_is_logged(env, caplog):
@@ -1407,6 +1465,30 @@ def test_the_orphan_verdict_can_see_the_tenant_via_tables(env):
     assert seeing["coverage"]["tables_not_verifiable"] == []
     assert (seeing["coverage"]["tables_verified_directly"]
             == seeing["coverage"]["tables_scanned"])
+
+
+def test_the_orphan_verdict_sees_the_tenants_own_rows_of_the_mixed_tables(env):
+    """The verdict must see a tenant's OWN row of a mixed-tenancy table (a factor it
+    contributed, its own crosswalk table) and must not count the platform's rows there.
+
+    The scan shares its count of those rows with the pre-deletion inventory, so a
+    change to that one helper reaches the verdict too. Checked with and without own
+    rows: the fixture's factor is platform data and must never read as left behind.
+    """
+    S = env["Session"]
+    db = S()
+    oid = env["org_a"]
+    assert db.query(func.count(EmissionFactor.id)).filter(
+        EmissionFactor.organisation_id.is_(None)).scalar() >= 1
+    without = L.orphan_scan(db, oid)["remaining"]
+    assert not set(_MIXED_TENANCY_PARENTS) & set(without), without
+
+    _fill_every_tenant_table(db, oid)
+    own = _own_mixed_row_counts(db, oid)
+    seen = L.orphan_scan(db, oid)["remaining"]
+    db.close()
+    assert own == {name: 1 for name in _MIXED_TENANCY_PARENTS}, own
+    assert {name: seen.get(name) for name in _MIXED_TENANCY_PARENTS} == own, seen
 
 
 def test_tenant_deletion_verdict_declares_full_coverage(env):
