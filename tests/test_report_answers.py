@@ -164,3 +164,73 @@ def test_the_esos_checklist_grades_the_total_by_what_it_totals(db):
                                   ("preparer", areas, "preparer_must_supply")], 0)
     assert graded[True] == ([("platform", total, "missing"),
                              ("preparer", areas, "preparer_must_supply")], 1, False)
+
+
+def _pdf(w, key, query, hdr=H, body=None):
+    from tests.test_exports_agree_with_reports import _pdf_text
+    send = w.c.post if body else w.c.get
+    r = send(f"/export/{key}", params={**query, "format": "pdf"}, headers=hdr,
+             **({"json": body} if body else {}))
+    assert r.status_code == 200, (key, r.status_code, r.text[:200])
+    return _pdf_text(r)
+
+
+def test_the_filed_pdf_states_the_report_s_verdict_and_every_reason_it_gives(w):  # noqa: F811
+    """The PDF is the document a human files, so it says what the report says.
+
+    Measured before: assurance readiness, whose verdict is `ready`, was stamped the
+    neutral INFORMATION REPORT either way and printed none of its checks; with no run,
+    CSDDD and TCFD (whose blockers sit in a section) were stamped INFORMATION REPORT
+    with no outstanding item; neutrality's "NOT neutral" claim warning and every nested
+    warning (SB 253's residual mix, ISO 14064-2's double counting) were never printed;
+    a neutrality tolerance of 1e-09 tCO2e printed as 0."""
+    from app.services.filed_document import reasons
+    from tests.test_exports_agree_with_reports import HF, _ask
+    squash = lambda s: "".join(str(s).split()).lower()  # noqa: E731
+    failures = []
+    for key, hdr, query, banner in (
+            ("assurance_readiness", H, {"run_id": w.r25}, None),
+            ("assurance_readiness", HF, {}, None),
+            ("csddd", HF, {}, "draft—notdisclosure-ready"),
+            ("tcfd", HF, {}, "draft—notdisclosure-ready"),
+            ("neutrality", H, {"run_id": w.r25}, None),
+            ("sb253", H, {n: w.values[n] for n in _declared("sb253")}, None),
+            ("iso_14064_2", H, {n: w.values[n] for n in _declared("iso_14064_2")}, None)):
+        payload = _ask(w, key, query, None, hdr=hdr)[0].json()
+        text = _pdf(w, key, query, hdr=hdr)
+        wrong = "informationreport"
+        if key == "assurance_readiness":    # "ready…" is inside "not ready…": check both
+            banner, wrong = (("readyforassurance", "notreadyforassurance") if payload["ready"]
+                             else ("notreadyforassurance", "informationreport"))
+        if banner and (banner not in text or wrong in text):
+            failures.append(f"{key}: banner {banner!r} not printed, or {wrong!r} is")
+        if key == "assurance_readiness" and payload.get("checks"):
+            failures += [f"{key}: check {c['check']!r} not printed"
+                         for c in payload["checks"] if squash(c["detail"])[:40] not in text]
+        said = [*reasons(payload)[0], *reasons(payload)[1]]
+        if not said and not payload.get("checks"):
+            failures.append(f"{key}: the case gives no reason to print")
+        failures += [f"{key}: does not print {r[:80]!r}" for r in said
+                     if squash(r.split(": ", 1)[-1])[:60] not in text]
+    tolerance = _ask(w, "neutrality", {"run_id": w.r25}, None)[0].json()
+    shown = _pdf(w, "neutrality", {"run_id": w.r25})
+    if tolerance["neutrality_tolerance_tco2e"] and "tolerancetco2e0" in shown:
+        failures.append(f"neutrality: a tolerance of {tolerance['neutrality_tolerance_tco2e']} "
+                        f"printed as 0")
+    assert failures == [], "\n".join(failures)
+
+
+def test_a_long_unbroken_input_files_as_the_route_answers_it(w):  # noqa: F811
+    """A reference string or a narrative with no break in it (a URL, a pasted hash, a
+    table row) is wrapped, not refused: the route answered 200 and the PDF a 500."""
+    from fastapi.testclient import TestClient
+    from app import main as main_mod
+    from tests.test_exports_agree_with_reports import _pdf_text
+    c = TestClient(main_mod.app, raise_server_exceptions=False)
+    query = {n: w.values[n] for n in _declared("tcfd")}
+    for n in (3000, 9000):
+        q = {**query, "jurisdiction_reference": "Q" * n}
+        assert c.get("/reports/tcfd", params=q, headers=H).status_code == 200
+        r = c.get("/export/tcfd", params={**q, "format": "pdf"}, headers=H)
+        assert r.status_code == 200, (n, r.status_code)
+        assert "q" * n in _pdf_text(r)

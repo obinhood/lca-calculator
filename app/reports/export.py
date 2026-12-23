@@ -322,6 +322,8 @@ _LIMITATION_KEYS = [
 
 def _fmt(v: Any) -> str:
     if isinstance(v, float):
+        if v and abs(v) < 5e-7:          # six decimals would print it as 0
+            return f"{v:.6g}"
         return f"{v:,.6f}".rstrip("0").rstrip(".") if v else "0"
     if isinstance(v, bool):
         return "Yes" if v else "No"
@@ -329,7 +331,7 @@ def _fmt(v: Any) -> str:
 
 
 def to_pdf(payload: dict, *, framework_label: str, organisation: str,
-           generated_at: str) -> bytes:
+           generated_at: str, framework_key: Optional[str] = None) -> bytes:
     """Render the report as a disclosure document.
 
     Layout: title + status verdict, blockers (if not ready), the framework's reported
@@ -383,13 +385,22 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
         if isinstance(payload.get(k), bool):
             ready = payload[k]
             break
-    blockers = payload.get("blockers") or []
-    if ready is True:
-        banner, bg = "DISCLOSURE-READY", colors.HexColor("#dcfce7")
-    elif ready is False:
-        banner, bg = "DRAFT — NOT DISCLOSURE-READY", colors.HexColor("#fee2e2")
+    # A report whose verdict is not a disclosure verdict says it in its own words, and
+    # every blocker and warning it gives, at any depth, is printed: a blocker anywhere
+    # is a document that cannot be filed as it stands (app/services/filed_document.py).
+    from ..services.filed_document import OWN_VERDICTS, check_rows, reasons
+    blockers, warnings = reasons(payload)
+    own = OWN_VERDICTS.get(framework_key or "")
+    if own and isinstance(payload.get(own[0]), bool):
+        ready = payload[own[0]]
+        banner = own[1] if ready else own[2]
+    elif ready is True:
+        banner = "DISCLOSURE-READY"
+    elif ready is False or blockers:
+        ready, banner = False, "DRAFT — NOT DISCLOSURE-READY"
     else:
-        banner, bg = "INFORMATION REPORT", colors.HexColor("#f0f4f2")
+        banner = "INFORMATION REPORT"
+    bg = colors.HexColor({True: "#dcfce7", False: "#fee2e2"}.get(ready, "#f0f4f2"))
     t = Table([[Paragraph(f"<b>{banner}</b>", body)]], colWidths=[doc.width])
     t.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), bg),
                            ("BOX", (0, 0), (-1, -1), 0.4, colors.HexColor("#cfd9d4")),
@@ -400,6 +411,11 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
         story.append(Paragraph("Outstanding items before this can be filed", h2))
         story.append(ListFlowable(
             [ListItem(_p(b)) for b in blockers],
+            bulletType="bullet", start="•", leftIndent=12))
+    if warnings:
+        story.append(Paragraph("Warnings", h2))
+        story.append(ListFlowable(
+            [ListItem(_p(x)) for x in warnings],
             bulletType="bullet", start="•", leftIndent=12))
 
     if payload.get("report_scope"):
@@ -414,7 +430,10 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
         # None rather than repeating it above every worked calculation.
         if title:
             story.append(Paragraph(title, h2))
-        tb = Table([["Field", "Value"]] + rows, colWidths=[doc.width * 0.55, doc.width * 0.45])
+        # splitInRow: a cell taller than a page (an unbroken reference, a long
+        # narrative) continues on the next one; refused, it made the PDF a 500.
+        tb = Table([["Field", "Value"]] + rows, colWidths=[doc.width * 0.55, doc.width * 0.45],
+                   splitInRow=1)
         tb.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f0f4f2")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#5f6f68")),
@@ -442,6 +461,8 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
                 and k not in ("framework", "report_scope", "methodology",
                               "methodology_statement", "disclosure_ready", "filing_ready", "ok")]
         _table(rows[:40], "Reported values")
+
+    _table([[_p(name), _p(said)] for name, said in check_rows(payload)], "Checks")
 
     for key, title in _STATEMENT_BLOCKS:
         block = payload.get(key)

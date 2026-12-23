@@ -5909,7 +5909,8 @@ def _export_document(framework_key: str, request: Request, format: str, body, or
             to_csv(payload), media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{fname}.csv"'})
     try:
-        pdf = to_pdf(payload, framework_label=label, organisation=org.name, generated_at=stamp)
+        pdf = to_pdf(payload, framework_label=label, organisation=org.name, generated_at=stamp,
+                     framework_key=framework_key)
     except ImportError:
         raise HTTPException(status_code=503,
                             detail="PDF export unavailable: reportlab is not installed")
