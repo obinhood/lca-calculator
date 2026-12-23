@@ -7,14 +7,17 @@ so a human can approve or override them (Gap 6) — a plausible-but-wrong factor
 silently bound is an audit finding waiting to happen.
 
 Selection is deterministic and vintage-aware: factors that have been superseded
-(their id appears in another factor's ``supersedes_id``) are never proposed, and
-ties are broken by newest year then newest id — never by insertion order.
+(their id appears in another factor's ``supersedes_id``) are never proposed, nor is a
+PACT factor whose supplier has superseded its footprint (``pact_factor.
+usable_factor_clause``), and ties are broken by newest year then newest id — never by
+insertion order.
 """
 from sqlalchemy import case, or_, select
 from sqlalchemy.orm import Session
 from rapidfuzz import process, fuzz
 from typing import Optional, Tuple
 from ..models import EmissionFactor, ActivityRecord, FactorGasMass, factor_visible_to
+from .pact_factor import usable_factor_clause
 from .units import are_compatible
 
 # GHG Protocol Scope 3 calculation-method hierarchy (lower = preferred).
@@ -76,12 +79,18 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     Order: preferred calculation method first (GHG Protocol Scope 3 hierarchy —
     supplier-specific beats average-data beats spend-based), then newest year,
     then newest id. Never insertion order.
+
+    A PACT supplier factor is a candidate only while its footprint is held and Active.
+    Supersession of a PACT footprint never sets `supersedes_id` — the supplier's
+    correction is a new footprint, not a catalogue row — so the first filter alone let an
+    upload auto-bind, at basis exact, a figure its supplier had withdrawn.
     """
     superseded_ids = db.query(EmissionFactor.supersedes_id)\
         .filter(EmissionFactor.supersedes_id.isnot(None))
     method_rank = case(METHOD_RANK, value=EmissionFactor.method_type, else_=2)
     q = db.query(EmissionFactor)\
         .filter(~EmissionFactor.id.in_(superseded_ids))\
+        .filter(usable_factor_clause())\
         .filter(factor_visible_to(org_id))\
         .order_by(method_rank.asc(), EmissionFactor.year.desc(), EmissionFactor.id.desc())
     if gwp_set:

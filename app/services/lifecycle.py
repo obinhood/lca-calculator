@@ -180,17 +180,26 @@ def erasure_scope() -> dict:
     The uncovered count is DERIVED from the table classification, not written down, for
     the same reason the delete order is: a hardcoded number silently stops being true
     the next time a tenant table is added.
+
+    The MIXED_TENANCY tables are in it, named again under `own_rows_only`: they also hold
+    platform reference rows, and only this organisation's own rows of them are meant.
+    Derived from TENANT_DIRECT and TENANT_VIA alone, the list named the rows of the
+    tenant's own crosswalk tables and contributed factors (crosswalk_mappings,
+    factor_gas_masses) but not the tables and factors themselves.
     """
-    all_tenant = set(TENANT_DIRECT) | set(TENANT_VIA)
+    all_tenant = set(TENANT_DIRECT) | set(TENANT_VIA) | set(MIXED_TENANCY)
     not_covered = sorted(all_tenant - set(ERASURE_TABLES))
     return {
         "tables_covered": list(ERASURE_TABLES),
         "tables_not_covered": not_covered,
         "tables_not_covered_count": len(not_covered),
+        "own_rows_only": sorted(MIXED_TENANCY),
         "note": ("Erasure and retention act on activity records only. The tables listed "
                  "in tables_not_covered are NOT touched — use "
                  "DELETE /organisations/self to remove everything, or "
-                 "GET /organisations/export to see the full set first."),
+                 "GET /organisations/export to see the full set first. The tables "
+                 "named in own_rows_only also hold the platform's reference data; in "
+                 "them, only this organisation's own rows are meant."),
     }
 
 
@@ -356,8 +365,7 @@ def redact_activity(db: Session, activity: ActivityRecord, reason: str, now: str
         "activity_id": activity.id, "organisation_id": activity.organisation_id,
         "reason": reason, "fields_cleared": cleared}})
     out = {"action": "redacted", "activity_id": activity.id, "redacted_at": now,
-           "redaction_reason": reason, "fields_cleared": cleared,
-           "scope": erasure_scope()}
+           "redaction_reason": reason, "fields_cleared": cleared}
     if not cleared:
         # `redacted_at` still records that the request was honoured — the row is now
         # guaranteed free of free text, which is true and auditable — but the reader is
@@ -403,7 +411,8 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
       redact  - always redact, even when nothing froze it (erase the text, keep the row).
 
     Returns a dict carrying `action`; the caller maps that onto HTTP. `blocked` is the
-    only action that is a refusal, and it always carries `blocking_runs`.
+    only action that is a refusal, and it always carries `blocking_runs`. Every success
+    (`redacted`, `already_redacted`, `deleted`) carries `scope`, from erasure_scope().
     """
     if mode not in ("auto", "hard", "redact"):
         raise ValueError("mode must be auto, hard or redact")
@@ -419,12 +428,9 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
     if mode == "redact":
         out = redact_activity(db, activity, reason, now)
         out["blocking_runs"] = blockers
-        return out
-
-    if not blockers:
-        return _hard_delete_activity(db, activity)
-
-    if mode == "hard":
+    elif not blockers:
+        out = _hard_delete_activity(db, activity)
+    elif mode == "hard":
         # The refusal names what blocks it. A bare 409 would leave the caller with no
         # way to find out which disclosure they would have broken.
         log.info("hard delete refused", extra={"fields": {
@@ -442,12 +448,16 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
                 "reproducible.".format(len(blockers))),
             "remedy": "mode=redact",
         }
+    else:
+        out = redact_activity(db, activity, reason, now)
+        out["blocking_runs"] = blockers
+        out["note"] = ("hard delete was not available: {} filed run(s) froze this "
+                       "activity, so its free text was erased and the row kept so those "
+                       "runs stay reproducible".format(len(blockers)))
 
-    out = redact_activity(db, activity, reason, now)
-    out["blocking_runs"] = blockers
-    out["note"] = ("hard delete was not available: {} filed run(s) froze this activity, "
-                   "so its free text was erased and the row kept so those runs stay "
-                   "reproducible".format(len(blockers)))
+    # Declared once, at the one exit every success takes, rather than per outcome: a hard
+    # delete and a row found already redacted each returned 200 without it.
+    out["scope"] = erasure_scope()
     return out
 
 
@@ -766,6 +776,25 @@ def _count_where(db: Session, metadata, table_name: str, organisation_id: int) -
     return int(db.execute(stmt).scalar() or 0)
 
 
+def _own_mixed_counts(db: Session, metadata, organisation_id: int) -> Dict[str, int]:
+    """{MIXED_TENANCY table: this org's OWN rows in it}, for each table where it has any.
+
+    THE count of those rows, read by delete_tenant's pre-deletion inventory and by
+    orphan_scan's verdict. When only orphan_scan counted them, the inventory a deletion
+    logs and returns as `rows_before` left out the tenant's own crosswalk tables and
+    contributed factors, while `rows_deleted` beside it reported removing them. The
+    platform's rows (organisation_id NULL) are reference data and never counted.
+    """
+    out: Dict[str, int] = {}
+    for name in MIXED_TENANCY:
+        t = metadata.tables[name]
+        n = int(db.execute(select(func.count()).select_from(t).where(
+            t.c.organisation_id == organisation_id)).scalar() or 0)
+        if n:
+            out[name] = n
+    return out
+
+
 def parent_id_snapshot(db: Session, organisation_id: int) -> Dict[str, List[int]]:
     """{parent table: this org's row ids}, captured BEFORE a deletion.
 
@@ -824,12 +853,7 @@ def orphan_scan(db: Session, organisation_id: int,
             n = _count_where(db, md, name, organisation_id)
         if n:
             remaining[name] = n
-    for name in MIXED_TENANCY:
-        t = md.tables[name]
-        own = db.execute(select(func.count()).select_from(t).where(
-            t.c.organisation_id == organisation_id)).scalar() or 0
-        if own:
-            remaining[name] = int(own)
+    remaining.update(_own_mixed_counts(db, md, organisation_id))
     org_rows = db.query(func.count(Organisation.id)).filter(
         Organisation.id == organisation_id).scalar() or 0
     scanned = _org_scoped_tables(md)
@@ -869,12 +893,14 @@ def delete_tenant(db: Session, organisation_id: int, org_name: str, now: str) ->
 
     # Both captured BEFORE anything is deleted, and both are load-bearing: the counts
     # are what the deletion must account for, and the parent ids are the only way the
-    # after-scan can tell an emptied TENANT_VIA table from an orphaned one.
+    # after-scan can tell an emptied TENANT_VIA table from an orphaned one. The counts
+    # include the tenant's own rows of each MIXED_TENANCY table, which it deletes too.
     before = {}
     for name in _org_scoped_tables(md):
         n = _count_where(db, md, name, organisation_id)
         if n:
             before[name] = n
+    before.update(_own_mixed_counts(db, md, organisation_id))
     parent_ids = parent_id_snapshot(db, organisation_id)
 
     log.warning("tenant deletion starting", extra={"fields": {
