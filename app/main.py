@@ -1585,11 +1585,18 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     from .services.mapping_audit import record as _audit
     from .services.pact_withdrawal import WITHDRAWN_BASIS
     prev_factor, prev_status = a.factor_id, a.mapping_status
+    # The basis says how the factor it was written for matched: the suggestion while the
+    # line awaits review, the bound factor once bound. It describes this binding only when
+    # the reviewer binds that very factor, which then scores as approving it; otherwise it
+    # describes the factor rejected, and dq scores the override as a human decision. A
+    # withdrawn footprint's basis says why the line was queued, not how any factor matched.
+    described = (a.suggested_factor_id if a.mapping_status == "needs_review"
+                 else a.factor_id if a.mapping_status in ("auto", "approved") else None)
+    if a.mapping_basis == WITHDRAWN_BASIS or described != factor.id:
+        a.mapping_basis = None
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
-    if a.mapping_basis == WITHDRAWN_BASIS:  # why it was queued, not how this factor matched
-        a.mapping_basis = None
     _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
