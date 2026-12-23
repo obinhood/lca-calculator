@@ -332,6 +332,14 @@ class EmissionFactor(Base):
         # A negative factor would turn a source into a sink and silently understate
         # the total. NULL is allowed: per-gas factors carry no aggregate `value`.
         CheckConstraint("value >= 0", name="ck_factor_value_nonneg"),
+        # ONE factor per (organisation, received PACT footprint): `version` is the pf_id.
+        # pact_factor.materialise looks for it before inserting, and this is what refuses
+        # the second of two calls that both looked first, so a portfolio is never split
+        # across two identical factors. Partial: other sources reuse a version across
+        # rows by design. NULL organisation_id rows are distinct, as in any unique index.
+        Index("uq_factor_pact_footprint", "organisation_id", "source", "version",
+              unique=True, sqlite_where=text("source = 'PACT'"),
+              postgresql_where=text("source = 'PACT'")),
     )
     id = Column(Integer, primary_key=True)
     # Tenancy. NULL = platform reference data, readable by every tenant; set = this
@@ -2095,6 +2103,13 @@ class PactRecipientEndpoint(Base):
     client_secret_ciphertext = Column(Text, nullable=False)
     created_at = Column(String, nullable=True)
     updated_at = Column(String, nullable=True)
+    # Which configuration this is: 1 when created, and bumped by every PUT in SQL
+    # (config_version + 1), so two PUTs never share one, however close together. NOT
+    # `updated_at`, which is whole seconds: the worker caches a token per configuration,
+    # and revives an `undeliverable` row when the configuration its attempt used is no
+    # longer the current one (`PactOutboundEvent.endpoint_version`).
+    config_version = Column(Integer, nullable=False, default=1,
+                            server_default=text("1"))
 
 
 class PactOutboundEvent(Base):
@@ -2166,6 +2181,12 @@ class PactOutboundEvent(Base):
     # only on rows written before the column existed, for which the worker falls back to
     # created_at + 72 h — never to "no limit".
     abandon_after = Column(String, nullable=True)
+    # The recipient endpoint's `config_version` that the last recorded attempt read, or 0
+    # when it found none configured. An `undeliverable` row is revived only once the
+    # endpoint's version differs (pact_holdings._queue). NULL until an attempt records
+    # one, as on every row from before the column: those are judged by the endpoint's
+    # `updated_at` against `closed_at`, as they always were.
+    endpoint_version = Column(Integer, nullable=True)
 
 
 class PactDeliveryAttempt(Base):
