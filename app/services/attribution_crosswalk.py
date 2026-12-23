@@ -33,6 +33,14 @@ JUDGEMENT, its decider classified by `attribution.actor_kind` like every other.
     add nothing here. An unresolved chart-of-accounts hop is not "no judgement needed":
     the chain declaring it is still counted (activity_crosswalk_chain), its error is
     reported unquantified, and how many activities carry one is disclosed here.
+  * NOR IS IT A CLOSED GAP. The judgement such a line needs (which code the account maps
+    to) was never made, and an absent row is not an attributed one, yet the pack's
+    reviewer-identity gap read CLOSED over it. It now reads OPEN, naming each such hop
+    from the run's own lines and the remedy (`unresolved_on_lines`, `gap_clauses`), and
+    so it does over a declared chain the engine could not read: whether that rests on such
+    a hop is unknown, and unknown is not no. One predicate (`_unresolved_chart_hops`)
+    serves the statement's count and the gap, so the two cannot disagree; it reads a line
+    frozen before hops said why they failed (crosswalk xw-v1) by its frozen cardinality.
 """
 from typing import Optional
 
@@ -46,6 +54,7 @@ LABEL = (f"{SHORT_LABEL} (platform concordances are published reference data, no
          f"organisation's judgement, and are never counted)")
 TABLE = "crosswalk_mappings"
 MAX_FROZEN_ROWS_PER_HOP = 100
+MAX_NAMED_UNRESOLVED_HOPS = 10          # the gap names this many; the rest are counted
 
 _NOT_FROZEN_WHY = {
     "before": "{n} row(s) answered {k} hop(s) on lines frozen before a run recorded who "
@@ -99,17 +108,51 @@ def _answered_by_own_table(hop) -> bool:
             and _is_count(hop.get("table_id")) and hop.get("unresolved_reason") is None)
 
 
-def _line_hops(db: Session, run):
-    """(activity id, hop) for every hop frozen on the run's lines."""
+def _line_chains(db: Session, run):
+    """(activity id, the declared chain's verdict) for every line of the run carrying one."""
     from ..models import EmissionLineItem
     from .frozen import parse_detail
     for aid, details in db.query(EmissionLineItem.activity_id, EmissionLineItem.details)\
             .filter(EmissionLineItem.run_id == run.id):
         xw = parse_detail(details).get("crosswalk")
-        hops = xw.get("hops") if isinstance(xw, dict) else None
+        if isinstance(xw, dict):
+            yield aid, xw
+
+
+def _line_hops(db: Session, run):
+    """(activity id, hop) for every hop frozen on the run's lines."""
+    for aid, xw in _line_chains(db, run):
+        hops = xw.get("hops")
         for hop in hops if isinstance(hops, list) else ():
             if isinstance(hop, dict):
                 yield aid, hop
+
+
+def _unresolved_chart_hops(xw: dict) -> list:
+    """The chart-of-accounts hops of one line's frozen chain that no row answered.
+
+    From crosswalk xw-v2 every hop says why it failed (`unresolved_reason`, None when it
+    resolved). A hop frozen before that carries no such key: it failed when its frozen
+    cardinality is not a count above zero, and, its own schemes frozen as null, the
+    chain's `unresolved_hops` ("FROM->TO", one per failed hop, in order) names them."""
+    hops = xw.get("hops") if isinstance(xw.get("hops"), list) else []
+    listed = xw.get("unresolved_hops")
+    listed = iter(listed if isinstance(listed, list) else ())
+    out = []
+    for h in (h for h in hops if isinstance(h, dict)):
+        if "unresolved_reason" in h:
+            if h["unresolved_reason"] is not None and \
+                    h.get("from_scheme") == TENANT_FROM_SCHEME:
+                out.append(h)
+            continue
+        n = h.get("cardinality")
+        if _is_count(n) and n > 0:
+            continue
+        frm, _, to = str(next(listed, None) or "").partition("->")
+        if (h.get("from_scheme") or frm.strip().upper()) == TENANT_FROM_SCHEME:
+            out.append({**h, "from_scheme": TENANT_FROM_SCHEME,
+                        "to_scheme": h.get("to_scheme") or to.strip().upper() or None})
+    return out
 
 
 def _answered(hop) -> int:
@@ -128,11 +171,9 @@ def run_rows(db: Session, run) -> tuple:
     same rows. A row frozen on any of them counts once by id; rows a key answered beyond
     those frozen (the hop predates the freeze, or was cut at the cap) count with no actor.
     """
-    frozen, answered, listed, unresolved = {}, {}, set(), set()
-    for aid, hop in _line_hops(db, run):
-        if hop.get("from_scheme") == TENANT_FROM_SCHEME and \
-                hop.get("unresolved_reason") is not None:
-            unresolved.add(aid)
+    frozen, answered, listed = {}, {}, set()
+    unresolved = {aid for aid, xw in _line_chains(db, run) if _unresolved_chart_hops(xw)}
+    for _aid, hop in _line_hops(db, run):
         if not _answered_by_own_table(hop):
             continue
         key = (hop["table_id"], hop.get("from_code"))
@@ -194,6 +235,32 @@ def not_measured_for_statement(db: Session, run, statement) -> Optional[dict]:
                     f"person's nor as nobody's.")}
 
 
+_HOP_NAME_KEYS = ("from_code", "to_scheme", "table_owner", "table_id", "table_version")
+
+
+def unresolved_on_lines(db: Session, run) -> Optional[dict]:
+    """The chart-of-accounts hops on the run's own lines that no row answered, each with
+    how many activities rest on it, and how many lines' declared chains could not be read
+    at all — read from what the lines FROZE, never from the tables. None when there are
+    neither, so a run resting on no such hop renders its gap as it always did."""
+    hops, activities, unreadable = {}, set(), set()
+    for aid, xw in _line_chains(db, run):
+        if not isinstance(xw.get("hops"), list):
+            if xw.get("declared"):
+                unreadable.add(aid)
+            continue
+        for h in _unresolved_chart_hops(xw):
+            hops.setdefault(tuple(h.get(k) for k in _HOP_NAME_KEYS), set()).add(aid)
+            activities.add(aid)
+    if not activities and not unreadable:
+        return None
+    named = sorted(hops.items(), key=lambda kv: (-len(kv[1]), [str(v) for v in kv[0]]))
+    return {"activities": len(activities), "hop_count": len(hops),
+            "hops": [{**dict(zip(_HOP_NAME_KEYS, key)), "activities": len(aids)}
+                     for key, aids in named[:MAX_NAMED_UNRESOLVED_HOPS]],
+            "activities_whose_chain_could_not_be_read": len(unreadable)}
+
+
 # --- how the pack's reviewer-identity gap words the class ---------------------------------
 
 def record_of(attribution: dict) -> Optional[dict]:
@@ -209,10 +276,81 @@ def without_frozen_author(attribution: dict) -> int:
     return n if _is_count(n) and n > 0 else 0
 
 
-def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
+def _activities(n: int) -> str:
+    return f"{n} activit{'y' if n == 1 else 'ies'}"
+
+
+def _hop_named(h: dict) -> str:
+    """A hop as the gap names it: by scheme, code and table, never by the engine's prose
+    (which can carry a retirement reason)."""
+    code = f" {h['from_code']}" if h.get("from_code") else ""
+    if h.get("table_owner") == OWNER_ORGANISATION:
+        where = (f"the organisation's own table {h['table_id']}, version "
+                 f"{h.get('table_version')}" if _is_count(h.get("table_id")) else
+                 "the organisation's own table, no version of which answered it")
+    elif h.get("table_owner"):
+        where = f"{h['table_owner']} table {h.get('table_id')}, version {h.get('table_version')}"
+    else:
+        where = f"version {h['table_version']}" if h.get("table_version") else "no table"
+    return (f"{TENANT_FROM_SCHEME}{code} -> {h.get('to_scheme')} "
+            f"({where}; {_activities(h.get('activities') or 0)})")
+
+
+def _unresolved_found(rec: Optional[dict], lines: Optional[dict]) -> Optional[dict]:
+    """What the gap says about hops no row answered: from the run's lines, which name
+    them, and never fewer activities than the statement froze; from the statement alone
+    when no lines are read (the hops then go unnamed, and unreadable chains unknown)."""
+    counted = (rec or {}).get("activities_with_an_unresolved_chart_of_accounts_hop")
+    counted = counted if _is_count(counted) else 0
+    if lines is None:
+        return {"activities": counted, "hop_count": None, "hops": None,
+                "activities_whose_chain_could_not_be_read": None} if counted else None
+    found = {**lines, "activities": max(counted, lines.get("activities") or 0)}
+    return found if found["activities"] or found.get(
+        "activities_whose_chain_could_not_be_read") else None
+
+
+def _unresolved_clauses(found: dict, per_hop: str) -> tuple:
+    """(why, remedies) for hops no row answered and chains that could not be read."""
+    why, remedy, n = "", [], found["activities"]
+    if n:
+        why += (f" {_activities(n)} in this run rest{'s' if n == 1 else ''} on a "
+                f"chart-of-accounts hop that resolved to no row, so the judgement "
+                f"{'it' if n == 1 else 'each'} needs (which code the account maps to) was "
+                f"never made, and an absent row is not an attributed one")
+        hops = found.get("hops")
+        if hops:
+            more = (found.get("hop_count") or len(hops)) - len(hops)
+            why += (": " + "; ".join(_hop_named(h) for h in hops)
+                    + (f"; and {more} more hop{'s' if more != 1 else ''}" if more > 0 else ""))
+        why += ". Each line's frozen chain lists them under crosswalk.unresolved_hops."
+        remedy.append(
+            "For each chart-of-accounts hop that resolved to no row, have a person, under "
+            "their own credential, add the row it needs to the version of the "
+            "organisation's own table it resolves against; where that version is retired or "
+            "missing, or there is no table, register one holding every row the chains need "
+            "(rows are add-only, and a retired version takes none), and re-declare any chain "
+            "pinned to another version against it, or unpin it; or re-declare the chain "
+            "naming a code and version that table maps. Then recompute: the next run freezes "
+            f"who added each row its hops rest on, {per_hop}.")
+    m = found.get("activities_whose_chain_could_not_be_read")
+    if m:
+        why += (f" {_activities(m)} in this run declare{'s' if m == 1 else ''} a "
+                f"classification chain that could not be read, so whether it rests on a "
+                f"chart-of-accounts hop no row answered cannot be determined, and is not "
+                f"taken as no. Each line says why under crosswalk.reason.")
+        remedy.append("Have a person re-declare each chain that could not be read, under "
+                      "their own credential, and recompute.")
+    return why, remedy
+
+
+def gap_clauses(attribution: dict, not_measured: Optional[dict],
+                unresolved: Optional[dict] = None) -> dict:
     """The sentences and remedies the crosswalk class adds to the reviewer-identity gap.
     Empty strings and an empty list when the statement neither counts the class nor
-    misses it, so every other statement renders exactly as before."""
+    misses it, and no line rests on a chart-of-accounts hop no row answered, so every
+    other statement renders exactly as before. `unresolved` is `unresolved_on_lines`;
+    when there are such hops, `unresolved` in the result says so, and the gap is OPEN."""
     rec = record_of(attribution)
     out = {"basis": "", "why": "", "remedy": []}
     # A run freezes who added at most the cap of rows per hop, so no remedy promises more.
@@ -264,4 +402,10 @@ def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
     if not_measured:
         out["why"] += " " + not_measured["why"]
         out["remedy"].append(recompute)
+    found = _unresolved_found(rec, unresolved)
+    if found:
+        why, remedy = _unresolved_clauses(found, per_hop)
+        out["why"] += why
+        out["remedy"].extend(remedy)
+        out["unresolved"] = found
     return out
