@@ -168,10 +168,11 @@ def _tenant(c, Session, name, email):
     e.admin = {"X-API-Key": c.post("/organisations", params={"name": name}).json()["api_key"]}
 
     def token(label, scopes, user_id=None, headers=None):
-        params = {"label": label, "scopes": scopes}
+        params = {"scopes": scopes}
         if user_id is not None:
             params["user_id"] = user_id
-        r = c.post("/tokens", headers=headers or e.admin, params=params).json()
+        r = c.post("/tokens", headers=headers or e.admin, params=params,
+                   json={"label": label}).json()
         return {"X-API-Key": r["api_key"]}, r["id"]
 
     e.token = token

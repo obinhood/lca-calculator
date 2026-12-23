@@ -56,6 +56,15 @@ class UserBody(NarrativeBody):
     role: str = "member"
 
 
+class TokenBody(NarrativeBody):
+    """What a credential is for (`api_tokens.label`), which usually says whom it is for:
+    a person, or the firm a user-less token is issued to (an assuror, a consultancy).
+    That is a counterparty's name, the reason `partner_name` and `assuror_name` are in a
+    body too. The token's scope, user and lifetime are codes and ids, and stay in the
+    query string of POST /tokens."""
+    label: str = Field(max_length=200)       # REQUIRED; names a person or firm
+
+
 class MarketInstrumentBody(NarrativeBody):
     description: Optional[str] = None
 

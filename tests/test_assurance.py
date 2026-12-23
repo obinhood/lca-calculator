@@ -150,8 +150,9 @@ def test_engagement_tenant_isolation(env):
     clean = _clean_run(c, hdr_a)
     eng = c.post("/assurance/engagements", headers=hdr_a,
                  params={"run_id": clean, "standard": "ISAE_3410", "level": "limited"}).json()["id"]
-    # B cannot read, add findings to, or conclude A's engagement.
-    assert c.get(f"/assurance/engagements/{eng}", headers=hdr_b).status_code == 401
+    # B cannot read, add findings to, or conclude A's engagement. B's key is LIVE, so its
+    # refused read is a 404 like the writes below, never the 401 of a dead credential.
+    assert c.get(f"/assurance/engagements/{eng}", headers=hdr_b).status_code == 404
     assert c.post(f"/assurance/engagements/{eng}/findings", headers=hdr_b,
                   params={"severity": "minor"},
                   json={"description": "x"}).status_code == 404

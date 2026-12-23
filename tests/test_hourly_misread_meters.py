@@ -223,7 +223,7 @@ def test_a_meter_delete_is_tenant_scoped_write_gated_and_checks_its_reason(env):
     _plant(("A", 0, 1.0))
     other = {"X-API-Key": client.post("/organisations", params={"name": "x"}).json()["api_key"]}
     assert _drop(client, other, metering_point="A").status_code == 404
-    ro = client.post("/tokens", headers=hdr, params={"label": "ro", "scopes": "read"})
+    ro = client.post("/tokens", headers=hdr, params={"scopes": "read"}, json={"label": "ro"})
     assert _drop(client, {"X-API-Key": ro.json()["api_key"]},
                  metering_point="A").status_code == 403
     assert _drop(client, hdr, metering_point="A", reason="tidy").status_code == 400
@@ -265,8 +265,9 @@ def test_both_hourly_deletes_log_who_did_them(env, caplog):
     user = client.post("/users", json={"email": "ops@acme.test", "role": "member"},
                        headers=hdr).json()
     named = client.post("/tokens", headers=hdr, params={
-        "label": "w", "scopes": "write", "user_id": user["id"]}).json()["api_key"]
-    bare = client.post("/tokens", headers=hdr, params={"label": "m", "scopes": "write"})
+        "scopes": "write", "user_id": user["id"]}, json={"label": "w"}).json()["api_key"]
+    bare = client.post("/tokens", headers=hdr, params={"scopes": "write"},
+                       json={"label": "m"})
     with caplog.at_level(logging.INFO, logger="app.lifecycle"):
         assert client.delete(f"/hourly/loads/{one}",
                              headers={"X-API-Key": named}).status_code == 200
