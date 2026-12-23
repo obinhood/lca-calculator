@@ -129,12 +129,15 @@ def zero_quantity_gate(db: Session, run, *, label: str, quantity: str) -> Option
     only a claim made over it needs something measured to make.
 
     A line with no recorded quantity (a run frozen before the field) is not a zero, so it
-    never trips the gate.
+    never trips the gate. Nor does a run that evaluated a PCAF portfolio: its financed
+    emissions are measured, outside the activity lines, and in the claim's gross.
     """
     from .frozen import parse_detail
     # A zero quantity computes a zero line, so a run with any non-zero total has a
     # non-zero quantity somewhere: answered without reading every frozen line.
     if (run.total_co2e or 0.0) != 0.0 or (run.total_co2e_market or 0.0) != 0.0:
+        return None
+    if (run.financed_co2e or 0.0) != 0.0:
         return None
     rows = (db.query(EmissionLineItem.details)
             .filter(EmissionLineItem.run_id == run.id).all())

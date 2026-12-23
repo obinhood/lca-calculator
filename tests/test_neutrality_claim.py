@@ -298,6 +298,26 @@ def test_a_footprint_of_zero_quantity_records_carries_no_claim(api, kwh):
     assert any("ZERO quantity" in b for b in rm["blockers"]), rm["blockers"]
 
 
+def test_a_portfolio_beside_a_zero_bill_is_a_measured_footprint(api):
+    """A bank whose only activity record is a 0 kWh office bill, beside the 100 t of PCAF
+    financed emissions the same run evaluated. The claim's gross is 100 t, yet both the
+    claim and the removals statement were refused as resting on 'nothing having been
+    measured', because the zero gate read only the activity totals. The control is the
+    zero_bill case above: the same bill with no portfolio is still refused."""
+    o = api.org("ZeroBillBank")
+    fy = o.period(*FY25)
+    o.upload([("2025-06-01", "electricity", "", 0, "kWh", "GB")])
+    _position(o)
+    run = o.run(fy)
+    n = o.get("/reports/neutrality", run_id=run)
+    rm = o.get("/reports/removals", run_id=run)
+    assert n["gross_tco2e"] == pytest.approx(100.0)
+    assert not any("ZERO quantity" in b for b in n["blockers"]), n["blockers"]
+    assert n["disclosure_ready"] is True and n["neutral"] is False, n["blockers"]
+    assert not any("ZERO quantity" in b for b in rm["blockers"]), rm["blockers"]
+    assert rm["disclosure_ready"] is True, rm["blockers"]
+
+
 def test_the_spa_blurb_says_conformance_is_never_shown_as_met():
     """'Shows as not determined' was only half of it: a failed criterion shows false."""
     src = pathlib.Path("frontend/src/frameworks.ts").read_text()
