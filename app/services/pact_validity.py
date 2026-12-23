@@ -176,3 +176,23 @@ def valid_for(row, *, valid_on: Optional[Instant] = None,
     if valid_after is not None and not (start is not None and start > valid_after):
         return False
     return valid_before is None or (end is not None and end < valid_before)
+
+
+# What `GET /3/footprints` serves as its description in the OpenAPI document: the contract a
+# partner integrates against. FastAPI serves a route's docstring OR its `description=`, so
+# the whole text is here, beside the date rules it states, and app/main.py passes it in.
+LIST_FOOTPRINTS_CONTRACT = """ListFootprints. Array filters arrive as REPEATED query keys.
+
+Filtering is OR within a criterion and AND between criteria, with values
+compared case-insensitively. Deprecated footprints are included unless
+status=Active is explicitly requested. A repeated `status` matches ANY of its
+values, each of which must be Active or Deprecated.
+
+`validOn`, `validAfter` and `validBefore` are each ONE date-time with its zone (RFC
+3339: `2027-01-01T00:00:00Z`, a `+` sent as `%2B`), compared as instants as section
+5.6.3 defines them: start <= validOn <= end, start > validAfter, end < validBefore. The
+validity period is validityPeriodStart to validityPeriodEnd, or the 3 years from
+referencePeriodEnd where none is given (section 7.3); a footprint matches no date filter
+that needs a bound its stored period does not determine. Any other value, an empty one
+included, or one given twice, is `400` `BadRequest` naming it; one left out filters
+nothing. A RequestCreatedEvent's date filters are matched the same way."""

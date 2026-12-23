@@ -35,6 +35,7 @@ from .services.qa import check_records
 from .services.resolver import auto_map_activity
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
+from .services.pact_validity import LIST_FOOTPRINTS_CONTRACT
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
 )
@@ -4072,25 +4073,10 @@ def pact_openid_configuration(request: Request):
                          "token_endpoint_auth_methods_supported": ["client_secret_basic"]})
 
 
-@app.get("/3/footprints")
+@app.get("/3/footprints", description=LIST_FOOTPRINTS_CONTRACT)
 def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                          db: Session = Depends(get_db)):
-    """ListFootprints. Array filters arrive as REPEATED query keys.
-
-    Filtering is OR within a criterion and AND between criteria, with values
-    compared case-insensitively. Deprecated footprints are included unless
-    status=Active is explicitly requested. A repeated `status` matches ANY of its
-    values, each of which must be Active or Deprecated.
-
-    `validOn`, `validAfter` and `validBefore` are each ONE date-time with its zone (RFC
-    3339: `2027-01-01T00:00:00Z`, a `+` sent as `%2B`), compared as instants as section
-    5.6.3 defines them: start <= validOn <= end, start > validAfter, end < validBefore. The
-    validity period is validityPeriodStart to validityPeriodEnd, or the 3 years from
-    referencePeriodEnd where none is given (section 7.3); a footprint matches no date filter
-    that needs a bound its stored period does not determine. Any other value, an empty one
-    included, or one given twice, is `400` `BadRequest` naming it; one left out filters
-    nothing. A RequestCreatedEvent's date filters are matched the same way.
-    """
+    """ListFootprints (section 5.6.3); partners read LIST_FOOTPRINTS_CONTRACT."""
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token, served_document,
     )
