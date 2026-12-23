@@ -4087,9 +4087,9 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
     5.6.3 defines them: start <= validOn <= end, start > validAfter, end < validBefore. The
     validity period is validityPeriodStart to validityPeriodEnd, or the 3 years from
     referencePeriodEnd where none is given (section 7.3); a footprint matches no date filter
-    that needs a bound its stored period does not determine. Any other value, or one given
-    twice, is `400` `BadRequest` naming it. A RequestCreatedEvent's date filters are matched
-    the same way.
+    that needs a bound its stored period does not determine. Any other value, an empty one
+    included, or one given twice, is `400` `BadRequest` naming it; one left out filters
+    nothing. A RequestCreatedEvent's date filters are matched the same way.
     """
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token, served_document,
@@ -4209,8 +4209,7 @@ def pact_events(request: Request, db: Session = Depends(get_db),
       zone (`2027-01-01T00:00:00Z`), matched as `GET /3/footprints` matches them; `status`
       the string `Active` or `Deprecated`, in any case — a non-empty array of those is
       accepted too, and matches either. A filter that is absent or null filters nothing.
-      Any other value is answered `400` `BadRequest` naming the field, and nothing is
-      queued.
+      Any other value, `""` too, is `400` `BadRequest` naming the field; nothing is queued.
     * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
       body is returned at all; a client that read the former `callback` description will
       find nothing, and must wait for the event instead.

@@ -126,10 +126,13 @@ def filter_instant(label: str, value) -> Optional[Instant]:
 def query_date_filters(params) -> dict:
     """`valid_on`, `valid_after` and `valid_before` from a ListFootprints query, or ValueError
     naming the parameter. Each is ONE date-time, so one given twice is refused: `q.get` kept
-    the last and never read the other. An empty value is no filter, as an empty `status` is."""
+    the last and never read the other. An EMPTY value (`?validOn=`, or `?validOn`) is not
+    an absent one: it asks for a date filter and names no instant, so it is refused, as
+    the event path refuses "". Dropped, it answered every footprint. Left out, a date
+    filter is no filter."""
     out = {}
     for key, kw in DATE_FILTERS:
-        given = [v for v in params.getlist(key) if v != ""]
+        given = params.getlist(key)
         if len(given) > 1:
             raise ValueError(f"{key} is one date-time, and it was given {len(given)} times")
         value = given[0] if given else None

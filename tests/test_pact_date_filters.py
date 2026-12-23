@@ -118,7 +118,8 @@ def test_a_footprint_whose_stored_period_names_no_instant_matches_no_filter_that
 
 # --- GET /3/footprints refuses what the event path refuses ----------------------------------
 
-MALFORMED = ["not a date", "0", "9", "2026-06-01", "2026-06-01 00:00:00Z",
+MALFORMED = ["",                                         # empty: asked for, and names none
+             "not a date", "0", "9", "2026-06-01", "2026-06-01 00:00:00Z",
              "2027-01-01T00:00:00",                      # no zone: it names no one instant
              "2027-01-01T00:00:00+0200", "2027-01-01T00:00:00+02",   # not RFC 3339's +hh:mm
              "2026-02-30T00:00:00Z", "2027-01-01T24:00:00Z", "2027-01-01T00:00:60Z",
@@ -142,6 +143,7 @@ def test_list_footprints_refuses_a_malformed_date_filter_with_bad_request(held, 
     ["2028-06-01T00:00:00Z", "garbage"],                 # only the last was read, as text
     ["garbage", "2028-06-01T00:00:00Z"],                 # and the first was never read
     ["2028-06-01T00:00:00Z", "2028-06-01T00:00:00Z"],
+    ["", "2028-06-01T00:00:00Z"],                        # an empty value is a value
 ])
 def test_a_date_filter_given_twice_is_refused(held, values):
     r = held["client"].get("/3/footprints", params=[("validOn", v) for v in values],
@@ -150,9 +152,19 @@ def test_a_date_filter_given_twice_is_refused(held, values):
     assert "validOn is one date-time, and it was given 2 times" in r.json()["message"]
 
 
-def test_an_empty_date_filter_is_no_filter_as_an_empty_status_is(held):
-    assert _listed(held, [("validOn", ""), ("validAfter", ""), ("status", "")]) == EVERY
-    assert _listed(held, [("validOn", ""), ("validOn", "2029-06-01T00:00:00Z")]) == {"R", "H"}
+@pytest.mark.parametrize("key", ["validOn", "validAfter", "validBefore"])
+def test_an_empty_date_filter_is_refused_and_one_left_out_filters_nothing(held, key):
+    """Empty is not absent. `?validOn=`, or `?validOn` alone, asks for a date filter and
+    names no instant. Read as no filter, it answered every footprint, the widest answer
+    there is, to a partner asking for those valid on some date; the event path refuses
+    `"validOn": ""` with 400 (MALFORMED above, both paths). Left out, it filters nothing.
+    """
+    auth = {"Authorization": f"Bearer {_bearer(held)}"}
+    for query in (f"{key}=", key):
+        r = held["client"].get(f"/3/footprints?{query}", headers=auth)
+        assert r.status_code == 400, f"?{query}: HTTP {r.status_code} {r.text[:80]}"
+        assert r.json()["code"] == "BadRequest" and key in r.json()["message"], r.json()
+    assert _listed(held, {}) == EVERY                             # left out: no filter
 
 
 def test_a_plus_sent_unencoded_is_told_to_send_it_as_2b_and_the_remedy_is_accepted(held):
@@ -171,6 +183,8 @@ def test_the_contract_states_the_rules(held):
     text = " ".join(r.json()["paths"]["/3/footprints"]["get"]["description"].split())
     for rule in ("start <= validOn <= end, start > validAfter, end < validBefore",
                  "the 3 years from referencePeriodEnd where none is given (section 7.3)",
-                 "a `+` sent as `%2B`", "or one given twice, is `400` `BadRequest`"):
+                 "a `+` sent as `%2B`",
+                 "Any other value, an empty one included, or one given twice, is `400` "
+                 "`BadRequest`"):
         assert rule in text, rule
 
