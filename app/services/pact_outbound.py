@@ -195,28 +195,51 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
                 "reason": f"{exc} Nothing was stored: a partner's secret is never kept "
                           f"unencrypted."}
 
-    now = iso(utcnow())
-    ep = db.query(PactRecipientEndpoint).filter(
-        PactRecipientEndpoint.pact_client_id == client.id).first()
-    if ep is None:
-        ep = PactRecipientEndpoint(organisation_id=organisation_id,
-                                   pact_client_id=client.id, created_at=now,
-                                   config_version=1)
-        db.add(ep)
-    else:
-        ep.config_version = PactRecipientEndpoint.config_version + 1
-    ep.events_url = events_url.strip()
-    ep.token_url = token_url.strip()
-    ep.recipient_client_id = recipient_client_id.strip()
-    ep.client_secret_ciphertext = ciphertext
-    ep.updated_at = now
-    for name in _REPLACED_ON_PUT:
-        flag_modified(ep, name)                 # written whatever it was: see above
-    db.flush()
+    values = {"events_url": events_url.strip(), "token_url": token_url.strip(),
+              "recipient_client_id": recipient_client_id.strip(),
+              "client_secret_ciphertext": ciphertext, "updated_at": iso(utcnow())}
+    ep = _endpoint(db, client.id)
+    try:
+        ep = _write_endpoint(db, ep, organisation_id, client.id, values)
+    except IntegrityError:
+        if ep is not None:
+            raise
+        # A first PUT of its own looked when this one did, found no endpoint either, and
+        # committed one since: the unique index refused this one's. That PUT came first,
+        # so this one replaces it, as a PUT arriving just after would (versions 1 and 2).
+        # Any other refusal is raised as it is.
+        db.rollback()
+        ep = _endpoint(db, client.id)
+        if ep is None:
+            raise
+        ep = _write_endpoint(db, ep, organisation_id, client.id, values)
     db.refresh(ep)                  # read back while this PUT's write still holds the row
     view = recipient_view(client, ep)
     db.commit()
     return {"ok": True, "recipient": view}
+
+
+def _endpoint(db: Session, client_pk: int) -> Optional[PactRecipientEndpoint]:
+    return db.query(PactRecipientEndpoint).filter(
+        PactRecipientEndpoint.pact_client_id == client_pk).first()
+
+
+def _write_endpoint(db: Session, ep: Optional[PactRecipientEndpoint],
+                    organisation_id: int, client_pk: int,
+                    values: dict) -> PactRecipientEndpoint:
+    """Insert the partner's endpoint (`ep` None) or replace `ep`, every field; flushed."""
+    if ep is None:
+        ep = PactRecipientEndpoint(organisation_id=organisation_id,
+                                   pact_client_id=client_pk,
+                                   created_at=values["updated_at"], config_version=1)
+        db.add(ep)
+    else:
+        ep.config_version = PactRecipientEndpoint.config_version + 1
+    for name in _REPLACED_ON_PUT:
+        setattr(ep, name, values[name])
+        flag_modified(ep, name)     # written whatever it was: see configure_recipient
+    db.flush()
+    return ep
 
 
 # --- the decision, and its outbox row --------------------------------------------------
