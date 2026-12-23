@@ -21,6 +21,8 @@ was partial disappeared from the list and with it the requirement to compare at 
 
 Catalogue values (tests/claims_util.py): gas 0.184, electricity 0.170 kgCO2e/kWh.
 """
+import csv
+import io
 import re
 
 import pytest
@@ -238,6 +240,27 @@ def test_the_comparative_is_the_immediately_preceding_period(api, fy25):
         assert any("'FY25'" in b and f"#{r25}" in b for b in got["blockers"]), got
     if fy25 == "sound":
         assert _esrs(o, r26, r25)["e1_6_comparative"]["status"] == "computed"
+
+
+@pytest.mark.parametrize("key", ["esrs_e1", "secr"])
+def test_the_export_builds_the_report_the_route_builds(api, key):
+    """/export built ESRS E1 and SECR without comparative_run_id or the denominator's
+    period, so a second-year filer's export said 'no comparative_run_id was supplied'
+    whatever the request carried, and could never be ready."""
+    o, fy25, prior, cur = _two_years(api, f"Export{key}", late_bill=False)
+    params = (dict(run_id=cur, net_revenue_millions=10, revenue_period_days=365)
+              if key == "esrs_e1" else
+              dict(run_id=cur, intensity_denominator=10, intensity_denominator_unit="GBP m",
+                   intensity_denominator_period_days=365))
+    params["comparative_run_id"] = prior
+    block = "e1_6_comparative" if key == "esrs_e1" else "prior_year_comparative"
+    report = o.get(f"/reports/{key}", **params)
+    assert report[block]["status"] == "computed", report[block]
+    r = o.c.get(f"/export/{key}", headers=o.h, params={**params, "format": "csv"})
+    assert r.status_code == 200, r.text
+    rows = list(csv.reader(io.StringIO(r.text)))[1:]
+    assert [v for s, _, v in rows if s.startswith("blockers[")] == report["blockers"]
+    assert (block, "status", "computed") in [tuple(x) for x in rows]
 
 
 def test_an_empty_prior_run_is_not_a_prior_period_on_file(api):

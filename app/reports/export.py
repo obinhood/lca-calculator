@@ -44,7 +44,10 @@ def _b_secr(db, org, p):
     from .secr import secr_report
     return secr_report(db, org, run_id=_p(p, "run_id", _int),
                        intensity_denominator=_p(p, "intensity_denominator", _float),
-                       intensity_denominator_unit=_p(p, "intensity_denominator_unit", _str))
+                       intensity_denominator_unit=_p(p, "intensity_denominator_unit", _str),
+                       intensity_denominator_period_days=_p(
+                           p, "intensity_denominator_period_days", _int),
+                       comparative_run_id=_p(p, "comparative_run_id", _int))
 
 def _b_sb253(db, org, p):
     from .sb253 import sb253_report
@@ -56,8 +59,10 @@ def _b_esrs(db, org, p):
     from .esrs_e1 import esrs_e1_report
     return esrs_e1_report(db, org, run_id=_p(p, "run_id", _int),
                           net_revenue_millions=_p(p, "net_revenue_millions", _float),
+                          revenue_period_days=_p(p, "revenue_period_days", _int),
                           revenue_currency=_p(p, "revenue_currency", _str, "EUR"),
-                          credits_as_of=_p(p, "credits_as_of", _str))
+                          credits_as_of=_p(p, "credits_as_of", _str),
+                          comparative_run_id=_p(p, "comparative_run_id", _int))
 
 def _b_issb(db, org, p):
     from .issb_s2 import issb_s2_report
