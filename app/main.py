@@ -32,7 +32,6 @@ from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJ
                                         narrative_keys as _narrative_keys)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
-from .services.resolver import auto_map_activity
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.uncertainty import (
@@ -1300,6 +1299,10 @@ def upload_activities(file: UploadFile = File(...),
     A window in the file is the uploader's declaration, so a row that carries one records
     the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
     exactly as POST /activities/coverage_window would.
+
+    `mapping` counts the rows of this organisation this upload's mapping pass decided, by
+    the status it left them in. A row another writer changed while the pass ran is theirs,
+    not counted, and `issues` says how many.
     """
     from .database import lock_organisation
     from .services.attribution import actor_fields, stamp_declaration
@@ -1367,16 +1370,11 @@ def upload_activities(file: UploadFile = File(...),
     # Mapping policy (Gap 6): exact matches bind automatically; coarser matches
     # become suggestions in the review queue; nothing coarse binds silently.
     # needs_review rows are RE-proposed so a later, better catalog entry (e.g. a
-    # new exact factor) upgrades or refreshes stale suggestions.
-    statuses = {"auto": 0, "needs_review": 0, "unmapped": 0}
-    from .services.pact_withdrawal import reproposable
+    # new exact factor) upgrades or refreshes stale suggestions. Org-wide, so another
+    # upload in flight maps the same rows: each is written by compare-and-set.
+    from .services.mapping_pass import map_pending, skipped_note
     try:
-        for a in db.query(ActivityRecord).filter(
-                ActivityRecord.organisation_id == org.id,
-                ActivityRecord.factor_id.is_(None),
-                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None]),
-                reproposable()).all():
-            statuses[auto_map_activity(db, a)] += 1
+        done = map_pending(db, org.id)
         db.commit()
     except Exception:
         db.rollback()   # activities stay ingested (unmapped); mapping can be retried
@@ -1386,8 +1384,10 @@ def upload_activities(file: UploadFile = File(...),
                 "automatic mapping failed; activities are ingested but unmapped — retry upload or map via review queue"],
         })
 
+    if done["skipped"]:
+        issues = issues + [skipped_note(done["skipped"])]
     return JSONResponse({"records_ingested": len(recs), "organisation_id": org.id,
-                         "mapping": statuses, "issues": issues})
+                         "mapping": done["mapping"], "issues": issues})
 
 
 # A realistic FULL-YEAR demo dataset for a mid-sized UK company across two sites — inlined so

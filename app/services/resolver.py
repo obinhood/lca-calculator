@@ -262,43 +262,17 @@ def propose_mapping(db: Session, category: str, subcategory: Optional[str],
     return None
 
 
-def auto_map_activity(db: Session, activity: ActivityRecord, gwp_set: str = "AR6") -> str:
-    """Apply the mapping policy to one activity; returns the resulting status.
+def proposed_state(db: Session, activity: ActivityRecord,
+                   gwp_set: str = "AR6") -> Tuple[dict, str]:
+    """What the mapping policy makes of `activity` as it is now, without writing anything:
+    (the mapping columns as the policy leaves them, the journal action naming the outcome).
 
-    Exact matches bind immediately ("auto"); anything coarser only fills
-    ``suggested_factor_id`` and waits in the review queue ("needs_review").
-    Safe to re-run on ``needs_review`` activities: the suggestion is refreshed,
-    and upgrades to auto-bind if the catalog has since gained an exact match.
-
-    EVERY OUTCOME IS JOURNALLED. mapping_audit declares auto_mapped, suggested and
-    unmapped among its actions, but only the human paths (approve, override, PACT bind)
-    ever wrote an event — so an inventory bound entirely by this function produced a
-    journal with ZERO entries, while the evidence pack reported the override-log gap as
-    "CLOSED" over it. An automatic binding is still a binding decision, and it is the one
-    an assuror is most likely to want to see.
-
-    Only CHANGES are journalled. This is re-run over every unmapped activity on each
-    upload, and an append-only log that repeats itself on every no-op re-run stops being
-    readable. Writes are uncommitted: both callers bulk-commit, and committing per row
-    would be a transaction per activity across a 50,000-row file.
+    Exact matches bind ("auto"); anything coarser only fills ``suggested_factor_id`` and
+    waits in the review queue ("needs_review"); with nothing that fits, the status is
+    "unmapped" and the rest is left as it was.
     """
-    from .mapping_audit import record as _audit
-    before_factor, before_status = activity.factor_id, activity.mapping_status
-
-    def _journal(action: str):
-        if activity.factor_id == before_factor and activity.mapping_status == before_status:
-            return          # nothing moved; a re-run is not a decision
-        _audit(db, activity, action, from_factor_id=before_factor,
-               from_status=before_status,
-               # "engine", not NULL. NULL is reserved for rows written before identity
-               # existed, and a machine binding is a DIFFERENT fact from an unknown one —
-               # the journal must keep them apart or an assuror reading an unattributed
-               # event cannot tell "nobody knows who" from "no human was involved".
-               actor="engine",
-               note=f"automatic mapping: basis={activity.mapping_basis!r} "
-                    f"confidence={activity.mapping_confidence!r}",
-               commit=False)
-
+    from .mapping_pass import MAPPING_COLUMNS
+    new = {c: getattr(activity, c) for c in MAPPING_COLUMNS}
     # The activity carries its own tenant, so auto-binding is scoped without the
     # caller having to remember: an activity can only ever bind a factor its own
     # organisation may see.
@@ -311,19 +285,43 @@ def auto_map_activity(db: Session, activity: ActivityRecord, gwp_set: str = "AR6
                           org_id=activity.organisation_id,
                           unit=(activity.unit or ""))
     if hit is None:
-        activity.mapping_status = "unmapped"
-        _journal("unmapped")
-        return activity.mapping_status
+        new["mapping_status"] = "unmapped"
+        return new, "unmapped"
     factor, basis, confidence = hit
-    activity.mapping_basis = basis
-    activity.mapping_confidence = confidence
+    new.update(mapping_basis=basis, mapping_confidence=confidence)
     if confidence >= AUTO_BIND_THRESHOLD:
-        activity.factor_id = factor.id
-        activity.suggested_factor_id = None
-        activity.mapping_status = "auto"
-        _journal("auto_mapped")
-    else:
-        activity.suggested_factor_id = factor.id
-        activity.mapping_status = "needs_review"
-        _journal("suggested")
-    return activity.mapping_status
+        new.update(factor_id=factor.id, suggested_factor_id=None, mapping_status="auto")
+        return new, "auto_mapped"
+    new.update(suggested_factor_id=factor.id, mapping_status="needs_review")
+    return new, "suggested"
+
+
+def auto_map_activity(db: Session, activity: ActivityRecord,
+                      gwp_set: str = "AR6") -> Optional[str]:
+    """Apply the mapping policy (`proposed_state`) to one activity. Returns the status it
+    leaves the activity in, or None when the activity was not this call's to decide: its
+    row changed after it was read, or the factor proposed was withdrawn meanwhile
+    (services/mapping_pass.write_mapping). The activity is then expired, not written.
+
+    Safe to re-run on ``needs_review`` activities: the suggestion is refreshed,
+    and upgrades to auto-bind if the catalog has since gained an exact match.
+
+    EVERY OUTCOME IS JOURNALLED. mapping_audit declares auto_mapped, suggested and
+    unmapped among its actions, but only the human paths (approve, override, PACT bind)
+    ever wrote an event — so an inventory bound entirely by this function produced a
+    journal with ZERO entries, while the evidence pack reported the override-log gap as
+    "CLOSED" over it. An automatic binding is still a binding decision, and it is the one
+    an assuror is most likely to want to see.
+
+    Only CHANGES are journalled. A pass re-proposes every unmapped activity on each
+    upload, and an append-only log that repeats itself on every no-op re-run stops being
+    readable. Uncommitted.
+
+    ONE ACTIVITY. The application maps through `mapping_pass.map_pending`, which proposes
+    for every row before it writes any. This writes as it goes, so a loop over it would
+    hold SQLite's write lock from its first write to the commit.
+    """
+    from .mapping_pass import read_state, settle
+    db.flush()                  # the row as stored is what the write compares against
+    aid, read = activity.id, read_state(activity)
+    return settle(db, [(activity, read, *proposed_state(db, activity, gwp_set))])[aid]
