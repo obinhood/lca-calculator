@@ -22,7 +22,7 @@ from app.models import CarbonCredit, RemovalRecord
 from app.services import credit_identity as ident
 
 ROOT = Path(__file__).resolve().parents[1]
-PREVIOUS, MIGRATION = "d41c7a9e2b10", "6a0c3e1d9b42"
+PREVIOUS, MIGRATION = "9b3e5d7c1a2f", "6a0c3e1d9b42"
 INDEXES = {"uq_credit_live_serial_key": (CarbonCredit, "carbon_credits (registry_key, serial_key)"),
            "uq_credit_live_submission": (CarbonCredit,
                                          "carbon_credits (organisation_id, submission_hash)"),

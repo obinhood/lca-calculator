@@ -17,7 +17,17 @@ from sqlalchemy.orm import Session
 
 from ..models import DeliverabilityLink, GranularCertificate, HourlyGridIntensity, HourlyLoad
 from .csv_identifiers import DEFAULT_METER, misreadings_among, text_cell
-from .hourly_time import _hour_key, _hours_between, _on_the_hour, _parse_hour, hour_start_key
+from .hourly_finite import fsum
+from .hourly_time import _hour_key, _on_the_hour, _parse_hour, hour_start_key
+
+_HOUR = timedelta(hours=1)
+
+
+def _part(kwh: float, covered: float, window: float) -> float:
+    """kwh x covered / window, the share of a window an interval covers, which never
+    overflows where kwh x covered would (a stored 1e306 kWh off the hour)."""
+    x = kwh * covered / window
+    return x if math.isfinite(x) else kwh * (covered / window)
 
 
 def meter_of(metering_point: Optional[str]) -> str:
@@ -210,6 +220,12 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     """{(hour, region): [{kwh, intensity, ref}]} for certificates usable in this period,
     the exclusion counts, and the energy it did NOT place in an hour of the period.
 
+    The third value also lists, as `apportioned`, each certificate placed in the period
+    whose window spans more than one hour, so its energy is spread over the window at an
+    even rate (hourly_apportionment): a placement by assumption, not an exclusion. With
+    no window it is None: whether any certificate is spread over hours of the period
+    cannot be determined.
+
     A certificate retired against a DIFFERENT period is excluded — that exclusion is
     the double-counting guard, and the count of excluded certificates is returned so
     it can be disclosed rather than inferred from a gap in the totals. The third value
@@ -226,7 +242,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         GranularCertificate.organisation_id == organisation_id).all()
     by_hour = defaultdict(list)
     retired_elsewhere, unparseable, outside = 0, 0, 0
-    apportioned_multi_hour = 0
+    apportioned = []
     unplaced = defaultdict(list)
     placed = straddling = unscoped = 0
 
@@ -246,16 +262,20 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
             unplaced["period_cannot_be_scoped_refs"].append(
                 f"{c.issuer}/{c.certificate_ref}")
             continue
-        full = _hours_between(s, e)
-        hours = [h for h in full
-                 if start <= datetime.strptime(h, "%Y-%m-%dT%H:00:00") < end]
-        if not hours:
+        # The hours the window touches are COUNTED, never listed: a stored window can
+        # span centuries, and listing (and strptime-ing) every hour of it made one
+        # 1,000-year certificate cost a one-day report 30 s. n_full is _hours_between's
+        # count; only the hours inside the period are walked, so cost follows the period.
+        first = s.replace(minute=0, second=0, microsecond=0)
+        n_full = -((first - e) // _HOUR)
+        lo = first if start <= first else first - ((first - start) // _HOUR) * _HOUR
+        hi = min(e, end)
+        n_inside = -((lo - hi) // _HOUR) if hi > lo else 0
+        if not n_inside:
             outside += 1
             unplaced["outside_period_kwh"].append(c.kwh or 0.0)
             continue
         placed += 1
-        if len(full) > 1:
-            apportioned_multi_hour += 1
         # Apportioned at an EVEN RATE over the window, so each hour takes the part of
         # the window it covers. Certificates issued per hour (the EnergyTag norm) take
         # the whole quantity and this is a no-op; an hour-aligned window splits equally.
@@ -263,39 +283,51 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         # put a third of its energy in 03:00, which it covers for 15 of its 90 minutes.
         aligned = _on_the_hour(s) and _on_the_hour(e)
         window = (e - s).total_seconds()
-        inside = set(hours)
-        straddling += len(inside) < len(full)
-        for h in full:
+        kwh, region = c.kwh or 0.0, _region(c.grid_region)
+        straddling += n_inside < n_full
+        in_period, h0 = [], lo
+        for _ in range(n_inside):
             if aligned:
-                share = (c.kwh or 0.0) / len(full)
+                share = kwh / n_full
             else:
-                h0 = datetime.strptime(h, "%Y-%m-%dT%H:00:00")
-                covered = (min(e, h0 + timedelta(hours=1)) - max(s, h0)).total_seconds()
-                share = (c.kwh or 0.0) * covered / window
-            if h not in inside:
-                # Produced before or after the period: in none of its hours, so in no
-                # figure of this report, and counted as outside it.
-                unplaced["straddling_outside_kwh"].append(share)
-                continue
-            by_hour[(h, _region(c.grid_region))].append({
+                covered = (min(e, h0 + _HOUR) - max(s, h0)).total_seconds()
+                share = _part(kwh, covered, window)
+            in_period.append(share)
+            by_hour[(_hour_key(h0), region)].append({
                 "kwh": share,
                 "kg_co2e_per_kwh": c.kg_co2e_per_kwh or 0.0,
                 "certificate_id": c.id,
                 "certificate_ref": c.certificate_ref,
                 "issuer": c.issuer,
                 "technology": c.technology,
+                # Spread over more than one hour: its production in this one is assumed.
+                "apportioned": n_full > 1,
             })
-    sums = {k: math.fsum(unplaced[k]) for k in (
+            h0 += _HOUR
+        if n_inside < n_full:
+            # Produced before or after the period: in none of its hours, so in no figure
+            # of this report, and counted as outside it. Its kWh is computed, not walked.
+            covered = (min(e, lo + n_inside * _HOUR) - max(s, lo)).total_seconds()
+            unplaced["straddling_outside_kwh"].append(
+                kwh / n_full * (n_full - n_inside) if aligned
+                else _part(kwh, window - covered, window))
+        if n_full > 1:
+            apportioned.append({
+                "certificate_id": c.id, "certificate": f"{c.issuer}/{c.certificate_ref}",
+                "production_start": c.production_start,
+                "production_end": c.production_end, "hours_spread_over": n_full,
+                "kwh_in_period": fsum(in_period)})
+    sums = {k: fsum(unplaced[k]) for k in (
         "retired_for_another_period_kwh", "unparseable_window_kwh",
         "outside_period_kwh", "straddling_outside_kwh", "period_cannot_be_scoped_kwh")}
     where = ({"period_cannot_be_scoped": unscoped} if start is None
              else {"outside_period": outside})
     return (dict(by_hour), {"retired_for_another_period": retired_elsewhere,
-                            "unparseable_window": unparseable, **where,
-                            "apportioned_multi_hour": apportioned_multi_hour},
+                            "unparseable_window": unparseable, **where},
             {**sums, "placed": placed, "straddling": straddling,
              "period_cannot_be_scoped_refs": sorted(
-                 unplaced["period_cannot_be_scoped_refs"])})
+                 unplaced["period_cannot_be_scoped_refs"]),
+             "apportioned": None if start is None else apportioned})
 
 
 def _intensities(db: Session, start: datetime, end: datetime,

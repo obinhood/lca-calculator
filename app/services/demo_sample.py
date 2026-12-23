@@ -36,8 +36,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import (
-    ActivityRecord, Base, GranularCertificate, HourlyLoad, Organisation, ReportingPeriod,
-    Scope3CategoryDeclaration,
+    ActivityFinding, ActivityRecord, Base, GranularCertificate, HourlyLoad, Organisation,
+    ReportingPeriod, Scope3CategoryDeclaration,
 )
 
 DEMO_YEAR = 2025
@@ -284,10 +284,11 @@ def sample_load_buckets(db: Session, organisation_id: int, start, end) -> set:
 # --- what a workspace holds of its own ------------------------------------------------------
 
 # Tenant tables that hold no data of the organisation's own: its credentials and
-# integration settings, and what loading the sample writes besides its rows (a run,
-# which is never changed once made, and the mapping's audit trail).
+# integration settings, and what loading the sample writes besides its rows (a run and
+# a screening pass, records of a computation that are never changed once made, and the
+# mapping's audit trail).
 _NOT_DATA = frozenset(("users", "api_tokens", "pact_clients", "pact_tokens",
-                       "pact_recipient_endpoints", "calculation_runs",
+                       "pact_recipient_endpoints", "calculation_runs", "screening_passes",
                        "mapping_audit_events"))
 
 
@@ -304,9 +305,10 @@ def own_data(db: Session, organisation_id: int) -> tuple:
     FAIL CLOSED: every tenant table counts (lifecycle.TENANT_DIRECT, and the rows an
     organisation contributed to the mixed tables) unless it is listed above as holding
     no data, so a table added later counts too. Where the sample writes, its own rows
-    are told apart by what they are: its activities by upload_hash, its two years by
-    label and dates, its day's load and certificates column by column, its screen by
-    the engine that declared it in its year.
+    are told apart by what they are: its activities by upload_hash, the screen's
+    findings by the activity each is about, its two years by label and dates, its day's
+    load and certificates column by column, its Scope 3 screen by the engine that
+    declared it in its year.
     """
     from .lifecycle import MIXED_TENANCY, TENANT_DIRECT
     fy, prior = sample_period(db, organisation_id), sample_period(
@@ -327,6 +329,11 @@ def own_data(db: Session, organisation_id: int) -> tuple:
         Scope3CategoryDeclaration.reporting_period_id == fy_id).all() if fy_id else []
     sample = {
         "activities": db.query(ActivityRecord).filter(
+            ActivityRecord.organisation_id == organisation_id,
+            ActivityRecord.upload_hash == SAMPLE_UPLOAD_HASH).count(),
+        "activity_findings": db.query(ActivityFinding).join(
+            ActivityRecord, ActivityFinding.activity_id == ActivityRecord.id).filter(
+            ActivityFinding.organisation_id == organisation_id,
             ActivityRecord.organisation_id == organisation_id,
             ActivityRecord.upload_hash == SAMPLE_UPLOAD_HASH).count(),
         "reporting_periods": sum(1 for p in (fy, prior) if p is not None),

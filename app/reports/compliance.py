@@ -74,9 +74,17 @@ THRESHOLDS: Dict[str, List[dict]] = {
     "sbti": [{"metric": "Target ambition vs SBTi criterion", "compute": "sbti_ambition",
               "required": "meets the criterion for this target type", "comparator": "==",
               "unit": "", "provenance": "standard",
-              "note": "judged by the criterion for the target's OWN horizon — the 4.2%/yr linear "
-                      "floor applies to near-term 1.5°C targets; long-term/net-zero targets are "
-                      "assessed against the ~90% absolute-reduction requirement"}],
+              "note": "judged on every criterion for the target's OWN horizon, each a named "
+                      "result in ambition_assessment.criteria. Near-term: base year no "
+                      "earlier than 2015 and 5 to 10 years from submission, a 2030 target "
+                      "year exempt (C13, R7); Scope 1+2 at 1.5°C and Scope 3 at well-below "
+                      "2°C, read as 4.2%/yr and 2.5%/yr linear (C15, C16, C18, C20); the "
+                      "floor of the ambition the target declares; Scope 3 in a near-term "
+                      "target when it is 40% or more of the base run (C4). Long-term and "
+                      "net-zero: base year no earlier than 2015 (C16), target year no later "
+                      "than 2050 (C17), a residual consistent with 1.5°C, read as ~90% "
+                      "absolute reduction (C14), and all relevant Scope 3 (C4). A missing "
+                      "input that could decide a criterion leaves this row not assessable"}],
     "epd": [{"metric": "Core impact indicators covered", "path": None, "required": 13,
              "comparator": ">=", "unit": "of the EN 15804+A2 core set", "actual_override": 1,
              "provenance": "standard",
@@ -152,9 +160,10 @@ def _count_scope3_screened(payload: dict) -> Optional[int]:
 def _sbti_ambition(payload: dict) -> Optional[str]:
     """The SBTi verdict as the engine itself computed it, for the target's OWN horizon.
 
-    app/services/sbti.assess_ambition already picks the right criterion (near-term annual floor
-    vs net-zero absolute reduction); re-deriving a flat 4.2%/yr here false-failed every
-    long-term and net-zero target.
+    app/services/sbti.assess_ambition judges every criterion for the target's horizon
+    (app/services/sbti_criteria.py) and names the ones that fail or cannot be judged in
+    `criterion`; re-deriving a flat 4.2%/yr here false-failed every long-term and net-zero
+    target. None (an undetermined criterion) is not assessable, never met.
     """
     aa = _resolve(payload, "ambition_assessment")
     if not isinstance(aa, dict) or aa.get("meets_minimum") is None:
@@ -211,8 +220,28 @@ def _evaluate_threshold(payload: dict, spec: dict) -> dict:
     return row
 
 
+# Every WHOLE-DOCUMENT readiness key a renderer publishes, in the order they are read.
+# Not `endswith("_ready")`: tcfd.py and pef.py publish top-level SUB-verdicts (one
+# criterion each), which must not stand for a whole document.
+READINESS_KEYS = ("disclosure_ready", "filing_ready", "report_ready", "declaration_ready",
+                  "assessment_ready", "submission_ready", "ok")
+
+
+def report_readiness(payload: dict) -> Optional[bool]:
+    """The report's own verdict on itself: True, False, or None when it publishes none."""
+    for k in READINESS_KEYS:
+        if isinstance((payload or {}).get(k), bool):
+            return payload[k]
+    return None
+
+
 def evaluate(framework_key: str, payload: dict) -> dict:
-    """Required-data checklist + threshold gaps for one report."""
+    """Required-data checklist + threshold gaps for one report.
+
+    A report its own renderer refuses (readiness False, or any blocker listed) is never
+    'complete' here: the checklist read only the payload's fields, and said "every
+    threshold is met" over a GRI 305-5 reduction refused on a stale base run.
+    """
     # Assurance requirements are resolved against the PERIOD BEING ASSURED, which
     # the readiness payload carries; every other framework's list is static and
     # requirements_for() returns it unchanged.
@@ -254,8 +283,11 @@ def evaluate(framework_key: str, payload: dict) -> dict:
     # A threshold we could not evaluate is NOT a pass. Previously these were silently excluded,
     # so a report could read "every threshold is met" while a required check never ran.
     unknown = [t for t in thresholds if t["status"] == "not_assessable"]
+    report_ready = report_readiness(payload)
+    report_blockers = list((payload or {}).get("blockers") or [])
+    refused = report_ready is False or bool(report_blockers)
 
-    data_complete = missing == 0 and not short and not unknown
+    data_complete = missing == 0 and not short and not unknown and not refused
     return {
         "assessable": True,
         "framework_key": framework_key,
@@ -273,8 +305,12 @@ def evaluate(framework_key: str, payload: dict) -> dict:
         "assurance_items_outstanding": assurance,
         "requirements": fields,
         "thresholds": thresholds,
+        # The report's own verdict, beside the checklist and never overridden by it.
+        "report_ready": report_ready,
+        "report_blockers": report_blockers,
         "verdict": _verdict(data_complete, pct, missing, short, unknown, advisory,
-                            preparer, assurance),
+                            preparer, assurance,
+                            report_blockers=report_blockers if refused else None),
         "scope_note": (
             "This is a DATA-COMPLETENESS check against the framework's required disclosures, "
             "not a compliance opinion. Filing additionally requires the preparer-supplied "
@@ -284,10 +320,22 @@ def evaluate(framework_key: str, payload: dict) -> dict:
 
 
 def _verdict(data_complete, pct, missing, short, unknown, advisory,
-             preparer, assurance) -> str:
-    """One sentence a preparer can act on: what's missing, and by how much."""
+             preparer, assurance, *, report_blockers=None) -> str:
+    """One sentence a preparer can act on: what's missing, and by how much.
+
+    `report_blockers` is the report's own refusal (None when it is not refused)."""
+    refusal = None
+    if report_blockers is not None:
+        n = len(report_blockers)
+        refusal = ("the report itself is not ready" + (
+            f" — {n} blocker{'s' if n != 1 else ''}, the first: {report_blockers[0]}"
+            if n else ""))
     if data_complete:
         head = "All required data fields are present and every threshold is met."
+    elif refusal and not missing and not short and not unknown:
+        head = ("All required data fields are present and every threshold is met, but "
+                + refusal + ".")
+        refusal = None
     elif not missing and not short and unknown:
         head = ("All required data fields are present, but "
                 + "; ".join(t["metric"] + " could not be checked" for t in unknown)
@@ -302,7 +350,7 @@ def _verdict(data_complete, pct, missing, short, unknown, advisory,
     else:
         head = ("All required data fields are present, but "
                 + "; ".join(t["metric"] + " " + t["explanation"] for t in short) + ".")
-    tail = []
+    tail = [refusal] if refusal else []
     if unknown and (missing or short):
         tail.append(f"{len(unknown)} threshold{'s' if len(unknown) != 1 else ''} could not be checked")
     if advisory:

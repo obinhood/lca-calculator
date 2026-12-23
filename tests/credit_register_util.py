@@ -8,9 +8,9 @@ builds (database._make_engine) with SessionLocal's settings. So every write goes
 the real route, the real engine and the schema the migrations made, and a 500 comes back
 as the answer rather than as a raise.
 
-The figures: the catalogue prices natural gas in GB at 0.184 kgCO2e/kWh (DEFRA_DEMO
-2024.1, app/ef_catalog/defra_2024_demo.csv), so 10,000 kWh is 1,840 kg = 1.84 tCO2e and
-5,000 kWh is 920 kg = 0.92 tCO2e.
+The figures: the catalogue prices natural gas in GB at 0.18316 kgCO2e/kWh (DEFRA_DEMO
+2024.1, app/ef_catalog/defra_2024_demo.csv, read from that file so the figure cannot go
+stale), so 10,000 kWh is 1,831.6 kg = 1.8316 tCO2e and 5,000 kWh is 915.8 kg.
 """
 import io
 import os
@@ -28,9 +28,10 @@ from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
 from app.database import _make_engine
+from tests.claims_util import _demo_factor
 
 ROOT = Path(__file__).resolve().parents[1]
-GAS_KG_PER_KWH = 0.184                      # DEFRA_DEMO 2024.1, GB natural gas, AR6
+GAS_KG_PER_KWH = _demo_factor("GB", "gas", "", "kWh")     # DEFRA_DEMO 2024.1, AR6
 
 
 @pytest.fixture(scope="module")

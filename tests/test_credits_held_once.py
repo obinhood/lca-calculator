@@ -3,7 +3,7 @@ recorded as sold is not counted again in the inventory.
 
 `carbon_credits` was unique on the RAW (registry, serial_number), so ('puro', S),
 ('Puro', S) and ('puro', S + ' ') were three credits: each registered, held and retired,
-by one organisation or by two, and neutrality counted the one tonne three times (1.84 t
+by one organisation or by two, and neutrality counted the one tonne three times (1.83 t
 gross against 3.0 t applied: neutral, and an ISO 14068-conformant claim). The removals
 gate's double-claim check (R4) compared the same raw pair, so a removal carrying the
 serial of a credit the organisation holds, typed in another case, read as ready; and a
@@ -11,16 +11,17 @@ removal recorded as SOLD (a credit serial) with `attribute_retained` left at its
 was counted as if it were kept. A credit with no serial, sent twice, was two credits.
 
 Every request goes through the real routes over a migrated database
-(tests/credit_register_util.py). The inventory is 10,000 kWh of GB gas at 0.184
-kgCO2e/kWh: 1,840 kg, 1.84 tCO2e.
+(tests/credit_register_util.py). The inventory is 10,000 kWh of GB gas at the catalogue's
+0.18316 kgCO2e/kWh: 1,831.6 kg, 1.8316 tCO2e.
 """
 import pytest
 
 from tests.credit_register_util import (  # noqa: F401  (api and its template are fixtures)
-    api, credit, inventory, message, org, register_template, removal, report, retire, run)
+    GAS_KG_PER_KWH, api, credit, inventory, message, org, register_template, removal, report,
+    retire, run)
 
 SERIAL = "PURO-2025-000001"
-GROSS_T = 10000 * 0.184 / 1000                       # 1.84 tCO2e
+GROSS_T = 10000 * GAS_KG_PER_KWH / 1000              # 1.8316 tCO2e
 
 
 def _post_credit(api, hdr, **params):
@@ -101,7 +102,7 @@ def test_the_neutrality_statement_names_the_serial_of_each_credit_it_counts(api)
     n = report(api, a, "neutrality", run_id=run_id)
     assert [(c["id"], c.get("serial_number")) for c in n["credits"]] == [(held["id"], SERIAL)]
     assert n["credits_applied_tco2e"] == 1.0
-    assert n["residual_tco2e"] == pytest.approx(GROSS_T - 1.0)      # 0.84 t uncovered
+    assert n["residual_tco2e"] == pytest.approx(GROSS_T - 1.0)      # 0.83 t uncovered
     assert n["neutral"] is False
 
 

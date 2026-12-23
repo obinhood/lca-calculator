@@ -37,8 +37,3 @@ def listed(row: dict) -> dict:
         out["null_reasons"] = withheld
     return out
 
-
-def exported_note(table: str, row_id, withheld: Dict[str, str]) -> str:
-    """The export keeps its rows column for column, so it says in its notes instead."""
-    return (f"{table} id {row_id}: " + "; ".join(f"{name} {why}"
-                                                for name, why in sorted(withheld.items())))

@@ -229,6 +229,8 @@ def test_the_upgrade_stops_over_stored_duplicates_names_them_and_changes_nothing
     # Resolved by hand, it goes through.
     with sqlite3.connect(db) as c:
         c.execute("DELETE FROM emission_factors WHERE id IN (2, 7)")
+    # To this revision, not "head": a later revision is the head now, and this test is
+    # about this one.
     _alembic(db, "upgrade", MIGRATION)
     assert _current(db) == [MIGRATION] and _ddl(db, INDEX) == WANT_DDL
 

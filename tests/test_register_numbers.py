@@ -15,17 +15,26 @@ finite 0 to 100; a span of years is 0 to 2,147,483,647 (the widest a PostgreSQL 
 column holds, so both engines refuse alike); a vintage is a year from 1990 to this one;
 a target's base and target years run from 1990 to 2100, the range every other year this
 API takes is held to (the residual-mix year). `as_of_date` is one day written YYYY-MM-DD.
+An integer past the INTEGER column is refused before the route, at the request boundary,
+with the 422 naming the field that every integer parameter past its column gets
+(services.request_boundary); the route refuses the rest with a 400 naming the range.
 """
 from datetime import datetime, timezone
 
 import pytest
 
+from app.services.request_boundary import INT4
 from tests.credit_register_util import (  # noqa: F401  (api and its template are fixtures)
     api, credit, inventory, message, org, register_template, removal, report, run, sql)
 
 YEAR = datetime.now(timezone.utc).year
 REMOVAL = {"removal_category": "technological", "method": "dac", "scope": "1",
            "quantity_tco2e": 5.0, "quantification_method": "metered"}
+
+
+def _past_the_column(value) -> bool:
+    """An integer no INTEGER column holds: the boundary's 422, never the route's 400."""
+    return isinstance(value, int) and not INT4[0] <= value <= INT4[1]
 
 
 def _count(api, hdr, path):
@@ -45,7 +54,8 @@ def _count(api, hdr, path):
 def test_post_removals_refuses_a_number_no_statement_can_use(api, field, value):
     a = org(api, "Alpha")
     r = api.c.post("/removals", headers=a, params={**REMOVAL, field: value})
-    assert r.status_code == 400, (field, value, r.status_code, r.text[:200])
+    expected = 422 if _past_the_column(value) else 400
+    assert r.status_code == expected, (field, value, r.status_code, r.text[:200])
     assert field in message(r), message(r)
     assert _count(api, a, "/removals") == 0
 
@@ -83,6 +93,9 @@ def test_a_credit_vintage_is_a_year_from_1990_to_this_one(api):
         r = api.c.post("/credits", headers=a, params={
             "registry": "puro", "quantity_tco2e": 1.0, "credit_type": "removal",
             "vintage_year": v, "serial_number": f"S-{v}"})
+        if _past_the_column(v):
+            assert r.status_code == 422 and "vintage_year" in message(r), (v, r.text[:200])
+            continue
         assert r.status_code == 400, (v, r.status_code, r.text[:200])
         assert "vintage_year" in message(r) and f"1990 to {YEAR}" in message(r), message(r)
     assert _count(api, a, "/credits") == 0
@@ -101,8 +114,11 @@ def test_post_targets_refuses_a_year_outside_1990_to_2100(api, field, value):
     params = {"name": "near term", "target_type": "near_term", "base_run_id": base_run,
               "base_year": 2025, "target_year": 2030, "target_reduction_pct": 0.42}
     r = api.c.post("/targets", headers=a, params={**params, field: value})
-    assert r.status_code == 400, (field, value, r.status_code, r.text[:200])
-    assert field in message(r) and "1990 to 2100" in message(r), message(r)
+    if _past_the_column(value):
+        assert r.status_code == 422 and field in message(r), (field, value, r.text[:200])
+    else:
+        assert r.status_code == 400, (field, value, r.status_code, r.text[:200])
+        assert field in message(r) and "1990 to 2100" in message(r), message(r)
     assert _count(api, a, "/targets") == 0
     # The control: the edges of the range are a target.
     for base, target in ((1990, 2100), (2025, 2030)):

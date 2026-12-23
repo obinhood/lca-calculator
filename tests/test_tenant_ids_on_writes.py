@@ -137,6 +137,8 @@ ROUTES = {
         {"factor_id": t.factor, "activity_ids": str(t.kg_activity)}, None),
     ("POST", "/hourly/certificates/{certificate_id}/retire"): lambda t: (
         {"certificate_id": t.certificate, "reporting_period_id": t.period}, None),
+    ("POST", "/hourly/certificates/{certificate_id}/withdraw"): lambda t: (
+        {"certificate_id": t.certificate}, {"reason": "Registered with the wrong window."}),
     ("POST", "/hourly/meters"): lambda t: ({"metering_point": "M2", "entity_id": t.entity},
                                            None),
     ("POST", "/hourly/meters/{meter_id}/retire"): lambda t: (

@@ -1,7 +1,7 @@
 """credits and removals held once: identity keys, submission hashes, and voids
 
 Revision ID: 6a0c3e1d9b42
-Revises: d41c7a9e2b10
+Revises: 9b3e5d7c1a2f
 Create Date: 2026-12-23 11:00:00
 
 carbon_credits was unique on the RAW (registry, serial_number), so 'puro' and 'Puro', or a
@@ -73,7 +73,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '6a0c3e1d9b42'
-down_revision: Union[str, None] = 'd41c7a9e2b10'
+down_revision: Union[str, None] = '9b3e5d7c1a2f'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
