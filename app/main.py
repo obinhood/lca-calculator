@@ -4705,7 +4705,10 @@ def upload_hourly_load(file: UploadFile = File(...),
     `metering_point` and `grid_region` are stored as the text in the file: "007" is
     meter "007", "NA" is meter "NA" (and region "NA" Namibia), and a meter column with a
     blank cell does not turn "1001" into "1001.0". Only a blank metering_point cell
-    means the default meter; a placeholder grid_region ("N/A", "null") is missing.
+    means the default meter; a placeholder grid_region ("N/A", "null") is missing. A row
+    whose metering_point the meter register would refuse (over 1,024 characters, or a
+    control character) is rejected: load under it could never be checked against the
+    register.
     """
     from .services.csv_identifiers import read_csv_keeping_text, region_cell, text_cell
     from .services.hourly_load_store import store_csv_rows
@@ -4970,15 +4973,17 @@ def retire_hourly_meter(meter_id: int, active_to: Optional[str] = Query(None),
     the meter was active in still expects it, and a later one does not. Calling it again
     moves the day and returns the one it replaced (`previous_active_to`). Each call is a
     `retired` revision naming who made it. To un-retire, correct `active_to` to null
-    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409."""
+    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409, and so is one another
+    request changed after this one read it: nothing is changed."""
+    from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     actor, actor_user_id = actor_fields(principal)
     try:
-        return register.retire(db, principal.org.id, meter_id, active_to=active_to,
-                               actor=actor, actor_user_id=actor_user_id,
-                               now=_utcnow_iso())
+        return corrections.retire(db, principal.org.id, meter_id, active_to=active_to,
+                                  actor=actor, actor_user_id=actor_user_id,
+                                  now=_utcnow_iso())
     except register.RegisterRefused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
@@ -5012,7 +5017,7 @@ def correct_hourly_meter(meter_id: int, request: Request,
     Refused, changing nothing: nothing would change (400); the window inverts (400); the
     corrected point and entity are another live registration (409); the entity is not
     this organisation's (404); the meter is not this organisation's (404); the meter was
-    withdrawn (409).
+    withdrawn (409); another request changed the meter after this one read it (409).
 
     The hourly report is computed live, so a correction changes the report for every
     period the meter's days touch, past ones included. Each correction is a revision
@@ -5049,10 +5054,10 @@ def withdraw_hourly_meter(meter_id: int, request: Request,
     A withdrawn meter is in no period's register: no period expects it, and load under
     its point is judged as if it had never been registered. Its row stays, listed by GET
     /hourly/meters with `withdrawn_at` and `withdrawal_reason`, and so does its history.
-    Withdrawal is final (a second one, a correction or a retirement is 409), and the
-    meter holds no point: the same point and entity can be registered again. A meter
-    that existed and stopped is retired, not withdrawn. Same write gate as the other
-    hourly configuration writes.
+    Withdrawal is final (a second one, a correction or a retirement is 409, also when it
+    read the meter before the withdrawal), and the meter holds no point: the same point
+    and entity can be registered again. A meter that existed and stopped is retired, not
+    withdrawn. Same write gate as the other hourly configuration writes.
     """
     from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
@@ -5074,7 +5079,10 @@ def hourly_meter_history(meter_id: int, org: Organisation = Depends(current_org)
                          db: Session = Depends(get_db)):
     """Every recorded change to one meter registration, oldest first: registered,
     retired, corrected, withdrawn, each with who made it (`actor`, `actor_user_id`),
-    when, why, and each changed field before and after.
+    when (`at`) and each changed field before and after (`changes`). A correction or a
+    withdrawal also says why (`reason`), as it must. A registration or a retirement asks
+    for no reason: its `reason` is null, except a registration made by a Green Button
+    import, which names the import.
 
     A meter registered before the register kept a history has no `registered` revision:
     `history_complete` is false and `history_incomplete_reason` says what is missing,
@@ -5100,7 +5108,9 @@ def get_hourly_scope2(reporting_period_id: int, include_hours: bool = False,
     per meter, and every reason a certificate did not count. A PARALLEL method: the
     annual location and market figures on the run are untouched. A report with no load
     to score still checks the meter register for the period and names each registered
-    meter it expected; a period that cannot be scoped says `meter_set: null`.
+    meter it expected; one in which no registered meter was active and no meter has
+    load says `meter_set: "no_registered_meter_in_period"` (nothing was checked, so it
+    is never read as verified); a period that cannot be scoped says `meter_set: null`.
     """
     from .services.hourly_scope2 import match
     result = match(db, org.id, reporting_period_id)
