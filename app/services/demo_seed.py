@@ -423,8 +423,8 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
     # As POST /calculate/run: each run releases lines resting on a withdrawn PACT figure
     # first, and looks again as it commits.
     from .calc import ReportingPeriodError
-    from .pact_withdrawal import compute_current, reproposable
-    from .resolver import auto_map_activity
+    from .mapping_pass import map_pending
+    from .pact_withdrawal import compute_current
     with _step("the sample activities"):
         _one_load_at_a_time(db, organisation_id)
         # Before anything is written, and after the lock: what is read is what the
@@ -446,17 +446,11 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
             db.flush()
             seeded = len(activities)
     if seeded:
-        # The auto-mapper binds each activity to a factor exactly as an upload would. A
-        # failure here used to be swallowed, leaving the sample unmapped under a 200 and
-        # two runs that carried none of it; now it is a step that failed.
+        # The auto-mapper binds each activity to a factor exactly as an upload would, by
+        # the same pass. A failure here used to be swallowed, leaving the sample unmapped
+        # under a 200 and two runs that carried none of it; now it is a step that failed.
         with _step("mapping the sample activities"):
-            for a in db.query(ActivityRecord).filter(
-                    ActivityRecord.organisation_id == organisation_id,
-                    ActivityRecord.factor_id.is_(None),
-                    ActivityRecord.mapping_status.in_(
-                        ["unmapped", "needs_review", None]),
-                    reproposable()).all():
-                auto_map_activity(db, a)
+            map_pending(db, organisation_id)
             db.flush()
     # A run that priced a PACT figure withdrawn while it computed is discarded and
     # computed again (pact_withdrawal.compute_current), by a rollback that returns to the

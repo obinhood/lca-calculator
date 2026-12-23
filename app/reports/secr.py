@@ -253,7 +253,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     s = summary(db, organisation_id=organisation_id, run_id=run_id)
     run_info = s.get("run")
     if run_info is None:
-        return {"disclosure_ready": False,
+        return {"framework": "UK SECR", "disclosure_ready": False,
                 "blockers": ["no calculation run exists — upload activities and run a calculation"]}
     run = db.get(CalculationRun, run_info["id"])
 

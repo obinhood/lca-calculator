@@ -18,8 +18,6 @@ that line.
 The run-id routes are ENUMERATED from the app, not listed by hand, so a new report that
 takes `run_id` is covered the day it is added. `/assurance/*` is left to its own stream.
 """
-import re
-import inspect
 import io
 
 import pytest
@@ -199,8 +197,10 @@ def test_no_run_id_still_means_the_latest_run(env):
     assert r.status_code == 200 and r.json()["run"]["id"] == env.a.run
 
 
-# Every export builder that reads the primary `run_id`. Checked against the builders'
-# own source below, so a builder that starts reading one cannot be missed here.
+# Every export builder that reads the primary `run_id`. Checked below against the inputs
+# its report route declares, which are what the builder is given (an export reads its
+# query string with the route's own declaration), so a report that starts taking one
+# cannot be missed here.
 RUN_SCOPED_BUILDERS = (
     "secr", "sb253", "esrs_e1", "issb_s2", "gri", "cdp", "tcfd", "csddd",
     "scope3_inventory", "removals", "neutrality", "assurance_readiness", "esos",
@@ -213,8 +213,8 @@ def test_exports_and_checklists_refuse_another_tenants_run_like_the_report(env):
     given; they must refuse a foreign one exactly as the report endpoint does, not file a
     CSV or a checklist saying no run exists."""
     from app.reports.export import BUILDERS
-    reads_run = {k for k, fn in BUILDERS.items()
-                 if re.search(r"""['"]run_id['"]""", inspect.getsource(fn))}
+    from app.services.report_inputs import declared_inputs
+    reads_run = {k for k in BUILDERS if any(f.name == "run_id" for f in declared_inputs(k))}
     assert reads_run == set(RUN_SCOPED_BUILDERS)
     failures = []
     for key in RUN_SCOPED_BUILDERS:

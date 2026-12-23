@@ -390,7 +390,7 @@ def _fail_after(real, call):
 
 
 @pytest.mark.parametrize("module, attr, call, step", [
-    ("app.services.resolver", "auto_map_activity", 1, "mapping the sample activities"),
+    ("app.services.mapping_pass", "write_mapping", 1, "mapping the sample activities"),
     ("app.services.calc", "compute_co2e", 1, "the first-pass calculation"),
     ("app.services.demo_seed", "ensure_prior_period", 1, "the reporting periods"),
     ("app.services.demo_seed", "seed_hourly", 1, "the hourly Scope 2 day"),

@@ -24,7 +24,14 @@ Rules, each refusing the WHOLE source and naming the statement that resolves it:
      metering_point=<that name> if it is the same meter, a new name if it is not.
 A caller who passes metering_point has said which meter this is, so hours already
 under that name are replaced — rule 1 still applies, which is what stops a NEW name
-from being a second copy of a meter already stored under its old one.
+from being a second copy of a meter already stored under its old one. A metering_point
+names ONE usage point: from a file of several, the resolution is that usage point
+imported from a file of its own, since the file named whole is refused.
+
+An hour another upload stored while the import ran is rejected (the database holds
+it), and the way to replace it is the one the API accepts with what is stored then:
+the file again, unless the point now holds another source's hours, which rule 2 would
+refuse — then naming the meter (stored_meanwhile_remedy).
 
 A metering point the meter register refuses (hourly_load_store.point_refusal: over 1,024
 characters, or a control character) is never stored: load under it could never be
@@ -43,7 +50,8 @@ from typing import Optional
 from ..models import HourlyLoad
 from .green_button import SOURCE_FORMAT, parse_green_button
 from .green_button_register import after_import
-from .hourly_load_store import hours_not_stored_once, point_refusal, store_load_row
+from .hourly_load_store import (hours_not_stored_once, insert_new_rows, point_refusal,
+                                stored_meanwhile_reason, store_load_row)
 from .hourly_meter_register import RegisterRefused
 from .hourly_meter_wording import DELETE_LOAD
 
@@ -70,14 +78,16 @@ def relation(incoming: tuple, stored: Optional[tuple]) -> str:
     return DIFFERENT
 
 
-def _stored_sources(db, organisation_id: int) -> dict:
-    """{metering_point: [(source_format, source tuple or None, source_file)]}"""
-    out = {}
-    for point, fmt, ref, name in db.query(
-            HourlyLoad.metering_point, HourlyLoad.source_format, HourlyLoad.source_ref,
-            HourlyLoad.source_file).filter(
-            HourlyLoad.organisation_id == organisation_id,
-            HourlyLoad.entity_id.is_(None)).distinct().all():
+def _stored_sources(db, organisation_id: int, points: Optional[set] = None) -> dict:
+    """{metering_point: [(source_format, source tuple or None, source_file)]}, for every
+    point or only `points`."""
+    out, query = {}, db.query(
+        HourlyLoad.metering_point, HourlyLoad.source_format, HourlyLoad.source_ref,
+        HourlyLoad.source_file).filter(HourlyLoad.organisation_id == organisation_id,
+                                       HourlyLoad.entity_id.is_(None))
+    if points is not None:
+        query = query.filter(HourlyLoad.metering_point.in_(sorted(points)))
+    for point, fmt, ref, name in query.distinct().all():
         out.setdefault(point, set()).add(
             (fmt, _source(ref) if fmt == SOURCE_FORMAT else None, name))
     return out
@@ -110,31 +120,76 @@ def _how(rel: set) -> str:
             "has its href already stored, under a different atom id,")
 
 
-def point_refused(point: str, stored: dict, source: Optional[tuple]) -> Optional[str]:
+def _name_it(what: str, single: bool, verb: str = "import") -> str:
+    """The import that names this usage point's meter (`what`: "metering_point='X'", "a
+    new metering_point"). A metering_point names ONE usage point, and a file holding more
+    is refused with one (400), so from such a file it is this usage point on its own."""
+    return (f"{verb} with {what}" if single else
+            f"import this usage point from a file of its own with {what}")
+
+
+def _held_beside(stored: dict, source: Optional[tuple], point: str) -> tuple:
+    """(what `point` holds from sources other than this usage point, as rule 2 names
+    them, its href under another atom id first; whether it holds this usage point's
+    hours too)."""
+    held = sorted(
+        ((f or "provenance not recorded", n or "no file name",
+          relation(source, s) if source is not None and f == SOURCE_FORMAT else DIFFERENT)
+         for f, s, n in stored.get(point, ())), key=lambda h: (h[2] != AMBIGUOUS, h))
+    return [h for h in held if h[2] != SAME], any(h[2] == SAME for h in held)
+
+
+def _what(held: tuple) -> str:
+    fmt, name, rel = held
+    return ("hours from this href under a different atom id — a re-issued mRID, or a "
+            "different meter" if rel == AMBIGUOUS else
+            f"hours from a different source ({fmt}, {name})")
+
+
+def _if_different(held: tuple, single: bool, together: Optional[str] = None) -> str:
+    """The way on if what the point holds (`held`) is a different meter. Its href under
+    another atom id is refused under any other name while that meter is stored (rule 1:
+    a second copy, if it is the same one re-issued), so the two cannot both be stored;
+    any other source can, each under its own name. `together`: "already" or "now", when
+    the two are stored under one name."""
+    if held[2] == AMBIGUOUS:
+        return (f"if it is a different meter, the two cannot both be stored, since under "
+                f"another name its href would be refused as a second copy of the meter "
+                f"stored there: storing this one means deleting those hours "
+                f"({DELETE_LOAD}) and importing it again")
+    if together:
+        return (f"if it is a different meter, the two are {together} stored under one "
+                f"name: delete them ({DELETE_LOAD}) and store each under its own "
+                f"metering point")
+    return f"if it is a different meter, {_name_it('a new metering_point', single)}"
+
+
+def point_refused(point: str, stored: dict, source: Optional[tuple],
+                  single: bool = True) -> Optional[str]:
     """Why no hour may be stored under a usage point's derived name, or None. If it is
     already stored under a name the register refuses (stored before its rule), those
-    hours are deleted first: under another name as well they would be a second copy."""
+    hours are deleted first: under another name as well they would be a second copy.
+    `single`: whether the file is one usage point, which a metering_point may name."""
     rule = point_refusal(point)
     if not rule:
         return None
     said = (f"metering point {shown(point)}, this usage point's host-qualified href, is "
             f"refused: {rule}. The meter register refuses any other, so its hours could "
             f"never be checked against the register, and none is stored. ")
+    name_it = _name_it("metering_point=<a name the register accepts>", single, "import it")
     held = {p: rel for p, rel in _stored_as(stored, source).items() if point_refusal(p)}
     if not held:
-        return said + ("Import it with metering_point=<a name the register accepts> to "
-                       "store them.")
+        return said + f"{name_it[0].upper()}{name_it[1:]} to store them."
     where = ("as that metering point" if list(held) == [point] else
              "as metering point " + ", ".join(shown(p) for p in held))
     return said + (
         f"This usage point {_how(set().union(*held.values()))} {where}, from before that "
         f"rule, and stored under another name as well it would be counted twice: if it is "
-        f"the same meter, delete those hours ({DELETE_LOAD}), then import it with "
-        f"metering_point=<a name the register accepts>.")
+        f"the same meter, delete those hours ({DELETE_LOAD}), then {name_it}.")
 
 
 def source_refusal(stored: dict, source: Optional[tuple], point: str,
-                   named: bool) -> Optional[str]:
+                   named: bool, single: bool = True) -> Optional[str]:
     """Why this whole source may not be stored under `point`, or None."""
     for other, rel in _stored_as(stored, source).items():
         if other == point:
@@ -149,27 +204,46 @@ def source_refusal(stored: dict, source: Optional[tuple], point: str,
                     f"Storing it as '{point}' as well would count it twice. If it is the "
                     f"same meter, delete those hours ({DELETE_LOAD}), then repeat this "
                     f"import.")
+        name_it = _name_it(f"metering_point='{other}'", single)
         return (f"this usage point {_how(rel)} as metering point '{other}'. Storing it as "
-                f"'{point}' as well would count it twice. If it is the same meter, import "
-                f"with metering_point='{other}' to replace those hours.")
+                f"'{point}' as well would count it twice. If it is the same meter, "
+                f"{name_it} to replace those hours.")
     if named:
         return None
-    blockers = sorted(
-        (f or "provenance not recorded", n or "no file name",
-         relation(source, s) if source is not None and f == SOURCE_FORMAT else DIFFERENT)
-        for f, s, n in stored.get(point, ()))
-    blockers = [b for b in blockers if b[2] != SAME]
-    if not blockers:
+    others, own = _held_beside(stored, source, point)
+    if not others:
         return None
-    fmt, name, rel = blockers[0]
-    what = ("hours from this href under a different atom id — a re-issued mRID, or "
-            "a different meter" if rel == AMBIGUOUS else
-            f"hours from a different source ({fmt}, {name})")
-    return (f"metering point '{point}' already holds {what}. None of this usage point's "
-            f"hours are stored under it: replacing or interleaving them would leave one "
-            f"meter's load under another's name. If it is the same meter, import with "
-            f"metering_point='{point}' to replace them; if it is a different meter, "
-            f"import with a new metering_point.")
+    same = _name_it(f"metering_point='{point}'", single)
+    if own:
+        # Under a new name it would be stored twice (rule 1): it is stored here already.
+        return (f"metering point '{point}' already holds {_what(others[0])}, beside hours "
+                f"of this usage point stored before. This import stores none of its hours "
+                f"there: replacing or interleaving them would leave one meter's load under "
+                f"another's name. If it is the same meter, {same} to replace them; "
+                f"{_if_different(others[0], single, 'already')}.")
+    return (f"metering point '{point}' already holds {_what(others[0])}. None of this "
+            f"usage point's hours are stored under it: replacing or interleaving them "
+            f"would leave one meter's load under another's name. If it is the same meter, "
+            f"{same} to replace them; {_if_different(others[0], single)}.")
+
+
+def stored_meanwhile_remedy(stored: dict, source: Optional[tuple], point: str,
+                            named: bool, single: bool) -> str:
+    """How an import replaces an hour another upload stored under `point` while it ran,
+    as the API accepts it with what is stored now (`stored`): the file again as it was,
+    unless the import did not name its meter and the point now holds another source's
+    hours, which rule 2 refuses; then naming the meter, or for another meter's hour,
+    separating the two: by a name of its own, or, if this usage point's hours are held
+    there too, by deleting them and storing each under its own."""
+    if named:
+        return f"Import the file again, with metering_point='{point}', to replace it."
+    others, own = _held_beside(stored, source, point)
+    if not others:
+        return "Import the file again to replace it."
+    name_it = _name_it(f"metering_point='{point}'", single, "import the file again")
+    return (f"The metering point now holds {_what(others[0])}, so importing the file again "
+            f"as it was would be refused. If it is the same meter, {name_it} to replace it; "
+            f"{_if_different(others[0], single, 'now' if own else None)}.")
 
 
 def nothing_imported_reason(parsed: dict) -> str:
@@ -211,17 +285,17 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
             f"load stored under it could never be checked against the register. Name the "
             f"meter with a metering point the register accepts."))
     parsed = parse_green_button(raw, metering_point)
-    named = metering_point is not None
+    named, single = metering_point is not None, parsed["usage_points_if_named"] <= 1
     stored_sources = _stored_sources(db, organisation_id)
     rejected = list(parsed["rejected_hours"])
     stored, refused_sources, decided = [], [], {}
     replaced = changed = 0
-    spellings = {}
+    spellings, new_rows, outcomes = {}, [], []
     for row in parsed["rows"]:
         point, hour, ref = row["metering_point"], row["hour_start"], row["source_ref"]
         if (point, ref) not in decided:
-            why = (point_refused(point, stored_sources, _source(ref))
-                   or source_refusal(stored_sources, _source(ref), point, named))
+            why = (point_refused(point, stored_sources, _source(ref), single)
+                   or source_refusal(stored_sources, _source(ref), point, named, single))
             decided[(point, ref)] = why
             if why:
                 refused_sources.append({"metering_point": point, "source_ref": ref,
@@ -229,15 +303,30 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
         if point not in spellings:
             spellings[point] = hours_not_stored_once(db, organisation_id, point)
         if decided[(point, ref)]:
-            rejection = {"reason": decided[(point, ref)]}
-        else:
-            # The store refuses an hour held under another spelling or more than once;
-            # the scan of this meter is done once per import, not once per hour.
-            rejection, previous = store_load_row(
-                db, organisation_id, hour_start=hour, kwh=row["kwh"],
-                grid_region=grid_region, metering_point=point, source_file=filename,
-                source_format=SOURCE_FORMAT, estimated_kwh=row["estimated_kwh"],
-                source_ref=ref, spellings=spellings[point])
+            outcomes.append((row, {"reason": decided[(point, ref)]}, None, None))
+            continue
+        # The store refuses an hour held under another spelling or more than once; the
+        # scan of this meter is done once per import, not once per hour.
+        queued = len(new_rows)
+        rejection, previous = store_load_row(
+            db, organisation_id, hour_start=hour, kwh=row["kwh"],
+            grid_region=grid_region, metering_point=point, source_file=filename,
+            source_format=SOURCE_FORMAT, estimated_kwh=row["estimated_kwh"],
+            source_ref=ref, spellings=spellings[point], new_rows=new_rows)
+        outcomes.append((row, rejection, previous,
+                         queued if len(new_rows) > queued else None))
+
+    # A new hour is stored once the database takes it: another upload may have stored
+    # it since this one looked (hourly_load_store.insert_new_rows). How to replace it
+    # depends on what that upload left under the point, so that is read now.
+    refused = insert_new_rows(db, new_rows)
+    now = _stored_sources(db, organisation_id, {new_rows[i]["metering_point"]
+                                                for i in refused}) if refused else {}
+    for row, rejection, previous, new in outcomes:
+        point, hour = row["metering_point"], row["hour_start"]
+        if new is not None and new in refused:
+            rejection = {"reason": stored_meanwhile_reason(stored_meanwhile_remedy(
+                now, _source(row["source_ref"]), point, named, single))}
         if rejection is None:
             stored.append(row)
             if previous is not None:
