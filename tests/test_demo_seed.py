@@ -165,6 +165,8 @@ import sys
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from app.services import demo_seed
+
 ROOT = Path(__file__).resolve().parents[1]
 _SEEDED = ("activities", "calculation_runs", "reporting_periods", "hourly_loads",
            "granular_certificates", "scope3_category_declarations", "mapping_audit_events")
@@ -442,3 +444,27 @@ def test_a_certificate_reference_another_organisation_holds_refuses_the_whole_se
     assert r.status_code == 409, r.text
     assert f"{issuer}/{ref}" in r.json()["detail"] and "nothing" in r.json()["detail"], \
         r.json()
+
+
+def test_a_grid_hour_another_seed_wrote_meanwhile_is_not_an_error(shared, monkeypatch):
+    """hourly_grid_intensities is reference data every organisation shares, unique per
+    (region, hour, source, version). The seed writes the demo day's hours only where none
+    is stored, but two organisations seeding a fresh database at once both read 'none' on
+    Postgres (READ COMMITTED), and the second's insert collides. Forced here: Bravo's read
+    is answered as though Alpha had not yet committed."""
+    client, path = shared
+    assert client.post("/demo/seed", headers=_org(client, "Alpha")[1]).status_code == 200
+    org_id, hdr = _org(client, "Bravo")
+    stale = []
+
+    def missing_as_first_read(db, hours):
+        stale.append(None)
+        return list(hours) if len(stale) == 1 else real(db, hours)
+    real = getattr(demo_seed, "_grid_hours_missing", None)
+    # raising=False: the unfixed module has no such seam (its read was inline).
+    monkeypatch.setattr(demo_seed, "_grid_hours_missing", missing_as_first_read,
+                        raising=False)
+    r = client.post("/demo/seed", headers=hdr)
+    assert r.status_code == 200, r.text
+    assert _rows_of(path, org_id)["hourly_loads"] == 24
+    assert _sql(path, "SELECT COUNT(*) FROM hourly_grid_intensities")[0][0] == 24

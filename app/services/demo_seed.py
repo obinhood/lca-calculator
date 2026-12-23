@@ -26,9 +26,10 @@ import logging
 from contextlib import contextmanager
 from typing import Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..database import one_transaction
+from ..database import one_transaction, savepoint
 from ..models import (
     ReportingPeriod, HourlyLoad, GranularCertificate, HourlyGridIntensity,
     ActivityRecord, Scope3CategoryDeclaration,
@@ -162,6 +163,7 @@ def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
     # Only this organisation's: another's holding is never "already have it".
     held = {ref for ref, org in holders if org == organisation_id}
 
+    _seed_grid_hours(db)
     for h, kwh in enumerate(_LOAD_KWH):
         db.add(HourlyLoad(organisation_id=organisation_id, metering_point="HQ",
                           hour_start=_hour(h), kwh=float(kwh), grid_region=DEMO_REGION,
@@ -177,17 +179,43 @@ def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
             kg_co2e_per_kwh=0.0,
             retired_at=f"{DEMO_YEAR + 1}-01-15T00:00:00",
             retired_for_period_id=period_id))
-    for h in range(24):
-        if db.query(HourlyGridIntensity).filter(
-                HourlyGridIntensity.grid_region == DEMO_REGION,
-                HourlyGridIntensity.hour_start == _hour(h)).first() is None:
-            db.add(HourlyGridIntensity(
-                grid_region=DEMO_REGION, hour_start=_hour(h),
-                kg_co2e_per_kwh_average=_AVG, kg_co2e_per_kwh_residual=_RESIDUAL,
-                source="DEMO", version="v1"))
     db.commit()
     return {"seeded": True, "hours": 24,
             "certificate_kwh": float(sum(_CERT_KWH)), "load_kwh": float(sum(_LOAD_KWH))}
+
+
+def _grid_hours_missing(db: Session, hours) -> list:
+    """Those of the demo day's `hours` with no stored intensity for the demo region, from
+    any source: a stored figure is never replaced or duplicated by the demo's."""
+    return [h for h in hours if db.query(HourlyGridIntensity.id).filter(
+        HourlyGridIntensity.grid_region == DEMO_REGION,
+        HourlyGridIntensity.hour_start == _hour(h)).first() is None]
+
+
+def _seed_grid_hours(db: Session) -> None:
+    """The demo day's grid intensity, where none is stored.
+
+    Reference data every organisation shares, unique per (region, hour, source,
+    version). Two organisations seeding a fresh database at once can both read an hour as
+    missing (on Postgres, under READ COMMITTED; SQLite has one writer at a time), and the
+    second's insert collides with the first's. Under a savepoint that collision undoes
+    only these rows, and the hours are read again: what the other seed stored is the same
+    demo figure. An hour still missing after that is not that race, and the error stands.
+    """
+    missing = _grid_hours_missing(db, range(24))
+    if not missing:
+        return
+    try:
+        with savepoint(db):
+            for h in missing:
+                db.add(HourlyGridIntensity(
+                    grid_region=DEMO_REGION, hour_start=_hour(h),
+                    kg_co2e_per_kwh_average=_AVG, kg_co2e_per_kwh_residual=_RESIDUAL,
+                    source="DEMO", version="v1"))
+            db.flush()
+    except IntegrityError:
+        if _grid_hours_missing(db, missing):
+            raise
 
 
 def seed_series_keys(db: Session, organisation_id: int) -> dict:
