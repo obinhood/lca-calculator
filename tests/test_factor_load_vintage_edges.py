@@ -12,18 +12,15 @@ The edges of the CC-04 rule, each found by running an operator CLI:
 
 Every case drives an operator CLI (or load_factors as both call it) against one SQLite file
 built by the application's engine factory (the fixture of tests/test_factor_load_vintage.py),
-then the real API. The race also runs on PostgreSQL when TEST_POSTGRES_URL names a server
-whose user may create databases. Figures are worked by hand beside each assertion.
+then the real API. The race also runs on PostgreSQL, on a database of its own migrated by
+alembic (tests/postgres_util.py). Figures are worked by hand beside each assertion.
 """
-import os
 import sys
 import threading
 import time
-import uuid
 
 import pytest
-from sqlalchemy import event, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
@@ -33,6 +30,7 @@ from app.database import Base, _make_engine
 from app.ef_catalog.loaders import base as loader_base
 from app.ef_catalog.loaders.base import FactorRow, load_factors
 from app.models import EmissionFactor
+from tests.postgres_util import BACKENDS
 from tests.test_factor_load_vintage import (  # noqa: F401  (env is the shared fixture)
     GRID_2024, HEADER, _load_cli, _org, _refresh_cli, _rows, _run_total, _upload, env)
 
@@ -240,40 +238,21 @@ def test_a_generic_file_without_a_required_column_is_refused(env, capsys):
 
 # --- two loads in flight at once -----------------------------------------------------------
 
-_PG = os.environ.get("TEST_POSTGRES_URL")
-
-
-def _pg_admin(sql):
-    engine = _make_engine(_PG, isolation_level="AUTOCOMMIT")
-    try:
-        with engine.connect() as c:
-            c.execute(text(sql))
-    finally:
-        engine.dispose()
-
-
-@pytest.fixture(params=["sqlite", "postgresql"])
+@pytest.fixture(params=BACKENDS)
 def catalogue(request, tmp_path):
-    """A Session factory over an empty catalogue of its own."""
-    dropped = None
-    if request.param == "sqlite":
-        url, kwargs = (f"sqlite:///{tmp_path / 'race.db'}",
-                       {"connect_args": {"check_same_thread": False}})
+    """A Session factory over an empty catalogue of its own: a SQLite file behind the
+    application's engine factory, or a PostgreSQL database migrated by alembic, which fails
+    under CI without a server rather than skipping (tests/postgres_util.py)."""
+    if request.param == "postgresql":
+        engine = request.getfixturevalue("postgres_engine")
     else:
-        if not _PG:
-            pytest.skip("TEST_POSTGRES_URL names no PostgreSQL server")
-        dropped = f"factor_race_{uuid.uuid4().hex[:8]}"
-        _pg_admin(f'CREATE DATABASE "{dropped}"')
-        url = make_url(_PG).set(database=dropped).render_as_string(hide_password=False)
-        kwargs = {"pool_pre_ping": True}
-    engine = _make_engine(url, **kwargs)
-    try:
+        engine = _make_engine(f"sqlite:///{tmp_path / 'race.db'}",
+                              connect_args={"check_same_thread": False})
         Base.metadata.create_all(bind=engine)
+    try:
         yield engine, sessionmaker(autocommit=False, autoflush=False, bind=engine)
     finally:
         engine.dispose()
-        if dropped:
-            _pg_admin(f'DROP DATABASE IF EXISTS "{dropped}" WITH (FORCE)')
 
 
 class _HeldAfterItsLook:

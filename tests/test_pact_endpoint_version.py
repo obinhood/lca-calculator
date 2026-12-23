@@ -24,8 +24,10 @@ import json
 from datetime import timedelta
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import event
 
+from app import main as main_mod
 from app.models import PactOutboundEvent
 from app.services import pact_outbound as O
 from app.services.outbound_http import TransportResponse
@@ -33,6 +35,7 @@ from tests.pact_outbound_util import (  # noqa: F401  (env is a fixture)
     ACCEPTED_AT, EVENTS_URL, NOW, TOKEN_URL, FakeTransport, env, _attempts, _configure,
     _deliver, _queued, _request, _rows,
 )
+from tests.postgres_util import AtStatement, InFlight, until_it_waits
 from tests.test_pact_published_chain import file_env  # noqa: F401  (a fixture)
 from tests.test_pact_published_event import _get
 from tests.test_pact_refused_notice import _held_notice, _state
@@ -225,6 +228,66 @@ def test_a_put_answers_with_the_configuration_it_stored_not_one_committed_after_
     assert shown == [(2, EVENTS_URL, TOKEN_URL), (3, B_EVENTS, B_TOKEN)]
     stored = _recipient(env)
     assert (stored.get("config_version"), stored["events_url"]) == (3, B_EVENTS)
+
+
+def test_a_put_sent_while_another_is_committing_waits_and_counts_it(file_env):
+    """PUT A has written and not committed when PUT B arrives. B's write waits for A's
+    (on PostgreSQL for A's row lock, which the server shows), and its `config_version + 1`
+    is evaluated against what A committed: A answers 2 and B 3. Incremented in Python
+    from the version B read while A was uncommitted, both stored 2."""
+    env = file_env
+    assert _configure(env).status_code == 200                    # version 1
+    engine, put = env["Session"].kw["bind"], "UPDATE PACT_RECIPIENT_ENDPOINTS"
+
+    def configure(**over):
+        own = {**env, "client": TestClient(main_mod.app)}        # one client per thread
+        return InFlight(lambda: _configure(own, **over))
+    with AtStatement(engine, put, hold=True) as a_wrote, \
+            AtStatement(engine, put, skip=1) as b_writes:
+        a = configure(recipient_client_secret="a-secret")
+        assert a_wrote.reached.wait(30), f"PUT A never wrote: {a!r}"
+        b = configure(events_url=B_EVENTS, token_url=B_TOKEN)
+        waited = until_it_waits(engine, b_writes, lambda: not b.is_alive())
+        a_wrote.release()
+        a, b = a.answered(), b.answered()
+    assert (a.status_code, b.status_code) == (200, 200), (a.text, b.text)
+    assert (a.json().get("config_version"), b.json().get("config_version")) == (2, 3)
+    stored = _recipient(env)
+    assert (stored.get("config_version"), stored["events_url"]) == (3, B_EVENTS)
+    if engine.dialect.name == "postgresql":
+        assert waited and all(q.startswith(put) for q in waited), waited
+
+
+def test_two_first_puts_at_once_both_land_and_the_second_counts_the_first(file_env):
+    """Nothing is configured yet. PUT A has inserted the partner's endpoint and not
+    committed when PUT B looks, finds none, and inserts one too. B's write waits for A's:
+    on PostgreSQL its insert, for A's uncommitted key, which the server shows; on SQLite,
+    which admits one writer, the BEGIN IMMEDIATE that opens the savepoint its insert runs
+    under. Once A commits the unique index refuses B's row: B answered a bare 500. B
+    replaces A's instead, as a PUT arriving just after it would: A answers 1, B 2, and
+    B's is stored."""
+    env = file_env
+    engine, ins = env["Session"].kw["bind"], "INSERT INTO PACT_RECIPIENT_ENDPOINTS"
+    b_waits_at = ins if engine.dialect.name == "postgresql" else "BEGIN IMMEDIATE"
+
+    def configure(**over):                                       # answered as a client sees it
+        own = {**env, "client": TestClient(main_mod.app, raise_server_exceptions=False)}
+        return InFlight(lambda: _configure(own, **over))
+    with AtStatement(engine, ins, hold=True) as a_wrote, \
+            AtStatement(engine, b_waits_at, when=a_wrote.reached.is_set) as b_writes:
+        a = configure(recipient_client_secret="a-secret")
+        assert a_wrote.reached.wait(30), f"PUT A never wrote: {a!r}"
+        b = configure(events_url=B_EVENTS, token_url=B_TOKEN)
+        waited = until_it_waits(engine, b_writes, lambda: not b.is_alive())
+        a_wrote.release()
+        a, b = a.answered(), b.answered()
+    assert (a.status_code, b.status_code) == (200, 200), (a.text, b.text)
+    assert (a.json().get("config_version"), b.json().get("config_version")) == (1, 2)
+    stored = _recipient(env)
+    assert (stored.get("config_version"), stored["events_url"]) == (2, B_EVENTS)
+    assert waited, "PUT B's insert never met PUT A's"
+    if engine.dialect.name == "postgresql":
+        assert all(q.startswith(ins) for q in waited), waited
 
 
 def test_every_put_bumps_the_version_and_the_attempt_records_the_one_it_used(env):

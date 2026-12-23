@@ -84,8 +84,11 @@ V2_ONLY_CF_FIELDS = ("declaredUnit", "unitaryProductAmount", "pCfExcludingBiogen
 GEOGRAPHY_FIELDS = ("geographyRegionOrSubregion", "geographyCountry",
                     "geographyCountrySubdivision")
 
+# The WHOLE string, any letter case (RFC 4122). `$` also matches before a trailing
+# newline, so an id with one passed, was stored with it, and was a second footprint
+# beside the same id without it (pact_store compares ids trimmed).
 _UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.I)
 _URN_RE = re.compile(r"^urn:", re.I)
 _DECIMAL_RE = re.compile(r"^-?(?:\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 

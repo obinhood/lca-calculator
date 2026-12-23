@@ -14,8 +14,9 @@ Found by running the operator CLIs after the vintage rule (tests/test_factor_loa
     snapshot taken before it waited for the first, and both superseded one row.
 
 Every case drives an operator CLI or load_factors as both call it, then the real API, over
-a SQLite file built by the application's engine factory. The REPEATABLE READ race runs only
-when TEST_POSTGRES_URL names a PostgreSQL server whose user may create databases.
+a SQLite file built by the application's engine factory. The REPEATABLE READ race runs on a
+PostgreSQL database of its own migrated by alembic, which fails under CI without a server
+rather than skipping (tests/postgres_util.py).
 """
 import threading
 
@@ -29,7 +30,7 @@ from app.models import EmissionFactor
 from tests.test_factor_load_vintage import (  # noqa: F401  (env is the shared fixture)
     GRID_2024, HEADER, _load_cli, _org, _refresh_cli, _rows, _run_total, _upload, env)
 from tests.test_factor_load_vintage_edges import (  # noqa: F401  (the race's tools)
-    _PG, _HeldAfterItsLook, _grid, _live, _pg_admin, catalogue)
+    _HeldAfterItsLook, _grid, _live, catalogue)
 
 
 _CLIS = ["load_factors", "refresh_factors", "refresh_factors --dry-run"]
@@ -176,8 +177,10 @@ def repeatable_read(catalogue, request):
     engine, Session = catalogue
     if engine.dialect.name != "postgresql":
         pytest.skip("REPEATABLE READ is the PostgreSQL case")
-    _pg_admin(f'ALTER DATABASE "{engine.url.database}" '
-              f"SET default_transaction_isolation = 'repeatable read'")
+    with engine.connect() as c:         # the test's own database, which its user owns
+        c.exec_driver_sql(f'ALTER DATABASE "{engine.url.database}" '
+                          f"SET default_transaction_isolation = 'repeatable read'")
+        c.commit()
     engine.dispose()                    # new connections take the database's default
     with engine.connect() as c:
         assert c.exec_driver_sql("SHOW default_transaction_isolation").scalar() == (

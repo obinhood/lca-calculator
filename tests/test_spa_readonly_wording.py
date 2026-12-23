@@ -91,9 +91,10 @@ def test_get_started_reads_an_unanswered_check_as_unknown_not_as_no_workspace():
                      r"`Could not confirm this credential with the server: \$\{meError\}` : "
                      r"\"Checking this credential with the server…\", action: null as any \},",
                      home), home
-    # Marked next: the first incomplete step there is something to do about. Step 1 is the
-    # only one with nothing to do.
-    assert "const nextIdx = steps.findIndex((s) => !s.done && s.action !== null);" in home, home
+    # Marked next: the first step not done after step 1, which is never next and never in
+    # its way (rendered state by state in test_spa_unknown_is_not_no). Step 1 is the only
+    # step with nothing to do.
+    assert "const first = steps.findIndex((s, i) => i > 0 && !s.done);" in home, home
     steps = flat(definition(source("components/Home.tsx"), "steps"))
     assert len(re.findall(r"\baction: ", steps)) == 4 and steps.count("action: null") == 1, steps
     # `reached` is set by each read App makes with the credential, only for an answer that
@@ -104,8 +105,9 @@ def test_get_started_reads_an_unanswered_check_as_unknown_not_as_no_workspace():
     assert len(me) == 1 and "if (live) { setAccess(accessFrom(me)); setReached(true); }" in me[0], me
     reads = [e for e in effects if "api.runs(" in e]
     assert len(reads) == 1 and "api.reviewQueue(" in reads[0], reads
+    assert "api.activityCount(" in reads[0], reads
     answers = calls(reads[0], ".then")
-    assert len(answers) == 2
+    assert len(answers) == 3
     for then in answers:
         assert re.match(r"\(\(\w+\) => \{ if \(!live\) return; setReached\(true\);", then), then
     reset = [e for e in effects if "setRunId(undefined);" in e]
@@ -194,8 +196,8 @@ def test_the_sector_card_is_disabled_for_a_reader_and_says_so_first():
         assert opened < control.start() < closed, card[control.start():control.start() + 60]
     # ...and the one that saves it is not offered at all.
     save = card.find("Save profile")
-    assert closed < save and "{!ro && ( <div className=\"row\" style={{ marginTop: 16 }}> " \
-        "<button className=\"primary\" onClick={save}" in card
+    assert closed < save and "{!ro && profileRead && ( <div className=\"row\" " \
+        "style={{ marginTop: 16 }}> <button className=\"primary\" onClick={save}" in card
     joined = _joined(source("components/SectorCard.tsx"))
     assert re.search(r"\{ro \? \"These decide[^{}]*?A blank field is[^{}]*?\" : "
                      r"\"These decide[^{}]*?Leave a field blank", joined), joined
@@ -213,9 +215,11 @@ def test_footprint_lists_the_reporting_periods_to_a_reader():
                   r"\(<> Reporting periods: <ul[^>]*> "
                   r"\{periods\.map\(\(p\) => <li key=\{p\.id\}>\{periodLine\(p\)\}</li>\)\}", dash)
     assert m, "a read-only credential is shown no reporting periods"
-    # Only a successful read can say there are none.
+    # Only a successful read can say there are none (and only the newest one's answer is
+    # kept: tests/test_spa_late_answers.py).
     reads = [c for c in re.findall(r"setPeriodsRead\(true\)", dash)]
-    assert len(reads) == 1 and "if (live) { setPeriods(r.items); setPeriodsRead(true); }" in dash
+    assert len(reads) == 1 and "if (live) takePeriods(ask, r.items);" in dash
+    assert "if (ask !== periodsAsk.current) return; setPeriods(items); setPeriodsRead(true);" in dash
 
 
 def test_footprint_promises_no_more_runs_than_its_picker_lists():
@@ -229,8 +233,9 @@ def test_footprint_promises_no_more_runs_than_its_picker_lists():
 
 def test_reports_does_not_send_a_reader_to_add_data():
     reports = flat(source("components/Reports.tsx"))
-    ro_at = reports.find("{!hasRun && readOnly(access) && (")
-    rw_at = reports.find("{!hasRun && !readOnly(access) && (")
+    # Shown only once a read of /runs found none (tests/test_spa_unknown_is_not_no.py).
+    ro_at = reports.find("{hasRun === false && readOnly(access) && (")
+    rw_at = reports.find("{hasRun === false && !readOnly(access) && (")
     end = reports.find("<div className=\"filters\">")
     assert -1 < ro_at < rw_at < end, "the no-run banner is not split by access"
     ro_banner, rw_banner = reports[ro_at:rw_at], reports[rw_at:end]

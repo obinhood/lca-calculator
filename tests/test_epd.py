@@ -180,11 +180,12 @@ def test_the_endpoint_is_reachable_and_org_scoped(client):
     body = r.json()
     assert body["framework"].startswith("ISO 14025")
     assert body["verification_status"] == "unverified_data_report"
-    # another org cannot read it
+    # another org cannot read it: its id answers as a missing one does
     key2 = c.post("/organisations", params={"name": "Other"}).json()["api_key"]
     r2 = c.get(f"/reports/epd/{aid}", params={"pcr_reference": "EN 16757"},
                headers={"X-API-Key": key2})
-    assert r2.json()["disclosure_ready"] is False
+    assert r2.status_code == 404
+    assert r2.json()["detail"] == "assessment not found for this organisation"
 
 
 def test_product_stage_declared_as_separate_A1_A2_A3_folds_into_A1_A3(db):

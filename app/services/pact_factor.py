@@ -15,7 +15,7 @@ every existing mechanism then applies to it unmodified:
 Forking `compute_co2e` to special-case supplier footprints would have duplicated
 all of that and then drifted from it.
 
-THREE REFUSALS, because a factor is a live input to every future run:
+FOUR REFUSALS, because a factor is a live input to every future run:
 
 1. A DECLARED UNIT WE CANNOT CONVERT IS NOT MATERIALISED. PACT's unit vocabulary
    is not ours; each is mapped explicitly and an unmapped one refuses. Guessing a
@@ -30,6 +30,10 @@ THREE REFUSALS, because a factor is a live input to every future run:
    superseded by its author. Turning one into a live factor would put a figure the
    supplier has withdrawn into next year's inventory.
 
+4. A FOOTPRINT THE ORGANISATION PUBLISHED IS NOT MATERIALISED. Only a received one is a
+   supplier standing behind a figure (`withdrawn_footprint`), so a factor minted from the
+   tenant's own could price nothing. It used to be minted, with a 200.
+
 AND A FACTOR MINTED BEFORE ITS FOOTPRINT WAS SUPERSEDED PRICES NOTHING NEW. Refusing at
 materialisation alone left the factor minted from the old footprint usable: bound by
 POST /pact/factors/{id}/bind, by POST /mappings/{id}/override, by approving a suggestion
@@ -43,7 +47,7 @@ price every later run with the withdrawn figure as best-pedigree primary data.
 import json
 from typing import Optional
 
-from sqlalchemy import exists, func, literal, or_
+from sqlalchemy import func, literal, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -107,6 +111,13 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
     """
     problems = []
 
+    if row.direction != "received":
+        problems.append(
+            f"the footprint is one this organisation publishes (direction "
+            f"{row.direction!r}), not one a supplier sent it. A factor stands for a supplier "
+            f"standing behind its figure, which only a received footprint is: one minted "
+            f"from this would be refused by every binding and released at the next run")
+
     if row.status == "Deprecated":
         problems.append(
             "the footprint is Deprecated: its author has superseded it, and "
@@ -167,11 +178,14 @@ def _existing_factor(db: Session, organisation_id: int,
     """The tenant's factor for this footprint, if it has one. Scoped to the importing
     tenant: two buyers of the same supplier legitimately hold the same pf_id, and an
     unscoped check would hand the second one the first one's private row instead of
-    minting their own."""
+    minting their own. The pf_id in any letter case (RFC 4122), as `uq_factor_pact_footprint`
+    keys it and `withdrawn_footprint` ties a factor to its footprint: compared byte-wise, a
+    factor held under another spelling was minted again, two factors for one footprint."""
     return db.query(EmissionFactor).filter(
         EmissionFactor.source == PACT_FACTOR_SOURCE,
-        EmissionFactor.version == pf_id,
-        EmissionFactor.organisation_id == organisation_id).first()
+        func.lower(EmissionFactor.version) == func.lower(literal(pf_id)),
+        EmissionFactor.organisation_id == organisation_id).order_by(
+        EmissionFactor.id).first()
 
 
 def _already(existing: EmissionFactor, pf_id: str) -> dict:
@@ -272,8 +286,6 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     a fuzzy match would put someone else's footprint on their line and there would
     be nothing in the result to reveal it.
     """
-    from ..models import ActivityRecord
-
     from ..models import factor_visible_to
     factor = db.query(EmissionFactor).filter(
         EmissionFactor.id == factor_id,
@@ -290,12 +302,15 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     # ALL OR NOTHING: every activity is checked before any is bound. The buyer named
     # these purchases as this supplier's product; binding some leaves that decision half
     # made under a 200, and each binding is a reviewer decision the evidence pack counts.
+    # Read under the lock the binding's write takes, so an automatic pass binding one of
+    # them meanwhile waits for this decision, and the journal starts each from where the
+    # line is (services/mapping_pass.read_to_decide).
+    from .mapping_pass import read_to_decide
     from .units import convert, UnitConversionError
+    held = read_to_decide(db, organisation_id, activity_ids)
     chosen, skipped = [], []
     for aid in activity_ids:
-        a = db.query(ActivityRecord).filter(
-            ActivityRecord.id == aid,
-            ActivityRecord.organisation_id == organisation_id).first()
+        a = held.get(aid)
         if a is None:
             skipped.append({"activity_id": aid, "reason": "not found for this organisation"})
             continue
@@ -347,27 +362,33 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
 
 # --- after the supplier supersedes the footprint ----------------------------------------
 
-def _held_and_active():
+def _held_and_active(lock: bool = False):
     """SQL, correlated to the outer EmissionFactor: the received footprint this factor was
-    materialised from is held by the factor's own tenant and is Active."""
+    materialised from is held by the factor's own tenant and is Active. `lock`: as
+    `withdrawn_footprint(lock=True)`, share-locking that footprint (PostgreSQL FOR SHARE)."""
     pf = ProductFootprint
-    return exists().where(pf.organisation_id == EmissionFactor.organisation_id,
-                          pf.direction == "received",
-                          pf.status == "Active",
-                          func.lower(pf.pf_id) == func.lower(EmissionFactor.version))
+    held = select(pf.id).where(pf.organisation_id == EmissionFactor.organisation_id,
+                               pf.direction == "received",
+                               pf.status == "Active",
+                               func.lower(pf.pf_id) == func.lower(EmissionFactor.version))
+    return (held.with_for_update(read=True) if lock else held).exists()
 
 
-def usable_factor_clause():
+def usable_factor_clause(lock: bool = False):
     """SQL: the factor may price a line. Every factor that is not a PACT factor; a PACT
     factor only while `withdrawn_footprint` would answer None for it.
 
     The resolver's candidate query reads this, so a withdrawn footprint is never proposed —
     the treatment a catalogue factor superseded through `supersedes_id` already has.
     tests/test_pact_withdrawn_footprint.py pins it against `withdrawn_footprint`.
+
+    `lock=True` is for a statement that WRITES on this condition (the mapping pass's
+    compare-and-set, services/mapping_pass.py): the footprint it reads Active stays Active
+    until that write commits, as under `withdrawn_footprint(lock=True)`.
     """
     return or_(EmissionFactor.source.is_(None),
                EmissionFactor.source != PACT_FACTOR_SOURCE,
-               _held_and_active())
+               _held_and_active(lock))
 
 
 def _successors(db: Session, organisation_id: int, row: ProductFootprint) -> list:
