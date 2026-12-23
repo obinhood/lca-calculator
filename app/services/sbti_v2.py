@@ -128,6 +128,23 @@ def _high_income_category_a_reasons(
     return []
 
 
+def check_company_inputs(*, turnover_eur: Optional[float] = None,
+                         fte: Optional[int] = None,
+                         balance_sheet_eur: Optional[float] = None) -> None:
+    """Refuse (ValueError) a size figure that is not a figure.
+
+    Every A.1 test is `value >= threshold`, and NaN >= anything is False, so a NaN
+    turnover read as a small company: determinable Category B on a number that says
+    nothing, and beside 300 FTE it silently failed the high-income size test it stood
+    in for. A negative turnover, balance sheet or headcount is no size either.
+    """
+    for name, v in (("turnover_eur", turnover_eur), ("fte", fte),
+                    ("balance_sheet_eur", balance_sheet_eur)):
+        if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                  and math.isfinite(v) and v >= 0):
+            raise ValueError(f"{name} must be a finite figure of zero or more; got {v!r}")
+
+
 def company_category(*, turnover_eur: Optional[float] = None,
                      fte: Optional[int] = None,
                      scope12_tco2e: Optional[float] = None,
@@ -143,6 +160,8 @@ def company_category(*, turnover_eur: Optional[float] = None,
     cannot_determine, because defaulting to B would let a large company past the
     Category A criteria that only apply to it.
     """
+    check_company_inputs(turnover_eur=turnover_eur, fte=fte,
+                         balance_sheet_eur=balance_sheet_eur)
     supplied = [v for v in (turnover_eur, fte, scope12_tco2e, balance_sheet_eur)
                 if v is not None]
     if not supplied:

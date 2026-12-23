@@ -487,6 +487,39 @@ def test_report_endpoint_computes_significance(env):
     assert sig["no_aggregate_floor"] is True
 
 
+@pytest.mark.parametrize("params,bad", [
+    ({"turnover_eur": "nan"}, "turnover_eur"),
+    ({"turnover_eur": "nan", "fte": 300}, "turnover_eur"),
+    ({"turnover_eur": "-inf"}, "turnover_eur"),
+    ({"turnover_eur": "inf"}, "turnover_eur"),
+    ({"balance_sheet_eur": "nan", "turnover_eur": 100_000_000, "fte": 300},
+     "balance_sheet_eur"),
+    ({"turnover_eur": -5}, "turnover_eur"),
+    ({"balance_sheet_eur": -1}, "balance_sheet_eur"),
+    ({"fte": -3}, "fte"),
+])
+def test_company_figures_that_are_not_figures_are_refused(env, params, bad):
+    """Every A.1 test is `value >= threshold` and NaN >= anything is False, so a NaN
+    turnover read as a small company: determinable Category B on a number that says
+    nothing. With 300 FTE beside it, the high-income route lost the size test the NaN
+    stood in for. A negative turnover, balance sheet or headcount is no size either."""
+    client, hdr = env
+    r = client.get("/reports/sbti_v2", headers=hdr, params=params)
+    assert r.status_code == 400, (params, r.status_code, r.text[:300])
+    assert bad in r.json()["detail"]
+
+
+def test_company_figures_at_zero_are_answered(env):
+    """Control: zero is a measured size, under every threshold, and the scope 1+2 route
+    cannot fire on a run with no Scope 1 or 2 lines, so the country cannot decide it."""
+    client, hdr = env
+    r = client.get("/reports/sbti_v2", headers=hdr,
+                   params={"turnover_eur": 0, "fte": 0, "balance_sheet_eur": 0})
+    assert r.status_code == 200, r.text
+    cat = r.json()["company_category"]
+    assert cat["determinable"] is True and cat["category"] == "B", cat
+
+
 def test_scope2_conformance_endpoint(env):
     client, hdr = env
     r = client.post("/sbti_v2/scope2_conformance", headers=hdr,
