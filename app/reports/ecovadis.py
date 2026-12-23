@@ -27,7 +27,7 @@ from ..models import CalculationRun, EmissionsTarget, MarketInstrument, Assuranc
 from ..services.boundary import boundary_completeness, boundary_comparable
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import residual_mix_comparable
-from ..services.comparability import (period_comparable, period_payload,
+from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
                                       cross_run_gates,
                                       denominator_period_comparable)
 from .summary import summary
@@ -84,6 +84,11 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # free-text evidence that states each scope's tonnage to an assessor. An
     # assumed scope zeroes the first two and makes the third a guess in prose.
     blockers.extend(scope_declaration_completeness(db, run).get("blockers", []))
+    # The Results pillar states the year's emissions and energy. An unscoped run covers the
+    # whole uploaded history, and only an intensity denominator used to catch that.
+    blockers.extend(period_scope_gate(
+        db, run, framework="EcoVadis",
+        requirement="the Results-pillar emissions and energy KPIs"))
 
     by_scope = {r["scope"]: r["co2e"] for r in s["by_scope"]}
     scope1 = by_scope.get("1", 0.0)

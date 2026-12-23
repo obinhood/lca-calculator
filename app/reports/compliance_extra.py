@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from ..models import TaxonomyActivity, CalculationRun
 from ..services.boundary import boundary_completeness
 from ..services.calc import scope_declaration_completeness
+from ..services.comparability import period_scope_gate
 from .summary import summary
 from .secr import _energy_kwh
 
@@ -72,6 +73,14 @@ def ets_mrv_report(db: Session, organisation_id: int, scheme: str,
     if not verified:
         blockers.append("ETS requires accredited third-party verification — set "
                         "verified=true once an accredited verifier has issued an opinion")
+    # The MRR reports one calendar year, and this is the figure an installation surrenders
+    # allowances against for it. An unscoped run covers the whole uploaded history: on a
+    # two-year upload this published 2.0x the year's direct emissions, ready and with no
+    # blocker, while SECR and ESRS E1 refused the very same run.
+    blockers.extend(period_scope_gate(
+        db, run, framework=f"{scheme} MRV",
+        requirement="the annual direct (Scope 1) emissions an installation surrenders "
+                    "allowances against"))
     # Reportable ETS emissions are DIRECT (Scope 1) under the MRR — the figure an
     # installation surrenders allowances against. An unrecognised category defaults to
     # Scope 3, i.e. assumed OUT of that figure, so the assumption understates the
@@ -127,6 +136,10 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
         blockers.append("run is STALE — recompute")
     if total_kwh <= 0:
         blockers.append("no energy-carrier activity in this run")
+    # ESOS assesses the total energy consumed over a 12-month reference period; an
+    # unscoped run's kWh is the whole uploaded history (2.0x on a two-year upload).
+    blockers.extend(period_scope_gate(db, run, framework="UK ESOS",
+                                      requirement="the total energy consumption"))
     blockers.extend(boundary_completeness(db, run).get("blockers", []))
     # _energy_kwh MEASURES which energy-denominated carriers it could not include, and
     # this renderer used to discard that and publish "total energy consumption" anyway —

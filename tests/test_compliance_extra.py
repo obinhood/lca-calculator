@@ -3,6 +3,7 @@ import pytest
 from app.models import EmissionFactor, ActivityRecord, Organisation, TaxonomyActivity
 from app.services.calc import compute_co2e
 from app.reports.compliance_extra import taxonomy_report, ets_mrv_report, esos_report
+from tests.scope3_util import make_period
 
 
 def _org(db, name="Co"):
@@ -61,7 +62,9 @@ def test_ets_mrv_reports_scope1_and_requires_verification(db):
     org = _org(db)
     _activity(db, org.id, _factor(db, "gas", "kWh", 0.184).id, "gas", 10000, "kWh")   # 1840 kg S1
     _activity(db, org.id, _factor(db, "electricity", "kWh", 0.17).id, "electricity", 1000, "kWh")  # S2, excluded
-    run = compute_co2e(db, org.id)
+    # Scoped to the year: the annual direct figure is refused from an unscoped run
+    # (tests/test_report_period_gate.py).
+    run = compute_co2e(db, org.id, reporting_period_id=make_period(db, org.id).id)
     r = ets_mrv_report(db, org.id, "EU ETS", run_id=run.id, verified=False)
     assert r["direct_emissions_tco2e"] == pytest.approx(1.84)      # Scope 1 only
     assert r["report_ready"] is False                             # needs verification
@@ -85,7 +88,7 @@ def test_esos_energy_and_significant_use(db):
     org = _org(db)
     _activity(db, org.id, _factor(db, "electricity", "kWh", 0.17).id, "electricity", 3000, "kWh")
     _activity(db, org.id, _factor(db, "gas", "kWh", 0.184).id, "gas", 1000, "kWh")
-    run = compute_co2e(db, org.id)
+    run = compute_co2e(db, org.id, reporting_period_id=make_period(db, org.id).id)
     r = esos_report(db, org.id, run_id=run.id)
     assert r["report_ready"] is True
     assert r["total_energy_kwh"] == pytest.approx(4000.0)

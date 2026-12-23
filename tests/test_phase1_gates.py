@@ -42,7 +42,10 @@ def _activity(db, org_id, factor_id, category="electricity", quantity=1000.0,
 def test_esos_ready_on_a_clean_run(db):
     org = _org(db)
     _activity(db, org.id, _factor(db).id)
-    run = compute_co2e(db, org.id)
+    p = ReportingPeriod(organisation_id=org.id, label="FY25", start_date="2025-01-01",
+                        end_date="2025-12-31", frozen=False)
+    db.add(p); db.commit(); db.refresh(p)
+    run = compute_co2e(db, org.id, reporting_period_id=p.id)   # ESOS is period-bound
     r = esos_report(db, org.id, run_id=run.id)
     assert r["report_ready"] is True and r["blockers"] == []
     assert r["total_energy_kwh"] == pytest.approx(1000.0)

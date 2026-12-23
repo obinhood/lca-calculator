@@ -140,7 +140,8 @@ def _energy_org(db, with_omitted_carrier: bool):
         # Energy-denominated, emitting, and outside the reported carrier set — the exact
         # case _energy_kwh records in carriers_omitted.
         act("district_heating", 500, "kWh", factor("district_heating", "kWh", 0.21))
-    return org, compute_co2e(db, org.id)
+    from tests.scope3_util import make_period     # ESOS is period-bound
+    return org, compute_co2e(db, org.id, reporting_period_id=make_period(db, org.id).id)
 
 
 def test_esos_refuses_to_call_an_incomplete_figure_the_total(db):
