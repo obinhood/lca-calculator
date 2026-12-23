@@ -27,6 +27,7 @@ from ..models import CalculationRun, EmissionsTarget, MarketInstrument, Assuranc
 from ..services.boundary import boundary_completeness, boundary_comparable
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import residual_mix_comparable
+from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (period_comparable, period_payload,
                                       cross_run_gates,
                                       denominator_period_comparable)
@@ -75,7 +76,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — {s['partial_reasons']}")
     if s["coverage"]["stale"]:
-        blockers.append("run is STALE — recompute before submitting evidence")
+        blockers.append(stale_run_blocker(db, run))
     # EcoVadis evidence rests on consolidated emissions — an unresolved boundary
     # means the figures in the evidence pack are not disclosable.
     blockers.extend(boundary_completeness(db, run).get("blockers", []))
@@ -190,7 +191,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                 db, base, run, label_a="baseline", label_b="current",
                 quantity="the trend", measures="a measured reduction",
                 prefix="trend_vs_baseline: ", market_based=False,
-                select_a="baseline_run_id", select_b="run_id"))
+                select_a="baseline_run_id"))
             trend_comparability = period_payload(
                 db, base, run, key_a="baseline", key_b="current",
                 note="A trend is only evidence of action if the two runs cover the same "

@@ -158,6 +158,40 @@ def test_ecovadis_refuses_a_trend_against_a_stale_baseline(api):
                for b in r["blockers"]), r["blockers"]
 
 
+# --- The reporting run's own currency, asked once ----------------------------------------
+
+_BLOCKERS = {
+    "gri": lambda o, cur, base: _gri(o, cur, base)["blockers"],
+    "esrs_e1": lambda o, cur, base: _esrs(o, cur, base)["blockers"],
+    "secr": lambda o, cur, base: _secr(o, cur, base)["blockers"],
+    "ecovadis": lambda o, cur, base: o.get("/reports/ecovadis", run_id=cur,
+                                           baseline_run_id=base)["blockers"],
+}
+
+
+@pytest.mark.parametrize("report", sorted(_BLOCKERS))
+def test_a_stale_reporting_run_is_refused_once_with_a_call_that_clears_it(api, report):
+    """A second FY26 gas bill after the FY26 run froze; the FY25 base is sound. Each
+    report refused its own run with 'recompute first', naming no call, and the pair's
+    gate refused the same staleness a second time with a different remedy."""
+    o = api.org(f"StaleReporting{report}")
+    o.consolidation()
+    fy25, fy26 = o.period(*FY25), o.period(*FY26)
+    o.upload(_year(2025), "fy25.csv")
+    o.upload(_year(2026), "fy26.csv")
+    o.screen(fy25)
+    o.screen(fy26)
+    base, cur = o.run(fy25), o.run(fy26)
+    o.upload([("2026-09-01", "gas", "", 10_000, "kWh", "GB")], "late26.csv")
+    stale = [b for b in _BLOCKERS[report](o, cur, base) if "STALE" in b]
+    assert len(stale) == 1, stale
+    assert "then pass the new run as run_id" in stale[0], stale
+    fresh = _follow(o, stale[0], period=fy26)
+    named = [b for b in _BLOCKERS[report](o, cur, base) if "STALE" in b]
+    assert len(named) == 1 and f"pass run_id={fresh}" in named[0], named
+    assert not [b for b in _BLOCKERS[report](o, fresh, base) if "STALE" in b]
+
+
 # --- What is offered as a comparative ----------------------------------------------------
 
 def test_a_stale_prior_run_is_not_offered_but_its_recomputation_is(api):

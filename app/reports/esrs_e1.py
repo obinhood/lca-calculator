@@ -38,6 +38,7 @@ from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
+from ..services.run_integrity import stale_run_blocker
 from ..services.frozen import parse_detail
 
 NOT_COVERED = [
@@ -205,7 +206,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     if cov["coverage_pct"] < 100.0:
         blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
                         f"resolve unmapped/errored activities or document exclusions")

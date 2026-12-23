@@ -29,6 +29,7 @@ from ..services.residual_mix import (
     scope2_residual_mix_completeness, residual_mix_comparable,
 )
 from ..services.instruments import over_declaration_gate
+from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (
     PERIOD_TOLERANCE_PCT, period_comparable, period_payload, period_info,
     denominator_period_comparable, cross_run_gates,
@@ -60,7 +61,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     if cov["coverage_pct"] < 100.0:
         blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
                         f"resolve unmapped/errored activities or document exclusions")
@@ -146,8 +147,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             # the market-based reduction alone — no residual mix moves the location-based
             # one — so it withholds that figure and does not refuse the disclosure.
             _ask = dict(label_a="base", label_b="reporting", quantity="the 305-5 reduction",
-                        measures="abatement", prefix="305-5: ", select_a="base_run_id",
-                        select_b="run_id")
+                        measures="abatement", prefix="305-5: ", select_a="base_run_id")
             _location = cross_run_gates(db, base, run, market_based=False, **_ask)
             _market_only = [r for r in cross_run_gates(db, base, run, **_ask)
                             if r not in _location]
