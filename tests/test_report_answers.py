@@ -360,3 +360,46 @@ def test_no_neutrality_is_claimed_over_an_incomplete_figure(w):  # noqa: F811
         failures.append(f"the complete run: {complete.get('blockers')} "
                         f"neutral={complete.get('neutral')!r}")
     assert failures == [], "\n".join(failures)
+
+
+def _integer_inputs(key):
+    """The inputs `key`'s route reads as an integer: "7" parses to the int 7."""
+    from fastapi.dependencies.utils import request_params_to_args
+    from tests.test_exports_agree_with_reports import _fields as declared, _report_route
+    found = []
+    for f in declared(_report_route(key)):
+        values, errors = request_params_to_args([f], {f.name: "7"})
+        if not errors and type(values[f.name]) is int:
+            found.append(f.name)
+    return found
+
+
+def test_an_integer_the_database_cannot_hold_is_refused_as_input(w):  # noqa: F811
+    """Measured before: 2**63 as a run, a target, an assessment or a year answered 500 on
+    every report's route, export and checklist. SQLite's INTEGER is a signed 64-bit one,
+    and its driver raised OverflowError binding a wider value into the query. An input
+    no row can hold is an input out of range: a 422 naming it, as for any other, on all
+    three; the widest value the column holds is still answered."""
+    from fastapi.testclient import TestClient
+    from app import main as main_mod
+    from tests.test_exports_agree_with_reports import _ask
+
+    class Quiet:                    # a 500 is an answer to read here, not an exception
+        c = TestClient(main_mod.app, raise_server_exceptions=False)
+
+    failures, inputs = [], set()
+    for key in sorted(BUILDERS):
+        full = {n: w.values[n] for n in _declared(key)}
+        for name in _integer_inputs(key):
+            inputs.add((key, name))
+            for value in (2 ** 63, -(2 ** 63) - 1, 2 ** 63 - 1):
+                said = [(r.status_code, [n for _, n in _fields(r)] if r.status_code == 422
+                         else None) for r in _ask(Quiet, key, {**full, name: value}, None)]
+                if value == 2 ** 63 - 1:
+                    if any(status == 500 for status, _ in said):
+                        failures.append(f"{key}.{name}={value}: {said}")
+                elif said != [(422, [name])] * 3:
+                    failures.append(f"{key}.{name}={value}: {said}")
+    assert len(inputs) >= 38 and {"run_id", "assessment_id", "target_id", "year",
+                                  "reporting_year", "fx_year"} <= {n for _, n in inputs}, inputs
+    assert failures == [], "\n".join(failures)

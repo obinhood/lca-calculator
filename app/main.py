@@ -30,7 +30,7 @@ from .schemas import (
 from .services import applicability
 from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJSON,
                                         narrative_keys as _narrative_keys)
-from .services.report_inputs import (ReportInputError as _ReportInputError,
+from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
                                      ReportInputInvalid as _ReportInputInvalid,
                                      ReportObjectNotFound as _ReportObjectNotFound)
 from .services.ingestion import CoverageWindowRefused, parse_csv
@@ -2120,7 +2120,7 @@ def add_cbam_good(request: Request, cn_code: str = Query(...),
 
 
 @app.get("/reports/cbam")
-def get_cbam_declaration(year: int = Query(...),
+def get_cbam_declaration(year: DbInt,
                          ets_price_eur_per_t: Optional[float] = None,
                          org: Organisation = Depends(current_org),
                          db: Session = Depends(get_db)):
@@ -2269,13 +2269,13 @@ def add_lca_item(assessment_id: int, request: Request, stage: str = Query(...),
 
 
 @app.get("/reports/lca/{assessment_id}")
-def get_lca_report(assessment_id: int, org: Organisation = Depends(current_org),
+def get_lca_report(assessment_id: DbInt, org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
     return JSONResponse(with_guidance(_report("lca", db, org, assessment_id=assessment_id)))
 
 
 @app.get("/reports/rics/{assessment_id}")
-def get_rics_report(assessment_id: int, gia_unit: Optional[str] = Query(None),
+def get_rics_report(assessment_id: DbInt, gia_unit: Optional[str] = Query(None),
                     org: Organisation = Depends(current_org),
                     db: Session = Depends(get_db)):
     """RICS Whole Life Carbon groupings (upfront / embodied / operational / whole-life,
@@ -2290,7 +2290,7 @@ def get_rics_report(assessment_id: int, gia_unit: Optional[str] = Query(None),
 
 
 @app.get("/reports/pef/{assessment_id}")
-def get_pef_report(assessment_id: int,
+def get_pef_report(assessment_id: DbInt,
                    org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
     """A PEF-shaped single-category coverage map over one LCA assessment.
@@ -2304,7 +2304,7 @@ def get_pef_report(assessment_id: int,
 
 
 @app.get("/reports/epd/{assessment_id}")
-def get_epd_report(assessment_id: int, pcr_reference: Optional[str] = Query(None),
+def get_epd_report(assessment_id: DbInt, pcr_reference: Optional[str] = Query(None),
                    programme_operator: Optional[str] = Query(None),
                    org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
@@ -2423,7 +2423,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
 
 
 @app.get("/reports/removals")
-def get_removals_report(run_id: Optional[int] = None,
+def get_removals_report(run_id: Optional[DbInt] = None,
                         org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     """The inventory-removals statement for a run (gross / removals / net + gate)."""
     return JSONResponse(with_guidance(_report("removals", db, org, run_id=run_id)))
@@ -2984,7 +2984,7 @@ def bulk_assign_ghgp_category(category: str = Query(...), ghgp_category: int = Q
 
 
 @app.get("/reports/scope3_inventory")
-def get_scope3_inventory(run_id: Optional[int] = None,
+def get_scope3_inventory(run_id: Optional[DbInt] = None,
                          org: Organisation = Depends(current_org),
                          db: Session = Depends(get_db)):
     """The 15-category Scope 3 inventory + completeness statement (ESRS AR 46(i))."""
@@ -2992,10 +2992,10 @@ def get_scope3_inventory(run_id: Optional[int] = None,
 
 
 @app.get("/reports/ecovadis")
-def get_ecovadis_readiness(run_id: Optional[int] = None,
-                           baseline_run_id: Optional[int] = None,
+def get_ecovadis_readiness(run_id: Optional[DbInt] = None,
+                           baseline_run_id: Optional[DbInt] = None,
                            intensity_denominator: Optional[float] = None,
-                           intensity_denominator_period_days: Optional[int] = None,
+                           intensity_denominator_period_days: Optional[DbInt] = None,
                            denominator_unit: str = "revenue",
                            has_environmental_policy: bool = False,
                            iso_14001_certified: bool = False,
@@ -3025,7 +3025,7 @@ def get_ecovadis_readiness(run_id: Optional[int] = None,
 def get_sfdr_pai_report(portfolio_value_millions: Optional[float] = None,
                         include_scope3: bool = True,
                         portfolio_value_currency: str = "EUR",
-                        fx_year: Optional[int] = None,
+                        fx_year: Optional[DbInt] = None,
                         org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     """PAI 1/2/3 over the PCAF portfolio.
 
@@ -5526,7 +5526,7 @@ def get_uncertainty_report(run_id: Optional[int] = None,
 
 
 @app.get("/reports/assurance_readiness")
-def get_assurance_readiness(run_id: Optional[int] = None,
+def get_assurance_readiness(run_id: Optional[DbInt] = None,
                             org: Organisation = Depends(current_org),
                             db: Session = Depends(get_db)):
     """Assurance readiness of a run, the latest by default. An organisation with no run
@@ -5568,8 +5568,8 @@ def create_target(name: str = Query(...), target_type: str = Query(...),
 
 
 @app.get("/reports/sbti")
-def get_sbti_report(target_id: int = Query(...), current_run_id: Optional[int] = None,
-                    current_year: Optional[int] = None,
+def get_sbti_report(target_id: DbInt, current_run_id: Optional[DbInt] = None,
+                    current_year: Optional[DbInt] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     return JSONResponse(with_guidance(_report("sbti", db, org, target_id=target_id,
                                               current_run_id=current_run_id,
@@ -5629,7 +5629,7 @@ def retire_credit(credit_id: int, run_id: int = Query(...),
 
 
 @app.get("/reports/neutrality")
-def get_neutrality_report(run_id: Optional[int] = None, basis: str = "location",
+def get_neutrality_report(run_id: Optional[DbInt] = None, basis: str = "location",
                           org: Organisation = Depends(current_org),
                           db: Session = Depends(get_db)):
     """ISO 14068-1 neutrality of a run, the latest by default. An organisation with no run
@@ -5639,7 +5639,7 @@ def get_neutrality_report(run_id: Optional[int] = None, basis: str = "location",
 
 
 @app.get("/reports/issb_s2")
-def get_issb_s2_report(run_id: Optional[int] = None,
+def get_issb_s2_report(run_id: Optional[DbInt] = None,
                        jurisdiction: str = "ISSB",
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
@@ -5649,9 +5649,9 @@ def get_issb_s2_report(run_id: Optional[int] = None,
 
 
 @app.get("/reports/csddd")
-def get_csddd_report(run_id: Optional[int] = None,
-                     target_id: Optional[int] = None,
-                     current_year: Optional[int] = None,
+def get_csddd_report(run_id: Optional[DbInt] = None,
+                     target_id: Optional[DbInt] = None,
+                     current_year: Optional[DbInt] = None,
                      org: Organisation = Depends(current_org),
                      db: Session = Depends(get_db)):
     """CSDDD Article 22 climate transition-plan CARBON INPUTS readiness map.
@@ -5666,7 +5666,7 @@ def get_csddd_report(run_id: Optional[int] = None,
 
 
 @app.get("/reports/tcfd")
-def get_tcfd_report(run_id: Optional[int] = None,
+def get_tcfd_report(run_id: Optional[DbInt] = None,
                     jurisdiction_reference: Optional[str] = None,
                     org: Organisation = Depends(current_org),
                     db: Session = Depends(get_db)):
@@ -5681,11 +5681,11 @@ def get_tcfd_report(run_id: Optional[int] = None,
 
 
 @app.get("/reports/gri")
-def get_gri_report(run_id: Optional[int] = None,
-                   base_run_id: Optional[int] = None,
+def get_gri_report(run_id: Optional[DbInt] = None,
+                   base_run_id: Optional[DbInt] = None,
                    intensity_denominator: Optional[float] = None,
                    intensity_denominator_unit: Optional[str] = None,
-                   intensity_denominator_period_days: Optional[int] = None,
+                   intensity_denominator_period_days: Optional[DbInt] = None,
                    org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
     """GRI 305/302 content-index payload (305-5 needs base_run_id).
@@ -5702,8 +5702,8 @@ def get_gri_report(run_id: Optional[int] = None,
 
 
 @app.get("/reports/iso_14064_2")
-def get_iso_14064_2_report(request: Request, baseline_run_id: Optional[int] = None,
-                           project_run_id: Optional[int] = None,
+def get_iso_14064_2_report(request: Request, baseline_run_id: Optional[DbInt] = None,
+                           project_run_id: Optional[DbInt] = None,
                            leakage_tco2e: Optional[float] = None,
                            org: Organisation = Depends(current_org),
                            db: Session = Depends(get_db)):
@@ -5754,10 +5754,10 @@ def post_iso_14064_2_report(request: Request, baseline_run_id: Optional[int] = N
 
 
 @app.get("/reports/cdp")
-def get_cdp_export(run_id: Optional[int] = None,
+def get_cdp_export(run_id: Optional[DbInt] = None,
                    intensity_denominator: Optional[float] = None,
                    intensity_denominator_unit: Optional[str] = None,
-                   intensity_denominator_period_days: Optional[int] = None,
+                   intensity_denominator_period_days: Optional[DbInt] = None,
                    verification_status: str = "no_third_party_verification",
                    org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
@@ -5770,12 +5770,12 @@ def get_cdp_export(run_id: Optional[int] = None,
 
 
 @app.get("/reports/esrs_e1")
-def get_esrs_e1_report(run_id: Optional[int] = None,
+def get_esrs_e1_report(run_id: Optional[DbInt] = None,
                        net_revenue_millions: Optional[float] = None,
-                       revenue_period_days: Optional[int] = None,
+                       revenue_period_days: Optional[DbInt] = None,
                        revenue_currency: str = "EUR",
                        credits_as_of: Optional[str] = None,
-                       comparative_run_id: Optional[int] = None,
+                       comparative_run_id: Optional[DbInt] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """CSRD ESRS E1 quantitative disclosure payload with pre-submission gates.
@@ -5793,7 +5793,7 @@ def get_esrs_e1_report(run_id: Optional[int] = None,
 
 
 @app.get("/reports/sb253")
-def get_sb253_report(request: Request, run_id: Optional[int] = None,
+def get_sb253_report(request: Request, run_id: Optional[DbInt] = None,
                      assurance_level: str = "none",
                      org: Organisation = Depends(current_org),
                      db: Session = Depends(get_db)):
@@ -5956,11 +5956,11 @@ def post_export_report(framework_key: str, request: Request, format: str = "csv"
 
 
 @app.get("/reports/secr")
-def get_secr_report(run_id: Optional[int] = None,
+def get_secr_report(run_id: Optional[DbInt] = None,
                     intensity_denominator: Optional[float] = None,
                     intensity_denominator_unit: Optional[str] = None,
-                    intensity_denominator_period_days: Optional[int] = None,
-                    comparative_run_id: Optional[int] = None,
+                    intensity_denominator_period_days: Optional[DbInt] = None,
+                    comparative_run_id: Optional[DbInt] = None,
                     org: Organisation = Depends(current_org),
                     db: Session = Depends(get_db)):
     """UK SECR disclosure payload with pre-submission validation gates.
@@ -5999,14 +5999,14 @@ def add_taxonomy_activity(name: str = Query(...), reporting_year: int = Query(..
 
 
 @app.get("/reports/eu_taxonomy")
-def get_taxonomy_report(reporting_year: int = Query(...),
+def get_taxonomy_report(reporting_year: DbInt,
                         org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     return JSONResponse(with_guidance(_report("eu_taxonomy", db, org,
                                               reporting_year=reporting_year)))
 
 
 @app.get("/reports/ets_mrv")
-def get_ets_mrv_report(scheme: str = "EU ETS", run_id: Optional[int] = None,
+def get_ets_mrv_report(scheme: str = "EU ETS", run_id: Optional[DbInt] = None,
                        verified: bool = False,
                        org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     return JSONResponse(with_guidance(_report("ets_mrv", db, org, scheme=scheme,
@@ -6014,7 +6014,7 @@ def get_ets_mrv_report(scheme: str = "EU ETS", run_id: Optional[int] = None,
 
 
 @app.get("/reports/esos")
-def get_esos_report(run_id: Optional[int] = None,
+def get_esos_report(run_id: Optional[DbInt] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     return JSONResponse(with_guidance(_report("esos", db, org, run_id=run_id)))
 

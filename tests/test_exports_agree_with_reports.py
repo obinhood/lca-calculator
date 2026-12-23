@@ -347,11 +347,20 @@ def test_an_organisation_with_no_run_is_told_alike_everywhere(w):
     assert failures == [], "\n".join(failures)
 
 
+def _types(field):
+    """The types an input admits, read through Optional and a constraint (`DbInt` is an
+    `Annotated[int, ...]`: read as itself, every integer input went untried here)."""
+    ann = field.field_info.annotation
+    if typing.get_origin(ann) is typing.Annotated:
+        ann = typing.get_args(ann)[0]
+    return {typing.get_args(a)[0] if typing.get_origin(a) is typing.Annotated else a
+            for a in typing.get_args(ann) or (ann,)}
+
+
 def _malformed(field):
     """Values of the input's own type that its route must refuse, or else take: one it
     cannot parse, one that is not finite, one that is not positive."""
-    ann = field.field_info.annotation
-    types = set(typing.get_args(ann)) or {ann}
+    types = _types(field)
     if bool in types:
         return ["maybe"]
     if float in types:
@@ -376,7 +385,9 @@ def test_a_refused_input_is_refused_alike(w):
                 why = _disagreement(key, *answers)
                 if why:
                     failures.append(f"{key} {field.name}={bad}: {why}")
-    assert refused >= 40, refused       # the guard: the routes were made to refuse
+    # The guard: the routes were made to refuse. A constraint read as the input's type
+    # left every integer input untried, and 39 of the 86 refusals; the floor sits near 86.
+    assert refused >= 80, refused
     assert failures == [], "\n".join(failures)
 
 
@@ -426,8 +437,7 @@ def test_the_filed_pdf_prints_text_as_text(w):
     for key in sorted(BUILDERS):
         query = {n: w.values[n] for n in _declared(key)}
         for field in _fields(_report_route(key)):
-            if str not in (set(typing.get_args(field.field_info.annotation))
-                           or {field.field_info.annotation}):
+            if str not in _types(field):
                 continue
             q, body = {**query, field.name: "<i>Zq9 & co"}, _narrative(key)
             route = _ask(w, key, q, body)[0]

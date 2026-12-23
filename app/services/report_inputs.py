@@ -32,7 +32,15 @@ they travel in the POST form's body, validated by that body's model, and are pas
 through as given.
 """
 import math
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Annotated, Any, Dict, List, Mapping, Optional
+
+from annotated_types import Interval
+
+# An integer report input (an id, a year, a count of days) is one a row can hold: SQLite's
+# INTEGER is signed 64-bit, and its driver raised OverflowError binding a wider value, so
+# 2**63 as a run id was a 500 on every route, export and checklist. Declared on the route,
+# it is refused with the 422 of any input out of range, by all three.
+DbInt = Annotated[int, Interval(ge=-(2 ** 63), le=2 ** 63 - 1)]
 
 
 class ReportInputError(ValueError):
