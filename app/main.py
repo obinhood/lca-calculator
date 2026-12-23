@@ -3380,6 +3380,10 @@ def get_mapping_audit(request: Request, activity_id: Optional[int] = None,
     from .services.mapping_audit import history_page, summary
     from .services.pagination import next_link_headers, page_block
     limit, offset = _page_args(limit, offset)
+    if activity_id is not None:
+        # Another tenant's activity is a 404, as on /mappings/audit/as_at — not an empty
+        # journal, which reads as "this activity was never mapped".
+        _get_own_activity(db, org, activity_id)
     page = history_page(db, org.id, activity_id, limit=limit, offset=offset)
     return JSONResponse({"summary": summary(db, org.id),
                          "page": page_block(page, limit, offset),
@@ -4293,7 +4297,12 @@ def get_series_screen_history(period_ids: str = Query(...),
                    "only one comparison")
     payloads = []
     for baseline, current in zip(ids, ids[1:]):
-        payloads.append(compare(db, org.id, current, baseline))
+        result = compare(db, org.id, current, baseline)
+        if result.get("status") == "period_not_found":
+            # As /reports/series_screen: a period that is not this tenant's is a 404, not
+            # a comparison filed as unavailable inside a 200.
+            raise HTTPException(status_code=404, detail=result["reason"])
+        payloads.append(result)
     out = classify_level_shifts(payloads)
     return {"period_ids": ids,
             "comparisons": payloads,

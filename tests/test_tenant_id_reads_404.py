@@ -35,6 +35,7 @@ from app.models import EmissionFactor
 
 H = "X-API-Key"
 RUN_NOT_FOUND = "run not found for this organisation"
+ACTIVITY_NOT_FOUND = "activity not found for this organisation"
 
 CSV = (b"date,category,subcategory,description,quantity,unit,geo\n"
        b"2025-01-15,electricity,,Head office,1000,kWh,GB\n"
@@ -229,3 +230,50 @@ def test_exports_and_checklists_refuse_another_tenants_run_like_the_report(env):
                                 f"{foreign.text[:80]} | missing {missing.status_code} | "
                                 f"own {own.status_code}")
     assert failures == [], "\n".join(failures)
+
+
+def test_the_mapping_journal_of_another_tenants_activity_is_404(env):
+    """It answered 200 with an empty `events` list, beside `/mappings/audit/as_at`
+    which already said 404 for the same id."""
+    c, aid = env.c, env.a.activities[0]
+    foreign = c.get("/mappings/audit", params={"activity_id": aid}, headers=env.b.hdr)
+    assert foreign.status_code == 404, foreign.text
+    assert foreign.json()["detail"] == ACTIVITY_NOT_FOUND
+    missing = c.get("/mappings/audit", params={"activity_id": env.missing_activity},
+                    headers=env.a.hdr)
+    assert missing.status_code == 404 and missing.text == foreign.text
+    own = c.get("/mappings/audit", params={"activity_id": aid}, headers=env.a.hdr)
+    assert own.status_code == 200, own.text
+    assert own.json()["events"] and {ev["activity_id"] for ev in own.json()["events"]} == {aid}
+    # The sibling, for the record: the two journal reads now agree.
+    as_at = c.get("/mappings/audit/as_at", headers=env.b.hdr,
+                  params={"activity_id": aid, "at": "2030-01-01T00:00:00+00:00"})
+    assert as_at.status_code == 404 and as_at.json()["detail"] == ACTIVITY_NOT_FOUND
+    # No activity_id is the whole journal, as before.
+    whole = c.get("/mappings/audit", headers=env.b.hdr)
+    assert whole.status_code == 200 and whole.json()["events"]
+
+
+def test_a_screening_history_over_another_tenants_period_is_404(env):
+    """Each pair was screened and a `period_not_found` comparison filed inside a 200,
+    while `/reports/series_screen` already answered that same status with a 404."""
+    c, b = env.c, env.b
+    path = "/reports/series_screen_history"
+
+    def ask(ids, hdr):
+        return c.get(path, params={"period_ids": ",".join(map(str, ids))}, headers=hdr)
+
+    foreign_id = env.a.periods[-1]
+    foreign = ask(b.periods[:2] + [foreign_id], b.hdr)
+    assert foreign.status_code == 404, foreign.text
+    # The single-pair sibling's own words, so the two screens refuse alike.
+    pair = c.get("/reports/series_screen", headers=b.hdr,
+                 params={"current_period_id": foreign_id,
+                         "baseline_period_id": b.periods[0]})
+    assert pair.status_code == 404
+    assert foreign.json()["detail"] == pair.json()["detail"]
+    missing = ask(b.periods[:2] + [env.missing_period], b.hdr)
+    assert missing.status_code == 404 and missing.text == foreign.text
+    own = ask(b.periods, b.hdr)
+    assert own.status_code == 200, own.text
+    assert len(own.json()["comparisons"]) == 2
