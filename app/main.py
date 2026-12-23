@@ -1293,6 +1293,15 @@ def _visible_factor(db: Session, org: Organisation, factor_id: int) -> EmissionF
     return f
 
 
+def _refuse_a_withdrawn_footprint(db: Session, factor: Optional[EmissionFactor]) -> None:
+    """409, before any write, when `factor` carries a PACT figure its supplier has since
+    withdrawn (services/pact_factor.withdrawn_footprint), naming what replaced it."""
+    from .services.pact_factor import withdrawn_footprint
+    w = withdrawn_footprint(db, factor)
+    if w is not None:
+        _refuse(409, w["reason"], **{k: v for k, v in w.items() if k != "reason"})
+
+
 @app.post("/mappings/{activity_id}/approve")
 def approve_mapping(activity_id: int,
                     principal: "Principal" = Depends(current_principal),
@@ -1308,6 +1317,8 @@ def approve_mapping(activity_id: int,
     a = _get_own_activity(db, org, activity_id)
     if a.mapping_status != "needs_review" or a.suggested_factor_id is None:
         raise HTTPException(status_code=400, detail="activity is not awaiting review")
+    # Suggested while its footprint was Active; approving it now would bind a withdrawn figure.
+    _refuse_a_withdrawn_footprint(db, a.suggested_factor)
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = a.suggested_factor_id
@@ -1327,6 +1338,7 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     org = principal.org
     a = _get_own_activity(db, org, activity_id)
     factor = _visible_factor(db, org, factor_id)
+    _refuse_a_withdrawn_footprint(db, factor)
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = factor.id
@@ -1972,6 +1984,7 @@ def add_lca_item(assessment_id: int, request: Request, stage: str = Query(...),
     if not (0.0 <= allocation_factor <= 1.0):
         raise HTTPException(status_code=400, detail="allocation_factor must be in [0, 1]")
     factor = _visible_factor(db, org, factor_id)
+    _refuse_a_withdrawn_footprint(db, factor)
     it = LcaItem(assessment_id=a.id, stage=stage, description=description, quantity=quantity,
                  unit=unit, factor_id=factor_id, allocation_factor=allocation_factor)
     db.add(it); db.commit(); db.refresh(it)
@@ -4563,6 +4576,9 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
                              actor_user_id=_p.user.id if _p.user else None)
     if result.get("reason") and result["bound"] == 0 and "not a materialised" in result["reason"]:
         raise HTTPException(status_code=404, detail=result["reason"])
+    if result.get("withdrawn"):
+        _refuse(409, result["reason"],
+                **{k: v for k, v in result["withdrawn"].items() if k != "reason"})
     if result["skipped"]:
         _refuse(400, result["reason"], skipped=result["skipped"][:50],
                 not_bound=len(result["skipped"]))

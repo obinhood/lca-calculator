@@ -33,6 +33,7 @@ THREE REFUSALS, because a factor is a live input to every future run:
 import json
 from typing import Optional
 
+from sqlalchemy import func, literal
 from sqlalchemy.orm import Session
 
 from ..models import EmissionFactor, ProductFootprint
@@ -243,6 +244,11 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
         # Same answer whether the id is absent, someone else's, or not a PACT row —
         # a distinguishable response would be an existence oracle over the table.
         return {"bound": 0, "reason": "factor_id is not a materialised PACT factor"}
+    # The footprint first: a withdrawn figure refuses the whole batch, whatever the units.
+    withdrawn = withdrawn_footprint(db, factor)
+    if withdrawn is not None:
+        return {"bound": 0, "activity_ids": [], "skipped": [], "withdrawn": withdrawn,
+                "reason": f"nothing was bound: {withdrawn['reason']}"}
 
     # ALL OR NOTHING: every activity is checked before any is bound. The buyer named
     # these purchases as this supplier's product; binding some leaves that decision half
@@ -293,3 +299,76 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
             "note": "Binding is an explicit per-activity decision. Matching a "
                     "supplier's footprint to purchases by name would put someone "
                     "else's figure on a line with nothing in the result to reveal it."}
+
+
+# --- after the supplier supersedes the footprint ----------------------------------------
+
+def _successors(db: Session, organisation_id: int, row: ProductFootprint) -> list:
+    """The received footprints of this tenant naming `row` in precedingPfIds, oldest first.
+    Narrowed in SQL on the stored text (a LIKE can only over-match), confirmed exactly —
+    the reverse look `pact_store._supersede` makes."""
+    from .pact_store import _ids_of
+    me = row.pf_id.strip().lower()
+    pf = ProductFootprint
+    rows = db.query(pf).filter(
+        pf.organisation_id == organisation_id, pf.direction == "received", pf.id != row.id,
+        func.lower(pf.preceding_pf_ids).like(f"%{me}%")).order_by(pf.id).all()
+    return [r for r in rows if me in _ids_of(r.preceding_pf_ids)]
+
+
+def withdrawn_footprint(db: Session, factor: Optional[EmissionFactor]) -> Optional[dict]:
+    """Why a materialised PACT factor may no longer price a line, or None if it may.
+
+    None for any factor that is not a PACT factor, and for a PACT factor whose received
+    footprint — same tenant, ``lower(pf_id) == lower(factor.version)`` — is held and
+    Active. Otherwise the footprint is Deprecated (its supplier superseded it) or is not
+    held at all, and nothing shows the supplier still stands behind the figure: unknown is
+    not a yes. The answer names what to use instead:
+
+      pf_id, footprint_id, footprint_status  the footprint (id and status None: not held)
+      superseded_by  the footprints naming it in precedingPfIds, v3's own link
+      current        the Active footprints reached through those: what to bind instead
+      reason         one sentence, for a refusal or a journal note
+    """
+    if factor is None or factor.source != PACT_FACTOR_SOURCE:
+        return None
+    pf = ProductFootprint
+    same = (pf.organisation_id == factor.organisation_id, pf.direction == "received",
+            func.lower(pf.pf_id) == func.lower(literal(factor.version)))
+    if db.query(pf.id).filter(*same, pf.status == "Active").first() is not None:
+        return None
+    row = db.query(pf).filter(*same).order_by(pf.id).first()
+    out = {"factor_id": factor.id, "pf_id": row.pf_id if row else factor.version,
+           "footprint_id": row.id if row else None,
+           "footprint_status": row.status if row else None,
+           "superseded_by": [], "current": []}
+    if row is None:
+        out["reason"] = (
+            f"emission factor {factor.id} was materialised from PACT footprint "
+            f"{factor.version}, and no received footprint with that id is held for this "
+            f"organisation, so nothing shows its supplier still stands behind the figure")
+        return out
+    direct = _successors(db, factor.organisation_id, row)
+    # Walk forward to the chain's current footprint(s): a correction can itself be
+    # corrected, and naming a Deprecated successor would only send the caller round again.
+    seen, todo, current = {row.pf_id.lower()}, list(direct), []
+    while todo:                                   # a cycle terminates: each id is seen once
+        r = todo.pop(0)
+        if r.pf_id.lower() in seen:
+            continue
+        seen.add(r.pf_id.lower())
+        if r.status == "Active":
+            current.append(r)
+        else:
+            todo.extend(_successors(db, factor.organisation_id, r))
+    out["superseded_by"] = [r.pf_id for r in direct]
+    out["current"] = [r.pf_id for r in sorted(current, key=lambda r: r.id)]
+    why = (f"superseded by {', '.join(out['superseded_by'])}" if direct
+           else "Deprecated by its author, and no footprint held names it as superseded")
+    then = (f"The current footprint is {', '.join(out['current'])}: materialise it and use "
+            f"that factor instead." if current
+            else "No current footprint of its chain is held.")
+    out["reason"] = (f"PACT footprint {row.pf_id} (emission factor {factor.id}) has been "
+                     f"{why}: its supplier withdrew this figure, so it cannot price a line. "
+                     f"{then}")
+    return out
