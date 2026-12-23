@@ -148,6 +148,9 @@ MALFORMED = [
     ({"validOn": "2027-01-01T00:00:00.Z"}, "data.validOn"),
     ({"validOn": "2027-01-01T00:00:00Z "}, "data.validOn"),
     ({"validOn": "２０２７-01-01T00:00:00Z"}, "data.validOn"),
+    # A time with no zone names no one instant, and RFC 3339 writes an offset +hh:mm.
+    ({"validOn": "2027-01-01T00:00:00"}, "data.validOn"),
+    ({"validOn": "2027-01-01T00:00:00+02"}, "data.validOn"),
 ]
 
 
@@ -160,17 +163,22 @@ def test_a_malformed_filter_is_a_400_bad_request_and_nothing_is_queued(three, da
     assert answer is None and _rows(three) == [], "an answer was queued"
 
 
+# None of these footprints gives a validity period, and each reference period ends at
+# 2027-01-01T00:00:00Z, so each is valid from then for 3 years (section 7.3). Which footprints
+# the date filters match is pinned on both paths in tests/test_pact_date_filters.py.
 WELL_FORMED = [
-    ({"validOn": "2026-06-01T00:00:00Z"}, ALL),
-    ({"validOn": "2026-06-01t00:00:00.5z"}, ALL),
-    # The instant every reference period ends, in lower case (RFC 3339 allows it): valid
+    ({"validOn": "2028-06-01T00:00:00Z"}, ALL),
+    ({"validOn": "2028-06-01t00:00:00.5z"}, ALL),
+    # The instant every validity period starts, in lower case (RFC 3339 allows it): valid
     # on it, as start <= validOn <= end. Compared as written, 't' sorted after 'T'.
     ({"validOn": "2027-01-01t00:00:00z"}, ALL),
-    ({"validOn": "2026-06-01T02:00:00+02:00"}, ALL),
-    ({"validOn": "2026-06-01T23:59:00+23:59"}, ALL),        # the widest offsets there are
-    ({"validOn": "2026-06-01T00:00:00-23:59"}, ALL),
-    ({"validOn": "2028-06-01T00:00:00Z"}, set()),           # applied, not dropped
-    ({"validAfter": "2025-12-31T00:00:00Z", "validBefore": "2027-06-01T00:00:00Z"}, ALL),
+    ({"validOn": "2027-01-01T02:00:00+02:00"}, ALL),        # that instant, written at +02:00
+    ({"validOn": "2027-01-01T23:59:00+23:59"}, ALL),        # the widest offsets there are
+    ({"validOn": "2026-12-31T00:01:00-23:59"}, ALL),
+    ({"validOn": "2027-01-01T01:59:59+02:00"}, set()),      # a second before it
+    ({"validOn": "2026-06-01T00:00:00Z"}, set()),           # applied, not dropped: the
+    #                                                         reference period is not valid
+    ({"validAfter": "2026-12-31T23:59:59Z", "validBefore": "2030-01-01T00:00:01Z"}, ALL),
     ({"companyId": [ACME], "geography": ["de"],
       "classification": ["urn:pact:classification:cpc:34110"]}, ALL),
     ({"geography": ["FR"]}, set()),

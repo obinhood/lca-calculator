@@ -218,15 +218,18 @@ def test_a_period_with_only_unreadable_load_says_so(db):
     assert [m["stored_as"] for m in r["malformed_load"]] == ["2027-01-01T05:00:00+garbage"]
 
 
-# --- a meter-hour stored twice under one spelling -------------------------------------
+# --- a meter-hour stored twice ---------------------------------------------------------
 
-def test_a_meter_hour_held_twice_under_one_spelling_refuses_a_write(env):
-    """Two identical 3 kWh rows at 00:00 on meter A (what main stored, without a flush
-    between, for a file naming the hour twice). A re-upload used to answer accepted 1,
-    replaced 1 while updating ONE row: the hour stayed withheld. Now it is refused, the
-    rows are untouched, and the report says "more than once", not "different spellings"."""
+def test_a_meter_hour_held_twice_refuses_a_write(env):
+    """Two 3 kWh rows at 00:00 on meter A, one of them under "…Z" (what writers stored
+    before every one stored the canonical key). Twice under ONE spelling (what main
+    stored, without a flush between, for a file naming the hour twice) the database now
+    refuses, and its migration resolved any stored (test_hourly_load_uniqueness). A
+    re-upload used to answer accepted 1, replaced 1 while updating ONE row: the hour
+    stayed withheld. Now it is refused, the rows are untouched, and the report says
+    "more than once"."""
     client, hdr, period, _ = env
-    _plant_load(("A", H00, 3.0), ("A", H00, 3.0), ("A", "2027-01-01T01:00:00", 1.0))
+    _plant_load(("A", H00, 3.0), ("A", H00 + "Z", 3.0), ("A", "2027-01-01T01:00:00", 1.0))
     body = _csv(client, hdr,
                 f"hour_start,kwh,grid_region,metering_point\n{H00},4,CAISO,A\n").json()
     assert (body["accepted"], body["replaced"], body["rejected"]) == (0, 0, 1)
@@ -235,7 +238,8 @@ def test_a_meter_hour_held_twice_under_one_spelling_refuses_a_write(env):
     assert sorted(r.kwh for r in s.query(HourlyLoad)) == [1.0, 3.0, 3.0]
     s.close()
     [amb] = _report(client, hdr, period).json()["hour_coverage"]["ambiguous_load"]
-    assert "more than once" in amb["reason"] and "different spellings" not in amb["reason"]
+    assert "more than once" in amb["reason"]
+    assert amb["stored_as"] == [H00, H00 + "Z"]
 
 
 # --- the correction path ---------------------------------------------------------------

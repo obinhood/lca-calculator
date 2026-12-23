@@ -66,8 +66,10 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
+@contextmanager
 def savepoint(session):
-    """`session.begin_nested()`, nested INSIDE the session's transaction on SQLite too.
+    """`session.begin_nested()`, nested INSIDE the session's transaction on SQLite too,
+    and released whatever happens under it.
 
     The sqlite3 module's default (legacy) transaction control, which every SQLite engine
     here uses, opens a transaction only before an INSERT, UPDATE, DELETE or REPLACE. A
@@ -75,12 +77,31 @@ def savepoint(session):
     releasing it COMMITS: what was written under it is committed at once, and a later
     rollback of the session does not undo it. So on SQLite a connection not yet in a
     transaction is put in one first, and the savepoint nests as it does on Postgres.
+
+    IMMEDIATE, as `one_transaction` opens its transaction and for the same reason: a
+    savepoint is taken to write, and the write under it reads first (is the point
+    registered yet?). Under a deferred BEGIN that read takes a reader's lock, and while
+    another connection holds the write lock SQLite refuses the reader's upgrade at once
+    ("database is locked") rather than wait; IMMEDIATE waits the busy timeout for the
+    lock before anything is read, as every other write does.
+
+    Released: a savepoint rolled back to is not (SQLAlchemy emits ROLLBACK TO and no
+    more), so the next one nests inside it, and on PostgreSQL every open level a later
+    write runs under takes a transaction id, locked until the commit: an import whose
+    first 60 points were refused under their savepoints held 61 locks once it registered
+    the rest. So the work runs in a savepoint inside another, and the outer one is
+    released even when the inner is rolled back, which ends the inner with it.
     """
     conn = session.connection()
     raw = conn.connection.dbapi_connection
     if isinstance(raw, sqlite3.Connection) and not raw.in_transaction:
-        conn.exec_driver_sql("BEGIN")
-    return session.begin_nested()
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    outer = session.begin_nested()
+    try:
+        with session.begin_nested() as inner:
+            yield inner
+    finally:
+        outer.commit()
 
 
 def lock_organisation(session, organisation_id: int) -> None:

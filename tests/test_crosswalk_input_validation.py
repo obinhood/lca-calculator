@@ -31,6 +31,7 @@ from app.database import Base, _make_engine
 from app.models import (ActivityRecord, Crosswalk, CrosswalkMapping, EmissionFactor,
                         EmissionLineItem, Organisation)
 from app.services import crosswalk_tenant
+from tests.postgres_util import BACKENDS
 from tests.test_crosswalk_propagation import _activity
 from tests.test_tenant_crosswalks import (  # noqa: F401  (env is a fixture)
     COA, UNSPSC, _add, _platform, _register, _resolve, env)
@@ -204,14 +205,18 @@ def test_a_platform_version_is_stored_as_a_pin_reads_it(env):
 
 # --- rows never land in a table retired while they were being added -----------------------
 
-@pytest.fixture
-def race(tmp_path):
-    """Two real connections to one SQLite FILE through the product's engine factory, with
-    the sqlite3 module's legacy transaction control, as production SQLite runs. The two
-    tables are setup, so they are inserted directly."""
-    engine = _make_engine(f"sqlite:///{tmp_path / 'race.db'}",
-                          connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
+@pytest.fixture(params=BACKENDS)
+def race(request, tmp_path):
+    """Real connections, one per session, through the product's engine factory: to one
+    SQLite FILE, with the sqlite3 module's legacy transaction control as production SQLite
+    runs, and to a PostgreSQL database migrated by alembic (tests/postgres_util.py). The
+    two tables are setup, so they are inserted directly."""
+    if request.param == "postgresql":
+        engine = request.getfixturevalue("postgres_engine")
+    else:
+        engine = _make_engine(f"sqlite:///{tmp_path / 'race.db'}",
+                              connect_args={"check_same_thread": False, "timeout": 60})
+        Base.metadata.create_all(engine)
     Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     def override():

@@ -7,6 +7,9 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
 import app.models  # noqa: F401  (registers tables on Base.metadata)
+# PostgreSQL, for any test that asks: see tests/postgres_util.py.
+from tests.postgres_util import (  # noqa: F401  (fixtures)
+    empty_postgres_url, postgres_engine, postgres_templates, seeded_postgres_engine)
 
 # --- Hypothesis profiles -----------------------------------------------------------------
 # Property tests build a fresh in-memory database per generated example, so example count is
