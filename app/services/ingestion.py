@@ -2,7 +2,7 @@ from typing import Tuple
 
 import pandas as pd
 
-from .csv_identifiers import read_upload_csv
+from .csv_identifiers import cut_text, read_upload_csv
 
 CANON_COLUMNS = [
     "date","category","subcategory","description","quantity","unit","geo","source_file"
@@ -85,8 +85,8 @@ def parse_csv(file_bytes: bytes, filename: str) -> pd.DataFrame:
         try:
             windows.append(coverage_window(start, end))
         except ValueError as exc:
-            refusals.append({"row": int(i), "coverage_start": _text(start),
-                             "coverage_end": _text(end), "reason": str(exc)})
+            refusals.append({"row": int(i), "coverage_start": cut_text(_text(start)),
+                             "coverage_end": cut_text(_text(end)), "reason": str(exc)})
     if refusals:
         raise CoverageWindowRefused(refusals)
     df["coverage_start"] = [s for s, _ in windows]
@@ -132,7 +132,9 @@ def coverage_window(start, end) -> Tuple[str, str]:
     cells = {"coverage_start": _text(start), "coverage_end": _text(end)}
     dates = {k: _parse_iso_date(_normalise_date(v)) for k, v in cells.items()}
     given = [k for k, v in cells.items() if v]
-    reasons = [f"{k} {cells[k]!r} is not a date" for k in given if dates[k] is None]
+    # A cell is quoted back cut: one of 1 MiB was echoed in full, in every refusal.
+    reasons = [f"{k} {cut_text(cells[k])!r} is not a date" for k in given
+               if dates[k] is None]
     if len(given) == 1:
         reasons.append(f"only {given[0]} is given: a window needs both dates, or neither")
     elif given and not reasons and dates["coverage_end"] < dates["coverage_start"]:

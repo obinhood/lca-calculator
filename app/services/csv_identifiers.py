@@ -91,13 +91,17 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
       * a NUL byte anywhere, naming the first row that holds one. pandas' C parser ends
         a cell at one: the quantity "1<NUL>000" was stored as 1.0, and the meter
         "M1<NUL>-spare" read as "M1" and replaced M1's stored hour.
+      * a header without every `required` column. A semicolon- or tab-delimited file
+        reads as ONE column, and stored a blank activity for each of its rows. Checked
+        first: a file that is not this CSV at all (a JSON export) lacks them too.
       * a header naming one column twice, once normalised and renamed. pandas renamed a
         second "quantity" to "quantity.1" and the upload kept the first figure.
-      * a header without every `required` column. A semicolon- or tab-delimited file
-        reads as ONE column, and stored a blank activity for each of its rows.
       * a first row with more cells than the header has columns. pandas reads its
         leading cells as an index and every other cell under the wrong column:
         "2025-05-01,diesel,5,L," under four columns was stored as category "5".
+    A refusal says its remedy first, then quotes at most _SHOWN names of the header,
+    each cut to _CUT characters, with how many there are: the header of a file that is
+    not a CSV is as long as its first line, and was echoed back several times over.
     `text_columns` are read as str with no missing-value spellings: "007" stays "007",
     "NA" stays "NA", and a blank cell is "". Every other column is read with pandas'
     default missing values, as it always was. A blank header cell (a trailing comma) is
@@ -112,23 +116,31 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
     for i, w in enumerate(written):
         n = w.strip().lower()
         names.append(renames.get(n, n) or f"unnamed: {i}")
-    spellings = {}
-    for n, w in zip(names, written):
-        spellings.setdefault(n, []).append(w)
-    duplicated = {n: s for n, s in spellings.items() if len(s) > 1}
-    if duplicated:
-        said = "; ".join(f"{n!r} as {' and '.join(repr(s) for s in sp)}"
-                         for n, sp in duplicated.items())
-        raise UploadRefused(
-            f"the header names a column more than once ({said}), so which of its figures "
-            f"to keep would be a guess: nothing in this file was stored. Name each "
-            f"column once.", duplicated=duplicated)
     missing = sorted({c.strip().lower() for c in required} - set(names))
     if missing:
         raise UploadRefused(
-            f"CSV is missing required column(s): {missing}. Its header reads as "
-            f"{len(written)} column(s), {written!r}{_delimiter_hint(written)}. Nothing in "
-            f"this file was stored.", missing=missing, header=written)
+            f"CSV is missing required column(s): {missing}: nothing in this file was "
+            f"stored. {_delimiter_hint(written)} Its header reads as "
+            f"{_columns(len(written))}: {_quoted(written)}.", missing=missing,
+            columns=len(written), header=[cut_text(w) for w in written[:_SHOWN]])
+    spellings = {}
+    for n, w in zip(names, written):
+        spellings.setdefault(n, []).append(w)
+    duplicated = [(n, s) for n, s in spellings.items() if len(s) > 1]
+    if duplicated:
+        shown = [(n, list(dict.fromkeys(s))) for n, s in duplicated[:_SHOWN]]
+        said = "; ".join(
+            f"{cut_text(n)!r} ({len(spellings[n]):,} columns"
+            + (f", written {_quoted(s, _SHOWN_SPELLINGS)})" if s != [n] else ")")
+            for n, s in shown)
+        more = f", and {len(duplicated) - _SHOWN:,} more" if len(duplicated) > _SHOWN else ""
+        # `duplicated` maps each name shown to its distinct spellings, both cut.
+        raise UploadRefused(
+            f"the header names a column more than once, so which of its figures to keep "
+            f"would be a guess: nothing in this file was stored. Name each column once. "
+            f"Named more than once: {said}{more}.", duplicated_columns=len(duplicated),
+            duplicated={cut_text(n): [cut_text(w) for w in s[:_SHOWN_SPELLINGS]]
+                        for n, s in shown})
     wanted = {c.strip().lower() for c in text_columns}
     text = [n for n in names if n in wanted]
     blank = sorted(PANDAS_DEFAULT_NA)
@@ -148,13 +160,39 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
     return df
 
 
+# How much of a header a refusal quotes back: names, characters of each, and spellings of
+# one name read twice. A JSON export uploaded as a CSV is one line of 60,000 cells.
+_SHOWN, _CUT, _SHOWN_SPELLINGS = 10, 40, 3
+
+
+def cut_text(text: str) -> str:
+    """`text`, or its first _CUT characters and '...': how much of a cell a refusal
+    quotes back."""
+    return text if len(text) <= _CUT else text[:_CUT] + "..."
+
+
+def _quoted(names, limit: int = _SHOWN) -> str:
+    """At most `limit` of `names`, each cut and quoted, then how many more there are."""
+    shown = [repr(cut_text(n)) for n in names[:limit]]
+    if len(names) > limit:
+        return f"{', '.join(shown)} and {len(names) - limit:,} more"
+    if len(shown) < 2:
+        return shown[0] if shown else "none"
+    return f"{', '.join(shown[:-1])} and {shown[-1]}"
+
+
+def _columns(count: int) -> str:
+    return f"{count:,} column" + ("" if count == 1 else "s")
+
+
 def _delimiter_hint(written) -> str:
+    """The remedy for a header without the required columns: the delimiter it holds, if
+    any, else to name them."""
     for sep, name in ((";", "semicolon"), ("\t", "tab")):
         if any(sep in w for w in written):
-            return (f": a header holding {sep!r} reads as one column, because the file "
-                    f"looks {name}-delimited and only a comma separates columns here. "
-                    f"Save it as a comma-separated CSV")
-    return ""
+            return (f"Its header holds {sep!r}, so the file looks {name}-delimited, and only "
+                    f"a comma separates columns here: save it as a comma-separated CSV.")
+    return "Name them in its first line, separated by commas."
 
 
 _LINE_END = re.compile(rb"\r\n|\r|\n")

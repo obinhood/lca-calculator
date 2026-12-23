@@ -9,6 +9,7 @@ hour. A column named twice kept the first figure ('quantity' 123 and 999 stored 
 and a semicolon- or tab-delimited activity file read as one column and stored a blank
 activity per row.
 """
+import json
 import shutil
 
 import pytest
@@ -110,6 +111,80 @@ def test_a_nul_byte_in_the_header_or_a_utf16_file_is_refused_naming_the_header(a
     r = _acts(client, hdr, utf16, name="excel.csv")
     assert r.status_code == 400, r.text
     assert "UTF-16" in r.json()["detail"] and "UTF-8" in r.json()["detail"], r.json()
+    assert _stored_activities(path) == []
+
+
+# --- a refusal quotes back a bounded part of the header -----------------------------------
+# A file that is not the CSV it claims to be has a header as long as its first line. The
+# refusal quoted every cell of it, several times over, with the remedy at the end: a 1 MiB
+# header cell answered about 4 MiB.
+_JSON_EXPORT = json.dumps([{"date": f"2025-01-{i % 28 + 1:02d}", "category": "diesel",
+                            "quantity": i, "unit": "L"} for i in range(3000)],
+                          separators=(",", ":")).encode()
+NOT_THIS_CSV = {  # name: (file, the columns its header reads as, by hand)
+    "one 1 MiB header cell": (b"x" * 2 ** 20 + b"\n", 1),
+    "4,000 columns": ((",".join(f"col_{i}" for i in range(4000)) + "\n"
+                       + ",".join("1" for _ in range(4000)) + "\n").encode(), 4000),
+    # one line: 3,000 records of 4 keys, each key a cell between commas
+    "a minified JSON export": (_JSON_EXPORT, 3000 * 4),
+}
+SHOWN, CUT = 10, 40           # header names a refusal quotes back, and characters of each
+
+
+@pytest.mark.parametrize("route", ["/activities/upload_csv", "/hourly/loads"])
+@pytest.mark.parametrize("shape", sorted(NOT_THIS_CSV))
+def test_a_refusal_quotes_back_a_bounded_part_of_the_header(api, route, shape):
+    client, hdr, path = api
+    body, columns = NOT_THIS_CSV[shape]
+    r = client.post(route, headers=hdr, files={"file": ("f.csv", body, "text/csv")})
+    assert r.status_code == 400, r.text[:300]
+    assert len(r.content) < 16_000, f"a {len(body):,} byte file answered {len(r.content):,}"
+    detail, context = r.json()["detail"], _context(r)
+    # It is refused for the columns it lacks, the remedy before the quoted header.
+    assert detail.startswith("CSV is missing required column(s)"), detail[:200]
+    assert detail.index("separated by commas") < detail.index("Its header reads as"), detail
+    assert f"Its header reads as {columns:,} column" in detail, detail[:400]
+    assert context.get("columns") == columns, context
+    header = context.get("header") or []
+    assert 0 < len(header) <= SHOWN and all(len(h) <= CUT + 3 for h in header), header
+    if columns > SHOWN:
+        assert f"and {columns - SHOWN:,} more" in detail, detail
+    assert _stored_activities(path) == [] and _stored_hours(path) == []
+
+
+def test_a_window_cell_that_is_not_a_date_is_quoted_back_cut(api):
+    """The same echo in the coverage-window refusal: each row's cell was quoted in full,
+    in the message and twice in each of up to 50 rows of error.context.refusals, so four
+    1 MiB cells answered 20 MiB."""
+    client, hdr, path = api
+    big = "x" * 2 ** 20
+    body = "date,category,quantity,unit,coverage_start,coverage_end\n" + "".join(
+        f"2025-05-0{i + 1},diesel,5,L,{big},2025-05-31\n" for i in range(4))
+    r = _acts(client, hdr, body.encode())
+    assert r.status_code == 400, r.text[:300]
+    assert len(r.content) < 16_000, f"a {len(body):,} byte file answered {len(r.content):,}"
+    refusals = _context(r).get("refusals") or []
+    assert [x["row"] for x in refusals] == [0, 1, 2, 3], refusals
+    for x in refusals:
+        assert x["coverage_start"] == "x" * CUT + "...", x["coverage_start"][:60]
+        assert x["reason"] == f"coverage_start {'x' * CUT + '...'!r} is not a date", x["reason"]
+    assert _stored_activities(path) == []
+
+
+def test_a_header_naming_thousands_of_columns_twice_is_refused_in_a_few_lines(api):
+    client, hdr, path = api
+    # 2,000 names, each written twice in a different case: 'n0' and 'N0', 'n1' and 'N1', ...
+    header = "date,category,quantity,unit," + ",".join(f"n{i},N{i}" for i in range(2000))
+    r = _acts(client, hdr, (header + "\n2025-05-01,diesel,5,L" + ",1" * 4000 + "\n").encode())
+    assert r.status_code == 400, r.text[:300]
+    assert len(r.content) < 16_000, f"answered {len(r.content):,} bytes"
+    detail, context = r.json()["detail"], _context(r)
+    assert detail.index("Name each column once") < detail.index("'n0'"), detail
+    assert "'n0' (2 columns, written 'n0' and 'N0')" in detail, detail
+    assert "and 1,990 more" in detail, detail
+    assert context.get("duplicated_columns") == 2000, context
+    assert len(context.get("duplicated") or {}) == SHOWN, context
+    assert context["duplicated"]["n0"] == ["n0", "N0"], context
     assert _stored_activities(path) == []
 
 
