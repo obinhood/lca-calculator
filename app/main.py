@@ -4696,7 +4696,10 @@ def upload_hourly_load(file: UploadFile = File(...),
     `metering_point` and `grid_region` are stored as the text in the file: "007" is
     meter "007", "NA" is meter "NA" (and region "NA" Namibia), and a meter column with a
     blank cell does not turn "1001" into "1001.0". Only a blank metering_point cell
-    means the default meter; a placeholder grid_region ("N/A", "null") is missing.
+    means the default meter; a placeholder grid_region ("N/A", "null") is missing. A row
+    whose metering_point the meter register would refuse (over 1,024 characters, or a
+    control character) is rejected: load under it could never be checked against the
+    register.
     """
     from .services.csv_identifiers import read_csv_keeping_text, region_cell, text_cell
     from .services.hourly_load_store import store_csv_rows

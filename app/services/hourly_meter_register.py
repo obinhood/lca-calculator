@@ -72,6 +72,7 @@ from sqlalchemy.orm import Session
 from ..models import HourlyMeter, HourlyMeterRevision, ReportingEntity
 from .csv_identifiers import DEFAULT_METER, text_cell
 from .hourly_inputs import meter_of, unplaced_meters
+from .hourly_load_store import point_refusal
 from .hourly_meter_wording import (
     NO_METER_IN_PERIOD, NOT_VERIFIED, READ_NOTE, REGISTER_INCOMPLETE, SET_NOTE, VERIFIED,
     _name, _outside_text, _silent_text, _unplaced_text, block_note,
@@ -84,7 +85,6 @@ EXPECTED = "expected"
 NOT_REGISTERED = "not_registered"
 OTHER_DATES = "registered_for_other_dates"
 
-MAX_POINT_CHARS = 1024
 MAX_LABEL_CHARS = 200
 _LISTED = 50
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -124,16 +124,17 @@ def view(m: HourlyMeter) -> dict:
 
 def valid_point(metering_point: Optional[str]) -> str:
     """The metering point as the load rows store it: stripped, as the CSV upload strips
-    the cell. Required, bounded, no control characters."""
+    the cell. Required, and under the one rule load is stored by
+    (hourly_load_store.point_refusal), so every point load is stored under registers."""
     point = text_cell(metering_point)
     if not point:
         raise RegisterRefused(400, (
             f"metering_point is required: name the meter as its load rows store it "
             f"(the meter a CSV row with a blank metering_point cell goes to is "
             f"{DEFAULT_METER!r})"))
-    if len(point) > MAX_POINT_CHARS or any(ord(c) < 32 for c in point):
-        raise RegisterRefused(400, f"metering_point must be at most {MAX_POINT_CHARS} "
-                                   f"characters with no control characters")
+    refused = point_refusal(point)
+    if refused:
+        raise RegisterRefused(400, refused)
     return point
 
 
@@ -374,9 +375,12 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
     doubtful = sorted((k for k in unplaced if k not in held), key=order)
 
     def listed(keys, of):
+        # A point the register refuses cannot be registered: the remedy differs.
         return [{"metering_point": p, "entity_id": e, "register": of(p, e),
                  **({"registered_as": view(registered[(p, e)])}
-                    if (p, e) in registered else {})} for p, e in keys]
+                    if (p, e) in registered else {}),
+                 **({"metering_point_refused": point_refusal(p)}
+                    if point_refusal(p) else {})} for p, e in keys]
     unregistered = listed(outside, lambda p, e: standing[(p, e)])
     unplaced_out = listed(doubtful, lambda p, e: OTHER_DATES if (p, e) in registered
                           else NOT_REGISTERED)
@@ -429,6 +433,7 @@ def annotate(meters: list, reg: dict) -> None:
 
 
 def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> dict:
+    refused = sum(1 for u in unregistered + unplaced if "metering_point_refused" in u)
     return {
         "status": status,
         "registered_meters": len(rows),
@@ -439,7 +444,7 @@ def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> d
         "with_load_not_in_register": unregistered[:_LISTED],
         "unreadable_load_not_in_register_count": len(unplaced),
         "unreadable_load_not_in_register": unplaced[:_LISTED],
-        "note": block_note(status, len(unregistered), len(unplaced)),
+        "note": block_note(status, len(unregistered), len(unplaced), refused),
         # The report is live: say which register it read, and when that last changed.
         "register_read_as": "as_it_stands_now",
         "register_last_changed_at": changed,
