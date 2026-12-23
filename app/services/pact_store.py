@@ -22,7 +22,7 @@ import json
 from typing import Optional
 
 from sqlalchemy import func
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..models import ProductFootprint
@@ -226,10 +226,12 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
     s = summarise(doc)
     incoming_hash = _canonical_hash(doc)
 
-    existing = db.query(ProductFootprint).filter(
-        ProductFootprint.organisation_id == organisation_id,
-        func.lower(ProductFootprint.pf_id) == _norm(s["pf_id"])).first()
-    if existing is not None:
+    def _held():
+        return db.query(ProductFootprint).filter(
+            ProductFootprint.organisation_id == organisation_id,
+            func.lower(ProductFootprint.pf_id) == _norm(s["pf_id"])).first()
+
+    def _answer_held(existing):
         if _canonical_hash(_row_document(existing)) == incoming_hash:
             # Nothing to store, but the post-commit pass runs again — supersession both
             # ways, then the look for partners to notify. It is idempotent, and it is the
@@ -259,6 +261,10 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
             "incoming_content_hash": incoming_hash,
             "reason": "same id, different content — a protocol violation under v3"}
 
+    existing = _held()
+    if existing is not None:
+        return _answer_held(existing)
+
     row = ProductFootprint(
         organisation_id=organisation_id, direction=direction,
         pf_id=s["pf_id"], spec_version=s["spec_version"], status=s["status"],
@@ -286,7 +292,18 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
         validation_warnings=json.dumps(verdict["warnings"]),
         received_at=now, created_at=now)
     db.add(row)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # Stored by another request between the look above and this insert: the same
+        # document imported twice at once. UNIQUE(organisation_id, pf_id) refused this
+        # one, and it is answered as a re-import of what the other stored, as it would
+        # have been had it arrived second.
+        db.rollback()
+        existing = _held()
+        if existing is None:
+            raise
+        return _answer_held(existing)
 
     # Supersession, both ways (`_supersede`), and the look for partners to notify:
     # PACT v3 sections 5.8.4 / 6.2.2 — every partner holding anything this footprint's
