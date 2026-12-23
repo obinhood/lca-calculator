@@ -174,8 +174,8 @@ def _conflict_message(source: str, version: str, conflicts: list) -> str:
         parts.append(_CONFLICTS[kind].format(n=len(items), shown=shown,
                                              example=f"{items[0][1]}.1"))
     return (f"{source} version {version!r}: {len(conflicts)} row(s) cannot be placed "
-            f"against the live factor of their key, so nothing was loaded. "
-            + " ".join(parts))
+            f"against the live factor of their key, or beside another row of this file, so "
+            f"nothing was loaded. " + " ".join(parts))
 
 
 def _lock_key(source: str) -> int:
