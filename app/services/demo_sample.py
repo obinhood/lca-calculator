@@ -14,6 +14,11 @@ can be kept off the organisation's own data by touching only the sample's rows: 
 is declared over a whole period, and a period holds every activity the organisation
 dated inside it. So the sample loads only into a workspace that holds nothing of its own
 (`own_data`), and answers any other with what it holds and nothing loaded.
+
+ITS SERIES ARE REAL SERIES. A series key says "these rows are one meter over time", so
+each of the sample's energy rows carries its own here (SAMPLE_SERIES), one per site and
+fuel. The seed gave the Workshop's electricity HQ's key, and the screen reported two
+sites as one trend.
 """
 import re
 from typing import Optional
@@ -60,6 +65,87 @@ def hour(h: int) -> str:
 
 
 _HOUR_OF = {hour(h): h for h in range(24)}
+
+
+# --- the activities ----------------------------------------------------------------------
+
+def _identity(d, cat, sub, desc, qty, unit, geo) -> tuple:
+    return (d, cat, sub or "", desc, float(qty), unit, geo)
+
+
+def _sample_activities():
+    """A realistic FULL-YEAR dataset for a mid-sized UK company across two sites. Every
+    row uses a category/subcategory/unit the demo factor catalogue holds, so it
+    AUTO-MAPS, and monthly energy carries real seasonality. Each energy row declares its
+    series: one per site and fuel."""
+    rows, series = [], {}
+
+    def add(row, key=None):
+        rows.append(row)
+        if key is not None:
+            series[_identity(*row)] = key
+    # Monthly electricity (kWh) — HQ + workshop; summer dip, winter peak.
+    hq_elec = [4200, 3900, 3600, 3200, 2900, 2700, 2650, 2700, 3000, 3400, 3900, 4300]
+    ws_elec = [2600, 2500, 2400, 2300, 2200, 2150, 2100, 2150, 2250, 2400, 2550, 2700]
+    # Monthly gas (kWh) — heating-driven, near zero in summer.
+    hq_gas = [6800, 6200, 4900, 3100, 1500, 600, 400, 450, 1300, 3300, 5200, 6600]
+    for m in range(12):
+        d = f"2025-{m + 1:02d}-15"
+        add((d, "electricity", "", f"HQ office electricity — {d[:7]}", hq_elec[m], "kWh",
+             "GB"), "demo:electricity:HQ")
+        add((d, "electricity", "", f"Workshop electricity — {d[:7]}", ws_elec[m], "kWh",
+             "GB"), "demo:electricity:Workshop")
+        add((d, "gas", "", f"HQ gas heating — {d[:7]}", hq_gas[m], "kWh", "GB"),
+            "demo:gas:HQ")
+    # Quarterly standby-generator diesel (L) — Scope 1 fuel.
+    for q, (d, litres) in enumerate([("2025-02-10", 180), ("2025-05-12", 120),
+                                     ("2025-08-11", 95), ("2025-11-09", 210)]):
+        add((d, "diesel", "", f"Standby generator refuel Q{q + 1}", litres, "L", "GB"))
+    # Business travel (Scope 3) — flights, rail, road.
+    for row in [
+        ("2025-02-18", "flight", "short_haul_economy", "London–Paris return, 2 pax", 1720, "pkm", "GB"),
+        ("2025-04-22", "flight", "short_haul_economy", "London–Munich return, 3 pax", 5100, "pkm", "GB"),
+        ("2025-06-09", "flight", "long_haul_economy", "London–New York return, 2 pax", 22200, "pkm", "GB"),
+        ("2025-09-30", "flight", "long_haul_economy", "London–Singapore return, 1 pax", 21500, "pkm", "GB"),
+        ("2025-03-01", "train", "average", "Commuter and intercity rail Q1", 8400, "pkm", "GB"),
+        ("2025-06-02", "train", "average", "Commuter and intercity rail Q2", 7900, "pkm", "GB"),
+        ("2025-09-01", "train", "average", "Commuter and intercity rail Q3", 6800, "pkm", "GB"),
+        ("2025-12-01", "train", "average", "Commuter and intercity rail Q4", 8100, "pkm", "GB"),
+        ("2025-03-12", "car", "average", "Pool car mileage Q1", 4200, "km", "GB"),
+        ("2025-06-13", "car", "average", "Pool car mileage Q2", 3900, "km", "GB"),
+        ("2025-09-15", "car", "average", "Pool car mileage Q3", 3600, "km", "GB"),
+        ("2025-12-11", "car", "average", "Pool car mileage Q4", 4400, "km", "GB"),
+    ]:
+        add(row)
+    # Waste to landfill (kg), quarterly.
+    for q, (d, kg) in enumerate([("2025-03-25", 1450), ("2025-06-24", 1310),
+                                 ("2025-09-23", 1180), ("2025-12-19", 1520)]):
+        add((d, "waste", "landfill_msw", f"General waste to landfill Q{q + 1}", kg, "kg", "GB"))
+    # Purchased goods & services (Scope 3, spend-based GBP) — shows the spend method and a
+    # lower data-quality tier alongside the activity-based rows.
+    for row in [
+        ("2025-02-28", "spend", "professional_services", "Legal and audit fees", 48000, "GBP", "GB"),
+        ("2025-07-31", "spend", "professional_services", "Consultancy retainer", 32000, "GBP", "GB"),
+        ("2025-04-15", "spend", "it_equipment", "Laptop and server refresh", 26500, "GBP", "GB"),
+        ("2025-10-20", "spend", "it_equipment", "Networking hardware", 9800, "GBP", "GB"),
+        ("2025-05-30", "spend", "construction", "Workshop mezzanine fit-out", 74000, "GBP", "GB"),
+    ]:
+        add(row)
+    return rows, series
+
+
+# (date, category, subcategory, description, quantity, unit, geo) per row, and the series
+# key each energy row declares.
+SAMPLE_ACTIVITIES, SAMPLE_SERIES = _sample_activities()
+
+
+def series_key_of(a: ActivityRecord) -> Optional[str]:
+    """The series one of the sample's rows declares, read from the row as stored: None
+    for a row that is not the sample's, or is no longer what the sample loaded."""
+    if a.upload_hash != SAMPLE_UPLOAD_HASH or a.quantity is None:
+        return None
+    return SAMPLE_SERIES.get(_identity(a.date, a.category, a.subcategory, a.description,
+                                       a.quantity, a.unit, a.geo))
 
 
 # --- the periods, the screen, the hourly day ----------------------------------------------

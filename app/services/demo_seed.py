@@ -221,12 +221,15 @@ def _seed_grid_hours(db: Session) -> None:
 
 
 def seed_series_keys(db: Session, organisation_id: int) -> dict:
-    """Enrol the energy activities in period-over-period screening.
+    """Enrol the sample's energy activities in period-over-period screening.
 
     Declared, never inferred: the key is the thing that says "these rows are the same
     meter over time", and guessing it would make the screen compare unrelated series.
-    A machine declares these, and the rows say so: 'engine', as the seeded Scope 3
-    screens do — never the caller of /demo/seed, and never NULL.
+    Each of the sample's rows carries its own (demo_sample.SAMPLE_SERIES): one series
+    per site and fuel. Every electricity row used to get HQ's key, the Workshop's
+    included, and so did any row of the organisation's own. A machine declares these,
+    and the rows say so: 'engine', as the seeded Scope 3 screens do — never the caller
+    of /demo/seed, and never NULL.
     """
     from .attribution import ENGINE_ACTOR, stamp_declaration
     from .calc import _utcnow_iso
@@ -234,9 +237,11 @@ def seed_series_keys(db: Session, organisation_id: int) -> dict:
     now = _utcnow_iso()
     for a in db.query(ActivityRecord).filter(
             ActivityRecord.organisation_id == organisation_id,
+            ActivityRecord.upload_hash == sample.SAMPLE_UPLOAD_HASH,
             ActivityRecord.series_key.is_(None)).all():
-        if a.category in ("electricity", "gas"):
-            a.series_key = f"demo:{a.category}:HQ"
+        key = sample.series_key_of(a)
+        if key is not None:
+            a.series_key = key
             stamp_declaration(a, "series_key", ENGINE_ACTOR, now)
             updated += 1
     db.commit()

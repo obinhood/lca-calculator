@@ -87,9 +87,17 @@ def test_the_demo_seeds_the_subsystems_it_used_to_omit(db):
     from app.models import Organisation
 
     org = Organisation(name="DemoSeedOrg"); db.add(org); db.commit(); db.refresh(org)
-    db.add(ActivityRecord(organisation_id=org.id, date="2025-06-01",
-                          category="electricity", subcategory="", description="",
-                          quantity=1000.0, unit="kWh", geo="GB"))
+    # The sample's own rows, as the seed stores them: only those are ever enrolled.
+    db.add_all([ActivityRecord(organisation_id=org.id, date=d, category=cat,
+                               subcategory=sub, description=desc, quantity=float(q),
+                               unit=u, geo=g, source_file="demo", upload_hash="demo_seed",
+                               provenance="process")
+                for (d, cat, sub, desc, q, u, g) in main_mod._DEMO_ACTIVITIES])
+    # And one that is not the sample's, which no key of the sample's may name.
+    own = ActivityRecord(organisation_id=org.id, date="2025-06-01", category="electricity",
+                         subcategory="", description="Plant electricity", quantity=1000.0,
+                         unit="kWh", geo="GB")
+    db.add(own)
     db.commit()
     run = compute_co2e(db, org.id, gwp_set="AR6")
     out = seed_all(db, org.id, run=run)
@@ -103,7 +111,10 @@ def test_the_demo_seeds_the_subsystems_it_used_to_omit(db):
     assert db.query(HourlyGridIntensity).count() == 24
     assert db.query(Scope3CategoryDeclaration).filter(
         Scope3CategoryDeclaration.organisation_id == org.id).count() == 15
-    assert out["series_screening"]["activities_enrolled"] >= 1
+    # HQ's electricity, the Workshop's and HQ's gas, a year of each.
+    assert out["series_screening"]["activities_enrolled"] == 36
+    db.refresh(own)
+    assert (own.series_key, own.series_key_actor) == (None, None)
 
 
 def test_the_demo_seed_is_idempotent(db):
