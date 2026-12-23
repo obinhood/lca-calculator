@@ -1873,6 +1873,7 @@ def get_run_uncertainty(run_id: int,
 def get_plain_report(run_id: Optional[int] = None,
                      org: Organisation = Depends(current_org),
                      db: Session = Depends(get_db)):
+    from .services.printed_sum import sum_note
     s = summary(db, organisation_id=org.id, run_id=run_id)
     lines = [f"Total (location-based): {s['total_co2e']:.2f} kgCO2e"]
     if s.get("run"):
@@ -1881,6 +1882,7 @@ def get_plain_report(run_id: Optional[int] = None,
     lines.append("\nBy scope:")
     for row in s["by_scope"]:
         lines.append(f"  Scope {row['scope']}: {row['co2e']:.2f} kgCO2e")
+    lines.extend(sum_note(s["total_co2e"], [row["co2e"] for row in s["by_scope"]]))
     # This renderer PRINTS the scope split, so it must print the caveat when part of that
     # split was guessed from an unrecognised category — otherwise the plain-text report is
     # the one place the assumption becomes invisible.
@@ -1893,6 +1895,7 @@ def get_plain_report(run_id: Optional[int] = None,
     lines.append("\nBy category:")
     for row in s["by_category"]:
         lines.append(f"  {row.get('category','?')}: {row.get('co2e',0.0):.2f} kgCO2e")
+    lines.extend(sum_note(s["total_co2e"], [row.get("co2e", 0.0) for row in s["by_category"]]))
     cov = s.get("coverage")
     if cov:
         lines.append(f"\nCoverage: {cov['coverage_pct']}% ({cov['coverage_basis']}); "
