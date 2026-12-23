@@ -62,7 +62,8 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import Crosswalk, CrosswalkMapping, EmissionFactor, factor_visible_to
-from .crosswalk_chain import MalformedChain, chain_uncertainty, pinned_version
+from .crosswalk_chain import (MalformedChain, chain_uncertainty, pinned_version,
+                              unstorable_problem)
 
 # xw-v2: a CHART_OF_ACCOUNTS hop may resolve against the organisation's own table, and
 # every hop names the table that answered it (owner, id, version).
@@ -144,6 +145,10 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
     table_version = pinned_version(table_version)
     if table_version is None:
         return {"registered": False, "reason": "table_version is required"}
+    problem = unstorable_problem(table_version=table_version, source=source,
+                                 licence=licence, url=url)
+    if problem:
+        return {"registered": False, "reason": problem}
     existing = db.query(Crosswalk).filter(
         Crosswalk.organisation_id.is_(None),
         Crosswalk.from_scheme == a, Crosswalk.to_scheme == b,
@@ -207,10 +212,9 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
     """
     from .crosswalk_tenant import OWNER_ORGANISATION, select_table
     a, b, code = _norm(from_scheme), _norm(to_scheme), _norm(from_code)
-    table_version = pinned_version(table_version)
     xw, owner, why = select_table(db, a, b, table_version, org_id)
     head = {"from_scheme": a, "from_code": code, "to_scheme": b,
-            "requested_table_version": table_version, "table_owner": owner,
+            "requested_table_version": table_version or None, "table_owner": owner,
             "table_id": xw.id if xw is not None else None,
             "table_version": xw.table_version if xw is not None else None}
     if xw is None:

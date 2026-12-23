@@ -1,0 +1,144 @@
+"""What an own crosswalk accepts at its boundary, after a second review of the first fixes.
+
+An adversarial verifier reproduced, by execution:
+  * A hop whose text held a NUL (PostgreSQL) or half of a surrogate pair (any database)
+    passed the hop check, failed in the database driver, and, once stored, still failed
+    every calculation run of the organisation with a 500.
+
+Each test drives the real app over HTTP and FAILS by assertion on the tree before these
+fixes. Hop text the database cannot store is sent as JSON's own escapes, so no client
+library has to encode it.
+"""
+import json
+
+import pytest
+
+from app.models import ActivityRecord, Crosswalk, EmissionFactor, EmissionLineItem
+from tests.test_crosswalk_propagation import _activity
+from tests.test_tenant_crosswalks import (  # noqa: F401  (env is a fixture)
+    COA, UNSPSC, _add, _register, env)
+
+GOOD = {"from_scheme": COA, "from_code": "6100", "to_scheme": UNSPSC}
+JSON = {"Content-Type": "application/json"}
+
+
+def _ctx(r) -> dict:
+    return (r.json().get("error") or {}).get("context") or {}
+
+
+def _table(e, version="fy27"):
+    xw = _register(e, e.preparer, version=version)["id"]
+    _add(e, e.preparer, xw, [{"from_code": "6100", "to_code": "U1"}])
+    return xw
+
+
+def _new_activity(e, chain=None):
+    f = e.db.query(EmissionFactor).filter(EmissionFactor.subcategory == "base").first()
+    return _activity(e.db, e.a, f, chain=chain).id
+
+
+def _declared(e):
+    """(id, stored chain, who declared it) for every activity of organisation A."""
+    s = e.Session()
+    try:
+        return sorted((a.id, a.crosswalk_chain, a.crosswalk_chain_actor) for a in s.query(
+            ActivityRecord).filter(ActivityRecord.organisation_id == e.a.id))
+    finally:
+        s.close()
+
+
+def _frozen(e, run_id, aid):
+    s = e.Session()
+    try:
+        return json.loads(s.query(EmissionLineItem).filter(
+            EmissionLineItem.run_id == run_id,
+            EmissionLineItem.activity_id == aid).one().details)["crosswalk"]
+    finally:
+        s.close()
+
+
+def _post(e, path, hdr, body, **params):
+    """POST `body` as JSON text with \\u escapes, so a lone surrogate reaches the server."""
+    return e.c.post(path, headers={**hdr, **JSON}, params=params,
+                    content=json.dumps(body).encode())
+
+
+def _store(e, aid, chain):
+    """A chain as an earlier release stored it, written past today's checks."""
+    s = e.Session()
+    s.get(ActivityRecord, aid).crosswalk_chain = json.dumps(chain)
+    s.commit()
+    s.close()
+
+
+# --- hop text the database cannot store -------------------------------------------------
+
+UNSTORABLE = {
+    "a NUL in from_code": ("from_code", "61\x0000"),
+    "a surrogate in from_code": ("from_code", "61\ud80000"),
+    "a NUL in from_scheme": ("from_scheme", COA + "\x00"),
+    "a surrogate in from_scheme": ("from_scheme", "X\ud800"),
+    "a surrogate in to_scheme": ("to_scheme", UNSPSC + "\udfff"),
+    "a NUL in table_version": ("table_version", "fy\x0027"),
+    "a surrogate in table_version": ("table_version", "fy27\ud800"),
+    "a NUL in factor_source": ("factor_source", "EPA\x00"),
+    "a surrogate in factor_source": ("factor_source", "EPA\udc00"),
+}
+
+
+@pytest.mark.parametrize("case", list(UNSTORABLE))
+def test_hop_text_the_database_cannot_store_is_refused_naming_it(env, case):
+    key, value = UNSTORABLE[case]
+    _table(env)
+    aid = _new_activity(env)
+    before = _declared(env)
+    for path, extra in (("/activities/crosswalk_chain", {"activity_ids": str(aid)}),
+                        ("/crosswalks/chain", {})):
+        r = _post(env, path, env.preparer, [GOOD, {**GOOD, key: value}], **extra)
+        assert r.status_code == 400, (case, path, r.status_code, r.text[:300])
+        assert [(b.get("index"), b.get("key")) for b in _ctx(r).get("bad_hops", [])] \
+            == [(1, key)], r.text[:300]
+    assert _declared(env) == before
+    assert env.c.post("/calculate/run", headers=env.hdr_a).status_code == 200
+
+
+@pytest.mark.parametrize("case", list(UNSTORABLE))
+def test_a_stored_hop_the_database_cannot_store_is_reported_and_the_run_completes(env,
+                                                                                  case):
+    """Declaration answered 500 for these but STORED them first, so they exist."""
+    key, value = UNSTORABLE[case]
+    _table(env)
+    good, bad = _new_activity(env, chain=[GOOD]), _new_activity(env)
+    _store(env, bad, [{**GOOD, key: value}])
+    run = env.c.post("/calculate/run", headers=env.hdr_a)
+    assert run.status_code == 200, (case, run.text[:300])
+    frozen = _frozen(env, run.json()["run"]["id"], bad)
+    assert (frozen.get("declared"), frozen.get("quantifiable")) == (True, False)
+    reason = frozen.get("reason") or ""
+    assert "index 0" in reason and key in reason and "cannot store" in reason, reason
+    assert _frozen(env, run.json()["run"]["id"], good).get("quantifiable") is True
+
+
+@pytest.mark.parametrize("key", ["from_code", "table_version"])
+def test_the_single_hop_lookup_checks_its_hop_as_a_chain_does(env, key):
+    """A NUL arrives in a query string as %00."""
+    _table(env)
+    params = {**GOOD, "table_version": "fy27"}
+    r = env.c.get("/crosswalks/resolve", headers=env.hdr_a,
+                  params={**params, key: params[key][:2] + "\x00" + params[key][2:]})
+    assert r.status_code == 400, r.text[:300]
+    assert [(b.get("index"), b.get("key")) for b in _ctx(r).get("bad_hops", [])] == \
+        [(0, key)]
+    # The control: the same lookup without the NUL resolves.
+    r = env.c.get("/crosswalks/resolve", headers=env.hdr_a, params=params)
+    assert r.status_code == 200 and r.json()["resolved"] is True, r.text[:300]
+
+
+def test_platform_registration_refuses_text_the_database_cannot_store(env):
+    r = env.c.post("/crosswalks", headers=env.admin, params={
+        "from_scheme": "UNSPSC", "to_scheme": "CPC", "source": "oper\x00ator",
+        "table_version": "2.1"})
+    assert r.status_code == 400 and "U+0000" in r.json()["detail"], r.text[:300]
+    assert env.db.query(Crosswalk).count() == 0
+
+
