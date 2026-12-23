@@ -80,9 +80,24 @@ def _refusal(quantity, from_unit, to_unit):
 
 
 def _remedies(message):
-    """The spellings a refusal tells the reader to write instead."""
-    said = re.search(r"Write (.+) instead", message or "")
+    """Every spelling a refusal's remedy sentence names."""
+    said = re.search(r"\. ((?:Write|Multiply|Convert)\b.*)$", message or "")
     return re.findall(r"'([^']+)'", said.group(1)) if said else []
+
+
+def _offered(message):
+    """(same, multiplied, converted): the spellings a refusal offers for the same
+    quantity, those it offers once the quantity is multiplied out of its prefix, and the
+    units it says to convert the quantity to. A remedy worded "Write ... instead" offers
+    each of its spellings for the same quantity."""
+    def quoted(found):
+        return re.findall(r"'([^']+)'", found.group(1)) if found else []
+    same = re.search(r"Write (.+?) for the same quantity", message)
+    multiplied = re.search(r"out of its prefix and write it in (.+?), or convert", message)
+    converted = re.search(r"[Cc]onvert (?:it|the quantity) to (.+?)(?: instead)?\.$", message)
+    if not (same or multiplied or converted):
+        return quoted(re.search(r"Write (.+) instead", message)), [], []
+    return quoted(same), quoted(multiplied), quoted(converted)
 
 
 @pytest.mark.parametrize("spelling,target", TRAPS)
@@ -144,6 +159,73 @@ def test_the_refusal_names_the_ambiguity_and_remedies_the_converter_accepts(spel
     for remedy in remedies:
         assert _refusal(1.0, remedy, target) is None, (remedy, _refusal(1.0, remedy, target))
         assert convert(1.0, remedy, target) == pytest.approx(REFERENCE[remedy], rel=1e-9), remedy
+
+
+# What ONE of each spelling is commonly meant as, in the target unit, by hand from the
+# definitions above, and the factor of the prefix pint reads in it (1 when it has none, or
+# when the prefix is itself the trap). A remedy followed as printed must give one of these.
+# A remedy that dropped the prefix gave 5 imperial gallons for 5 kgal, and bare 'ton' was
+# offered 'kilotonne' (1,000 times a ton) and 'mt' 'megatonne' (a million times).
+LITERAL = {  # spelling: (target, prefix factor, what one of it means)
+    "gals": ("L", 1, (US_GAL, IMP_GAL)),
+    "kgal": ("L", 1e3, (1e3 * US_GAL, 1e3 * IMP_GAL)),
+    "Mgal": ("L", 1e6, (1e6 * US_GAL, 1e6 * IMP_GAL)),
+    "bbl": ("L", 1, (42 * US_GAL, 36 * IMP_GAL, 31.5 * US_GAL)),
+    "kbbl": ("L", 1e3, (42e3 * US_GAL, 36e3 * IMP_GAL, 31.5e3 * US_GAL)),
+    "ton": ("kg", 1, (1000.0, 2000 * LB, 2240 * LB)),
+    "kiloton": ("kg", 1e3, (1e6, 2e6 * LB, 2.24e6 * LB)),
+    "cwt": ("kg", 1, (100 * LB, 112 * LB)),
+    "pints": ("L", 1, (US_GAL / 8, IMP_GAL / 8)),
+    "kpt": ("L", 1e3, (1e3 * US_GAL / 8, 1e3 * IMP_GAL / 8)),
+    "nm": ("km", 1, (1.852,)),
+    "MBtu": ("kWh", 1, (1e3 * BTU_KWH, 1e6 * BTU_KWH)),
+    "mt": ("kg", 1, (1000.0,)), "MT": ("kg", 1, (1000.0,)), "mT": ("kg", 1, (1000.0,)),
+    "Mt": ("kg", 1, (1000.0, 1e9)),          # metric tons, or the SI megatonne
+}
+
+
+@pytest.mark.parametrize("spelling", sorted(LITERAL))
+def test_a_remedy_followed_as_written_gives_what_the_spelling_means(spelling):
+    target, factor, means = LITERAL[spelling]
+    message = _refusal(1.0, spelling, target)
+    assert message is not None, f"{spelling!r} accepted"
+    same, multiplied, converted = _offered(message)
+    assert same or multiplied or converted, f"no remedy: {message}"
+
+    def gives(quantity, remedy):
+        return any(convert(quantity, remedy, target) == pytest.approx(m, rel=1e-9)
+                   for m in means)
+    for remedy in same:           # 1 <spelling> written as 1 <remedy>
+        assert gives(1.0, remedy), (remedy, convert(1.0, remedy, target), message)
+    if multiplied:                # the factor it says pint reads, to multiply out
+        assert f"(x {factor:,.0f}" in message, message
+    for remedy in multiplied:     # 1 <spelling> written as <factor> <remedy>
+        assert gives(factor, remedy), (remedy, convert(factor, remedy, target), message)
+    for unit in converted:        # a unit to convert to: accepted, and what it says
+        assert convert(1.0, unit, target) == pytest.approx(REFERENCE[unit], rel=1e-9), unit
+
+
+@pytest.mark.parametrize("spelling", ["Mbbl", "Mgal", "mbbl"])
+def test_an_m_prefix_is_said_to_be_a_thousand_in_us_oil_and_gas_usage(spelling):
+    """pint reads M as a million and m as a thousandth, but 'Mbbl' is a thousand barrels
+    to the oil industry: a remedy multiplied out by pint's factor alone is 1,000 times
+    too large (or a million times too small) for it."""
+    message = _refusal(1.0, spelling, "L")
+    assert message is not None and "for a thousand" in message, message
+
+
+@pytest.mark.parametrize("spelling,reads", [
+    ("mt", "millitonne"), ("Mt", "megatonne"), ("MT", "megatesla"), ("mT", "millitesla")])
+def test_a_spelling_refused_in_any_case_says_what_pint_reads_it_as(spelling, reads):
+    """'mt' is refused in any case, and each case is a different unit to pint. The refusal
+    of 'Mt' said pint reads 'mt' as the millitonne and that each spelling is commonly the
+    metric ton, though 'Mt' is the SI megatonne."""
+    message = _refusal(1.0, spelling, "kg")
+    assert message is not None, f"{spelling!r} accepted"
+    said = re.match(rf"ambiguous unit '{spelling}': pint reads '{spelling}' as (.+?), but ",
+                    message)
+    assert said and reads in said.group(1), message
+    assert "each is commonly" not in message, message
 
 
 @pytest.mark.parametrize("spelling,target,expected", [

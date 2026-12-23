@@ -73,7 +73,9 @@ class _Trap:
     """A unit whose pint default is not what its spelling commonly means."""
     reading: str                                # what pint reads it as
     meant: str                                  # what the spelling commonly means instead
-    accepted: Tuple[str, ...]                   # spellings convert() accepts in its place
+    same: Tuple[str, ...]                       # spellings, one per meaning, that say which
+                                                # unit is meant: written for the same quantity
+    convert: Tuple[str, ...]                    # unambiguous units to convert the quantity to
     explicit: FrozenSet[str] = frozenset()      # pint's aliases of it that say which unit
     prefixes: Optional[FrozenSet[str]] = None   # the prefixes that make it one; None: any
 
@@ -85,51 +87,53 @@ class _Trap:
 # 1,012.98 kg where the imperial gallon gives 1,216.53. Only an explicit alias, with no
 # prefix, says which unit is meant; an explicit US_*/imperial_* unit of its own
 # ("imperial_gallon", "US_hundredweight") is a different unit and no trap.
+_L, _ML, _KG = ("L",), ("mL",), ("kg",)
 _TRAPS = {
     # pint's US customary liquid measures, each with an imperial namesake
     "gallon": _Trap("the US liquid gallon (3.785 L)",
                     "a UK gallon is the imperial gallon (4.546 L)",
-                    ("US_liquid_gallon", "imperial_gallon", "L"), frozenset({"US_liquid_gallon"})),
+                    ("US_liquid_gallon", "imperial_gallon"), _L, frozenset({"US_liquid_gallon"})),
     "quart": _Trap("the US liquid quart (0.946 L)", "a UK quart is the imperial quart (1.137 L)",
-                   ("US_liquid_quart", "imperial_quart", "L"), frozenset({"US_liquid_quart"})),
+                   ("US_liquid_quart", "imperial_quart"), _L, frozenset({"US_liquid_quart"})),
     "pint": _Trap("the US pint (0.473 L)", "a UK pint is the imperial pint (0.568 L)",
-                  ("US_pint", "imperial_pint", "L"), frozenset({"US_pint"})),
+                  ("US_pint", "imperial_pint"), _L, frozenset({"US_pint"})),
     "cup": _Trap("the US cup (0.237 L)", "a UK cup is the imperial cup (0.284 L)",
-                 ("US_liquid_cup", "imperial_cup", "L"), frozenset({"US_liquid_cup"})),
+                 ("US_liquid_cup", "imperial_cup"), _L, frozenset({"US_liquid_cup"})),
     "gill": _Trap("the US gill (0.118 L)", "a UK gill is the imperial gill (0.142 L)",
-                  ("US_liquid_gill", "imperial_gill", "L"), frozenset({"US_liquid_gill"})),
+                  ("US_liquid_gill", "imperial_gill"), _L, frozenset({"US_liquid_gill"})),
     "fluid_ounce": _Trap("the US fluid ounce (29.57 mL)",
                          "a UK fluid ounce is the imperial fluid ounce (28.41 mL)",
-                         ("US_fluid_ounce", "imperial_fluid_ounce", "mL"),
+                         ("US_fluid_ounce", "imperial_fluid_ounce"), _ML,
                          frozenset({"US_fluid_ounce", "US_liquid_ounce"})),
     "fluid_dram": _Trap("the US fluid dram (3.697 mL)",
                         "a UK fluid drachm is the imperial fluid drachm (3.552 mL)",
-                        ("US_fluid_dram", "imperial_fluid_drachm", "mL"),
+                        ("US_fluid_dram", "imperial_fluid_drachm"), _ML,
                         frozenset({"US_fluid_dram", "US_liquid_dram"})),
     "minim": _Trap("the US minim (0.0616 mL)", "a UK minim is the imperial minim (0.0592 mL)",
-                   ("imperial_minim", "mL")),
+                   ("imperial_minim",), _ML),
     # ... and its US dry measures, likewise
     "bushel": _Trap("the US bushel (35.24 L)", "a UK bushel is the imperial bushel (36.37 L)",
-                    ("imperial_bushel", "L")),
+                    ("imperial_bushel",), _L),
     "peck": _Trap("the US peck (8.810 L)", "a UK peck is the imperial peck (9.092 L)",
-                  ("imperial_peck", "L")),
+                  ("imperial_peck",), _L),
     "barrel": _Trap("the 31.5 US gallon barrel (119.2 L)",
                     "a barrel of oil or fuel is 42 US gallons (159.0 L)",
-                    ("oil_barrel", "imperial_barrel", "L")),
+                    ("oil_barrel", "imperial_barrel"), _L),
     "ton": _Trap("the US short ton (907.2 kg)", "a ton is commonly the metric tonne (1,000 kg)",
-                 ("tonne", "kilotonne", "short_ton", "long_ton", "kg"), frozenset({"short_ton"})),
+                 ("tonne", "short_ton", "long_ton"), _KG, frozenset({"short_ton"})),
     "hundredweight": _Trap("the US hundredweight (100 lb, 45.36 kg)",
                            "a UK hundredweight is 112 lb (50.80 kg)",
-                           ("US_hundredweight", "UK_hundredweight", "kg"),
+                           ("US_hundredweight", "UK_hundredweight"), _KG,
                            frozenset({"short_hundredweight"})),
     "meter": _Trap("the metre", "'nm' is commonly written for the nautical mile (1.852 km)",
-                   ("nmi", "nautical_mile", "km"), prefixes=frozenset({"nano"})),
+                   ("nmi", "nautical_mile"), ("km",), prefixes=frozenset({"nano"})),
 }
 _PREFIXES = {p.name: p.converter.scale for p in _UREG._prefixes.values()}
 # kBtu is 1,000 Btu in every usage; M is a thousand to the US energy industry and a
-# million to SI, so a Btu with any other prefix is refused.
+# million to SI, so a Btu with any other prefix is refused, and no spelling of the same
+# quantity is offered for it: which a quantity in MBtu is depends on who wrote it.
 _BTU = _Trap("the Btu", "the US energy industry writes M for a thousand (MBtu = 1,000 Btu) "
-             "and MM for a million", ("Btu", "kBtu", "therm", "kWh", "GJ"),
+             "and MM for a million", (), ("Btu", "kBtu", "therm", "kWh", "GJ"),
              prefixes=frozenset(_PREFIXES) - {"", "kilo"})
 for _base in ("british_thermal_unit", "international_british_thermal_unit",
               "thermochemical_british_thermal_unit"):
@@ -139,12 +143,20 @@ _TRAP_NAMES = {prefix + base: (prefix, base) for base, trap in _TRAPS.items()
                for prefix in _PREFIXES if trap.prefixes is None or prefix in trap.prefixes}
 
 # Spellings refused in ANY case, whatever pint makes of them: pint reads "TONS" and
-# "Gallon" as nothing at all, and "mt", "Mt" and "MT" as three different units.
-_MT = _Trap("the millitonne (1 kg), 'Mt' as the megatonne and 'MT' as the megatesla",
-            "each is commonly written for the metric ton (1,000 kg)",
-            ("tonne", "t", "megatonne", "kg"))
+# "Gallon" as nothing at all, and each case of "mt" as a different unit.
+_METRIC_TON = "commonly written for the metric ton (1,000 kg)"
+_CASED_MT = f"it differs only in case from 'mt' and 'MT', each {_METRIC_TON}"
+_MT = {
+    "mt": _Trap("the millitonne (1 kg)", f"'mt' is {_METRIC_TON}", ("tonne", "t"), _KG),
+    "MT": _Trap("the megatesla, a unit of magnetic flux density", f"'MT' is {_METRIC_TON}",
+                ("tonne", "t"), _KG),
+    "mT": _Trap("the millitesla, a unit of magnetic flux density", _CASED_MT,
+                ("tonne", "t"), _KG),
+    "Mt": _Trap("the megatonne (1,000,000 t), its SI symbol", _CASED_MT,
+                ("megatonne", "tonne"), _KG),
+}
 _AMBIGUOUS = {"ton": _TRAPS["ton"], "tons": _TRAPS["ton"], "gal": _TRAPS["gallon"],
-              "gallon": _TRAPS["gallon"], "gallons": _TRAPS["gallon"], "mt": _MT}
+              "gallon": _TRAPS["gallon"], "gallons": _TRAPS["gallon"]}
 
 # Currency codes (ISO 4217 subset) for spend-based EEIO factors. Currencies must
 # NEVER reach pint's dimensional analysis: mis-cased codes collide with real pint
@@ -167,14 +179,37 @@ def _normalise(unit: str) -> str:
     return _ALIASES.get(u.lower(), u)
 
 
+def _either(spellings) -> str:
+    *rest, last = (repr(s) for s in spellings)
+    return f"{', '.join(rest)} or {last}" if rest else last
+
+
 def _refusal(raw: str, name: str, trap: _Trap, prefix: str = "") -> str:
-    """The refusal: what pint reads, what is meant, and spellings convert() accepts."""
+    """The refusal: what pint reads, what is meant, and how to write it instead, every
+    spelling one convert() accepts. A spelling offered for the same quantity gives what
+    the trap's spelling means: a prefix pint reads in a trap ("kgal") is not carried
+    onto it, so the quantity is multiplied out of the prefix first. Printed unprefixed,
+    'imperial_gallon' for 5 kgal priced 5 gallons where 5,000 were meant, and a prefixed
+    'Moil_barrel' would be a million barrels where the oil industry's Mbbl is a thousand.
+    """
     scale = _PREFIXES.get(prefix, 1.0)
     times = f"{scale:,.0f}" if scale >= 1 else f"{scale:g}"
-    prefixed = f" with the {prefix} prefix (x {times})" if prefix else ""
-    *rest, last = (repr(s) for s in trap.accepted)
+    multiply_out = bool(prefix) and trap.prefixes is None and bool(trap.same)
+    letter = {"mega": "M", "milli": "m"}.get(prefix) if multiply_out else None
+    thousand = f", though US oil, gas and energy usage writes {letter} for a thousand" \
+        if letter else ""
+    prefixed = f" with the {prefix} prefix (x {times}{thousand})" if prefix else ""
+    convert_to = _either(trap.convert)
+    if multiply_out:
+        remedy = (f"Multiply the quantity out of its prefix and write it in "
+                  f"{_either(trap.same)}, or convert it to {convert_to}.")
+    elif trap.same:
+        remedy = (f"Write {_either(trap.same)} for the same quantity, or convert it to "
+                  f"{convert_to}.")
+    else:
+        remedy = f"Convert the quantity to {convert_to} instead."
     return (f"ambiguous unit {raw!r}: pint reads {name!r} as {trap.reading}{prefixed}, but "
-            f"{trap.meant}. Write {', '.join(rest)} or {last} instead.")
+            f"{trap.meant}. {remedy}")
 
 
 @lru_cache(maxsize=4096)
@@ -250,6 +285,8 @@ def _convert(quantity, from_unit, to_unit, refuse_traps: bool) -> float:
             f"cannot convert {from_unit!r} -> {to_unit!r}: currency conversion "
             f"requires an audited FX rate (and currencies never mix with physical units)")
     for raw in (raw_from, raw_to):
+        if raw in _MT:                    # each case of 'mt' is its own unit to pint
+            raise UnitConversionError(_refusal(raw, raw, _MT[raw]))
         if raw.lower() in _AMBIGUOUS:
             raise UnitConversionError(_refusal(raw, raw.lower(), _AMBIGUOUS[raw.lower()]))
     fu, tu = _normalise(raw_from), _normalise(raw_to)
