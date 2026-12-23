@@ -216,7 +216,8 @@ def _outside_text(unregistered: list, calls: Optional[dict] = None) -> Optional[
             + ((" Register each" + (" that is not_registered" if dated else "")
                 + " (POST /hourly/meters), or correct the registration meant to match it "
                 "(POST /hourly/meters/{id}/correct).") if new else "")
-            + (f" {len(dated)} of them are registered already, with active days that "
+            + (f" {len(dated)} of them {'is' if len(dated) == 1 else 'are'} registered "
+               f"already, with active days that "
                f"exclude this period, so registering again is refused: "
                f"{_dated_calls(dated, calls or {})}." if dated else "")
             + _refused_text(unregistered))

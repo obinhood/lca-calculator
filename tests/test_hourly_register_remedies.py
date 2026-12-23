@@ -122,3 +122,15 @@ def test_a_registered_meter_whose_only_rows_cannot_be_read_is_not_told_to_regist
     gone = env["client"].delete(f"/hourly/loads/{bad_id}", headers=env["hdr"])
     assert gone.status_code == 200, gone.text
     assert report(env, env["d2"])["hour_coverage"]["meter_set"] == VERIFIED
+
+
+def test_the_count_of_meters_registered_for_other_dates_agrees_with_its_verb(env):
+    register(env, "A")
+    register(env, "C", active_to="2027-01-01")
+    csv_upload(env, rows_for("A", D2, 10) + rows_for("C", D2, 10))
+    warning = _said(env)[1][0]
+    assert "1 meter(s) with load" in warning and "1 of them is registered" in warning, warning
+    register(env, "E", active_to="2027-01-01")
+    csv_upload(env, rows_for("E", D2, 10))
+    warning = _said(env)[1][0]
+    assert "2 of them are registered already" in warning, warning
