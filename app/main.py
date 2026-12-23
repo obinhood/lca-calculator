@@ -3896,12 +3896,14 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       reached; a 401 is answered with one resend under a freshly issued token; any other
       4xx from your events endpoint ends delivery. Your TOKEN endpoint refusing the token
       request (any 4xx but 408 and 429) does not: no event was sent, and the token is not
-      per event, so it is filed as a configuration for the data owner to correct, and
-      delivery resumes once the data owner has re-saved your endpoint. A redirect (3xx)
-      is NOT followed: it is filed as a configuration for the data owner to correct — the
-      data owner sees only the scheme and host of your `Location`, never its path or
-      query — and delivery resumes once the data owner has configured your new URL. An answer not delivered within 72 hours of acceptance
-      is abandoned (section 5.8), not sent late.
+      per event, so it is filed as a configuration for the data owner to correct. A
+      redirect (3xx) is NOT followed: it too is filed as a configuration for the data
+      owner to correct — the data owner sees only the scheme and host of your
+      `Location`, never its path or query. Once the data owner has re-saved your
+      endpoint, an answer held this way is sent when the data owner requeues it or you
+      resend the request, and a notice when you are next handed a footprint it concerns.
+      An answer not delivered within 72 hours of acceptance is abandoned (section 5.8),
+      not sent late.
     * If the data owner revokes its own access (`POST /organisations/revoke_key`), answers
       already queued for you are HELD, not sent, until that is lifted — and abandoned if
       it is not lifted within the same 72 hours.

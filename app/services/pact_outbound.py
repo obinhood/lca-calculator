@@ -160,7 +160,8 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
     Every call is a new configuration: `config_version` is 1 on creation and bumped IN
     SQL on every replacement, so a PUT that commits between this one's read and its
     write is counted, and no two configurations share a version. `updated_at` is whole
-    seconds and is shown, never compared (models.PactRecipientEndpoint). And every field
+    seconds: shown, and compared only for outbox rows recorded before versions existed
+    (pact_holdings._revivable; models.PactRecipientEndpoint). And every field
     is WRITTEN, even one equal to the value read: the ORM otherwise writes only what
     differs, and that other PUT's value would stay in each column this one "did not
     change" — its URLs beside this one's secret, a configuration nobody submitted, under
