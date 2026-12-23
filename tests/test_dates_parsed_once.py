@@ -269,6 +269,75 @@ def test_the_pcaf_report_and_the_run_count_the_same_positions(env):
     assert not [x for x in inv["blockers"] if "changed since it was filed" in x], b
 
 
+# --- a run's cutoffs, read from a period whose text a filed run kept -------------------
+
+def _removal(e, pid, as_of_date, tonnes):
+    return e.c.post("/removals", headers=e.h, params=dict(
+        removal_category="technological", method="DACCS", scope="1", quantity_tco2e=tonnes,
+        quantification_method="metered", monitoring_method="metered",
+        reporting_period_id=pid, as_of_date=as_of_date))
+
+
+@pytest.mark.parametrize("kept_end", ["2025-06-30", "20250630", "2025-W27-1"])
+def test_a_run_reads_a_kept_period_end_as_the_day_it_names(env, kept_end):
+    """T3. Migration 91a6b71f09e4 leaves a period's text as stored once a filed run has
+    read it (the run's evidence-pack hash covers it), so a period ending '20250630' or
+    '2025-W27-1' (both 30 June 2025) can still be run on. The removals cutoff took that
+    text and compared it as text: '2025-07-15' sorts before '20250630' ('-' before '0')
+    and before '2025-W27-1' ('0' before 'W'), so a 7 t removal dated 15 July counted:
+    (5 + 7) x 1000 = 12,000 kg. Read as the day it names, only the 5 t removal of 15
+    June counts: 5 x 1000 = 5,000 kg. The financed cutoff taken from the same end is
+    stamped on the disclosures as that day too. '2025-06-30' is the control."""
+    pid = _period(env, "2025-01-01", "2025-06-30", "H1").json()["id"]
+    assert env.c.post("/calculate/run", headers=env.h,
+                      params={"reporting_period_id": pid}).status_code == 200
+    s = env.Session()
+    s.get(ReportingPeriod, pid).end_date = kept_end
+    s.commit()
+    s.close()
+    assert _removal(env, pid, "2025-06-15", 5).status_code == 200
+    assert _removal(env, pid, "2025-07-15", 7).status_code == 200
+    assert _position(env, "2025-03-31", name="InPeriod").status_code == 200
+    run = env.c.post("/calculate/run", headers=env.h,
+                     params={"reporting_period_id": pid}).json()["run"]["id"]
+    rem = env.c.get("/reports/removals", headers=env.h, params={"run_id": run}).json()
+    assert rem["inventory_removals_kg"] == pytest.approx(5 * 1000), rem
+    assert not [b for b in rem["blockers"] if "changed since" in b], rem["blockers"]
+    inv = env.c.get("/reports/scope3_inventory", headers=env.h,
+                    params={"run_id": run}).json()
+    fin = inv["scope3"]["categories"]["15"]["financed_emissions"]
+    assert (fin["tco2e"], fin["as_of"]) == (pytest.approx(0.5 * 100), "2025-06-30"), fin
+
+
+@pytest.mark.parametrize("kept_start", ["2027-01-15", "20270115", "2027-W02-5"])
+def test_a_kept_period_start_is_read_as_the_day_it_names(env, kept_start):
+    """The same kept text, at the start: all three spellings are Friday 15 January 2027.
+    SBTi V2.0 takes effect for periods starting on or after 2027-02-01, and as text both
+    legacy forms sort after it, so the report said V2 was in force. ISAE 3410 is withdrawn
+    for periods beginning on or after 2026-12-15 (ISSA 5000); the selector could not read
+    either legacy form, so it took the period as unknown and accepted an ISAE 3410
+    engagement with a warning, which over the control it refuses. '2027-01-15' is the
+    control."""
+    pid = _period(env, "2027-01-15", "2027-12-31", "FY27").json()["id"]
+    run = env.c.post("/calculate/run", headers=env.h,
+                     params={"reporting_period_id": pid}).json()["run"]["id"]
+    s = env.Session()
+    s.get(ReportingPeriod, pid).start_date = kept_start
+    s.commit()
+    s.close()
+    v = env.c.get("/reports/sbti_v2", headers=env.h,
+                  params={"run_id": run}).json()["version_applicability"]
+    assert (v["period_start"], v["v2_in_force_for_period"]) == ("2027-01-15", False), v
+    r = env.c.post("/assurance/engagements", headers=env.h, params={
+        "run_id": run, "standard": "ISAE_3410", "level": "limited"},
+        json={"assuror_name": "Assuror"})
+    assert r.status_code == 400 and "withdrawn" in r.json()["detail"], r.text
+    r = env.c.post("/assurance/engagements", headers=env.h, params={
+        "run_id": run, "standard": "ISSA_5000", "level": "limited"},
+        json={"assuror_name": "Assuror"})
+    assert r.status_code == 200 and not r.json().get("warning"), r.text
+
+
 # --- the Scope 3 screen's date ----------------------------------------------------------
 
 def _declare(e, pid, **params):

@@ -200,7 +200,8 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     if run.reporting_period_id:
         p = db.query(ReportingPeriod).filter(
             ReportingPeriod.id == run.reporting_period_id).first()
-        period_start = getattr(p, "start_date", None) if p else None
+        from ..services.dates import stored_day   # a kept legacy start, as its day
+        period_start = stored_day(getattr(p, "start_date", None)) if p else None
 
     return {
         "framework": "SBTi Corporate Net-Zero Standard V2.0",

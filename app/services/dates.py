@@ -72,6 +72,16 @@ def canonical_day(value, name: str) -> Optional[str]:
     return d.isoformat()
 
 
+def stored_day(value):
+    """A STORED date as the YYYY-MM-DD it names, read leniently, so text compared with it
+    or disclosed from it is the day itself. A period a filed run has read keeps its legacy
+    text ('20250630', '2025-W27-1'), because the run's evidence-pack hash covers it, and
+    '2025-07-15' sorts before both. A value that names no day is returned as it is."""
+    from .calc import _parse_iso_date
+    d = _parse_iso_date(value) if isinstance(value, str) else None
+    return d.isoformat() if d is not None else value
+
+
 def reporting_period_bounds(start, end) -> tuple:
     """(start_date, end_date) of a reporting period as stored, each canonical or None
     (an open bound). DateRefused when a bound is not a date written YYYY-MM-DD, when the

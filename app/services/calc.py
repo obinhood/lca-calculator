@@ -1331,7 +1331,8 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         if include_financed is None:
             include_financed = len(all_positions) > 0
         if include_financed:
-            period_end = period.end_date if period is not None else None
+            from .dates import stored_day     # a kept legacy period end, as its day
+            period_end = stored_day(period.end_date) if period is not None else None
             as_of = financed_as_of or period_end
             pf = portfolio_financed(db, organisation_id,
                                     include_scope3=financed_include_scope3, as_of=as_of)
@@ -1405,7 +1406,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             include_removals = len(rem) > 0
         if include_removals:
             run.removals_lsrg_version = LSRG_VERSION      # the dimension WAS evaluated
-            rem_as_of = removals_as_of or (period.end_date if period is not None else None)
+            from .dates import stored_day     # a kept legacy period end, as its day
+            rem_as_of = removals_as_of or (stored_day(period.end_date) if period is not None
+                                           else None)
             included_rem = [r for r in rem
                             if rem_as_of is None or (r.as_of_date or "") <= rem_as_of]
             if rem and not included_rem:

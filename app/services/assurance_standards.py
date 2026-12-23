@@ -171,6 +171,7 @@ def run_period_start(db, run) -> Optional[str]:
     from ..models import ReportingPeriod
     if run is None or getattr(run, "reporting_period_id", None) is None:
         return None
+    from .dates import stored_day     # a kept legacy start ("20270115"), as its day
     period = db.query(ReportingPeriod).filter(
         ReportingPeriod.id == run.reporting_period_id).first()
-    return getattr(period, "start_date", None) if period else None
+    return stored_day(getattr(period, "start_date", None)) if period else None
