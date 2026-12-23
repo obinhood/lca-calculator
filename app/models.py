@@ -338,7 +338,10 @@ class EmissionFactor(Base):
         # the second of two calls that both looked first, so a portfolio is never split
         # across two identical factors. Partial: other sources reuse a version across
         # rows by design. NULL organisation_id rows are distinct, as in any unique index.
-        Index("uq_factor_pact_footprint", "organisation_id", "source", "version",
+        # On lower(version): a pf_id is a UUID, case-insensitive (RFC 4122), and every
+        # rule tying a factor to its footprint compares it so (pact_factor).
+        Index("uq_factor_pact_footprint", "organisation_id", "source",
+              text("lower(version)"),
               unique=True, sqlite_where=text("source = 'PACT'"),
               postgresql_where=text("source = 'PACT'")),
     )
@@ -1879,6 +1882,11 @@ class ProductFootprint(Base):
     __tablename__ = "product_footprints"
     __table_args__ = (
         UniqueConstraint("organisation_id", "pf_id", name="uq_pf_org_pfid"),
+        # One footprint per id WHATEVER ITS LETTER CASE: a pf_id is a UUID (RFC 4122,
+        # case-insensitive on input), and the import looks for it so. The constraint
+        # above compares bytes, so two imports of one id in two cases, in flight at once,
+        # stored two footprints. It stays because dropping it rebuilds the table on SQLite.
+        Index("uq_pf_org_lower_pfid", "organisation_id", text("lower(pf_id)"), unique=True),
         CheckConstraint("direction IN ('received','published')", name="ck_pf_direction"),
         CheckConstraint("status IN ('Active','Deprecated')", name="ck_pf_status"),
         CheckConstraint("declared_unit_amount > 0", name="ck_pf_declared_amount_pos"),

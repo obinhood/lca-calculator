@@ -330,10 +330,11 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
     try:
         db.flush()
     except IntegrityError:
-        # Stored by another request between the look above and this insert: the same
-        # document imported twice at once. UNIQUE(organisation_id, pf_id) refused this
-        # one, and it is answered as a re-import of what the other stored, as it would
-        # have been had it arrived second.
+        # Stored by another request between the look above and this insert: the same id
+        # imported twice at once, in the same letter case or another (RFC 4122; the index
+        # is on lower(pf_id), uq_pf_org_lower_pfid). The database refused this one, and it
+        # is answered as a re-import of what the other stored — idempotent, or 409 for
+        # different content — as it would have been had it arrived second.
         db.rollback()
         existing = _held()
         if existing is None:
