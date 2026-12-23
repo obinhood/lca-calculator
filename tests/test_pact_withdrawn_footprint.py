@@ -353,7 +353,10 @@ def test_every_caller_that_computes_a_run_releases_withdrawn_bindings_first():
     assert calls["release_withdrawn_bindings"] < calls["compute_co2e"], calls
     assert "_last_look" in calls, calls
     assert set(_callers("compute_current")) >= {
-        "app/main.py::run_calculation", "app/main.py::seed_demo_data"}
+        "app/main.py::run_calculation", "app/services/demo_seed.py::_load"}
+    # POST /demo/seed computes through that loader (services/demo_seed.load_sample_data).
+    assert "load_sample_data" in _callers("load_sample_data").get(
+        "app/main.py::seed_demo_data", {})
 
 
 # --- one rule, in Python and in SQL ---------------------------------------------------------

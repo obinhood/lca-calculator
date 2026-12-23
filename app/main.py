@@ -35,7 +35,7 @@ from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
 )
-from .reports.summary import summary
+from .reports.summary import RunNotFound, summary
 from .reports.secr import secr_report
 from .reports.sb253 import sb253_report
 from .reports.esrs_e1 import esrs_e1_report
@@ -121,6 +121,24 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+# Every handler is a plain `def`, which Starlette runs in a worker thread. An `async def`
+# handler runs ON the event loop, so its Session queries, pandas and JSON parsing held up
+# every other request on the worker: a 40,000-row upload stalled an unrelated GET for 27 s.
+# A handler that needs the raw body takes it from one of these instead, which only AWAIT
+# the request (tests/test_handlers_off_event_loop.py pins both rules).
+async def _request_body(request: Request) -> bytes:
+    """The raw request body, read on the loop so the handler can be a plain `def`."""
+    return await request.body()
+
+
+async def _request_form(request: Request) -> dict:
+    """The submitted form fields, or {} when the body is not a readable form."""
+    try:
+        return dict(await request.form())
+    except Exception:
+        return {}
 
 
 def _hash_key(key: str) -> str:
@@ -483,6 +501,16 @@ async def _on_http_exception(request: Request, exc: StarletteHTTPException):
     return JSONResponse(_error_body(exc.status_code, message, context=context),
                         status_code=exc.status_code,
                         headers=getattr(exc, "headers", None))
+
+
+@app.exception_handler(RunNotFound)
+async def _on_run_not_found(request: Request, exc: RunNotFound):
+    # Raised by the shared run resolver behind every report that takes a `run_id`, so
+    # each of them answers another tenant's run — and one that exists nowhere — with the
+    # one 404 `/runs/{id}/lineage` gives, instead of a 200 saying no run exists.
+    return await _on_http_exception(
+        request, StarletteHTTPException(status_code=404,
+                                        detail="run not found for this organisation"))
 
 
 @app.get("/healthz")
@@ -1017,9 +1045,9 @@ def who_am_i(principal: "Principal" = Depends(current_principal)):
 
 
 @app.post("/activities/upload_csv")
-async def upload_activities(file: UploadFile = File(...),
-                            principal: "Principal" = Depends(current_principal),
-                            db: Session = Depends(get_db)):
+def upload_activities(file: UploadFile = File(...),
+                      principal: "Principal" = Depends(current_principal),
+                      db: Session = Depends(get_db)):
     """Upload activity data. CSV: date,category,subcategory,description,quantity,unit,geo
     [,coverage_start,coverage_end].
 
@@ -1038,7 +1066,8 @@ async def upload_activities(file: UploadFile = File(...),
     breaks them is never stored without its window: the file is refused (400), nothing
     in it is stored, and `error.context.refusals` names each such row and why.
 
-    The same file uploaded twice is refused (409). Rows uploaded before windows were
+    The same file uploaded twice is refused (409), also when the two are in flight at
+    once: one stores the file and the other is refused. Rows uploaded before windows were
     read were stored without theirs; declare one with POST /activities/coverage_window,
     which takes `activity_ids` to give each row its own.
 
@@ -1046,10 +1075,11 @@ async def upload_activities(file: UploadFile = File(...),
     the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
     exactly as POST /activities/coverage_window would.
     """
+    from .database import lock_organisation
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
-    content = await file.read()
+    content = file.file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
@@ -1065,11 +1095,16 @@ async def upload_activities(file: UploadFile = File(...),
     # Idempotency: an identical file already ingested for this org would silently
     # double-count every activity in it on a retry/double-click.
     upload_hash = hashlib.sha256(content).hexdigest()
-    if db.query(ActivityRecord).filter(
-            ActivityRecord.organisation_id == org.id,
-            ActivityRecord.upload_hash == upload_hash).first():
-        raise HTTPException(status_code=409,
-                            detail="this exact file was already uploaded for this organisation")
+
+    def _refuse_if_already_uploaded():
+        if db.query(ActivityRecord).filter(
+                ActivityRecord.organisation_id == org.id,
+                ActivityRecord.upload_hash == upload_hash).first():
+            db.rollback()
+            raise HTTPException(status_code=409,
+                                detail="this exact file was already uploaded for this organisation")
+
+    _refuse_if_already_uploaded()      # a plain retry is refused before any row is built
 
     recs = []
     who, now = actor_fields(principal), _utcnow_iso()
@@ -1094,6 +1129,13 @@ async def upload_activities(file: UploadFile = File(...),
         ))
         if recs[-1].coverage_start and recs[-1].coverage_end:
             stamp_declaration(recs[-1], "coverage_window", who, now)
+    # The check and the insert are one step only under the organisation's lock. A
+    # double-click or a client retry has two identical uploads in flight at once, and
+    # each passed the check before either committed: the file was stored twice, on two
+    # workers and, once this handler left the event loop, on one. The second to take the
+    # lock waits for the first to commit, then finds its rows.
+    lock_organisation(db, org.id)
+    _refuse_if_already_uploaded()
     db.add_all(recs); db.commit()
 
     # Mapping policy (Gap 6): exact matches bind automatically; coarser matches
@@ -1184,65 +1226,16 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
 
     Relies on the demo emission-factor catalog (seeded at startup by scripts.init_db); the
     auto-mapper binds each activity to a factor exactly as an upload would.
+
+    All or nothing, in one transaction (services/demo_seed.load_sample_data): a step that
+    fails leaves the organisation with none of the sample and no run from it, and the
+    answer names the step (500), or the certificate another organisation holds (409).
     """
-    existing = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == org.id).count()
-    seeded = 0
-    if existing == 0:
-        recs = [ActivityRecord(
-            organisation_id=org.id, date=d, category=cat, subcategory=sub, description=desc,
-            quantity=float(qty), unit=unit, geo=geo, source_file="demo",
-            upload_hash="demo_seed", provenance="process")
-            for (d, cat, sub, desc, qty, unit, geo) in _DEMO_ACTIVITIES]
-        db.add_all(recs); db.commit()
-        seeded = len(recs)
-        from .services.pact_withdrawal import reproposable
-        try:
-            for a in db.query(ActivityRecord).filter(
-                    ActivityRecord.organisation_id == org.id,
-                    ActivityRecord.factor_id.is_(None),
-                    ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None]),
-                    reproposable()).all():
-                auto_map_activity(db, a)
-            db.commit()
-        except Exception:
-            db.rollback()
-
-    # Everything the demo used to omit: a reporting period, an hourly day with
-    # certificates, series keys, and a Scope 3 screen. Without them the demo showed a
-    # spend-and-energy calculator and none of the rest of the product — and since the
-    # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
-    # all refuse, which is a worse advert than no demo at all.
-    from .services.demo_seed import seed_all
-    # As POST /calculate/run: each run releases lines resting on a withdrawn PACT figure
-    # first, and looks again as it commits (services/pact_withdrawal.compute_current).
-    from .services.pact_withdrawal import WithdrawnMeanwhile, compute_current
+    from .services.demo_seed import SampleDataNotLoaded, load_sample_data
     try:
-        # Screen-then-compute, which is the realistic workflow: a first pass shows which
-        # Scope 3 categories actually carry lines, the screen is declared against that,
-        # and the final run freezes the screen. Guessing the set instead produced a
-        # category declared "included" with no lines — the demo shipping the defect the
-        # product exists to catch.
-        first_pass = compute_current(db, org.id, gwp_set="AR6")
-        extras = seed_all(db, org.id, run=first_pass)
-
-        # Always (re)compute so a run exists for the reports to read — now SCOPED to the
-        # demo reporting period, which is what every intensity ratio needs.
-        run = compute_current(db, org.id, gwp_set="AR6",
-                              reporting_period_id=extras["reporting_period"]["id"])
-    except WithdrawnMeanwhile as exc:
-        db.rollback()
-        _refuse(503, str(exc), withdrawn=exc.withdrawn)
-    return JSONResponse({
-        "seeded_activities": seeded,
-        "already_had_activities": existing > 0,
-        "run_id": run.id,
-        "total_co2e_kg": run.total_co2e,
-        "also_seeded": extras,
-        "next": "Open the Dashboard to see the run, then the Reports tab to generate "
-                "disclosures. Hourly Scope 2, period-over-period screening and the "
-                "Scope 3 screen now have data too.",
-    })
+        return JSONResponse(load_sample_data(db, org.id, _DEMO_ACTIVITIES))
+    except SampleDataNotLoaded as exc:
+        _refuse(exc.status, exc.message, **exc.context)
 
 
 @app.get("/mappings/review")
@@ -3402,6 +3395,10 @@ def get_mapping_audit(request: Request, activity_id: Optional[int] = None,
     from .services.mapping_audit import history_page, summary
     from .services.pagination import next_link_headers, page_block
     limit, offset = _page_args(limit, offset)
+    if activity_id is not None:
+        # Another tenant's activity is a 404, as on /mappings/audit/as_at — not an empty
+        # journal, which reads as "this activity was never mapped".
+        _get_own_activity(db, org, activity_id)
     page = history_page(db, org.id, activity_id, limit=limit, offset=offset)
     return JSONResponse({"summary": summary(db, org.id),
                          "page": page_block(page, limit, offset),
@@ -3458,9 +3455,10 @@ def register_crosswalk(from_scheme: str = Query(...), to_scheme: str = Query(...
 
 
 @app.post("/crosswalks/{crosswalk_id}/mappings")
-async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
-                                 _: None = Depends(require_admin),
-                                 db: Session = Depends(get_db)):
+def add_crosswalk_mappings(crosswalk_id: int,
+                           _: None = Depends(require_admin),
+                           db: Session = Depends(get_db),
+                           raw: bytes = Depends(_request_body)):
     """Add concordance rows. Body is a JSON array of
     {from_code, to_code, partial?, note?}.
 
@@ -3476,7 +3474,7 @@ async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
     from .services.crosswalk import add_mappings
     from .services.crosswalk_tenant import CrosswalkRefused
     try:
-        out = add_mappings(db, crosswalk_id, await _json_body(request))
+        out = add_mappings(db, crosswalk_id, _json_body(raw))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
     if out.get("reason"):
@@ -3484,10 +3482,10 @@ async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
     return JSONResponse(out)
 
 
-async def _json_body(request: Request):
+def _json_body(raw: bytes):
     """The parsed JSON body, or a 400."""
     try:
-        return _json.loads(await request.body())
+        return _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array")
 
@@ -3525,9 +3523,10 @@ def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
 
 
 @app.post("/crosswalks/own/{crosswalk_id}/mappings")
-async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
-                                     principal: "Principal" = Depends(current_principal),
-                                     db: Session = Depends(get_db)):
+def add_own_crosswalk_mappings(crosswalk_id: int,
+                               principal: "Principal" = Depends(current_principal),
+                               db: Session = Depends(get_db),
+                               raw: bytes = Depends(_request_body)):
     """Add rows to one of this organisation's own tables. Body is a JSON array of
     {from_code, to_code, partial?, note?}, at most 5,000 rows.
 
@@ -3543,7 +3542,7 @@ async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(add_own_mappings(
-            db, principal.org.id, crosswalk_id, await _json_body(request), actor=actor,
+            db, principal.org.id, crosswalk_id, _json_body(raw), actor=actor,
             actor_user_id=actor_user_id, now=_utcnow_iso()))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
@@ -3599,12 +3598,12 @@ def read_own_crosswalk(crosswalk_id: int, limit: Optional[int] = None,
 
 
 @app.post("/activities/crosswalk_chain")
-async def declare_crosswalk_chain(request: Request,
-                                  activity_ids: Optional[str] = None,
-                                  category: Optional[str] = None,
-                                  source_file: Optional[str] = None,
-                                  principal: "Principal" = Depends(current_principal),
-                                  db: Session = Depends(get_db)):
+def declare_crosswalk_chain(activity_ids: Optional[str] = None,
+                            category: Optional[str] = None,
+                            source_file: Optional[str] = None,
+                            principal: "Principal" = Depends(current_principal),
+                            db: Session = Depends(get_db),
+                            raw: bytes = Depends(_request_body)):
     """Declare the classification chain a set of activities was mapped through.
 
     Body is a JSON array of hops: {from_scheme, from_code, to_scheme,
@@ -3628,7 +3627,7 @@ async def declare_crosswalk_chain(request: Request,
     from .services.crosswalk import chain_uncertainty
     org = principal.org
     try:
-        hops = _json.loads(await request.body())
+        hops = _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array of hops")
     if not isinstance(hops, list) or not hops:
@@ -3691,14 +3690,14 @@ def resolve_crosswalk(from_scheme: str, from_code: str, to_scheme: str,
 
 
 @app.post("/crosswalks/chain")
-async def resolve_crosswalk_chain(request: Request,
-                                  org: Organisation = Depends(current_org),
-                                  db: Session = Depends(get_db)):
+def resolve_crosswalk_chain(org: Organisation = Depends(current_org),
+                            db: Session = Depends(get_db),
+                            raw: bytes = Depends(_request_body)):
     """Combine a chain of hops. Body is a JSON array of
     {from_scheme, from_code, to_scheme, table_version?}."""
     from .services.crosswalk import chain_uncertainty
     try:
-        hops = _json.loads(await request.body())
+        hops = _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array")
     if not isinstance(hops, list) or not hops:
@@ -3755,7 +3754,8 @@ def revoke_pact_client(client_id: str,
 
 
 @app.post("/auth/token")
-async def pact_token(request: Request, db: Session = Depends(get_db)):
+def pact_token(request: Request, db: Session = Depends(get_db),
+               form: dict = Depends(_request_form)):
     """OAuth2 client-credentials grant (PACT v3 section 5.5.1).
 
     Credentials arrive as HTTP Basic. The prose implies form fields named
@@ -3764,11 +3764,6 @@ async def pact_token(request: Request, db: Session = Depends(get_db)):
     a host reading the body alone fails immediately. Both are accepted.
     """
     from .services.pact_host import issue_token, parse_basic_auth
-    form = {}
-    try:
-        form = dict(await request.form())
-    except Exception:
-        pass
     if (form.get("grant_type") or "").strip() not in ("client_credentials", ""):
         return JSONResponse({"error": "unsupported_grant_type",
                              "error_description": "only client_credentials is supported"},
@@ -3909,7 +3904,8 @@ def pact_get_footprint(footprint_id: str, request: Request,
 
 
 @app.post("/3/events")
-async def pact_events(request: Request, db: Session = Depends(get_db)):
+def pact_events(request: Request, db: Session = Depends(get_db),
+                raw: bytes = Depends(_request_body)):
     """Events endpoint, CloudEvents structured content mode (PACT v3 section 5.8).
 
     WHAT A PARTNER CAN RELY ON — this description is what a partner integrates against.
@@ -4005,7 +4001,7 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
                   "media type application/cloudevents+json"),
             status_code=400)
     try:
-        body = _json.loads(await request.body())
+        body = _json.loads(raw)
     except ValueError:
         return JSONResponse(error("BadRequest", "event body is not valid JSON"),
                             status_code=400)
@@ -4243,9 +4239,9 @@ def declare_series_key(series_key: str = Query(...),
 
 
 @app.post("/bills/validate")
-async def validate_utility_bill(request: Request,
-                                provenance_tier: str = "text_layer",
-                                org: Organisation = Depends(current_org)):
+def validate_utility_bill(provenance_tier: str = "text_layer",
+                          org: Organisation = Depends(current_org),
+                          raw: bytes = Depends(_request_body)):
     """Validate a PARSED utility bill and return candidate activity rows.
 
     This is the validation half of bill extraction, and the half that is actually built:
@@ -4268,7 +4264,6 @@ async def validate_utility_bill(request: Request,
     if provenance_tier not in PROVENANCE_TIERS:
         raise HTTPException(status_code=400,
                             detail=f"provenance_tier must be one of {list(PROVENANCE_TIERS)}")
-    raw = await request.body()
     try:
         bill = _json.loads(raw or b"{}")
     except ValueError:
@@ -4317,7 +4312,12 @@ def get_series_screen_history(period_ids: str = Query(...),
                    "only one comparison")
     payloads = []
     for baseline, current in zip(ids, ids[1:]):
-        payloads.append(compare(db, org.id, current, baseline))
+        result = compare(db, org.id, current, baseline)
+        if result.get("status") == "period_not_found":
+            # As /reports/series_screen: a period that is not this tenant's is a 404, not
+            # a comparison filed as unavailable inside a 200.
+            raise HTTPException(status_code=404, detail=result["reason"])
+        payloads.append(result)
     out = classify_level_shifts(payloads)
     return {"period_ids": ids,
             "comparisons": payloads,
@@ -4473,11 +4473,12 @@ def get_screening_report(run_id: Optional[int] = None,
 # factor with primary data.
 
 @app.post("/pact/footprints/import")
-async def import_product_footprint(request: Request,
-                                   direction: str = "received",
-                                   source_url: Optional[str] = None,
-                                   org: Organisation = Depends(current_org),
-                                   db: Session = Depends(get_db)):
+def import_product_footprint(request: Request,
+                             direction: str = "received",
+                             source_url: Optional[str] = None,
+                             org: Organisation = Depends(current_org),
+                             db: Session = Depends(get_db),
+                             body: bytes = Depends(_request_body)):
     """Import a PACT v3 ProductFootprint document (JSON body).
 
     A non-conforming document is REFUSED with its errors, never stored and flagged:
@@ -4489,7 +4490,6 @@ async def import_product_footprint(request: Request,
     did not complete. Re-importing the identical document retries it.
     """
     from .services.pact_store import import_footprint
-    body = await request.body()
     result = import_footprint(db, org.id, body, direction=direction,
                               source_url=source_url,
                               event_source=f"//{request.url.netloc}/3/events")
@@ -4623,15 +4623,15 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
 
 
 @app.post("/pact/validate")
-async def validate_product_footprint(request: Request,
-                                     org: Organisation = Depends(current_org)):
+def validate_product_footprint(org: Organisation = Depends(current_org),
+                               raw: bytes = Depends(_request_body)):
     """Validate a document against the v3 spec WITHOUT storing it.
 
     Errors block an import; warnings do not. Useful before publishing one of your
     own footprints to a customer.
     """
     from .services.pact import parse_document, validate
-    doc, err = parse_document(await request.body())
+    doc, err = parse_document(raw)
     if err:
         raise HTTPException(status_code=400, detail=err)
     return JSONResponse(validate(doc))
@@ -4749,7 +4749,10 @@ def upload_hourly_load(file: UploadFile = File(...),
     `metering_point` and `grid_region` are stored as the text in the file: "007" is
     meter "007", "NA" is meter "NA" (and region "NA" Namibia), and a meter column with a
     blank cell does not turn "1001" into "1001.0". Only a blank metering_point cell
-    means the default meter; a placeholder grid_region ("N/A", "null") is missing.
+    means the default meter; a placeholder grid_region ("N/A", "null") is missing. A row
+    whose metering_point the meter register would refuse (over 1,024 characters, or a
+    control character) is rejected: load under it could never be checked against the
+    register.
     """
     from .services.csv_identifiers import read_csv_keeping_text, region_cell, text_cell
     from .services.hourly_load_store import store_csv_rows
@@ -5014,15 +5017,17 @@ def retire_hourly_meter(meter_id: int, active_to: Optional[str] = Query(None),
     the meter was active in still expects it, and a later one does not. Calling it again
     moves the day and returns the one it replaced (`previous_active_to`). Each call is a
     `retired` revision naming who made it. To un-retire, correct `active_to` to null
-    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409."""
+    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409, and so is one another
+    request changed after this one read it: nothing is changed."""
+    from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     actor, actor_user_id = actor_fields(principal)
     try:
-        return register.retire(db, principal.org.id, meter_id, active_to=active_to,
-                               actor=actor, actor_user_id=actor_user_id,
-                               now=_utcnow_iso())
+        return corrections.retire(db, principal.org.id, meter_id, active_to=active_to,
+                                  actor=actor, actor_user_id=actor_user_id,
+                                  now=_utcnow_iso())
     except register.RegisterRefused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
@@ -5056,7 +5061,7 @@ def correct_hourly_meter(meter_id: int, request: Request,
     Refused, changing nothing: nothing would change (400); the window inverts (400); the
     corrected point and entity are another live registration (409); the entity is not
     this organisation's (404); the meter is not this organisation's (404); the meter was
-    withdrawn (409).
+    withdrawn (409); another request changed the meter after this one read it (409).
 
     The hourly report is computed live, so a correction changes the report for every
     period the meter's days touch, past ones included. Each correction is a revision
@@ -5093,10 +5098,10 @@ def withdraw_hourly_meter(meter_id: int, request: Request,
     A withdrawn meter is in no period's register: no period expects it, and load under
     its point is judged as if it had never been registered. Its row stays, listed by GET
     /hourly/meters with `withdrawn_at` and `withdrawal_reason`, and so does its history.
-    Withdrawal is final (a second one, a correction or a retirement is 409), and the
-    meter holds no point: the same point and entity can be registered again. A meter
-    that existed and stopped is retired, not withdrawn. Same write gate as the other
-    hourly configuration writes.
+    Withdrawal is final (a second one, a correction or a retirement is 409, also when it
+    read the meter before the withdrawal), and the meter holds no point: the same point
+    and entity can be registered again. A meter that existed and stopped is retired, not
+    withdrawn. Same write gate as the other hourly configuration writes.
     """
     from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
@@ -5118,7 +5123,10 @@ def hourly_meter_history(meter_id: int, org: Organisation = Depends(current_org)
                          db: Session = Depends(get_db)):
     """Every recorded change to one meter registration, oldest first: registered,
     retired, corrected, withdrawn, each with who made it (`actor`, `actor_user_id`),
-    when, why, and each changed field before and after.
+    when (`at`) and each changed field before and after (`changes`). A correction or a
+    withdrawal also says why (`reason`), as it must. A registration or a retirement asks
+    for no reason: its `reason` is null, except a registration made by a Green Button
+    import, which names the import.
 
     A meter registered before the register kept a history has no `registered` revision:
     `history_complete` is false and `history_incomplete_reason` says what is missing,
@@ -5144,7 +5152,9 @@ def get_hourly_scope2(reporting_period_id: int, include_hours: bool = False,
     per meter, and every reason a certificate did not count. A PARALLEL method: the
     annual location and market figures on the run are untouched. A report with no load
     to score still checks the meter register for the period and names each registered
-    meter it expected; a period that cannot be scoped says `meter_set: null`.
+    meter it expected; one in which no registered meter was active and no meter has
+    load says `meter_set: "no_registered_meter_in_period"` (nothing was checked, so it
+    is never read as verified); a period that cannot be scoped says `meter_set: null`.
     """
     from .services.hourly_scope2 import match
     result = match(db, org.id, reporting_period_id)

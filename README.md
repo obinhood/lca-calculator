@@ -16,7 +16,7 @@ refused with a reason instead of estimated.
 | Framework registry | 42 entries — 24 `built`, 16 `partial`, 2 `reference` |
 | API | 179 endpoints over 53 ORM models |
 | Engine | 40,000+ lines of Python across 100+ modules |
-| Tests | 3,300+, including property-based (Hypothesis) and calculation oracles |
+| Tests | 3,400+, including property-based (Hypothesis) and calculation oracles |
 
 `GET /frameworks` is the authoritative inventory and each entry states its own
 `platform_support` level. `partial` means partial — the guidance says what is not
@@ -78,8 +78,10 @@ produced.
   incomplete). The report reads the register as it stands now, so a correction
   changes past periods too, and `hour_coverage.meter_register` says when the
   register last changed. A report with no load to score still names every
-  registered meter it expected; a period with no hours (not found, no usable
-  dates) says `meter_set: null`, which cannot be judged. A Green Button import
+  registered meter it expected; one in which no registered meter was active says
+  `meter_set: "no_registered_meter_in_period"`, never verified over zero meters;
+  a period with no hours (not found, no usable dates) says `meter_set: null`,
+  which cannot be judged. A Green Button import
   reports where each metering point it stored stands in the register
   (registered, registered for other dates, or not registered; a withdrawn
   meter is not registered), names an unregistered one exactly as stored, and
