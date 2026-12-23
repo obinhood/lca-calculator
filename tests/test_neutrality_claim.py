@@ -271,3 +271,28 @@ def test_the_not_neutral_warning_shows_the_residual_the_payload_states(api):
     assert n["residual_tco2e"] == pytest.approx(1e-7, rel=1e-3)
     w = next(x for x in n["claim_warnings"] if x.startswith("NOT neutral"))
     assert f"{n['residual_tco2e']} tCO2e" in w, w
+
+
+@pytest.mark.parametrize("kwh", [0, 10_000], ids=["zero_bill", "control"])
+def test_a_footprint_of_zero_quantity_records_carries_no_claim(api, kwh):
+    """A period whose only record is a 0 kWh bill. Ingest keeps it and asks for it to be
+    verified; the run computes it as a measured 0.0 — and a neutrality claim over that
+    was 'neutral' and supportable with nothing measured to neutralise, as was a removals
+    statement netting removals against it. The control is the same bill at 10,000 kWh."""
+    o = api.org(f"ZeroQty{kwh}")
+    fy = o.period(*FY25)
+    up = o.upload([("2025-06-01", "electricity", "", kwh, "kWh", "GB")])
+    run = o.run(fy)
+    n = o.get("/reports/neutrality", run_id=run)
+    rm = o.get("/reports/removals", run_id=run)
+    if kwh:
+        assert n["gross_tco2e"] == pytest.approx(10_000 * 0.170 / 1000)    # 1.7 t
+        assert n["disclosure_ready"] is True, n["blockers"]
+        assert rm["disclosure_ready"] is True, rm["blockers"]
+        return
+    assert any("Zero quantities" in i for i in up["issues"]), up["issues"]
+    assert n["gross_tco2e"] == 0.0, "a measured zero is still a figure"
+    assert n["claim_supportable"] is False and n["disclosure_ready"] is False
+    assert any("ZERO quantity" in b for b in n["blockers"]), n["blockers"]
+    assert rm["disclosure_ready"] is False
+    assert any("ZERO quantity" in b for b in rm["blockers"]), rm["blockers"]

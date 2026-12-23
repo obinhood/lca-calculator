@@ -16,6 +16,8 @@ once answered "yes" by default:
     are part of the gross, through the same component and Category 15 guard the SBTi
     trajectory uses (services.sbti._financed_component). A bank's portfolio was left out.
   * the credits — a credit whose vintage is after the claim period cannot compensate it.
+  * something measured — a footprint whose every record is a zero quantity is a measured
+    0.0, and a claim over it neutralises nothing (`run_integrity.zero_quantity_gate`).
 
 When the inventory, the period or the financed component fails, the gross is UNKNOWN:
 `gross_tco2e`, `residual_tco2e` and `neutral` are null with the reasons in `blockers`,
@@ -35,7 +37,7 @@ from sqlalchemy.orm import Session
 from ..models import CarbonCredit, CalculationRun
 from .calc import _parse_iso_date
 from .comparability import period_info, period_scope_gate
-from .run_integrity import run_integrity_gate
+from .run_integrity import run_integrity_gate, zero_quantity_gate
 
 FRAMEWORK = "ISO 14068-1 carbon neutrality"
 
@@ -175,6 +177,11 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     run_total_kg = (run.total_co2e if basis == "location" else run.total_co2e_market) or 0.0
     gross_t = ((run_total_kg + (financed_kg or 0.0)) / 1000.0
                if gross_determinable else None)
+    # A measured 0.0 stays a figure — the arithmetic below is intact — but a claim to
+    # have neutralised it needs something to have been measured.
+    _zero = zero_quantity_gate(db, run, label="reporting", quantity="the neutrality claim")
+    if _zero:
+        blockers.append(_zero)
 
     # A market-basis neutrality claim rests on total_co2e_market, which is exactly the
     # figure the Scope 2 residual-mix gate polices. Without this, an ISO 14068 claim could

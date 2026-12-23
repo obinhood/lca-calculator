@@ -35,14 +35,21 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
     superseded figures; a partial run's statement was ready at 1,840 kg against a true
     3,540 kg. The frameworks that fold these removal blockers into their own list (ESRS
     E1, ISSB S2) ask the run's integrity themselves, so they leave it False.
+
+    And the gross must have measured something: a run whose every record is a zero
+    quantity computes a 0.0 gross, and a net after removals stated against it is a claim
+    over nothing measured (`run_integrity.zero_quantity_gate`).
     """
     g = _removal_gates(db, run)
     if not statement:
         return g
-    from .run_integrity import run_integrity_gate
+    from .run_integrity import run_integrity_gate, zero_quantity_gate
     integrity = run_integrity_gate(db, run, label="reporting",
                                    quantity="the removals statement", select="run_id")
-    return {**g, "blockers": integrity + list(g.get("blockers", [])),
+    zero = zero_quantity_gate(db, run, label="reporting",
+                              quantity="the removals statement")
+    return {**g, "blockers": integrity + ([zero] if zero else [])
+            + list(g.get("blockers", [])),
             "run_integrity_blockers": integrity}
 
 

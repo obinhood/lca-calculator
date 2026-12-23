@@ -117,6 +117,41 @@ def empty_run_gate(run, *, label: str, quantity: str) -> Optional[str]:
     return None
 
 
+def zero_quantity_gate(db: Session, run, *, label: str, quantity: str) -> Optional[str]:
+    """Why a run whose EVERY computed line recorded a zero quantity cannot carry a claim.
+
+    Ingest keeps a 0 kWh row and asks for it to be verified as a real zero-consumption
+    record (services.qa); the run computes it as 0 kg and counts it as computed, so the
+    completeness and empty-run gates both pass. The 0.0 total is still a figure, and is
+    published as one. What it cannot carry is a CLAIM — "neutral", a net after removals —
+    which would then rest on nothing having been measured. Not part of
+    `run_integrity_gate`: a vacant site's genuine zero is a fact about the period, and
+    only a claim made over it needs something measured to make.
+
+    A line with no recorded quantity (a run frozen before the field) is not a zero, so it
+    never trips the gate.
+    """
+    from .frozen import parse_detail
+    # A zero quantity computes a zero line, so a run with any non-zero total has a
+    # non-zero quantity somewhere: answered without reading every frozen line.
+    if (run.total_co2e or 0.0) != 0.0 or (run.total_co2e_market or 0.0) != 0.0:
+        return None
+    rows = (db.query(EmissionLineItem.details)
+            .filter(EmissionLineItem.run_id == run.id).all())
+    if not rows:
+        return None                       # no computed line: the empty-run gate's answer
+    recorded = [parse_detail(d).get("quantity_as_recorded") for (d,) in rows]
+    if not all(isinstance(q, (int, float)) and q == 0 for q in recorded):
+        return None
+    n = int(run.mapped or 0)
+    return (f"every activity the {label} run computed ({n} of {n}) recorded a ZERO "
+            f"quantity — ingest keeps such a row and asks for it to be verified as a real "
+            f"zero-consumption record, so the run's 0 kg total is the sum of those zeros, "
+            f"not a measured footprint, and {quantity} would rest on nothing having been "
+            f"measured. Correct the quantities and recompute the run; if the zeros are "
+            f"real, the period has no emissions for {quantity} to address")
+
+
 def recompute_remedy(db: Session, run, *, select: Optional[str] = None) -> str:
     """The step that replaces `run` with a run describing its data today — as a call a
     client can make, never "recompute" alone.
