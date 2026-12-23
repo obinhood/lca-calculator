@@ -179,8 +179,10 @@ RAW_BODIES = {
         "rows of from_code, to_code, partial and note (crosswalk_tenant.ROW_KEYS, any other "
         "key refused): codes, not records; the table is the path's crosswalk_id",
     ("POST", "/activities/crosswalk_chain"):
-        "hops of scheme, code, table_version and factor_source (crosswalk_chain.HOP_*_KEYS, "
-        "nothing else kept): codes, not records; the activities are the query's activity_ids",
+        "hops of scheme, code, table_version and factor_source (crosswalk_chain.HOP_*_KEYS), "
+        "the only keys any reader takes: codes, not records, resolved against the tables "
+        "this organisation may read. Any other key, an id included, is stored as sent and "
+        "never read; the activities are the query's activity_ids",
     ("POST", "/pact/footprints/import"):
         "a supplier's PACT ProductFootprint: its id, precedingPfIds, companyIds and "
         "productIds are PACT identifiers, and the footprints it supersedes are looked for "
@@ -435,3 +437,39 @@ def test_each_write_takes_its_own_tenants_id(env):
             if not 200 <= r.status_code < 300 or _snapshot(path) == before:
                 failures.append(f"{method} {path_t}: {r.status_code} {r.text[:150]}")
     assert failures == [], "\n".join(failures)
+
+
+def test_a_hop_key_no_reader_takes_is_never_read_and_its_reason_says_so(env):
+    """RAW_BODIES says what POST /activities/crosswalk_chain does with a hop key no reader
+    takes, asked here with keys naming tenant A's records, sent by B. Stored, such a key
+    must be stored as sent and never read: B is answered exactly as for the chain without
+    it, and B's next run freezes the same line. Refused, nothing is written. Either way the
+    reason says which, so it is true of the declaration it sits beside."""
+    plain = [{"from_scheme": "CHART_OF_ACCOUNTS", "from_code": "6100", "to_scheme": "UNSPSC"}]
+    foreign = [{**plain[0], "activity_id": env.a.activity, "crosswalk_id": env.a.crosswalk,
+                "table_id": env.a.crosswalk, "organisation_id": env.a.org_id}]
+    seen = []
+    for hops in (plain, foreign):
+        with env.fresh() as (c, path):
+            before = _snapshot(path)
+            r = c.post("/activities/crosswalk_chain", headers=env.b.hdr, json=hops,
+                       params={"activity_ids": str(env.b.activity)})
+            wrote = _snapshot(path) != before
+            with closing(sqlite3.connect(path)) as db:
+                stored = db.execute("SELECT crosswalk_chain FROM activities WHERE id = ?",
+                                    (env.b.activity,)).fetchone()[0]
+            run = c.post("/calculate/run", headers=env.b.hdr).json()["run"]["id"]
+            line = next(li["detail"]["crosswalk"] for li in c.get(
+                f"/runs/{run}/lineage", headers=env.b.hdr).json()["line_items"]
+                if li["activity"]["id"] == env.b.activity)
+            seen.append((r, wrote, stored, line))
+    (p, p_wrote, p_stored, p_line), (f, f_wrote, f_stored, f_line) = seen
+    assert (p.status_code, p_wrote, json.loads(p_stored)) == (200, True, plain), p.text
+    reason = RAW_BODIES[("POST", "/activities/crosswalk_chain")]
+    if f.status_code == 400:
+        assert (f_wrote, f_stored) == (False, None), f.text
+        assert "refused" in reason, reason
+    else:
+        assert (f.status_code, f.json()) == (200, p.json()), f.text
+        assert json.loads(f_stored) == foreign and f_line == p_line, (f_stored, f_line)
+        assert "stored as sent and never read" in reason, reason
