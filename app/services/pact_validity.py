@@ -29,9 +29,10 @@ zone names no one instant, so it is refused as well. A STORED bound is evidence 
 read whenever its text determines an instant: an offset written +hhmm or +hh determines one
 just as +hh:mm does. A bound that does not (no zone, a date alone, not a date) is
 UNDETERMINED. A footprint matches a date filter only when its validity is shown to satisfy
-it, so one whose bound the filter needs is undetermined matches none of them; with no date
-filter it is served as always. Unknown is not a yes: handed to a partner who asked for the
-footprints valid today, it would be used as one.
+it, so it matches no filter that needs a bound it cannot determine (validOn needs both,
+validAfter the start, validBefore the end); with no date filter it is served as always.
+Unknown is not a yes: handed to a partner who asked for the footprints valid today, it
+would be used as one.
 
 ONE BOUND GIVEN ALONE. Section 7.3 says what applies when neither is given, and bounds what
 may be given (a start no earlier than referencePeriodEnd, an end no later than three years

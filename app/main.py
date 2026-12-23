@@ -4086,9 +4086,10 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
     3339: `2027-01-01T00:00:00Z`, a `+` sent as `%2B`), compared as instants as section
     5.6.3 defines them: start <= validOn <= end, start > validAfter, end < validBefore. The
     validity period is validityPeriodStart to validityPeriodEnd, or the 3 years from
-    referencePeriodEnd where none is given (section 7.3); a footprint whose stored period
-    names no instant matches no date filter. Any other value, or one given twice, is `400`
-    `BadRequest` naming it. A RequestCreatedEvent's date filters are matched the same way.
+    referencePeriodEnd where none is given (section 7.3); a footprint matches no date filter
+    that needs a bound its stored period does not determine. Any other value, or one given
+    twice, is `400` `BadRequest` naming it. A RequestCreatedEvent's date filters are matched
+    the same way.
     """
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token, served_document,
