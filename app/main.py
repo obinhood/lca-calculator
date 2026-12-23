@@ -3585,7 +3585,8 @@ async def declare_crosswalk_chain(request: Request,
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
-    from .services.crosswalk import MalformedChain, chain_uncertainty, check_chain
+    from .services.crosswalk import chain_uncertainty
+    from .services.crosswalk_chain import MalformedChain, check_chain
     org = principal.org
     try:
         hops = _json.loads(await request.body())
@@ -3662,7 +3663,8 @@ async def resolve_crosswalk_chain(request: Request,
     """Combine a chain of hops. Body is a JSON array of
     {from_scheme, from_code, to_scheme, table_version?}. A malformed hop is 400 naming
     its index and key, as at declaration."""
-    from .services.crosswalk import MalformedChain, chain_uncertainty
+    from .services.crosswalk import chain_uncertainty
+    from .services.crosswalk_chain import MalformedChain
     try:
         hops = _json.loads(await request.body())
     except ValueError:
