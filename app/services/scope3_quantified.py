@@ -10,10 +10,12 @@ status as the answer:
   * boundary B8 asks for the residual a boundary excludes to be "declared and
     quantified" in Scope 3, and was cleared by the declaration alone.
 
-Cat 15 is quantified by what the run froze for it: financed lines, or a financed figure
-(`financed_co2e`, set only when the run evaluated financed emissions). Any category,
-Cat 15 included, is quantified by a frozen location line attributed to it. Only what the
-run froze is read, so a filed run is judged the same way years later.
+Cat 15 is quantified by the financed lines the run froze, one per PCAF position. The
+financed figure alone is not enough: a run computed with include_financed=true over an
+organisation that holds no position freezes `financed_co2e` = 0.0 with no line, a sum
+over nothing, and counting it let Cat 15 stand as included at 0.0 and cleared B8. Any
+category, Cat 15 included, is quantified by a frozen location line attributed to it. Only
+what the run froze is read, so a filed run is judged the same way years later.
 """
 from sqlalchemy.orm import Session
 
@@ -21,12 +23,14 @@ from ..models import EmissionLineItem, RunFinancedLine
 from .frozen import parse_detail
 
 
+def financed_lines(db: Session, run) -> int:
+    """How many PCAF financed lines the run froze into Cat 15 (one per position)."""
+    return db.query(RunFinancedLine).filter(RunFinancedLine.run_id == run.id).count()
+
+
 def financed_frozen(db: Session, run) -> bool:
-    """True when the run froze Cat 15 financed emissions: a figure, or financed lines."""
-    if run.financed_co2e is not None:
-        return True
-    return db.query(RunFinancedLine.id).filter(
-        RunFinancedLine.run_id == run.id).first() is not None
+    """True when the run froze at least one financed line into Cat 15."""
+    return financed_lines(db, run) > 0
 
 
 def quantified_categories(db: Session, run) -> set:

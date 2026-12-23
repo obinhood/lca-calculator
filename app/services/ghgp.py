@@ -171,7 +171,7 @@ def materiality_denominator(db, run, decls: dict, lines_by_cat: dict) -> dict:
     ``tco2e`` is None exactly when the denominator cannot be determined, which is a
     refusal (``cannot_determine``), never a zero and never a pass.
     """
-    from ..models import EmissionLineItem, RunFinancedLine
+    from ..models import EmissionLineItem
 
     # Scope 1 / Scope 2 from the run's OWN frozen line scopes — not the live activity,
     # whose category (and so whose derived scope) a preparer can edit after filing.
@@ -187,8 +187,8 @@ def materiality_denominator(db, run, decls: dict, lines_by_cat: dict) -> dict:
     total = terms["scope1_tco2e"] + terms["scope2_location_tco2e"]
     per_cat, unresolved = {}, []
 
-    _n_financed = db.query(RunFinancedLine).filter(
-        RunFinancedLine.run_id == run.id).count()
+    from .scope3_quantified import financed_lines
+    _n_financed = financed_lines(db, run)
 
     for c in CATEGORIES:
         d = decls.get(c)
@@ -840,8 +840,8 @@ def scope3_completeness(db: Session, run) -> dict:
     _mat_den = materiality_denominator(db, run, decls, lines_by_cat)
     _mat_untestable: list = []
     # Cat 15 is carried by PCAF financed lines rather than emission lines, so it is
-    # quantified by those or by a frozen financed figure, never by its status alone.
-    from .scope3_quantified import financed_frozen
+    # quantified by those, never by its status or by a financed sum over no position.
+    from .scope3_quantified import financed_frozen, financed_lines
     _cat15_financed = financed_frozen(db, run)
 
     for c in CATEGORIES:
@@ -956,7 +956,7 @@ def scope3_completeness(db: Session, run) -> dict:
         if d.status == "included" and not n_lines and not (c == 15 and _cat15_financed):
             blockers.append(f"category {c} declared INCLUDED but the run contains no emission "
                             f"lines in it"
-                            + (" and froze no financed emissions" if c == 15 else ""))
+                            + (" and froze no financed position" if c == 15 else ""))
         if d.status == "included" and is_boilerplate(d.method_description):
             blockers.append(f"category {c} declared INCLUDED without a method_description "
                             f"(ESRS AR 46(h))")
@@ -1153,11 +1153,10 @@ def scope3_completeness(db: Session, run) -> dict:
                             "recompute so the filed statement is the one you screened")
 
     # --- Category 15: PCAF financed emissions (frozen onto the run) ---
-    from ..models import FinancedPosition, RunFinancedLine
+    from ..models import FinancedPosition
     from ..services.calc import (_financed_fingerprint, financed_included_positions,
                                  FINANCED_FINGERPRINT_VERSION)
-    n_financed_lines = db.query(RunFinancedLine).filter(
-        RunFinancedLine.run_id == run.id).count()
+    n_financed_lines = financed_lines(db, run)
     # B13 — the run holds BOTH activity-derived Cat-15 lines and PCAF financed lines.
     # The platform refuses to sum them (an equity-stake activity and a loan book are
     # different accounting; investee-vs-own double counting is out of reach).

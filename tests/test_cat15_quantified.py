@@ -25,7 +25,8 @@ EMPTY = "declared INCLUDED but the run contains no emission lines in it"
 B8 = "kgCO2e were EXCLUDED from the inventory"
 
 
-def _org(api, name, cat15=None, position=None, associate=False):  # noqa: F811
+def _org(api, name, cat15=None, position=None, associate=False,  # noqa: F811
+         exposure=None):
     org = api.org(name)
     org.consolidate()
     rows = [("2025-03-15", "electricity", "", "site electricity", 10000, "kWh", "GB"),
@@ -48,12 +49,13 @@ def _org(api, name, cat15=None, position=None, associate=False):  # noqa: F811
     p = org.period()
     org.screen(p, included=(6,) + ((cat15,) if cat15 else ()))
     params = {"reporting_period_id": p}
-    if position:
+    if position or exposure:
         # IFRS S2 B62 asks for the share of gross exposure covered: the book is this one
-        # position, so all of it.
+        # position, so all of it (or the exposure given, over no position at all).
         org.ok(org.post("/scope3/declarations", {"method_description": METHOD},
                         reporting_period_id=p, category=15, status="included",
-                        gross_exposure_total=position[1], gross_exposure_currency="GBP"))
+                        gross_exposure_total=position[1] if position else exposure,
+                        gross_exposure_currency="GBP"))
         params["include_financed"] = "true"
     run = org.ok(org.post("/calculate/run", **params))["run"]["id"]
     return org, run
@@ -77,7 +79,7 @@ def test_an_empty_included_category_15_is_refused_like_any_other(api):  # noqa: 
     assert issb["ghg_emissions_tco2e"]["scope3_cat15_financed"] is None
     mine = [b for b in issb["blockers"] if b.startswith(f"category 15 {EMPTY}")]
     assert mine, issb["blockers"]
-    assert "froze no financed emissions" in mine[0]
+    assert "froze no financed position" in mine[0]
     assert issb["disclosure_ready"] is False
     assert inv["disclosure_ready"] is False
     assert mine[0] in inv["blockers"]
@@ -121,3 +123,34 @@ def test_b8_wants_the_excluded_residual_quantified_not_only_declared(api):  # no
     assert held["ghg_emissions_tco2e"]["scope3_cat15_financed"]["tco2e"] == pytest.approx(
         0.3 * 5.352)
     assert _b8(held) == [], held["blockers"]
+
+
+def test_a_financed_figure_summed_over_no_position_quantifies_nothing(api):  # noqa: F811
+    """include_financed=true over an organisation that holds no position evaluates the
+    portfolio and freezes financed_co2e = 0.0 with no financed line: a sum over nothing.
+    Counted as a figure, it let Cat 15 stand as included at 0.0 in IFRS S2, the Scope 3
+    inventory and SB 253, all ready, and it cleared B8, so the associate's 5,352 kg
+    (2,000 L x 2.676, excluded under operational control) appeared nowhere: the audited
+    failure, reached through one documented parameter."""
+    org, run = _org(api, "NoBook", cat15=15, associate=True, exposure=1_000_000)
+    issb = org.report("issb_s2", run_id=run)
+    inv = org.report("scope3_inventory", run_id=run)
+    sb = org.report("sb253", run_id=run, assurance_level="limited")
+    # The run did evaluate financed emissions, over zero positions.
+    f = issb["ghg_emissions_tco2e"]["scope3_cat15_financed"]
+    assert (f["tco2e"], f["positions"]) == (0.0, 0), f
+    assert inv["scope3"]["categories"]["15"]["line_count"] == 0
+    empty = (f"category 15 {EMPTY} and froze no financed position")
+    b8 = ("5352.0 kgCO2e were EXCLUDED from the inventory by the operational_control "
+          "boundary")
+    for name, r, ready in (("issb_s2", issb, "disclosure_ready"),
+                           ("scope3_inventory", inv, "disclosure_ready"),
+                           ("sb253", sb, "filing_ready")):
+        assert empty in r["blockers"], (name, r["blockers"])
+        mine = _b8(r)
+        assert len(mine) == 1 and mine[0].startswith(b8), (name, mine)
+        assert mine[0].endswith("; category [15] is declared included but this run holds "
+                                "nothing in it"), (name, mine)
+        assert r[ready] is False, name
+    # Nothing else holds IFRS S2 back: these two are the whole refusal.
+    assert sorted(issb["blockers"]) == sorted([empty, _b8(issb)[0]]), issb["blockers"]
