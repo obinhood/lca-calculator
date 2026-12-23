@@ -47,6 +47,19 @@ quietly swallowed.
 Rows where DESNZ publishes no per-gas lines at all (material use, waste, hotel
 stays) likewise stay aggregate-only. That is faithful: the vintage is genuinely
 baked in, and the engine says so.
+
+BIOGENIC CO2 — THE 'OUTSIDE OF SCOPES' ROWS
+-------------------------------------------
+DESNZ publishes a biomass fuel, biofuel or biogas twice: a Scope 1 row whose CO2 line
+is zero (its CH4 and N2O are in scope) and an 'Outside of scopes' row carrying the
+biogenic CO2 the fuel releases when burned, which is reported SEPARATELY from the
+scopes and never netted into them. That row is a figure OF its fuel, so it becomes the
+``kg_co2_biogenic`` of every in-scope row of the same fuel and unit (Level 2-4, Column
+Text and UOM) that prices burning it: a Scope 1 row, or a tank-to-wheel row. It never
+lands on an upstream row (WTT, T&D, materials): their figures stop before the burn. And it
+is never loaded as a factor of its own, which a line could be bound to and priced INSIDE
+the scopes. An outside-of-scopes row matching no such in-scope row is not loaded at all;
+its fuel's rows then carry no biogenic figure and leave a run's pool NOT DETERMINED.
 """
 import csv
 import io
@@ -296,6 +309,20 @@ def _recover_masses(per_gas: Dict[str, Tuple[float, int]], total: float,
     return masses, residual
 
 
+def _outside_of_scopes(scope: str, level1: str) -> bool:
+    return any((v or "").strip().lower().startswith("outside of scope") for v in (scope, level1))
+
+
+def _fuel_key(key: tuple) -> tuple:
+    """(Level 2, Level 3, Level 4, Column Text, UOM): one fuel in one unit, across tables."""
+    return tuple((v or "").strip().lower() for v in key[2:])
+
+
+def _burns_the_fuel(scope: str, boundary: Optional[str]) -> bool:
+    """True for an in-scope row that prices BURNING its fuel (where biogenic CO2 is released)."""
+    return (scope or "").strip().lower() == "scope 1" or boundary in ("combustion", "ttw")
+
+
 def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
                          geography: str = "GB") -> List[FactorRow]:
     reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
@@ -336,8 +363,21 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
         else:
             g["gases"].setdefault(kind, (value, _decimals(raw)))
 
+    # The biogenic CO2 each 'Outside of scopes' row publishes, by fuel and unit. CO2 has a
+    # GWP of 1 in every set, so its kg CO2e IS the kg of biogenic CO2.
+    biogenic: Dict[tuple, float] = {}
+    for key, g in groups.items():
+        if not _outside_of_scopes(key[0], key[1]):
+            continue
+        co2_line = g["gases"].get("CO2")
+        figure = g["total"] if g["total"] is not None else (co2_line[0] if co2_line else None)
+        if figure is not None:
+            biogenic.setdefault(_fuel_key(key), figure)
+
     rows: List[FactorRow] = []
     for key, g in groups.items():
+        if _outside_of_scopes(key[0], key[1]):
+            continue
         if g["total"] is None:
             # Per-gas lines with no published total: nothing to reconcile against, so
             # the masses cannot be confirmed complete. Skipped rather than trusted.
@@ -360,10 +400,13 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
             if rgas is not None:
                 gas_masses = _refrigerant_mass(g["total"], g["total_dp"], rgas) or {}
 
+        boundary = _derive_boundary(r.get("Scope"), r.get("Level 1"), r.get("Level 2"))
         rows.append(FactorRow(
             category=category or "uncategorised", subcategory=subcategory,
             unit=unit, value=g["total"], geography=geography,
             year=year, gas_masses=gas_masses,
+            kg_co2_biogenic=(biogenic.get(_fuel_key(key))
+                             if _burns_the_fuel(r.get("Scope"), boundary) else None),
             # The aggregate `value` remains the AR5-weighted published total, so a
             # row that could NOT be decomposed is still vintage-checked honestly.
             # Where masses were recovered, calc applies the requested set to them and
@@ -372,6 +415,5 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
             kg_co2=(masses or {}).get("CO2"),
             kg_ch4=(masses or {}).get("CH4"),
             kg_n2o=(masses or {}).get("N2O"),
-            lca_boundary=_derive_boundary(r.get("Scope"), r.get("Level 1"),
-                                          r.get("Level 2"))))
+            lca_boundary=boundary))
     return rows

@@ -143,6 +143,10 @@ class FactorRow:
     # dict means "this source published no other gases"; it is not interchangeable
     # with a gas mapped to 0.0, which means "published, and zero".
     gas_masses: Dict[str, float] = field(default_factory=dict)
+    # Biogenic CO2, kg per activity unit: reported SEPARATELY from the scopes (ISO 14067)
+    # and never part of ``value``. None means the source published none, which for a
+    # biogenic fuel leaves a run's pool NOT DETERMINED (services/biogenic), never 0.
+    kg_co2_biogenic: Optional[float] = None
 
 
 def load_factors(session: Session, rows: List[FactorRow], source: str, version: str,
@@ -167,7 +171,9 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
     Those are validated on the SAME fail-closed principle as ``value``: an unknown
     gas identity, or a non-finite/negative mass, skips the whole row rather than
     loading a factor whose F-gas component would silently evaluate to zero or net a
-    removal into the gross total.
+    removal into the gross total. A row's ``kg_co2_biogenic`` is checked the same way:
+    a non-finite or negative figure skips the row rather than poisoning the separate pool
+    or netting an uptake into it.
     """
     import math
     refuse_reserved_source(source)
@@ -177,6 +183,10 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
             skipped += 1
             continue
         if not _gas_masses_ok(r.gas_masses):
+            skipped += 1
+            continue
+        if r.kg_co2_biogenic is not None and (not math.isfinite(r.kg_co2_biogenic)
+                                              or r.kg_co2_biogenic < 0):
             skipped += 1
             continue
         accepted.append(r)
@@ -205,7 +215,8 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
             category=r.category, subcategory=r.subcategory, unit=r.unit,
             gwp_set=r.gwp_set, value=r.value, kg_co2=r.kg_co2, kg_ch4=r.kg_ch4,
             kg_n2o=r.kg_n2o, ch4_origin=r.ch4_origin, method_type=r.method_type,
-            lca_boundary=r.lca_boundary, base_year=r.base_year, price_basis=r.price_basis)
+            lca_boundary=r.lca_boundary, base_year=r.base_year, price_basis=r.price_basis,
+            kg_co2_biogenic=r.kg_co2_biogenic)
         for gas, kg in (r.gas_masses or {}).items():
             ef.gas_masses.append(FactorGasMass(gas=gas, kg_per_unit=float(kg)))
         if target is not None:
