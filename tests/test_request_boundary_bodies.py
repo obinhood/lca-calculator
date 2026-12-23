@@ -79,11 +79,11 @@ def test_malformed_json_from_a_caller_who_may_call_is_still_refused(env):
     for op in operations():
         if not op.json_body or op.credential not in ("tenant", "admin") or op.raw_body:
             continue
-        r = _send(env, op, env.every(), MALFORMED)
+        r = _send(env, op, env.every(op), MALFORMED)
         fields = (r.json().get("error") or {}).get("fields") or []
         if r.status_code != 422 or [f["type"] for f in fields] != ["json_invalid"]:
             failures.append(f"{op.method} {op.path}: {r.status_code} {r.text[:120]}")
-        r = _send(env, op, env.every(), NOT_TEXT)
+        r = _send(env, op, env.every(op), NOT_TEXT)
         if r.status_code != 400 or "error parsing the body" not in r.text:
             failures.append(f"{op.method} {op.path} [not text]: {r.status_code} {r.text[:120]}")
     assert failures == [], "\n".join(failures)
@@ -130,7 +130,7 @@ def test_a_body_on_a_route_that_reads_none_is_refused_not_dropped(env):
         if op.reads_body:
             continue
         asked += 1
-        r = _send(env, op, env.every(), json.dumps({"probe": 1}).encode())
+        r = _send(env, op, env.every(op), json.dumps({"probe": 1}).encode())
         status, message, _ = refusal(r)
         own = op.method == "GET" and op.path in REFUSE_THEIR_OWN_BODY
         if status != 400 or ("reads no request body" not in message and not own):
@@ -196,7 +196,7 @@ def test_every_route_taking_its_body_undecoded_refuses_one_that_is_not_json(env)
             continue
         for ctype in NOT_JSON:
             asked += 1
-            r = _send(env, op, env.every(), b'{"probe": 1}', ctype=ctype)
+            r = _send(env, op, env.every(op), b'{"probe": 1}', ctype=ctype)
             status, message, _ = refusal(r)
             if status != 422 or JSON_ONLY not in message:
                 failures.append(f"{op.method} {op.path} [{ctype}]: {status} {message[:120]}")

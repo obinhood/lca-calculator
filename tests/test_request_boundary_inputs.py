@@ -47,7 +47,7 @@ def env(tmp_path, monkeypatch):
 def _ask(env, op, where, name, value, body=None, headers=None):
     """`op` with `value` as its input `name` in `where`, every credential, and `body`."""
     url = op.url(**{name: value}) if where == "path" else op.url()
-    hdr = {**env.every(), **(headers or {})}
+    hdr = {**env.every(op), **(headers or {})}
     if body is not None:
         hdr["Content-Type"] = "application/json"
     return env.c.request(op.method, url, headers=hdr,

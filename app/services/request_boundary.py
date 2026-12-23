@@ -32,15 +32,21 @@ route, before:
   `refuse_unless_json`, which main._request_body, the helper those routes share, calls
   before anything decodes the body.
 
-The PACT host (/3/...) checks its bearer token in its handler, first, and decodes its own
-body (CloudEvents, its own media type): its body is left to it. Its query and path are not.
+THE CREDENTIAL FIRST. Each refusal above is raised from a dependency appended after the
+route's own, its credential among them, or by FastAPI's validation, which is raised once
+every dependency has run. A route that checks its caller in its handler (the PACT host's
+bearer token, an engagement's reader, registration's token) would have told a caller it
+does not admit about its input instead: answered at a0c23bb with the 401, and at the
+boundary's first form with 400 or 422. Its check is run before anything else here
+(`credential_first`), so that caller gets the 401 whatever else the request holds. The
+PACT host decodes its own body (CloudEvents, its own media type): its body is left to it.
 """
 import copy
 import email.message
 import json
 import types
 import typing
-from typing import Callable, Optional
+from typing import Annotated, Callable, Optional
 
 from annotated_types import Ge, Le
 from fastapi import Depends, HTTPException, Request, params
@@ -48,6 +54,7 @@ from fastapi._compat import ModelField
 from fastapi.dependencies.utils import get_dependant
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -174,6 +181,29 @@ def _url_places(request: Request, query_checked_by_route: bool) -> list:
     return out[:MAX_PLACES]
 
 
+class Answered(Exception):
+    """The answer a route's own credential check gives, in its own words, raised from the
+    dependency `credential_first` runs ahead of the route: the response is returned as
+    it is (main's exception handler)."""
+
+    def __init__(self, response):
+        super().__init__(response.status_code)
+        self.response = response
+
+
+_COLUMN_INT = TypeAdapter(Annotated[int, Ge(INT4[0]), Le(INT4[1])])
+
+
+def column_int(raw) -> Optional[int]:
+    """`raw`, a path or query parameter's text, read as an integer parameter held to its
+    column reads it, or None where that is refused: what a credential check run before
+    validation may look an id up by."""
+    try:
+        return _COLUMN_INT.validate_python(raw)
+    except ValidationError:
+        return None
+
+
 def refuse_unread_body(request: Request, query_names: list) -> None:
     """400 for a body sent to a route that reads none: it would have been dropped."""
     where = f" Its inputs go in the query string: {', '.join(query_names)}." if query_names \
@@ -275,17 +305,24 @@ async def _parse_form_ahead(request: Request) -> None:
             HTTPException(status_code=400, detail="There was an error parsing the body")
 
 
-def boundary_route(*, raw_body: Callable, form_body: Callable,
-                   refuses_own_body: Callable) -> type:
+def boundary_route(*, raw_body: Callable, form_body: Callable, refuses_own_body: Callable,
+                   credential_first: Callable) -> type:
     """The app's route class. `raw_body` and `form_body` are the only dependencies through
     which a handler may read its body undecoded (main._request_body, main._request_form:
     tests/test_handlers_off_event_loop.py); `refuses_own_body` is the refusal a report GET
-    makes itself (main._refuse_get_body), so a handler that calls it is left to."""
+    makes itself (main._refuse_get_body), so a handler that calls it is left to.
+    `credential_first(methods, path)` is the dependency that makes the check a route makes
+    of its caller in its handler, or None (main._credential_in_handler): it runs before
+    every other, so before any refusal here, and before FastAPI's validation is raised."""
 
     class BoundaryRoute(APIRoute):
         def __init__(self, path: str, endpoint: Callable, **kwargs):
             super().__init__(path, endpoint, **kwargs)
             _bound_integers(self)
+            first = credential_first(self.methods, self.path_format)
+            if first is not None:
+                self.dependant.dependencies.insert(
+                    0, get_dependant(path=self.path_format, call=first))
             self.dependant.dependencies.append(
                 get_dependant(path=self.path_format, call=self._boundary_check()))
 

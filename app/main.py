@@ -33,8 +33,9 @@ from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJ
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
                                      ReportInputInvalid as _ReportInputInvalid,
                                      ReportObjectNotFound as _ReportObjectNotFound)
-from .services.request_boundary import (body_framed as _body_framed,
+from .services.request_boundary import (Answered as _Answered, body_framed as _body_framed,
                                         boundary_route as _boundary_route,
+                                        column_int as _column_int,
                                         refuse_unless_json as _refuse_unless_json)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
@@ -266,10 +267,60 @@ def _refuse_get_body(request: Request, *names: str) -> None:
             remedy="send no request body", body_keys=[])
 
 
+# A route that checks its caller in its handler has the check run first, before anything
+# else is decided about the request (services/request_boundary.py: the credential first).
+def _pact_bearer_first(request: Request, db: Session = Depends(get_db)) -> None:
+    """The PACT host's bearer token, in the host's own words."""
+    from .services.pact_host import error, resolve_token
+    auth = resolve_token(db, request.headers.get("authorization"))
+    if not auth["ok"]:
+        raise _Answered(JSONResponse(error(auth["code"], auth["message"]), status_code=401))
+
+
+def _engagement_reader_first(request: Request, db: Session = Depends(get_db)) -> None:
+    """An engagement's reader (`_engagement_for_reader`). An id no engagement can have
+    admits no assuror's token, and leaves a live key to hear why the id is refused."""
+    engagement_id = _column_int(request.path_params.get("engagement_id"))
+    try:
+        _engagement_for_reader(db, engagement_id, request.headers.get("x-api-key"),
+                               request.headers.get("x-assurance-token"))
+    except HTTPException as exc:
+        if exc.status_code != 404 or engagement_id is not None:
+            raise
+
+
+def _require_registration_token(given: Optional[str]) -> None:
+    """When REGISTRATION_TOKEN is configured, registration requires a matching
+    X-Registration-Token (prevents open squatting/abuse)."""
+    import hmac
+    reg_token = _os.environ.get("REGISTRATION_TOKEN")
+    if reg_token and not (given and hmac.compare_digest(given, reg_token)):
+        raise HTTPException(status_code=401,
+                            detail="registration requires a valid X-Registration-Token")
+
+
+def _registration_first(request: Request) -> None:
+    _require_registration_token(request.headers.get("x-registration-token"))
+
+
+def _credential_in_handler(methods, path: str):
+    """The check a route makes of its caller in its own handler, as a dependency, or None
+    where the credential is a dependency already or there is none."""
+    if path.startswith("/3/"):
+        return _pact_bearer_first
+    if "GET" in methods and path in ("/assurance/engagements/{engagement_id}",
+                                     "/assurance/engagements/{engagement_id}/lineage"):
+        return _engagement_reader_first
+    if "POST" in methods and path == "/organisations":
+        return _registration_first
+    return None
+
+
 # Every route below is declared with the boundary's route class, which holds each request
 # to one set of rules before its handler reads it (services/request_boundary.py).
 app.router.route_class = _boundary_route(raw_body=_request_body, form_body=_request_form,
-                                         refuses_own_body=_refuse_get_body)
+                                         refuses_own_body=_refuse_get_body,
+                                         credential_first=_credential_in_handler)
 
 
 def _page_args(limit=None, offset=None):
@@ -726,6 +777,11 @@ def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
     return BUILDERS[key](db, org.id, inputs)
 
 
+@app.exception_handler(_Answered)        # a route's own credential check, run first
+async def _on_answered(request: Request, exc: _Answered):
+    return exc.response
+
+
 @app.exception_handler(NotFoundForThisOrganisation)    # services.tenant_ids, before a write
 async def _on_not_found_for_this_organisation(request: Request, exc: LookupError):
     return await _on_http_exception(request, StarletteHTTPException(404, detail=str(exc)))
@@ -957,11 +1013,7 @@ def register_organisation(name: str = Query(...), sector: Optional[str] = None,
     Gated: if REGISTRATION_TOKEN is configured, registration requires a matching
     X-Registration-Token (prevents open squatting/abuse). Left open only when no
     token is configured (dev)."""
-    import hmac
-    reg_token = _os.environ.get("REGISTRATION_TOKEN")
-    if reg_token:
-        if not x_registration_token or not hmac.compare_digest(x_registration_token, reg_token):
-            raise HTTPException(status_code=401, detail="registration requires a valid X-Registration-Token")
+    _require_registration_token(x_registration_token)
     if db.query(Organisation).filter(Organisation.name == name).first():
         raise HTTPException(status_code=409, detail=f"organisation {name!r} already exists")
     _check_sector(sector)
@@ -3461,7 +3513,7 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     import hmac
     from .models import AssuranceEngagement
     from .services.assurance import assuror_access
-    eng = db.get(AssuranceEngagement, engagement_id)
+    eng = db.get(AssuranceEngagement, engagement_id) if engagement_id is not None else None
     if eng is not None:
         # The assuror's token is a credential this tenant issued, so it dies with the
         # tenant's kill switch like every other one (`organisation_accepts_credentials`),

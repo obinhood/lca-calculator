@@ -12,7 +12,8 @@ are local test values.
 """
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass
+import base64
+from dataclasses import dataclass, field
 
 from fastapi import params
 from fastapi.routing import APIRoute
@@ -176,10 +177,66 @@ class Env:
     reader: dict
     admin: dict
     Session: object
+    made: dict = field(default_factory=dict)
 
-    def every(self) -> dict:
-        """Every credential a route may ask for, so a probe reaches what it probes."""
-        return {**self.owner, **self.admin}
+    def every(self, op: "Op" = None) -> dict:
+        """Every credential a route may ask for, so a probe reaches what it probes. A route
+        that decides its caller first is asked by one it admits, made on first use: the
+        owner of engagement 1 (`Op.url` puts 1 in a path), or a PACT partner's token."""
+        out = {**self.owner, **self.admin}
+        if op is not None and op.path.startswith("/assurance/engagements/{engagement_id}") \
+                and "engagement" not in self.made:
+            run = self.c.post("/calculate/run", headers=self.owner).json()["run"]["id"]
+            self.made["engagement"] = self.c.post("/assurance/engagements", headers=self.owner,
+                                                  params={"run_id": run, "standard": "ISAE_3410",
+                                                          "level": "limited"}).json()["id"]
+            assert self.made["engagement"] == 1, self.made
+        if op is not None and op.pact_host:
+            if "bearer" not in self.made:
+                creds = self.c.post("/pact/clients", headers=self.owner,
+                                    json={"partner_name": "Partner"}).json()
+                basic = base64.b64encode(f"{creds['client_id']}:{creds['client_secret']}"
+                                         .encode()).decode()
+                self.made["bearer"] = "Bearer " + self.c.post(
+                    "/auth/token", headers={"Authorization": f"Basic {basic}"},
+                    data={"grant_type": "client_credentials"}).json()["access_token"]
+            out["Authorization"] = self.made["bearer"]
+        return out
+
+
+def pact_partner(env, monkeypatch) -> tuple:
+    """A PACT partner of the organisation, with a recipient endpoint and two published
+    footprints: (bearer headers for /3/, the first footprint's product id)."""
+    from cryptography.fernet import Fernet
+
+    from app.services.secret_box import KEY_ENV_VAR
+    from tests.test_pact_host import _doc
+    monkeypatch.setenv(KEY_ENV_VAR, Fernet.generate_key().decode())
+    docs = [_doc(), _doc()]
+    for d in docs:
+        r = env.c.post("/pact/footprints/import", headers=env.owner,
+                       params={"direction": "published"}, json=d)
+        assert r.status_code == 200, r.text[:300]
+    creds = env.c.post("/pact/clients", headers=env.owner,
+                       json={"partner_name": "Partner"}).json()
+    r = env.c.put(f"/pact/clients/{creds['client_id']}/recipient", headers=env.owner, json={
+        "events_url": "https://partner.example/3/events",
+        "token_url": "https://partner.example/auth/token",
+        "recipient_client_id": "us-at-partner", "recipient_client_secret": "s3cret"})
+    assert r.status_code == 200, r.text[:300]
+    basic = base64.b64encode(f"{creds['client_id']}:{creds['client_secret']}".encode())
+    r = env.c.post("/auth/token", headers={"Authorization": f"Basic {basic.decode()}"},
+                   data={"grant_type": "client_credentials"})
+    assert r.status_code == 200, r.text[:300]
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}, docs[0]["productIds"][0]
+
+
+def request_created(event_id: str, product_id: str) -> dict:
+    """A PACT RequestCreatedEvent (section 5.8.1) for one product."""
+    from app.services.pact_host import EVENT_TYPES
+    return {"type": EVENT_TYPES["request_created"], "specversion": "1.0", "id": event_id,
+            "source": "//partner.example/3/events", "time": "2027-02-01T10:00:00Z",
+            "data": {"productId": [product_id]}}
 
 
 @contextmanager
