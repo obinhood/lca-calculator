@@ -1,9 +1,10 @@
 """ISO 14068-1 carbon-neutrality accounting over the credits register.
 
-Only RETIRED credits applied to a specific run count toward neutrality. The residual
-after retirement decides ARITHMETIC neutrality. Whether that arithmetic can carry a CLAIM
-is a separate question, answered in `blockers`, because each of these was once answered
-"yes" by default:
+Only RETIRED credits count toward neutrality, and only those retired for the claim's
+period: against this run or another run of the same reporting period (`_claim_credits`).
+The residual after retirement decides ARITHMETIC neutrality. Whether that arithmetic can
+carry a CLAIM is a separate question, answered in `blockers`, because each of these was
+once answered "yes" by default:
 
   * the inventory — the run must be complete, non-empty and current against the data it
     covers (services.run_integrity). A run missing a line, a run that measured nothing,
@@ -83,11 +84,18 @@ def _vintage_findings(credits, period: Optional[dict]) -> tuple:
         v = c.vintage_year
         if v is None:
             unknown = True
+            # No remedy for THIS credit is printed, because the API offers none: it
+            # said "POST /credits with vintage_year", but re-registering the serial is a
+            # conflict (409), re-retiring is a conflict, and no route amends a credit.
             blockers.append(
                 f"{_credit_name(c)} was registered with no vintage — it cannot be shown "
                 f"not to post-date the claim period ending {end.isoformat()}, so it "
-                f"cannot be shown to compensate it (a credit's vintage is recorded when "
-                f"it is registered: POST /credits with vintage_year)")
+                f"cannot be shown to compensate it. A vintage cannot be added after "
+                f"registration: this API has no route that amends a registered credit "
+                f"or reverses a retirement, so a claim for this period stays refused "
+                f"while this retirement counts toward it. Register credits with "
+                f"vintage_year (POST /credits) so a later claim is not refused the same "
+                f"way")
         elif v > end.year:
             after = True
             blockers.append(
@@ -107,6 +115,28 @@ def _vintage_findings(credits, period: Optional[dict]) -> tuple:
                     f"threshold, not a figure from ISO 14068): an old vintage is not "
                     f"barred, but the claim should state why it was used")
     return blockers, warnings, (False if after else None if unknown else True)
+
+
+def _claim_credits(db: Session, organisation_id: int, run: CalculationRun) -> list:
+    """The retired credits this run's claim counts: those retired against ANY run of the
+    same organisation and reporting period, or against this run alone if it is unscoped.
+
+    A retirement is made for a claim period, and the run it names is that period's
+    footprint as computed at the time. Counted by run id, the credits were stranded the
+    moment the run went STALE: the refusal said to recompute, the recomputation counted
+    none of them, and a retired credit cannot be retired again (409). A recomputation of
+    the period is the same claim, so its credits follow it.
+    """
+    q = db.query(CarbonCredit).filter(CarbonCredit.organisation_id == organisation_id,
+                                      CarbonCredit.retired.is_(True))
+    if run.reporting_period_id:
+        same_period = db.query(CalculationRun.id).filter(
+            CalculationRun.organisation_id == organisation_id,
+            CalculationRun.reporting_period_id == run.reporting_period_id)
+        q = q.filter(CarbonCredit.applied_to_run_id.in_(same_period))
+    else:
+        q = q.filter(CarbonCredit.applied_to_run_id == run.id)
+    return q.order_by(CarbonCredit.id).all()
 
 
 def _and3(values) -> Optional[bool]:
@@ -163,10 +193,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
             db, run).get("blockers", [])
     blockers += residual_blockers
 
-    applied = db.query(CarbonCredit).filter(
-        CarbonCredit.organisation_id == organisation_id,
-        CarbonCredit.retired.is_(True),
-        CarbonCredit.applied_to_run_id == run.id).all()
+    applied = _claim_credits(db, organisation_id, run)
     applied_total = sum(c.quantity_tco2e for c in applied)
     removals_total = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
     vintage_blockers, vintage_warnings, vintage_ok = _vintage_findings(applied, claim_period)
@@ -197,13 +224,23 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
 
     warnings = []
     if neutral is False:
-        warnings.append(f"NOT neutral: {round(residual_t, 6)} tCO2e residual remains "
+        # The residual at the precision `residual_tco2e` states it: at six decimals a
+        # shortfall of 1e-7 t read "0.0 tCO2e residual" beside a key saying 1e-07.
+        warnings.append(f"NOT neutral: {round(residual_t, 9)} tCO2e residual remains "
                         f"after applied retirements — retire more credits or reduce first")
     elif within_tolerance:
         warnings.append(f"neutral WITHIN TOLERANCE: a residual of {residual_t:.3e} tCO2e "
                         f"remains, at or below the {tolerance_t:.3e} tCO2e "
                         f"float-accumulation tolerance for an inventory of this size — the "
                         f"claim rests on rounding, not on a margin")
+    # The period refusal says to compute a scoped run; credits retired against THIS one
+    # cannot follow it there, and the preparer should hear that before recomputing.
+    if not run.reporting_period_id:
+        warnings += [
+            f"{_credit_name(c)} was retired against this run, which is not scoped to a "
+            f"reporting period, so it cannot count toward any period's claim — a retired "
+            f"credit cannot be retired again, and no route moves a retirement to another "
+            f"run" for c in applied]
     avoidance = [c for c in applied if c.credit_type == "avoidance"]
     if avoidance:
         warnings.append(f"{len(avoidance)} applied credit(s) are avoidance-type — ISO 14068 "
@@ -220,7 +257,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
 
     criteria = {
         "arithmetically_neutral": neutral,
-        "credits_retired_against_this_run": bool(applied),
+        "credits_retired_for_this_period": bool(applied),
         "no_avoidance_credits": not avoidance,
         "all_credits_ccp_approved": not non_ccp,
         "residual_covered_by_removals": (None if gross_t is None else
@@ -276,13 +313,16 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
             "vintage_year": c.vintage_year, "quantity_tco2e": c.quantity_tco2e,
             "credit_type": c.credit_type, "ccp_approved": c.ccp_approved,
             "vcmi_claim": c.vcmi_claim, "retirement_date": c.retirement_date,
+            "applied_to_run_id": c.applied_to_run_id,
         } for c in applied],
         "unretired_credits_in_register": n_unretired,
         "claim_warnings": warnings,
-        "note": "Only retired credits applied to this run count, against the gross of a "
-                "complete, current, period-scoped run including any financed emissions it "
-                "evaluated. The reduction hierarchy (reduce first, offset the residual) is "
-                "NOT evaluated here, so iso14068_conformant_claim is never true: false "
-                "when a criterion this assessment tests fails, null (not determined) "
-                "otherwise.",
+        "note": "Only retired credits count, and only those retired for this claim "
+                "period — against this run or another run of the same reporting period "
+                "(each credit's applied_to_run_id says which), so a recomputation of the "
+                "period keeps them. They count against the gross of a complete, current, "
+                "period-scoped run including any financed emissions it evaluated. The "
+                "reduction hierarchy (reduce first, offset the residual) is NOT evaluated "
+                "here, so iso14068_conformant_claim is never true: false when a criterion "
+                "this assessment tests fails, null (not determined) otherwise.",
     }

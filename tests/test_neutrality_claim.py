@@ -183,3 +183,91 @@ def test_the_residual_shown_is_the_one_the_tolerance_warning_describes(api):
     # 1.84 - (1.84 - 1e-9) = 1e-9 t, which rounds to 0.0 at six decimals.
     assert n["residual_tco2e"] > 0, "the residual the warning describes was rounded away"
     assert n["residual_tco2e"] == pytest.approx(1e-9, rel=1e-3)
+
+
+# --- Round 4 fix-up: credits stay with the period they were retired for -----------------
+
+def test_credits_retired_for_a_period_count_toward_its_recomputation(api):
+    """2.0 t retired against FY25 run #1. A late FY25 bill makes #1 STALE, which refuses
+    the claim and says to recompute. The recomputation used to count NO credits — they
+    were applied to #1, and a retired credit cannot be retired again (409) — so the
+    printed remedy cost the preparer every credit retired for the period."""
+    o = api.org("CreditsFollow")
+    fy = o.period(*FY25)
+    o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB")])
+    first = o.run(fy)
+    o.retire_credit(first, 2.0, serial="PURO-F-1")
+    o.upload([("2025-11-01", "gas", "", 10_000, "kWh", "GB")], "late.csv")
+    refused = o.get("/reports/neutrality", run_id=first)
+    assert refused["neutral"] is None                                     # refused: stale
+    # The printed remedy, made exactly as printed: the period, the GWP set, and where the
+    # new run is passed.
+    m = re.search(r"POST /calculate/run with reporting_period_id=(\d+) and gwp_set=(AR\d)\)"
+                  r", then pass the new run as run_id", " ".join(refused["blockers"]))
+    assert m and int(m.group(1)) == fy, refused["blockers"]
+    second = o.post("/calculate/run", reporting_period_id=fy, gwp_set=m.group(2))["run"]["id"]
+    n = o.get("/reports/neutrality", run_id=second)
+    assert n["gross_tco2e"] == pytest.approx(2 * GROSS_T)                  # 3.68 t
+    assert n["credits_applied_tco2e"] == pytest.approx(2.0), n["credits"]
+    assert [c["applied_to_run_id"] for c in n["credits"]] == [first]
+    assert n["residual_tco2e"] == pytest.approx(2 * GROSS_T - 2.0)        # 1.68 t
+    assert n["neutral"] is False
+    o.retire_credit(second, 2.0, serial="PURO-F-2")
+    n = o.get("/reports/neutrality", run_id=second)
+    assert n["credits_applied_tco2e"] == pytest.approx(4.0)
+    assert n["residual_tco2e"] == pytest.approx(2 * GROSS_T - 4.0)        # -0.32 t
+    assert n["neutral"] is True and n["disclosure_ready"] is True, n["blockers"]
+
+
+def test_a_credit_retired_for_another_period_or_no_period_does_not_count(api):
+    """The control: only a recomputation of the SAME reporting period shares its credits.
+    A FY24 retirement compensates FY24, and an unscoped run states no period at all."""
+    o = api.org("CreditsStay")
+    fy24, fy25 = o.period("FY24", "2024-01-01", "2024-12-31"), o.period(*FY25)
+    o.upload([("2024-06-01", "gas", "", 10_000, "kWh", "GB"),
+              ("2025-06-01", "gas", "", 10_000, "kWh", "GB")])
+    o.retire_credit(o.run(fy24), 2.0, vintage=2024, serial="PURO-S-24")
+    unscoped = o.run()
+    o.retire_credit(unscoped, 2.0, serial="PURO-S-U")
+    n = o.get("/reports/neutrality", run_id=o.run(fy25))
+    assert n["credits_applied_tco2e"] == 0.0 and n["credits"] == []
+    assert n["neutral"] is False
+    # The unscoped run's own claim is refused (no period), and it says where its credits
+    # stand: they cannot follow to a period's claim.
+    u = o.get("/reports/neutrality", run_id=unscoped)
+    assert any("PURO-S-U" in w and "cannot count toward" in w
+               for w in u["claim_warnings"]), u["claim_warnings"]
+
+
+def test_a_missing_vintage_refusal_does_not_send_the_preparer_to_a_dead_end(api):
+    """The refusal said a vintage is recorded 'when it is registered: POST /credits with
+    vintage_year'. For a credit already registered and retired, that call cannot help:
+    re-registering its serial is a conflict and re-retiring it is a conflict, and no route
+    amends a credit. The refusal stands — an unknown vintage cannot pass the gate — but it
+    must say there is no remedy in this API rather than print one."""
+    o, run = _scoped(api, "NoVintageRemedy")
+    cid = o.retire_credit(run, 2.0, vintage=None, serial="PURO-NV-1")
+    again = o.c.post("/credits", headers=o.h, params=dict(
+        registry="puro", quantity_tco2e=2.0, credit_type="removal", ccp_approved=True,
+        serial_number="PURO-NV-1", vintage_year=2025))
+    assert again.status_code == 409
+    assert o.c.post(f"/credits/{cid}/retire", headers=o.h,
+                    params={"run_id": run}).status_code == 409
+    n = o.get("/reports/neutrality", run_id=run)
+    b = next(x for x in n["blockers"] if "no vintage" in x)
+    assert "no route" in b and "cannot be added after registration" in b, b
+    assert n["claim_supportable"] is False
+
+
+# --- Round 4 fix-up: the warnings say what the payload says ------------------------------
+
+def test_the_not_neutral_warning_shows_the_residual_the_payload_states(api):
+    """1e-7 t short of a 1.84 t gross is NOT neutral (the tolerance is 1.84e-9 t), and
+    the key says 1e-07; the warning printed it at six decimals as '0.0 tCO2e residual'."""
+    o, run = _scoped(api, "ShortBy1e7")
+    o.retire_credit(run, GROSS_T - 1e-7, serial="PURO-R-1")
+    n = o.get("/reports/neutrality", run_id=run)
+    assert n["neutral"] is False
+    assert n["residual_tco2e"] == pytest.approx(1e-7, rel=1e-3)
+    w = next(x for x in n["claim_warnings"] if x.startswith("NOT neutral"))
+    assert f"{n['residual_tco2e']} tCO2e" in w, w
