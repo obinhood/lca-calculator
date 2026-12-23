@@ -160,8 +160,8 @@ def _compilation(pedigree_method: Optional[str], lines: list) -> dict:
         head = ("This run carries no pedigree compilation marker: it was computed on the "
                 "superseded pedigree compilation, which summed the pedigree contributions "
                 "without ecoinvent's factor of a half, so each sigma it froze is twice the "
-                f"shape parameter {PEDIGREE_METHOD} gives the same line and this band is "
-                "about twice as wide in log space. ")
+                f"shape parameter {PEDIGREE_METHOD} gives the same line, and a band drawn "
+                "on it is about twice as wide in log space. ")
     else:
         head = (f"This run names pedigree compilation '{pedigree_method}', which this "
                 "service does not know, so the scale of the sigmas it froze cannot be "
@@ -169,9 +169,10 @@ def _compilation(pedigree_method: Optional[str], lines: list) -> dict:
                 "of the two known. ")
     unscored = sum(1 for ln in lines if ln["unscored"])
     out["pedigree_method_warning"] = head + (
-        f"Its {len(lines) - unscored} scored line(s) are sampled at the sigmas they froze, "
-        f"not rescaled, and its {unscored} unscored line(s) at the superseded "
-        f"compilation's all-indicators-poor sigma ({SIGMA_UNSCORED_SUPERSEDED:.4f}). The "
+        f"A band on this run samples its {len(lines) - unscored} scored line(s) at the "
+        f"sigmas they froze, not rescaled, and its {unscored} unscored line(s) at the "
+        f"superseded compilation's all-indicators-poor sigma "
+        f"({SIGMA_UNSCORED_SUPERSEDED:.4f}). The "
         "shared comparability gates (comparability.pedigree_comparable) refuse to compare "
         "this run with one on another compilation. A new run (POST /calculate/run) is "
         f"scored on {PEDIGREE_METHOD}; it prices the activities as they stand now, so it "
