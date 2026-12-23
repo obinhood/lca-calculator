@@ -560,9 +560,15 @@ def test_sbti_v2_still_determines_significance_when_every_scope_is_known(db):
     assert sig["significant"], "a real Scope 3 category vanished from the screen"
     assert "scope_declaration_blockers" not in sig
     assert r["scope_declaration"]["blockers"] == []
-    # The derived verdict is produced too, not merely left non-refused.
-    assert r["target_boundary"]["determinable"] is True
-    assert r["target_boundary"]["significant_categories"] == sig["significant"]
+    # The derived verdict is produced too, not merely left non-refused, over a stated
+    # boundary. With none supplied it is undeterminable, never "covers nothing".
+    assert r["target_boundary"]["determinable"] is False
+    assert r["target_boundary"]["covered_categories"] is None
+    tb = sbti_v2_report(db, run, turnover_eur=1e7, fte=50,
+                        covered_categories=[])["target_boundary"]
+    assert tb["determinable"] is True
+    assert tb["significant_categories"] == sig["significant"]
+    assert tb["missing_categories"] == sig["significant"]
 
 
 def test_sbti_v2_keeps_unknown_distinct_from_measured_at_zero(db):

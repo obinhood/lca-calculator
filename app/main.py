@@ -4440,6 +4440,8 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
                        fte: Optional[int] = None,
                        balance_sheet_eur: Optional[float] = None,
                        high_income_country: Optional[bool] = None,
+                       target_id: Optional[int] = None,
+                       scope3_target_categories: Optional[str] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """SBTi V2.0 significance, company categorisation and target boundary.
@@ -4447,8 +4449,11 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
     Significance is 5% of scope 3 categories 1-14 in the PHYSICAL inventory — never
     total Scope 3, never the whole inventory, and never including category 15. There
     is no aggregate coverage floor: the old 67% rule is gone and nothing backstops it.
+    The C14.1 boundary is judged over `target_id` (a near-term target) or
+    `scope3_target_categories` ("5,7" or "none"); with neither it is not determinable.
     """
     from .reports.sbti_v2 import sbti_v2_report
+    from .services.sbti_v2_boundary import scope3_target_boundary_input
     if run_id is not None:
         run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                               CalculationRun.organisation_id == org.id).first()
@@ -4465,10 +4470,18 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
         if base_run is None:
             raise HTTPException(status_code=404,
                                 detail="base_run_id not found for this organisation")
+    try:
+        covered, basis = scope3_target_boundary_input(
+            db, org.id, target_id=target_id,
+            scope3_target_categories=scope3_target_categories)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return JSONResponse(with_guidance(sbti_v2_report(
         db, run, turnover_eur=turnover_eur, fte=fte,
         balance_sheet_eur=balance_sheet_eur, high_income_country=high_income_country,
-        base_run=base_run)))
+        base_run=base_run, covered_categories=covered, covered_basis=basis)))
 
 
 @app.post("/sbti_v2/scope2_conformance")

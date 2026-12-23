@@ -380,6 +380,14 @@ def target_boundary(significance_result: dict, exclusions: Optional[list] = None
 
     Covers at least every significant category, minus any conformant C14.2
     exclusion. A non-conformant exclusion does NOT remove its category.
+
+    `covered_categories=None` means no target boundary was supplied, which is not a
+    target covering nothing: `set(None or [])` used to turn "no target was read" into
+    "the target misses every significant category", a non-conformance found without
+    reading a target. `[]` is a real statement (the targets cover no Scope 3 category)
+    and is judged. With None the verdict is given only where the boundary cannot change
+    it: a non-conformant exclusion fails whatever is covered, and with nothing required
+    there is nothing to miss. Otherwise it is undeterminable.
     """
     if not significance_result.get("determinable"):
         return {"conformant": False, "determinable": False,
@@ -391,13 +399,45 @@ def target_boundary(significance_result: dict, exclusions: Optional[list] = None
                for e in (exclusions or [])]
     bad = [c for c in checked if not c["conformant"]]
 
-    covered = set(covered_categories or [])
     # Only a CONFORMANT exclusion excuses a category.
     excused = set()
     for e, c in zip(exclusions or [], checked):
         if c["conformant"] and isinstance(e.get("category"), int):
             excused.add(e["category"])
 
+    if covered_categories is None:
+        required = sorted(significant - excused)
+        if required and not bad:
+            return {
+                "conformant": False, "determinable": False,
+                "reason": f"no Scope 3 target boundary was supplied, and categories "
+                          f"{required} are significant. Pass target_id (a near-term "
+                          f"target held by this organisation) or "
+                          f"scope3_target_categories (comma-separated GHGP categories "
+                          f"the near-term targets cover, or 'none') to have it judged. "
+                          f"An unread target is not a target that covers nothing.",
+                "significant_categories": sorted(significant),
+                "covered_categories": None,
+                "excused_by_conformant_exclusion": sorted(excused),
+                "missing_categories": None,
+                "non_conformant_exclusions": bad,
+            }
+        return {
+            "determinable": True,
+            "conformant": not bad,
+            "significant_categories": sorted(significant),
+            "covered_categories": None,
+            "excused_by_conformant_exclusion": sorted(excused),
+            "missing_categories": None if bad else [],
+            "non_conformant_exclusions": bad,
+            "note": ("A non-conformant exclusion fails the boundary whatever the target "
+                     "covers, so no target was needed for this verdict."
+                     if bad else
+                     "No category is required, so no target boundary was needed for "
+                     "this verdict."),
+        }
+
+    covered = set(covered_categories)
     missing = sorted(significant - covered - excused)
     return {
         "determinable": True,

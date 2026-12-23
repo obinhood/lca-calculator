@@ -95,7 +95,13 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                    fte: Optional[int] = None,
                    balance_sheet_eur: Optional[float] = None,
                    high_income_country: Optional[bool] = None,
-                   base_run: Optional[CalculationRun] = None) -> dict:
+                   base_run: Optional[CalculationRun] = None,
+                   covered_categories: Optional[list] = None,
+                   covered_basis: Optional[str] = None) -> dict:
+    """`covered_categories` is the near-term Scope 3 target boundary the caller supplied
+    (app/services/sbti_v2_boundary.py reads it from a named target or a stated list),
+    None when none was supplied. None is not [] and is never coerced to it: an unread
+    target is not a target that covers nothing."""
     # Which categories the run's FROZEN Scope 3 screen actually decided on. Without this,
     # a category with no lines is indistinguishable from one measured at zero: it left the
     # denominator, took a 0.0% share, and dropped out of the C14.1 required boundary — a
@@ -277,7 +283,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             "category cannot be told from one measured at zero. The shares below may be "
             "overstated by however much of categories 1-14 was never screened. Recompute "
             "the run to get the stricter test."),
-        "target_boundary": target_boundary(sig),
+        "target_boundary": _boundary(sig, covered_categories, covered_basis),
         "version_applicability": version_applicability(period_start),
         # The gate's own finding, named, so a reader sees WHICH categories were assumed
         # rather than only that something was refused. Always present: on a clean run it
@@ -288,6 +294,13 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                 "instruments are accounted separately and never netted into it "
                 "(C5.4, C37.4).",
     }
+
+
+def _boundary(sig: dict, covered: Optional[list], basis: Optional[str]) -> dict:
+    tb = target_boundary(sig, covered_categories=covered)
+    if basis is not None:
+        tb["covered_basis"] = basis
+    return tb
 
 
 def _scope12_tco2e(db: Session, run: CalculationRun) -> Optional[float]:
