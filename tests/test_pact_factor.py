@@ -337,7 +337,9 @@ def test_substitution_raises_the_primary_data_share(db):
     after = summary(db, organisation_id=org.id)["method_split"]["primary_data_share_pct"]
 
     assert before == pytest.approx(0.0)
-    assert after == pytest.approx(100.0)
+    # Every line now rests on the footprint, which declares primaryDataShare 62.5: the
+    # share of primary data in its own figure, so 62.5% of these emissions, not all of it.
+    assert after == pytest.approx(62.5)
 
 
 def test_the_frozen_line_records_the_supplier_method(db):

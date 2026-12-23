@@ -8,7 +8,9 @@ every existing mechanism then applies to it unmodified:
   * ``services/dq.py`` maps supplier_specific to reliability 1 — the BEST pedigree
     score, against 5 for spend_based — so the line's lognormal sigma narrows and
     the Monte Carlo interval tightens without a line of new uncertainty code.
-  * the primary-data share in the summary counts it automatically.
+  * the footprint's own dqi ratings bound the line's technological, geographical and
+    temporal indicators, and the primary-data share counts the line at the footprint's
+    primaryDataShare (services/pact_quality, read by dq.py and the reports).
   * the GWP-vintage guard, the unit conversion, the boundary metadata, the frozen
     per-line lineage and the evidence pack all behave as they do for any factor.
 
@@ -259,10 +261,11 @@ def materialise(db: Session, row: ProductFootprint, *,
             "note": "Binding an activity to this factor moves its calculation method "
                     "from average_data or spend_based to supplier_specific. That is "
                     "the BEST pedigree reliability score (1, against 5 for "
-                    "spend_based), so the line's lognormal sigma narrows, the Monte "
-                    "Carlo interval tightens, and the primary-data share rises — all "
-                    "through the existing machinery, with no special case in the "
-                    "calculation engine.",
+                    "spend_based). The footprint's own dqi ratings bound the line's "
+                    "technological, geographical and temporal scores (a rating not "
+                    "given scores 5), and its primaryDataShare is the share of the "
+                    "line counted as primary data — all through the existing "
+                    "machinery, with no special case in the calculation engine.",
         },
         "dimensionless_unit_note": (
             f"The declared unit {row.declared_unit!r} is a count, not a physical "
