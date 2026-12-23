@@ -3,18 +3,14 @@ hours inside the period, and never answers 500 on rows it has stored.
 
 Reproduced on a0c23bb through GET /reports/hourly_scope2 (audit 4: H2, H3, H7, H8):
   H2  One annual certificate (876,000 kWh over 2027) against a day of 100 kWh an hour
-      scored CFE 100% and 0 kg; the same day's 2,400 kWh as hourly certificates on the
-      plant's profile scored 33.3333% and 480 kg. The only trace of the even-rate
-      spreading was a bare count, certificates.excluded.apportioned_multi_hour, in a
-      block defined as certificates never placed in the period.
-  H3  Two organisations holding the same nuclear (0.012 kg/kWh) and wind certificates
-      against the same load, registered in opposite orders, published different totals:
-      the ledger was drawn in the order the rows came back from an unordered query.
-  H7  A one-day report took 0.01 s, then 30 s once a 1,000-year certificate was stored:
-      every hour of the window was listed and strptime()d before the overlap test.
+      scored CFE 100% and 0 kg; the same day's 2,400 kWh issued hourly on the plant's
+      profile scored 33.3333% and 480 kg. The spreading's only trace was a count,
+      certificates.excluded.apportioned_multi_hour, among certificates never placed.
+  H3  Two tenants with the same nuclear (0.012 kg/kWh) and wind certificates and load,
+      registered in opposite orders, published different totals (an unordered query).
+  H7  A one-day report took 0.01 s, then 30 s once a 1,000-year certificate was stored.
   H8  Two certificates of 1e308 kWh, two meters' 1.5e308 kWh in one hour, or a rate of
-      1e308 kg/kWh: every later report answered 500 (OverflowError in fsum, or an inf
-      that JSON cannot carry).
+      1e308 kg/kWh: every later report answered 500 (fsum's OverflowError, or an inf).
 
 Rows are planted through the ORM, as rows already stored: the writers bound windows and
 magnitudes at registration (another stream's change), and what was stored before stays
@@ -178,8 +174,7 @@ def test_an_annual_certificate_is_spread_evenly_and_the_report_says_what_that_bu
     # Every hour's match rests on the spreading, and each hour row says so.
     assert {h["apportioned_matched_kwh"] for h in body["hours"]} == {100.0}
     rec = c["reconciliation"]
-    assert rec["reconciles"] is True
-    assert rec["terms"][-1] == {
+    assert rec["reconciles"] is True and rec["terms"][-1] == {
         "term": "outside_period_part_of_certificates_straddling_its_edge",
         "kwh": 873600.0, "certificates": 1}
     assert "certificates.apportioned" in body["cfe"]["note"]
@@ -374,3 +369,131 @@ def test_a_thousand_year_certificate_costs_a_one_day_report_next_to_nothing(api)
     assert (rec["reconciles"], rec["certificates_held_kwh"]) == (True, 8765837.0)
     assert [t["kwh"] for t in rec["terms"]] == [24.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0,
                                                  8765808.0]
+
+
+# --- H8: a figure too large for a double is null, with a reason --------------------------
+
+def _not_finite(body) -> dict:
+    return body.get("figures_not_finite") or {}
+
+
+def test_load_whose_hourly_sum_overflows_is_null_with_a_reason(api):
+    """The verifier's v09 (a): meters m1 and m2 each store 1.5e308 kWh in hour 03. Each
+    is finite; their sum, 3e308, is past the largest double (about 1.797e308). Load,
+    unmatched load and the CFE score over it are null and listed, and the report is 200.
+    Matched load is 0 (no certificate) and is still published as a number."""
+    org = Org(api, "BigLoad")
+    p = org.period()
+    org.load(1.5e308, hours=[DAY[3]], point="m1")
+    org.load(1.5e308, hours=[DAY[3]], point="m2")
+    body = _ok(org.report(p))
+    cfe = body["cfe"]
+    assert (cfe["total_load_kwh"], cfe["unmatched_kwh"], cfe["cfe_score_pct"],
+            cfe["matched_kwh"]) == (None, None, None, 0.0)
+    nf = _not_finite(body)
+    assert {"cfe.total_load_kwh", "cfe.unmatched_kwh", "cfe.cfe_score_pct",
+            "hour_coverage.load_quality.estimation_unknown_kwh"} <= set(nf.get("figures", []))
+    assert nf["count"] == len(nf["figures"]) and nf["hour_rows"] == 1
+    assert "1.8e308" in nf["reason"]
+    assert body["hours"][0]["load_kwh"] is None
+
+
+def test_load_that_is_large_but_finite_is_published_as_a_number(api):
+    """The negative control: 1e300 kWh in each meter sums to 2e300, which a double
+    holds; so do two 1e300 kWh certificates in hour 05, which has no load, and OFF's
+    1e306 kWh over 05:30-06:30, half in each hour (1e306 x 1,800 s would overflow on
+    the way to / 3,600 s). Nothing is nulled, and the holding still reconciles."""
+    org = Org(api, "LargeLoad")
+    p = org.period()
+    org.load(1e300, hours=[DAY[3]], point="m1")
+    org.load(1e300, hours=[DAY[3]], point="m2")
+    org.cert("BIG-A", DAY[5], DAY[6], 1e300)
+    org.cert("BIG-B", DAY[5], DAY[6], 1e300)
+    org.cert("OFF", "2027-01-01T05:30:00", "2027-01-01T06:30:00", 1e306)
+    body = _ok(org.report(p))
+    assert (body["cfe"]["total_load_kwh"], body["cfe"]["cfe_score_pct"]) == (2e300, 0.0)
+    rec = body["certificates"]["reconciliation"]
+    assert (rec["reconciles"], rec["certificates_held_kwh"]) == (True, 1e306 + 2 * 1e300)
+    assert body.get("figures_not_finite") == NONE_NOT_FINITE
+
+
+def test_certificates_whose_sum_overflows_are_null_and_never_reconciled(api):
+    """p09: two certificates of 1e308 kWh in hour 00, against 100 kWh in every hour at a
+    0.3 residual. Hour 00 matches 100, so matched is 100 and the total is 2,300 x 0.3 =
+    690 kg: both finite, both published. The surplus (2e308 - 100) and the certificates
+    held (2e308) are not: null and listed, and the reconciliation says it cannot check a
+    breakdown it cannot add up, rather than passing it."""
+    _rates(api, residual=0.3)
+    org = Org(api, "BigCerts")
+    p = org.period()
+    org.load(100.0)
+    org.cert("BIG-0", DAY[0], DAY[1], 1e308)
+    org.cert("BIG-1", DAY[0], DAY[1], 1e308)
+    body = _ok(org.report(p))
+    assert (body["cfe"]["matched_kwh"],
+            body["emissions"]["hourly_market_based_kg_co2e"]) == (100.0, 690.0)
+    c = body["certificates"]
+    assert c["surplus_kwh_not_carried_forward"] is None
+    rec = c["reconciliation"]
+    assert (rec["reconciles"], rec["terms"], rec["certificates_held_kwh"]) == (
+        False, None, None)
+    assert "cannot be checked" in rec["withheld_reason"]
+    figures = set(_not_finite(body)["figures"])
+    assert {"certificates.surplus_kwh_not_carried_forward",
+            "certificates.reconciliation.certificates_held_kwh"} <= figures
+
+
+def test_a_holding_too_large_to_sum_is_never_vouched_for(api, monkeypatch):
+    """The gate's own control. Held: two 1e308 kWh certificates, so the holding sums to
+    inf and its tolerance, ulp(inf), is inf: |terms - held| <= inf passes ANY breakdown.
+    The matcher is made to lose LOST: the terms sum to 1e308 against inf, and the
+    breakdown must be withheld, not shown as reconciling."""
+    from app.services import hourly_scope2 as hs
+    org = Org(api, "Lost")
+    p = org.period()
+    org.load(100.0)
+    _rates(api)
+    lost = org.cert("LOST", DAY[0], DAY[1], 1e308)
+    org.cert("KEPT", DAY[1], DAY[2], 1e308)
+    real = hs._certificates_by_hour
+    monkeypatch.setattr(hs, "_certificates_by_hour", lambda *a: (lambda b, *rest: (
+        {k: [i for i in v if i["certificate_id"] != lost] for k, v in b.items()},
+        *rest))(*real(*a)))
+    rec = _ok(org.report(p))["certificates"]["reconciliation"]
+    assert (rec["reconciles"], rec["terms"]) == (False, None)
+    assert "cannot be checked" in rec["withheld_reason"]
+
+
+def test_a_period_the_overflowing_certificates_lie_outside_is_still_answered(api):
+    """The verifier's v09 (b): two certificates of 9e307 kWh in 2027 hours 05 and 06, and
+    a 2030 period with no load. The report is not available (no load), and the
+    certificates' kWh outside the period (1.8e308) is null, never a 500."""
+    org = Org(api, "Unrelated")
+    p = org.period("2030-01-01", "2030-01-01")
+    org.cert("BIG-5", DAY[5], DAY[6], 9e307)
+    org.cert("BIG-6", DAY[6], DAY[7], 9e307)
+    body = _ok(org.report(p))
+    assert body["available"] is False
+    rec = body["certificates"]["reconciliation"]
+    assert (rec["reconciles"], rec["certificates_held_kwh"]) == (False, None)
+    assert "certificates.reconciliation.certificates_held_kwh" in _not_finite(body)[
+        "figures"]
+
+
+def test_a_rate_whose_product_overflows_nulls_the_total_with_a_reason(api):
+    """p09 (3): a 10 kWh certificate at 1e308 kg/kWh in hour 00, against 10 kWh in every
+    hour. The day is complete and priced, so the total would be published, but 10 x 1e308
+    is past a double: it is null and listed. The CFE score, 10 of 240 kWh = 4.1667%, is
+    finite and published."""
+    _rates(api, residual=0.3)
+    org = Org(api, "BigRate")
+    p = org.period()
+    org.load(10.0)
+    org.cert("RATE", DAY[0], DAY[1], 10.0, rate=1e308)
+    body = _ok(org.report(p))
+    assert body["cfe"]["cfe_score_pct"] == 4.1667
+    assert (body["emissions"]["hourly_market_based_kg_co2e"],
+            body["emissions"]["hours_with_load_data"]["matched_kg_co2e"]) == (None, None)
+    assert {"emissions.hourly_market_based_kg_co2e",
+            "emissions.hours_with_load_data.matched_kg_co2e"} <= set(
+        _not_finite(body)["figures"])

@@ -29,6 +29,7 @@ from typing import Optional
 
 from .hourly_allocation import _EPS_KWH
 from .hourly_certificates import _kwh
+from .hourly_finite import fsum, said
 
 RULE = "even_rate_over_the_production_window"
 _LISTED = 50
@@ -61,12 +62,23 @@ _NOTE = {
 }
 
 
+def _cfe(matched: float, load: float) -> Optional[float]:
+    """100 x matched / load to 4 decimals. None with no load; NaN (published as null and
+    listed in figures_not_finite) when either is not finite, since a share of a total
+    too large to represent is unknown, never 0%."""
+    if not (math.isfinite(matched) and math.isfinite(load)):
+        return math.nan
+    if load <= _EPS_KWH:
+        return None
+    pct = 100.0 * matched / load
+    return round(pct if math.isfinite(pct) else 100.0 * (matched / load), 4)
+
+
 def figures(run: dict, publish_total: bool) -> dict:
     """The CFE score, matched kWh and period total of one hourly_allocation run, as the
     report publishes them: the headline, and each side of the comparison."""
-    load = run["total_load"]
     return {
-        "cfe_score_pct": round(100.0 * run["matched"] / load, 4) if load > _EPS_KWH else None,
+        "cfe_score_pct": _cfe(run["matched"], run["total_load"]),
         "matched_kwh": round(run["matched"], 6),
         "hourly_market_based_kg_co2e": (
             round(run["matched_emissions"] + run["unmatched_emissions"], 6)
@@ -84,7 +96,7 @@ def without(run: dict, complete: bool) -> dict:
         None if complete and priced
         else "Withheld as emissions.hourly_market_based_kg_co2e is: hour coverage is "
              "incomplete (see emissions.coverage_reason)." if not complete
-        else f"Matched without them, {round(run['unpriced_kwh'], 6)} kWh of unmatched "
+        else f"Matched without them, {said(run['unpriced_kwh'])} kWh of unmatched "
              f"load is in hours with no published residual rate, and the grid average is "
              f"never substituted for it (it would understate), so this total is withheld.")
     return out
@@ -112,7 +124,7 @@ def block(placed: Optional[list], spent: Optional[dict] = None, matched: float =
     return {
         "rule": RULE,
         "certificates": len(placed),
-        "kwh_in_period": _kwh(math.fsum(c["kwh_in_period"] for c in placed)),
+        "kwh_in_period": _kwh(fsum(c["kwh_in_period"] for c in placed)),
         # Not computed, rather than zero, when nothing was matched at all.
         "matched_kwh": _kwh(matched) if available else None,
         "with_apportioned_matching": dict(headline) if available else None,

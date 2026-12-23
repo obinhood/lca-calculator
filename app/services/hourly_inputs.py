@@ -17,9 +17,17 @@ from sqlalchemy.orm import Session
 
 from ..models import DeliverabilityLink, GranularCertificate, HourlyGridIntensity, HourlyLoad
 from .csv_identifiers import DEFAULT_METER, misreadings_among, text_cell
+from .hourly_finite import fsum
 from .hourly_time import _hour_key, _on_the_hour, _parse_hour, hour_start_key
 
 _HOUR = timedelta(hours=1)
+
+
+def _part(kwh: float, covered: float, window: float) -> float:
+    """kwh x covered / window, the share of a window an interval covers, which never
+    overflows where kwh x covered would (a stored 1e306 kWh off the hour)."""
+    x = kwh * covered / window
+    return x if math.isfinite(x) else kwh * (covered / window)
 
 
 def meter_of(metering_point: Optional[str]) -> str:
@@ -283,7 +291,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                 share = kwh / n_full
             else:
                 covered = (min(e, h0 + _HOUR) - max(s, h0)).total_seconds()
-                share = kwh * covered / window
+                share = _part(kwh, covered, window)
             in_period.append(share)
             by_hour[(_hour_key(h0), region)].append({
                 "kwh": share,
@@ -302,14 +310,14 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
             covered = (min(e, lo + n_inside * _HOUR) - max(s, lo)).total_seconds()
             unplaced["straddling_outside_kwh"].append(
                 kwh / n_full * (n_full - n_inside) if aligned
-                else kwh * (window - covered) / window)
+                else _part(kwh, window - covered, window))
         if n_full > 1:
             apportioned.append({
                 "certificate_id": c.id, "certificate": f"{c.issuer}/{c.certificate_ref}",
                 "production_start": c.production_start,
                 "production_end": c.production_end, "hours_spread_over": n_full,
-                "kwh_in_period": math.fsum(in_period)})
-    sums = {k: math.fsum(unplaced[k]) for k in (
+                "kwh_in_period": fsum(in_period)})
+    sums = {k: fsum(unplaced[k]) for k in (
         "retired_for_another_period_kwh", "unparseable_window_kwh",
         "outside_period_kwh", "straddling_outside_kwh", "period_cannot_be_scoped_kwh")}
     where = ({"period_cannot_be_scoped": unscoped} if start is None

@@ -81,6 +81,8 @@ from .hourly_meter_register import (
 from .hourly_allocation import (
     CERTIFICATE_ORDER, NOTE as ALLOCATION_NOTE, REGION_ORDER, _EPS_KWH, allocate,
 )
+# A total too large for a double is published as null, with the reason, never a 500.
+from .hourly_finite import publish
 # What spreading a multi-hour certificate over its window buys, published beside it.
 from .hourly_apportionment import (
     block as apportioned_block, figures, without as without_apportioned,
@@ -105,8 +107,13 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     Returns the CFE score and the matched/unmatched split over the hours that have
     load data, the hourly market-based emissions total (withheld unless every hour of
     the period has load data and is priced), hour coverage, every reason a certificate
-    did not count, and a checked account of every certificate held.
+    did not count, and a checked account of every certificate held. A figure too large
+    for a double is null, and every report says which (figures_not_finite).
     """
+    return publish(_match(db, organisation_id, period_id))
+
+
+def _match(db: Session, organisation_id: int, period_id: int) -> dict:
     org = db.get(Organisation, organisation_id)
     period = db.query(ReportingPeriod).filter(
         ReportingPeriod.id == period_id,

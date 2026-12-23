@@ -70,6 +70,9 @@ def _pinned(reason, period):
 # meter set's label, and with a period window the register block. Only ever ADDED, after
 # the pinned keys; with no register every pinned value, the reason included, is unchanged.
 REGISTER_KEYS = {"meter_set", "meter_set_note", "hour_coverage"}
+# Which figures, if any, were too large for a double (hourly_finite, s2h-v2): every report
+# carries it, so it is only ever ADDED, after the pinned keys, and empty here.
+FINITE_KEYS = {"figures_not_finite"}
 
 
 @pytest.mark.parametrize("reason", WINDOW + NO_WINDOW)
@@ -79,10 +82,12 @@ def test_every_existing_key_of_an_unavailable_payload_is_unchanged(env, reason):
     _register_two(client, hdr)
     asked = _scenario(client, hdr, period, reason)
     body = _report(client, hdr, asked)
-    assert {k: v for k, v in body.items()
-            if k != "certificates" and k not in REGISTER_KEYS} == _pinned(reason, asked)
+    assert {k: v for k, v in body.items() if k != "certificates"
+            and k not in REGISTER_KEYS | FINITE_KEYS} == _pinned(reason, asked)
     assert list(body)[:len(_pinned(reason, asked))] == list(_pinned(reason, asked))
-    added = set(body) - set(_pinned(reason, asked)) - {"certificates"}
+    added = set(body) - set(_pinned(reason, asked)) - {"certificates"} - FINITE_KEYS
+    assert body["figures_not_finite"] == {"count": 0, "figures": [], "hour_rows": 0,
+                                          "reason": None}
     if reason in NO_WINDOW:
         # No hours to scope: the label alone, null (tests/test_hourly_unavailable_register).
         assert added == {"meter_set", "meter_set_note"} and body["meter_set"] is None

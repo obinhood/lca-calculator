@@ -27,8 +27,9 @@ hour is assumed rather than stated. Then the lowest certificate id. The same hol
 load publish the same figures whatever order they were registered in, and both rules are
 stated in the payload (cfe.allocation).
 """
-import math
 from collections import defaultdict
+
+from .hourly_finite import fsum
 
 _EPS_KWH = 1e-9
 
@@ -74,9 +75,10 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict, unusable: d
         regions_at[hour].append(region)
 
     total_load = 0.0
-    # Certificate energy is summed with fsum: the reconciliation checks these figures
-    # against the certificates held to publication precision, and a running float sum
-    # over a year of hours drifts by more than that on a large holding. Surplus is
+    # Certificate energy is summed with fsum (hourly_finite's, which never raises): the
+    # reconciliation checks these figures against the certificates held to publication
+    # precision, and a running float sum over a year of hours drifts by more than that
+    # on a large holding. Surplus is
     # supply unused in its own hour, reported because it is exactly what annual
     # netting would have (wrongly) allowed to offset a deficit in some other hour.
     matched_parts, surplus_parts, rejected_parts = [], [], []
@@ -204,9 +206,9 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict, unusable: d
 
     return {
         "total_load": total_load,
-        "matched": math.fsum(matched_parts),
-        "surplus": math.fsum(surplus_parts),
-        "rejected": math.fsum(rejected_parts),
+        "matched": fsum(matched_parts),
+        "surplus": fsum(surplus_parts),
+        "rejected": fsum(rejected_parts),
         "matched_emissions": matched_emissions,
         "unmatched_emissions": unmatched_emissions,
         "unpriced_kwh": unpriced_kwh,
@@ -216,6 +218,6 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict, unusable: d
         "cross_region_matched_kwh": cross_region_matched_kwh,
         "hours_fully_matched": hours_fully_matched,
         "per_hour": per_hour,
-        "apportioned_matched": math.fsum(apportioned_parts),
+        "apportioned_matched": fsum(apportioned_parts),
         "spent_apportioned": dict(spent_apportioned),
     }
