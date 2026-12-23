@@ -393,3 +393,20 @@ def test_the_checklist_note_and_guidance_name_every_clause_judged():
     for clause in sorted(cited):
         assert re.search(rf"\b{clause}\b", note), (clause, note)
         assert re.search(rf"\b{clause}\b", guide), (clause, guide)
+
+
+def test_an_ambition_label_with_no_floor_is_not_a_pass(app_db):
+    """POST /targets takes any ambition string. '2C' names no floor the platform holds,
+    and the declared-floor test was skipped without a word: 21% over five years met every
+    criterion. The label is judged as unreadable, and the verdict stays open."""
+    hdr, run = _org(app_db, "UnknownLabel", LIGHT)
+    aa, crit = _assess(app_db, hdr, _target(app_db, hdr, run, target_year=2030, pct=0.21,
+                                            ambition="2C"))
+    da = crit.get("declared_ambition")
+    assert da is not None, f"a declared label went unjudged: {sorted(crit)}"
+    assert da["met"] is None and "2C" in da["reason"], da
+    assert aa["meets_minimum"] is None and aa["minimum_annual_rate"] is None, aa
+    # Control: unlabelled, nothing is declared and nothing is skipped.
+    aa2, crit2 = _assess(app_db, hdr, _target(app_db, hdr, run, target_year=2030, pct=0.21,
+                                              ambition=""))
+    assert "declared_ambition" not in crit2 and aa2["meets_minimum"] is True, aa2

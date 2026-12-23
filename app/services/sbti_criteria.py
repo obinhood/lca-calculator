@@ -217,19 +217,27 @@ def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
 
 
 def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Optional[dict]:
-    """The floor of the ambition the target DECLARES, or None when it declares none the
-    platform has a floor for. A target is held to what it claims, but the claim is not an
+    """The floor of the ambition the target DECLARES; None when it declares none, and
+    undetermined for a label the platform holds no floor for. A target is held to what
+    it claims, but the claim is not an
     SBTi clause: a Scope 3 target labelled 1.5C at 3%/yr meets C18's well-below 2°C
     minimum and falls short of its own label. Folded into `ambition`, that shortfall was
     reported under C18, the one clause the target meets."""
-    floor = SBTI_MIN_ANNUAL_RATE.get(ambition or "")
-    if floor is None:
+    if not ambition:
         return None
+    floor = SBTI_MIN_ANNUAL_RATE.get(ambition)
     cid, name = "declared_ambition", f"Rate at the floor of its declared {ambition} ambition"
     clause = ("the target's own ambition label, at this platform's floor for it; not an "
               "SBTi clause")
     extra = {"implied_annual_linear_rate": None if rate is None else round(rate, 4),
              "label_floor": floor}
+    if floor is None:
+        # POST /targets stores any string. A label with no floor was skipped in silence,
+        # and the target met every criterion it was judged on: unknown, not a pass.
+        return _c(cid, name, clause, None,
+                  f"the target declares ambition {ambition!r}, for which this platform "
+                  f"holds no floor (it holds {', '.join(sorted(SBTI_MIN_ANNUAL_RATE))}); "
+                  f"set the target's ambition to one of those for this test to run", **extra)
     if rate is None:
         return _c(cid, name, clause, None, "the target year is not after the base year, "
                   "so there is no annual rate to judge", **extra)
