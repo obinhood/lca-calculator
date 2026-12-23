@@ -1335,8 +1335,12 @@ def approve_mapping(activity_id: int,
     """
     org = principal.org
     a = _get_own_activity(db, org, activity_id)
-    if a.mapping_status != "needs_review" or a.suggested_factor_id is None:
+    if a.mapping_status != "needs_review":
         raise HTTPException(status_code=400, detail="activity is not awaiting review")
+    if a.suggested_factor_id is None:        # in the queue, with nothing to approve
+        from .services.pact_withdrawal import nothing_to_approve
+        _refuse(400, nothing_to_approve(a), activity_id=a.id, mapping_status=a.mapping_status,
+                mapping_basis=a.mapping_basis, suggested_factor_id=None)
     suggested = a.suggested_factor
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
@@ -1360,10 +1364,13 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     a = _get_own_activity(db, org, activity_id)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
+    from .services.pact_withdrawal import WITHDRAWN_BASIS
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
+    if a.mapping_basis == WITHDRAWN_BASIS:  # why it was queued, not how this factor matched
+        a.mapping_basis = None
     _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,

@@ -43,6 +43,22 @@ def reproposable():
     return ActivityRecord.mapping_basis.is_distinct_from(WITHDRAWN_BASIS)
 
 
+def nothing_to_approve(activity: ActivityRecord) -> str:
+    """Why POST /mappings/{id}/approve refuses a line awaiting review with no suggestion,
+    and what to do instead. The release leaves exactly that state, and the refusal used to
+    say "not awaiting review" of a line sitting in the review queue."""
+    aid = activity.id
+    if activity.mapping_basis == WITHDRAWN_BASIS:
+        return (f"activity {aid} is awaiting review with no suggestion to approve: its "
+                f"binding was released because the PACT footprint it rested on was "
+                f"withdrawn by its supplier (GET /mappings/audit?activity_id={aid} names the "
+                f"footprint and what replaced it). Bind it to the current footprint's factor "
+                f"(POST /pact/factors/{{factor_id}}/bind) or choose a factor "
+                f"(POST /mappings/{aid}/override).")
+    return (f"activity {aid} is awaiting review with no suggestion to approve: choose a "
+            f"factor (POST /mappings/{aid}/override).")
+
+
 def _withdrawn_factors(organisation_id: int):
     """SQL: the PACT factors this tenant may bind whose footprint is withdrawn. The SQL form
     of `withdrawn_footprint`, which confirms each before anything acts on it."""
