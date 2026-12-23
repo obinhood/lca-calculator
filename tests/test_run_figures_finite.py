@@ -323,3 +323,26 @@ def test_the_evidence_pack_stamps_cover_the_body_they_are_served_in(fenv, monkey
         assert lost is None
     else:
         assert lost["count"] >= 1 and _inf_tokens(got.text) == []
+
+
+@pytest.mark.parametrize("litres", [5.0, 1e308])
+def test_no_interval_is_drawn_around_a_line_that_is_not_finite(fenv, monkeypatch, litres):
+    """The inf line was propagated as 0.0 kg: available, a deterministic total of 0.0 and
+    an interval of 0..0, an unknown stated as a zero. It is now unavailable, with why;
+    over 5 L at 2.5 kg/L the total is 12.5 kg as before."""
+    rid = _diesel_run(fenv, monkeypatch, litres)
+    for url, params in ((f"/runs/{rid}/uncertainty", {}),
+                        ("/reports/uncertainty", {"run_id": rid})):
+        got = fenv.c.get(url, headers=fenv.hdr, params=params)
+        assert got.status_code == 200, (url, got.text[:300])
+        u = got.json()
+        if litres == 5.0:
+            assert (u["available"], u["deterministic_total_co2e_kg"]) == (True, 12.5), url
+        else:
+            assert u["available"] is False and "interval" not in u, (url, u)
+            assert "deterministic_total_co2e_kg" not in u, (url, u)
+            assert "is not a finite number" in u["reason"], (url, u)
+    xw = body(fenv.c.get("/results/summary", headers=fenv.hdr, params={"run_id": rid}))
+    status = xw["data_quality"]["crosswalk"]["status"]
+    assert status == ("none_declared" if litres == 5.0 else "not_determined"), xw[
+        "data_quality"]["crosswalk"]
