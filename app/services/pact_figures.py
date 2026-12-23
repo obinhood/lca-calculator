@@ -21,8 +21,9 @@ biogenic CO2 a document does not break out stays inside its figure.
 
 THE GATE IS NOT ONLY THE SIGN. A figure netting a removal it does not declare stays
 positive (fossil 10 netted by -4 is 6), and a check for a negative value passed it as a
-factor of 6. The figure includes all fossil emissions, so what the factor carries, with any
-CCS capture added back for the comparison, is at least fossilGhgEmissions, to within the
+factor of 6. The figure includes all fossil emissions, so what the factor carries, with the
+CCS capture added back for the comparison where ccsTechnologicalCO2CaptureIncluded says it
+is netted in, is at least fossilGhgEmissions, to within the
 precision the figures were published at: one unit in the last place of each figure
 compared, a tolerance read from how they were written, never a percentage. Below that,
 something negative is netted in that the document does not declare, and nothing is
@@ -39,6 +40,7 @@ refused in whatever order they are listed; so is one vintage the engine does not
 The first supported entry used to label it, AR5 or AR6 by list order alone.
 """
 import calendar
+import math
 import re
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Optional
@@ -64,8 +66,10 @@ NOTE = ("The declared removals are added back, not netted, and are not booked as
 
 def _decimal(raw) -> Optional[Decimal]:
     """A PACT decimal as an exact Decimal, or None: a string, or a JSON number as
-    `pact.parse_decimal` tolerates one on read."""
-    if parse_decimal(raw) is None:
+    `pact.parse_decimal` tolerates one on read. None too for one too large for the factor
+    to hold: '1e999' parses, and is infinity once stored as a float."""
+    as_float = parse_decimal(raw)
+    if as_float is None or not math.isfinite(as_float):
         return None
     try:
         d = Decimal(raw.strip() if isinstance(raw, str) else repr(raw))
@@ -140,8 +144,15 @@ def factor_figures(pcf: dict) -> dict:
             f"total. Removals are reported separately, never netted, and a supplier's are "
             f"not the buyer's")
     fossil = _decimal(pcf.get("fossilGhgEmissions"))
-    if fossil is not None:
-        ccs = parts.get(CCS_CAPTURE)
+    if fossil is None:
+        problems.append(
+            f"fossilGhgEmissions {pcf.get('fossilGhgEmissions')!r} is not a decimal, so "
+            f"nothing shows that the figure nets no removal it does not declare")
+    else:
+        # CCS capture is fossil CO2 never emitted, not a removal: it stays netted in the
+        # value. Added back for this comparison only where the document says it is netted.
+        ccs = (parts.get(CCS_CAPTURE)
+               if pcf.get("ccsTechnologicalCO2CaptureIncluded") is True else None)
         compared = carried - (ccs[0] if ccs else 0)
         terms = [total, fossil] + [d for _, d, _ in removals] \
             + [p[0] for p in (biogenic, ccs) if p]
