@@ -30,6 +30,7 @@ reduction hierarchy — reduce first, offset the residual — and this assessmen
 evaluate it, so a claim it cannot test is reported as not determined (null) with the
 reason, and False only when a criterion it DOES test fails.
 """
+import math
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -235,10 +236,18 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         # applied symmetrically: it can only ever forgive a rounding-scale residual, never
         # a real one (1e-9 relative on a megatonne is a single kilogram).
         tolerance_t = max(1e-9, abs(gross_t) * 1e-9)
-        neutral = residual_t <= tolerance_t
-        # True only when the verdict RESTS on the tolerance — surfaced so an assurer can
-        # see that the claim was decided within rounding rather than with room to spare.
-        within_tolerance = neutral and residual_t > 0
+        if not all(math.isfinite(x) for x in (gross_t, applied_total, residual_t)):
+            # inf <= inf: an infinite residual passed an infinite tolerance "within
+            # tolerance".
+            blockers = blockers + [
+                "the gross, credited or residual tCO2e is not a finite number (infinite, "
+                "or not a number): no neutrality verdict can rest on it"]
+        else:
+            neutral = residual_t <= tolerance_t
+            # True only when the verdict RESTS on the tolerance — surfaced so an assurer
+            # can see that the claim was decided within rounding rather than with room to
+            # spare.
+            within_tolerance = neutral and residual_t > 0
 
     # Register hygiene (context, not claim-affecting on their own). A VOIDED entry was a
     # mistake (POST /credits/{id}/void) and is held by no one, so it is not unretired.

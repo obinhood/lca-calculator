@@ -179,10 +179,11 @@ def _load_lines(db: Session, run_id: int, method: str,
         # share common-mode error with anything, so it groups alone under its own id.
         fid = detail.get("factor_id")
         group = f"factor:{fid}" if fid is not None else f"line:{r.id}"
-        co2e = r.co2e if isinstance(r.co2e, (int, float)) and math.isfinite(r.co2e) else 0.0
+        finite = isinstance(r.co2e, (int, float)) and math.isfinite(r.co2e)
+        co2e = r.co2e if finite else 0.0      # never propagated: see _not_finite
         out.append({
             "line_id": r.id, "activity_id": r.activity_id, "scope": r.scope,
-            "median": float(co2e), "sigma": float(sigma),
+            "median": float(co2e), "sigma": float(sigma), "co2e_finite": finite,
             "group": group, "unscored": unscored, "clamped": clamped, "basis": basis,
             "unscored_sigma": unscored_sigma, "category_recorded": has_category,
             "crosswalk_declared": xw_declared,
@@ -191,6 +192,21 @@ def _load_lines(db: Session, run_id: int, method: str,
             "crosswalk_unquantifiable": xw_declared and not xw_applied and not xw_zero,
         })
     return out
+
+
+def _not_finite(lines: list, run_id: int, method: str) -> Optional[dict]:
+    """The refusal when a line's CO2e is not finite (a run stored before services/finite
+    refused one): no interval, count or share can be drawn around a total that cannot be
+    stated, and counting the line as 0.0 kg stated an unknown as a zero."""
+    lost = [ln["line_id"] for ln in lines if not ln["co2e_finite"]]
+    if not lost:
+        return None
+    return {"available": False, "run_id": run_id, "method": method,
+            "reason": f"{len(lost)} line(s) of run {run_id} on the {method} basis hold a "
+                      f"CO2e that is not a finite number (line ids {lost[:10]}), so its "
+                      f"total cannot be stated and nothing can be propagated around it. "
+                      f"The run predates the check that now refuses such a run: compute "
+                      f"a new run."}
 
 
 _UNDECLARED_NOTE = (
@@ -221,7 +237,9 @@ def _crosswalk_counts(lines: list) -> dict:
     def _share(bucket):
         if not gross:
             return None
-        return round(100.0 * sum(abs(ln["median"]) for ln in bucket) / gross, 2)
+        part = sum(abs(ln["median"]) for ln in bucket)
+        pct = 100.0 * part / gross          # x100 first, as always; /gross first only
+        return round(pct if math.isfinite(pct) else part / gross * 100.0, 2)  # if it overflows
 
     return {
         "lines_with_declared_chain": sum(1 for ln in lines if ln["crosswalk_declared"]),
@@ -277,6 +295,9 @@ def crosswalk_coverage(db: Session, run_id: int, method: str = "location") -> di
         return {"available": False, "method": method,
                 "reason": f"run {run_id} has no emission lines on the {method} basis, "
                           "so no line could be counted"}
+    refused = _not_finite(lines, run_id, method)
+    if refused:
+        return refused
     return {"available": True, "method": method, "lines": len(lines),
             **_crosswalk_counts(lines), "undeclared_note": _UNDECLARED_NOTE}
 
@@ -549,6 +570,9 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
         return {"available": False, "run_id": run_id, "method": method,
                 "reason": f"run {run_id} has no emission lines on the {method} "
                           "basis to propagate"}
+    refused = _not_finite(lines, run_id, method)
+    if refused:
+        return refused
 
     deterministic = sum(ln["median"] for ln in lines)
     zero_sigma = all(ln["sigma"] == 0.0 for ln in lines)

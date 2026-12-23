@@ -33,9 +33,11 @@ def cbam_declaration(db: Session, organisation_id: int, year: int,
 
     goods = []
     errors = []
+    causes = []         # why each unresolvable line is, in the blocker's words
     for g in all_goods:
         d = _parse_iso_date(g.import_date)
         if d is None:
+            causes.append("an unparseable import date")
             errors.append({"good_id": g.id, "cn_code": g.cn_code,
                            "error": f"unparseable import_date {g.import_date!r} — "
                                     f"line cannot be attributed to any declaration year"})
@@ -59,6 +61,7 @@ def cbam_declaration(db: Session, organisation_id: int, year: int,
         try:
             line = line_embedded(db, g)
         except CbamResolutionError as exc:
+            causes.append(exc.cause)
             errors.append({"good_id": g.id, "cn_code": g.cn_code, "error": str(exc)})
             continue
         by_category[line["good_category"]] = \
@@ -87,7 +90,8 @@ def cbam_declaration(db: Session, organisation_id: int, year: int,
         blockers.append(f"no CBAM goods recorded for {year}")
     if errors:
         blockers.append(f"{len(errors)} goods line(s) unresolvable "
-                        f"(no emissions basis or unparseable import date)")
+                        f"({'; '.join(dict.fromkeys(causes))}): each line's reason is in "
+                        f"line_errors")
     if not price_ok:
         blockers.append("ets_price_eur_per_t required (finite, > 0) for the "
                         "certificate estimate")

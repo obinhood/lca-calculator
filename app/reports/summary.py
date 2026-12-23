@@ -238,7 +238,9 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         d = parse_detail(details)
         m = d.get("method_type") or "average_data"
         method_split[m] = method_split.get(m, 0.0) + (line_co2e or 0.0)
-        primary_kg += (line_co2e or 0.0) * primary_fraction(d)
+        share = primary_fraction(d)
+        if share:       # none of the line is primary: it adds none, even at inf (inf x 0 is nan)
+            primary_kg += (line_co2e or 0.0) * share
         # Surface activities whose scope was ASSUMED (unrecognised category -> Scope 3),
         # so a silent mis-scoping of purchased energy (Scope 2) or a fugitive source
         # (Scope 1) is visible to the report consumer.

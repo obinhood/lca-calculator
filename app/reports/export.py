@@ -21,6 +21,8 @@ from xml.sax.saxutils import escape as _escape
 
 from sqlalchemy.orm import Session
 
+from ..services.csv_cells import cell as _cell
+from ..services.finite import sanitise as _sanitise
 from ..services.report_inputs import (ReportInputError, owned, read_inputs,
                                       require_finite_positive, require_one_of)
 
@@ -224,13 +226,19 @@ BUILDERS: Dict[str, Callable[[Session, int, dict], dict]] = {
 }
 
 
+def render(key: str, db: Session, organisation_id: int, inputs: dict) -> dict:
+    """The report `key` over parsed `inputs`, as its route, export and checklist all give
+    it: a figure in it that is not finite is null, and the report says why and is not
+    ready (services/finite.sanitise), so no document prints inf or files over it."""
+    return _sanitise(BUILDERS[key](db, organisation_id, inputs), document=True)
+
+
 def build_report(db: Session, organisation_id: int, key: str, params: dict) -> dict:
     """The report for `params` as its route would read them (a query string, values as
     strings or already typed), rendered by the route's own renderer."""
-    builder = BUILDERS.get(key)
-    if builder is None:
+    if key not in BUILDERS:
         raise KeyError(key)
-    return builder(db, organisation_id, read_inputs(key, params))
+    return render(key, db, organisation_id, read_inputs(key, params))
 
 
 def build_with_compliance(db: Session, organisation_id: int, key: str, params: dict) -> dict:
@@ -272,14 +280,15 @@ def to_csv(payload: dict) -> str:
     """Report as CSV: section, field, value — one leaf per row, stable order.
 
     A flat long format (rather than a guessed wide table) because report payloads are deeply
-    nested and differ per framework; this keeps every field addressable in a spreadsheet.
+    nested and differ per framework; this keeps every field addressable in a spreadsheet,
+    and every column goes through `csv_cells.cell` so none is a formula it would execute.
     """
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["section", "field", "value"])
     for path, value in _flatten(payload):
         head, _, tail = path.partition(".")
-        w.writerow([head, tail or head, value])
+        w.writerow([_cell(head), _cell(tail or head), _cell(value)])
     return buf.getvalue()
 
 

@@ -207,7 +207,9 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
         b["line_count"] += 1
         m = d.get("method_type") or "average_data"
         b["method_mix_kg"][m] = b["method_mix_kg"].get(m, 0.0) + kg
-        b["primary_kg"] += kg * primary_fraction(d)
+        share = primary_fraction(d)
+        if share:           # none of the line is primary: adds none (inf x 0 is nan)
+            b["primary_kg"] += kg * share
         if d.get("ghgp_min_boundary_met") is None:
             b["boundary_not_assessable_lines"] += 1
         elif d.get("ghgp_min_boundary_met") is False:

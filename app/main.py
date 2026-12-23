@@ -8,7 +8,7 @@ import pandas as pd
 from fastapi import (FastAPI, UploadFile, File, Depends, Query, Header, HTTPException,
                      Request, Response, Body)
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse as _ExactJSON, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy.orm import Session
 
@@ -29,6 +29,9 @@ from .schemas import (
     Scope3DeclarationBody, TokenBody,
 )
 from .services import applicability
+from .services import finite as _finite
+# Every JSON body, a figure that is not finite included, is served: as null, with why.
+from .services.finite import JSONResponse
 from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJSON,
                                         narrative_keys as _narrative_keys)
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
@@ -55,7 +58,8 @@ from .reports.framework_guidance import (
     FRAMEWORKS, list_frameworks, with_guidance,
 )
 
-app = FastAPI(title="Carbon Footprint MVP", version="0.3.0")
+app = FastAPI(title="Carbon Footprint MVP", version="0.3.0",
+              default_response_class=JSONResponse)
 
 # Browser SPA (frontend/) runs on a different origin in dev; restrict to
 # localhost by default, override with ALLOWED_ORIGINS for deployments.
@@ -789,12 +793,17 @@ async def _on_report_object_not_found(request: Request, exc: _ReportObjectNotFou
         request, StarletteHTTPException(status_code=404, detail=str(exc)))
 
 
+@app.exception_handler(_finite.NotFinite)     # a write's number out of range, named
+async def _on_not_finite(request: Request, exc: _finite.NotFinite):
+    return await _on_http_exception(request, StarletteHTTPException(400, detail=str(exc)))
+
+
 def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
     """The report `key` for this route's parsed inputs, from the one renderer that also
     serves its export and its checklist: those two read the same query string with this
     route's own declaration (`services.report_inputs.read_inputs`)."""
-    from .reports.export import BUILDERS
-    return BUILDERS[key](db, org.id, inputs)
+    from .reports.export import render
+    return render(key, db, org.id, inputs)
 
 
 @app.exception_handler(_Answered)        # a route's own credential check, run first
@@ -1845,6 +1854,11 @@ def run_calculation(gwp_set: str = Query("AR6"),
     except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
         db.rollback()
         _refuse(503, str(exc), withdrawn=exc.withdrawn, outside_validity=exc.outside_validity)
+    except _finite.NonFiniteRun as exc:  # a figure is not finite: the run was rolled back
+        db.rollback()
+        fixes = _finite.remedies(db, exc.found, reporting_period_id)
+        _refuse(422, exc.explained(fixes), not_finite=exc.found[:100],
+                not_finite_count=len(exc.found), remedies=fixes)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 
@@ -1980,13 +1994,16 @@ def get_plain_report(run_id: Optional[int] = None,
                      org: Organisation = Depends(current_org),
                      db: Session = Depends(get_db)):
     s = summary(db, organisation_id=org.id, run_id=run_id)
-    lines = [f"Total (location-based): {s['total_co2e']:.2f} kgCO2e"]
+    kg, lost = _finite.kg, _finite.sanitise(s).get("non_finite_figures")
+    lines = [f"Total (location-based): {kg(s['total_co2e'])}"]
     if s.get("run"):
-        lines.append(f"Total (market-based):   {s.get('total_co2e_market', 0.0):.2f} kgCO2e")
+        lines.append(f"Total (market-based):   {kg(s.get('total_co2e_market', 0.0))}")
         lines.append(f"(run #{s['run']['id']}, {s['run']['gwp_set']}, {s['run']['created_at']})")
+    if lost:
+        lines.append("NOT STATED: " + lost["reason"])
     lines.append("\nBy scope:")
     for row in s["by_scope"]:
-        lines.append(f"  Scope {row['scope']}: {row['co2e']:.2f} kgCO2e")
+        lines.append(f"  Scope {row['scope']}: {kg(row['co2e'])}")
     # This renderer PRINTS the scope split, so it must print the caveat when part of that
     # split was guessed from an unrecognised category — otherwise the plain-text report is
     # the one place the assumption becomes invisible.
@@ -1998,7 +2015,7 @@ def get_plain_report(run_id: Optional[int] = None,
         lines.append("  " + _sa["note"])
     lines.append("\nBy category:")
     for row in s["by_category"]:
-        lines.append(f"  {row.get('category','?')}: {row.get('co2e',0.0):.2f} kgCO2e")
+        lines.append(f"  {row.get('category','?')}: {kg(row.get('co2e', 0.0))}")
     cov = s.get("coverage")
     if cov:
         lines.append(f"\nCoverage: {cov['coverage_pct']}% ({cov['coverage_basis']}); "
@@ -2335,6 +2352,7 @@ def add_lca_item(assessment_id: int, request: Request, stage: str = Query(...),
                                    f"(EN standards require a module code like A1-A3, C3, B6)")
     if not (0.0 <= allocation_factor <= 1.0):
         raise HTTPException(status_code=400, detail="allocation_factor must be in [0, 1]")
+    _finite.number("quantity", quantity)      # finite only: Module D recovery is negative
     factor = _visible_factor(db, org, factor_id)
     _refuse_a_withdrawn_footprint(db, factor)
     it = LcaItem(assessment_id=a.id, stage=stage, description=description, quantity=quantity,
@@ -2394,6 +2412,23 @@ def get_epd_report(assessment_id: DbInt, pcr_reference: Optional[str] = Query(No
                 programme_operator=programme_operator)))
 
 
+def _finite_financed(outstanding, denominator, s1, s2, s3) -> None:
+    """400 unless the run can hold what the position finances: `pcaf.position_financed`,
+    the rule every run and report computes it by, in the kg a run holds it in."""
+    from .models import FinancedPosition
+    from .services.pcaf import position_financed
+    t = position_financed(FinancedPosition(
+        outstanding_amount=outstanding, attribution_denominator=denominator,
+        investee_scope1_tco2e=s1, investee_scope2_tco2e=s2, investee_scope3_tco2e=s3,
+        data_quality_score=5), include_scope3=True)["financed_total_tco2e"]
+    if not math.isfinite(t * 1000.0):
+        raise HTTPException(status_code=400, detail=(
+            f"the financed emissions this position attributes are not a finite number of "
+            f"kgCO2e: outstanding_amount / attribution_denominator x the investee's "
+            f"emissions is {t:.6g} tCO2e, and a run holds it in kg (x1000). No run could "
+            f"include it, and no route corrects or removes a stored position."))
+
+
 @app.post("/finance/positions")
 def add_financed_position(investee_name: str = Query(...), asset_class: str = Query(...),
                           currency: str = Query(...), outstanding_amount: float = Query(...),
@@ -2413,11 +2448,14 @@ def add_financed_position(investee_name: str = Query(...), asset_class: str = Qu
     for name, v in (("outstanding_amount", outstanding_amount),
                     ("attribution_denominator", attribution_denominator),
                     ("investee_scope1_tco2e", investee_scope1_tco2e),
-                    ("investee_scope2_tco2e", investee_scope2_tco2e)):
-        if not math.isfinite(v) or v < 0:
-            raise HTTPException(status_code=400, detail=f"{name} must be a finite number >= 0")
+                    ("investee_scope2_tco2e", investee_scope2_tco2e),
+                    ("investee_scope3_tco2e", investee_scope3_tco2e),
+                    ("investee_revenue_millions", investee_revenue_millions)):
+        _finite.number(name, v, low=0)
     if attribution_denominator <= 0:
         raise HTTPException(status_code=400, detail="attribution_denominator must be > 0")
+    _finite_financed(outstanding_amount, attribution_denominator, investee_scope1_tco2e,
+                     investee_scope2_tco2e, investee_scope3_tco2e)
     as_of_date = canonical_day(as_of_date, "as_of_date")   # the date a cutoff compares
     p = FinancedPosition(organisation_id=org.id, investee_name=investee_name,
                          asset_class=asset_class, currency=currency.upper(),
@@ -2953,9 +2991,10 @@ def upsert_scope3_declaration(
         # un-enterable. What the boundary can do is state what the number means, so a
         # preparer screens against the right total instead of guessing at it.
         try:
-            crit = _json.loads(criteria_json or "{}")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="criteria_json must be valid JSON")
+            crit = _finite.loads(criteria_json or "{}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400,
+                                detail=f"criteria_json must be valid JSON: {exc}")
         absent = [k for k in SEVEN_CRITERIA if k not in crit or crit.get(k) is None]
         if absent:
             raise HTTPException(status_code=400,
@@ -2963,9 +3002,15 @@ def upsert_scope3_declaration(
                                        f"criteria; missing/null: {absent}")
     elif criteria_json:
         try:
-            crit = _json.loads(criteria_json)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="criteria_json must be valid JSON")
+            crit = _finite.loads(criteria_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=400,
+                                detail=f"criteria_json must be valid JSON: {exc}")
+    # Every status stores both numbers, so every status checks them as the database's
+    # constraints read them (ck_s3decl_est_nonneg, ck_s3decl_thresh), and finite: an
+    # INCLUDED category's inf estimate was stored and served nowhere again.
+    _finite.number("screening_estimate_tco2e", screening_estimate_tco2e, low=0)
+    _finite.number("materiality_threshold_pct", materiality_threshold_pct, low=0, high=100)
 
     now = _utcnow_iso()
     d = db.query(Scope3CategoryDeclaration).filter(
@@ -4199,7 +4244,7 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                                       page["next_offset"])
     return _pact_hand_over(
         request, db, auth, page["rows"], via="list",
-        render=lambda: JSONResponse(
+        render=lambda: _ExactJSON(
             {"data": [served_document(r) for r in page["rows"]]}, headers=headers))
 
 
@@ -4208,7 +4253,9 @@ def _pact_hand_over(request: Request, db: Session, auth: dict, rows: list, *, vi
     """Hand footprints to a PACT partner: RENDER, then record the hand-over and commit,
     then return the rendered bytes — so nothing is recorded that was not served, and
     nothing is served that was not recorded (services/pact_holdings.py). Either failure
-    refuses the read with a PACT error (section 4.13.1) and serves nothing."""
+    refuses the read with a PACT error (section 4.13.1) and serves nothing. `render` uses
+    Starlette's own JSONResponse (`_ExactJSON`): a partner's document is served exactly as
+    stored or not at all, never with a figure nulled as the app's own JSONResponse does."""
     from sqlalchemy.exc import SQLAlchemyError
     from .services import pact_holdings
     from .services.pact_host import error
@@ -4250,7 +4297,7 @@ def pact_get_footprint(footprint_id: str, request: Request,
         return JSONResponse(error("NotFound", f"no footprint with id {footprint_id}"),
                             status_code=404)
     return _pact_hand_over(request, db, auth, [row], via="get",
-                           render=lambda: JSONResponse({"data": served_document(row)}))
+                           render=lambda: _ExactJSON({"data": served_document(row)}))
 
 
 @app.post("/3/events")
@@ -4667,10 +4714,11 @@ def validate_utility_bill(provenance_tier: str = "text_layer",
     if provenance_tier not in PROVENANCE_TIERS:
         raise HTTPException(status_code=400,
                             detail=f"provenance_tier must be one of {list(PROVENANCE_TIERS)}")
-    try:
-        bill = _json.loads(raw or b"{}")
-    except ValueError:
-        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    try:      # NaN, Infinity and 1e400 too: a check over one reconciled as not failed
+        bill = _finite.loads(raw or b"{}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400,
+                            detail=f"body must be a JSON object of finite numbers: {exc}")
     if not isinstance(bill, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
 
@@ -6290,7 +6338,6 @@ from .services import lifecycle as _lifecycle
 from .services.calc import _utcnow_iso as _lc_now
 
 LIST_PAGE_DEFAULT = 50
-LIST_PAGE_MAX = 500
 
 
 def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
@@ -6307,13 +6354,10 @@ def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
 
     limit/offset with has_more/next_offset, matching pact_list_footprints — the one good
     pagination example already in the codebase — so every paginated endpoint in the
-    platform answers "is there more?" identically.
+    platform answers "is there more?" identically. The window is checked by the one gate
+    (`_page_args`, 1..1000): a cap of its own made limit=600 a 400 here and a 200 on /runs.
     """
-    if limit < 1 or limit > LIST_PAGE_MAX:
-        raise HTTPException(status_code=400,
-                            detail=f"limit must be 1..{LIST_PAGE_MAX}")
-    if offset < 0:
-        raise HTTPException(status_code=400, detail="offset must be >= 0")
+    limit, offset = _page_args(limit, offset)
     q = db.query(model).filter(model.organisation_id == org.id)
     q = q.order_by(model.id.desc() if order_desc else model.id)
     page = _lifecycle.paginate(q, limit, offset)
@@ -6597,9 +6641,10 @@ def set_retention(retention_days: Optional[int] = Query(None),
             raise HTTPException(
                 status_code=400,
                 detail="pass retention_days, or clear=true to keep data indefinitely")
-        if retention_days < 1:
-            raise HTTPException(status_code=400, detail="retention_days must be >= 1")
-        org.retention_days = retention_days
+        try:
+            org.retention_days = _lifecycle.check_retention_days(retention_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     db.commit()
     return {"organisation_id": org.id, "retention_days": org.retention_days,
             "note": ("NULL means keep indefinitely. Nothing is deleted until "
@@ -6625,8 +6670,6 @@ def preview_retention(as_of: Optional[str] = Query(None),
             detail=("no retention period set for this organisation; POST "
                     "/organisations/retention first, or pass retention_days to preview "
                     "a hypothetical one"))
-    if days < 1:
-        raise HTTPException(status_code=400, detail="retention_days must be >= 1")
     try:
         return _lifecycle.retention_candidates(db, org.id, days,
                                                as_of or _lc_now()[:10])

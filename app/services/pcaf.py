@@ -10,6 +10,7 @@ The attribution factor is currency-SAFE by construction: numerator and denominat
 the same position's own currency, so the ratio is dimensionless. Anything that sums
 MONEY across positions is not — see the exposure helpers at the bottom of this module.
 """
+import math
 from typing import List, Optional
 
 from sqlalchemy.orm import Session
@@ -93,6 +94,12 @@ def portfolio_financed(db: Session, organisation_id: int, include_scope3: bool =
 
     # PCAF: report the emissions-weighted data-quality score.
     dq_score = round(dq_weighted / total["total"], 3) if total["total"] else None
+    if dq_score is not None and not math.isfinite(dq_score) and math.isfinite(total["total"]):
+        # A product overflowed though every figure is finite (3.6e307 t at score 5): the
+        # same mean, over each line's share of the total, cannot. Only here, so every
+        # score that did not overflow is computed exactly as before.
+        dq_score = round(math.fsum(ln["financed_total_tco2e"] / total["total"]
+                                   * ln["data_quality_score"] for ln in lines), 3)
 
     return {
         "framework": "PCAF financed emissions",

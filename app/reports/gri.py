@@ -26,6 +26,7 @@ from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness, boundary_comparable
 from ..services.calc import scope_declaration_completeness
+from ..services.finite import ratio as _ratio
 from ..services.residual_mix import (
     scope2_residual_mix_completeness, residual_mix_comparable,
 )
@@ -240,7 +241,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                                          if run.financed_co2e is not None else None),
         },
         "gri_305_4_intensity": ({
-            "tco2e_per_unit": round(run.total_co2e / 1000.0 / intensity_denominator, 6),
+            "tco2e_per_unit": round(_ratio(run.total_co2e / 1000.0, intensity_denominator,
+                                           "intensity_denominator"), 6),
             "denominator": intensity_denominator,
             "denominator_unit": intensity_denominator_unit or "unit",
             "period_basis": denominator_period,
@@ -252,7 +254,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                              "boundary": "own operations (Scope 1/2 line items)",
                              **energy_basis},
         "gri_302_3_energy_intensity": ({
-            "mwh_per_unit": round(total_mwh / intensity_denominator, 6),
+            "mwh_per_unit": round(_ratio(total_mwh, intensity_denominator,
+                                         "intensity_denominator"), 6),
             "denominator": intensity_denominator,
             "denominator_unit": intensity_denominator_unit or "unit",
             "period_basis": denominator_period,
