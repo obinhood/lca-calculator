@@ -88,6 +88,7 @@ export default function App() {
   // why /me could not be read, so Settings can say so instead of claiming anything.
   const [access, setAccess] = useState<Access | null>(null);
   const [meError, setMeError] = useState<string | null>(null);
+  const [meAsk, setMeAsk] = useState(0);                // moved by `recheck`: ask /me again
   // Whether a read made with this credential has answered (/me, /runs or the review
   // queue): that is what says its workspace exists and it reaches it. Until one has, that
   // is unknown, which is not the same as "not created".
@@ -171,12 +172,13 @@ export default function App() {
     return () => onSessionGone(null);
   }, []);
 
-  // Asked once per credential, and forgotten the moment the credential changes, so a
-  // previous user's access never governs the next one's controls. The same goes for what
-  // the previous credential's WORKSPACE had: its selected run (another tenant's id, which
-  // this one cannot read), whether it had data or a run, and its review count. hasData was
-  // only ever set, never cleared, so an empty workspace showed "Add your activity data"
-  // as done after signing in over one that had data.
+  // Forgotten the moment the credential changes, so a previous user's access never governs
+  // the next one's controls. The same goes for what the previous credential's WORKSPACE
+  // had: its selected run (another tenant's id, which this one cannot read), whether it
+  // had data or a run, and its review count. hasData was only ever set, never cleared, so
+  // an empty workspace showed "Add your activity data" as done after signing in over one
+  // that had data. An effect of its own: asking /me again is not a new credential, and
+  // must not drop the run the user picked.
   useEffect(() => {
     setAccess(null);
     setMeError(null);
@@ -185,16 +187,23 @@ export default function App() {
     setHasData(false);
     setHasRun(false);
     setReviewCount(0);
+  }, [settings.apiKey, settings.baseUrl]);
+
+  // GET /me, once per credential, and again after an ask failed when the user opens a
+  // page or asks to check again (`meAsk`). Asked only once, one transient failure withheld
+  // a writer's crosswalk controls, and kept Settings at "Not confirmed", until the next
+  // sign-in. An answer that lands after the credential changed is the PREVIOUS
+  // credential's, and one for a superseded ask is stale: neither may set this one's
+  // access. Without the guard, a slow /me for a read-only key answered after switching to
+  // a write key marked the new session read-only, under the old credential's name. (A 401
+  // is onSessionGone's, which applies the same rule.)
+  useEffect(() => {
     if (!settings.apiKey) return;
-    // An answer that lands after the credential changed is the PREVIOUS credential's: it
-    // must not set this one's access. Without the guard, a slow /me for a read-only key
-    // answered after switching to a write key marked the new session read-only, under the
-    // old credential's name. (A 401 is onSessionGone's, which applies the same rule.)
     let live = true;
     api.me(settings).then((me) => { if (live) { setAccess(accessFrom(me)); setReached(true); } })
       .catch((e) => { if (live) setMeError(e?.message || String(e)); });
     return () => { live = false; };
-  }, [settings.apiKey, settings.baseUrl]);
+  }, [settings.apiKey, settings.baseUrl, meAsk]);
 
   // Drives the sidebar badge + the Get-started checklist, and validates the key (a 401
   // here signs out through onSessionGone). Same guard as above: a late answer for a
@@ -223,6 +232,12 @@ export default function App() {
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
 
+  // Ask /me again. Only setters, so a closure from any render does the same thing.
+  const recheck = () => { setMeError(null); setMeAsk((n) => n + 1); };
+  // Opening a page asks /me again when the last ask failed, so one transient failure does
+  // not stand until the next sign-in.
+  const openPage = (p: Page) => { setPage(p); if (meError) recheck(); };
+
   // Every callback App hands a page belongs to the credential of the render that made it.
   // A page can call one long after: a calculation or an upload answers seconds later, and
   // by then the user may have signed out and into another workspace. Such a call is the
@@ -231,9 +246,10 @@ export default function App() {
   const scoped = <A extends unknown[]>(f: (...a: A) => void) => (...a: A) => {
     if (credKey(liveCred.current) === mine) f(...a);
   };
-  const go = scoped(setPage);
+  const go = scoped(openPage);
   const selectRun = scoped(setRunId);
   const changed = scoped(bump);
+  const checkAgain = scoped(recheck);
 
   if (!settings.apiKey) {
     // A dead key drops the user straight onto the auth screen with the reason, rather
@@ -266,7 +282,7 @@ export default function App() {
             {g.items.map((it) => (
               <button key={it.key}
                       className={"nav-item" + (page === it.key ? " active" : "")}
-                      onClick={() => setPage(it.key)}>
+                      onClick={() => openPage(it.key)}>
                 <span className="ico">{it.ico}</span>{it.label}
                 {it.key === "review" && reviewCount > 0 && (
                   <span className="count">{reviewCount}</span>
@@ -278,7 +294,7 @@ export default function App() {
 
         <div className="sidebar-foot">
           <button className={"nav-item" + (page === "settings" ? " active" : "")}
-                  onClick={() => setPage("settings")}>
+                  onClick={() => openPage("settings")}>
             <span className="ico">⚙️</span>Settings
           </button>
         </div>
@@ -316,7 +332,8 @@ export default function App() {
             <Review settings={settings} version={version} onChanged={changed} access={access} />
           )}
           {page === "crosswalks" && (
-            <Crosswalks settings={settings} version={version} access={access} />
+            <Crosswalks settings={settings} version={version} access={access} meError={meError}
+                        onRecheck={checkAgain} />
           )}
           {page === "footprint" && (
             <Dashboard settings={settings} runId={runId} onSelectRun={selectRun} version={version}
@@ -332,7 +349,7 @@ export default function App() {
           )}
           {page === "settings" && (
             <SettingsPage settings={settings} onChange={scoped(update)} onSaved={changed}
-                          access={access} meError={meError} />
+                          access={access} meError={meError} onRecheck={checkAgain} />
           )}
         </div>
       </div>

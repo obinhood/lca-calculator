@@ -23,12 +23,14 @@ export function answering(tables: OwnCrosswalk[]): Map<string, OwnCrosswalk | nu
 // them, adds rows and retires them, and never offers an edit or a delete.
 //
 // Write controls are shown only when GET /me said the credential may write: App asks it
-// once per credential and passes the answer down, so this page and the top bar's
-// 'Read-only' badge cannot disagree. `null` (not answered yet, or /me failed) is not a
-// yes: no write control, and no claim either way. Should a write be refused 403 anyway,
-// the page turns read-only then; a 401 is App's, and signs out.
-export default function Crosswalks({ settings, version, access }:
-    { settings: Settings; version: number; access: Access | null }) {
+// and passes the answer down, so this page and the top bar's 'Read-only' badge cannot
+// disagree. `null` (not answered yet, or /me failed) is not a yes: no write control, and
+// no claim either way. After a failure App asks again when a page is opened, and here on
+// 'Check again' (`onRecheck`). Should a write be refused 403 anyway, the page turns
+// read-only then; a 401 is App's, and signs out.
+export default function Crosswalks({ settings, version, access, meError, onRecheck }:
+    { settings: Settings; version: number; access: Access | null; meError: string | null;
+      onRecheck: () => void }) {
   const [tables, setTables] = useState<OwnCrosswalk[] | null>(null);
   const [err, setErr] = useState<any>(null);
   const [refused, setRefused] = useState<string | null>(null);   // a 403's reason
@@ -65,7 +67,8 @@ export default function Crosswalks({ settings, version, access }:
       "adding rows and retiring need a credential with write access."} />
   ) : shown === null && (
     <p className="muted">Registering, adding rows and retiring are offered once the server
-      has said this credential may write.</p>
+      has said this credential may write.{meError && <> Asking it failed: {meError}.{" "}
+        <button className="link" onClick={onRecheck}>Check again</button></>}</p>
   );
 
   if (open) {

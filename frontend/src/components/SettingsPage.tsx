@@ -26,9 +26,10 @@ const credentialKind = (a: Access) =>
   + (a.role ? `, role '${a.role}'` : "")
   + `, scope '${a.scopes}'`;
 
-export default function SettingsPage({ settings, onChange, onSaved, access, meError }:
+export default function SettingsPage({ settings, onChange, onSaved, access, meError,
+                                       onRecheck }:
     { settings: Settings; onChange: (s: Settings) => void; onSaved?: () => void;
-      access: Access | null; meError: string | null }) {
+      access: Access | null; meError: string | null; onRecheck: () => void }) {
   return (
     <>
       <SectorCard settings={settings} onSaved={onSaved} access={access} />
@@ -55,7 +56,8 @@ export default function SettingsPage({ settings, onChange, onSaved, access, meEr
               <td>{access ? <span className="badge ok">Connected</span>
                 : meError ? <><span className="badge warn">Not confirmed</span>{" "}
                     <span className="muted">Could not confirm this credential with the
-                      server: {meError}</span></>
+                      server: {meError}</span>{" "}
+                    <button className="link" onClick={onRecheck}>Check again</button></>
                 : <span className="muted">Checking this credential with the server…</span>}
               </td>
             </tr>

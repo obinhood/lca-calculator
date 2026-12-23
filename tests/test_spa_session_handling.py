@@ -268,8 +268,51 @@ def test_crosswalks_uses_apps_access_and_unknown_is_not_a_yes():
     xw = source("components/Crosswalks.tsx")
     assert "api.me(" not in xw and "mayWrite: true" not in xw
     assert re.search(r"const canWrite = shown\?\.mayWrite === true;", xw), xw
-    assert re.search(r"<Crosswalks settings=\{settings\} version=\{version\} access=\{access\} />",
-                     source("App.tsx"))
+    assert ("<Crosswalks settings={settings} version={version} access={access} "
+            "meError={meError} onRecheck={checkAgain} />") in flat(source("App.tsx"))
+
+
+def test_a_failed_me_is_asked_again_and_asking_again_forgets_nothing_else():
+    """App asked GET /me once per credential. One transient failure (a 503, a dropped
+    connection) then withheld a writer's crosswalk controls and kept Settings at 'Not
+    confirmed' until the next sign-in, while Crosswalks promised a check nothing would
+    make. Opening a page now asks again after a failure, as does 'Check again'."""
+    app = source("App.tsx")
+    effects = [flat(e) for e in calls(app, "useEffect")]
+    me = [e for e in effects if "api.me(" in e]
+    assert len(me) == 1 and me[0].endswith(", [settings.apiKey, settings.baseUrl, meAsk])"), me
+    # Asking again is not a new credential: what the workspace had (its selected run, the
+    # checklist, the review count) is reset by an effect of its own, on a credential change
+    # only, so a re-ask does not drop the run the user picked.
+    reset = [e for e in effects if "setRunId(undefined);" in e]
+    assert len(reset) == 1 and "api." not in reset[0], reset
+    assert reset[0].endswith("}, [settings.apiKey, settings.baseUrl])"), reset[0]
+    assert "setAccess(null); setMeError(null);" in reset[0], reset[0]
+    recheck = flat(definition(app, "recheck"))
+    assert "() => { setMeError(null); setMeAsk((n) => n + 1); };" in recheck, recheck
+    # Opening a page asks again if the last ask failed, from the sidebar or a page's link.
+    open_page = flat(definition(app, "openPage"))
+    assert "(p: Page) => { setPage(p); if (meError) recheck(); };" in open_page, open_page
+    assert "const go = scoped(openPage);" in app and "const checkAgain = scoped(recheck);" in app
+    sidebar = flat(app[app.index('<aside className="sidebar">'):app.index('<div className="main">')])
+    assert "setPage(" not in sidebar and sidebar.count("onClick={() => openPage(") == 2, sidebar
+    page = flat(app)[flat(app).index("<SettingsPage "):]
+    assert "meError={meError} onRecheck={checkAgain} />" in page[:page.index("/>") + 2], page[:300]
+
+
+def test_where_me_is_unknown_the_page_says_why_and_offers_to_ask_again():
+    xw = flat(source("components/Crosswalks.tsx"))
+    m = re.search(r"\) : shown === null && \( <p className=\"muted\">(.*?)</p> \);", xw)
+    assert m, "Crosswalks says nothing while /me is unknown"
+    assert m.group(1) == ("Registering, adding rows and retiring are offered once the server "
+                          "has said this credential may write.{meError && <> Asking it failed: "
+                          "{meError}.{\" \"} <button className=\"link\" onClick={onRecheck}>Check "
+                          "again</button></>}"), m.group(1)
+    page = flat(source("components/SettingsPage.tsx"))
+    assert re.search(r": meError \? <><span className=\"badge warn\">Not confirmed</span>\{\" \"\} "
+                     r"<span className=\"muted\">Could not confirm this credential with the server: "
+                     r"\{meError\}</span>\{\" \"\} <button className=\"link\" onClick=\{onRecheck\}>"
+                     r"Check again</button></>", page), page
 
 
 # --- an answer a page has superseded is dropped -----------------------------------------
@@ -279,7 +322,7 @@ def test_crosswalks_uses_apps_access_and_unknown_is_not_a_yes():
 # of rows, the base URL edited on Settings or the sign-in screen), so each checks that its
 # answer is still the newest before it sets anything.
 GUARDED = {
-    ("App.tsx", "[settings.apiKey, settings.baseUrl]"),                          # /me
+    ("App.tsx", "[settings.apiKey, settings.baseUrl, meAsk]"),                   # /me
     ("App.tsx", "[settings.apiKey, settings.baseUrl, version]"),                 # /runs, queue
     ("components/Home.tsx", "[settings.apiKey, settings.baseUrl, version, hasRun]"),
     ("components/Dashboard.tsx", "[settings.apiKey, settings.baseUrl, runId, version]"),
