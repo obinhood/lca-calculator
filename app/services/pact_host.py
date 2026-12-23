@@ -85,6 +85,19 @@ def error(code: str, message: str) -> dict:
     return {"code": code, "message": message}
 
 
+def error_code_for(status: int) -> str:
+    """The code of a /3 refusal no handler chose one for. v3 pairs no code with a status:
+    section 5.4 asks for "an appropriate HTTP status code" and the Error of 4.13.1. A
+    method the path does not offer (405) is NotImplemented, which v2.3.3 section 8.9
+    defined as "functionality that is not implemented"; any other 4xx, the rate limiter's
+    429 and a credential refused as `resolve_token` refuses one (401) among them, is the
+    client's BadRequest. InternalError is the server's own failure, and only that."""
+    if status in (405, 501):
+        return "NotImplemented"
+    return {403: "AccessDenied", 404: "NotFound"}.get(
+        status, "BadRequest" if 400 <= status < 500 else "InternalError")
+
+
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 

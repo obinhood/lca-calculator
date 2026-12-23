@@ -95,9 +95,12 @@ async def _rate_limit_mw(request, call_next):
             request.client.host if request.client else "anon")
         allowed, retry_after = limiter.check(key, _time.monotonic())
         if not allowed:
-            return JSONResponse(
-                _error_body(429, f"rate limit exceeded — retry in {retry_after}s"),
-                status_code=429, headers={"Retry-After": str(retry_after)})
+            from .services.pact_host import error as _pact_error, error_code_for
+            message = f"rate limit exceeded — retry in {retry_after}s"
+            body = (_pact_error(error_code_for(429), message) if _is_pact_path(request)
+                    else _error_body(429, message))     # /3 serves the PACT Error object
+            return JSONResponse(body, status_code=429,
+                                headers={"Retry-After": str(retry_after)})
     return await call_next(request)
 
 # Request logging + correlation, registered LAST of the HTTP middlewares, which makes it
@@ -675,14 +678,27 @@ async def _on_http_exception(request: Request, exc: StarletteHTTPException):
     # lose information on — see _refuse.
     message, context = _detail_parts(exc.detail)
     if _is_pact_path(request):
-        from .services.pact_host import error as _pact_error
-        code = {400: "BadRequest", 401: "Unauthorized", 403: "AccessDenied",
-                404: "NotFound"}.get(exc.status_code, "InternalError")
-        return JSONResponse(_pact_error(code, message), status_code=exc.status_code,
+        from .services.pact_host import error as _pact_error, error_code_for
+        return JSONResponse(_pact_error(error_code_for(exc.status_code), message),
+                            status_code=exc.status_code,
                             headers=getattr(exc, "headers", None))
     return JSONResponse(_error_body(exc.status_code, message, context=context),
                         status_code=exc.status_code,
                         headers=getattr(exc, "headers", None))
+
+
+@app.exception_handler(Exception)
+async def _on_unhandled(request: Request, exc: Exception):
+    # What nothing caught: observability's answer (Starlette's body, the correlation id),
+    # but on /3 the PACT Error object, as every refusal there. It is raised on regardless.
+    from .observability import unhandled_exception_handler
+    answer = await unhandled_exception_handler(request, exc)
+    if not _is_pact_path(request):
+        return answer
+    from .services.pact_host import error as _pact_error
+    rid = answer.headers.get(_REQUEST_ID_HEADER)
+    return JSONResponse(_pact_error("InternalError", "internal error"), status_code=500,
+                        headers={_REQUEST_ID_HEADER: rid} if rid else None)
 
 
 @app.exception_handler(RunNotFound)
