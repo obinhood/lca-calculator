@@ -194,3 +194,26 @@ def test_the_catalogue_and_guidance_do_not_call_an_unverified_total_complete():
     note = next(line for line in ts.read_text().splitlines()
                 if "The period's emissions total is withheld" in line)
     assert "meter register" in note and "not_verified" in note
+
+
+def test_the_refusal_of_a_change_without_a_reason_claims_only_what_is_kept(env):
+    """A registration and a retirement take no reason (README; the retire tests pin it), so
+    the refusal's "every change to it is kept with who made it and why" was untrue of
+    them. It now claims only what is kept: each correction and withdrawal, with its why."""
+    m = register(env, "A")
+    retire(env, m["id"], "2027-01-31")
+    c = env["client"]
+    ok = c.post(f"{URL}/{m['id']}/correct", headers=env["hdr"],
+                json={"label": "Plant room", "reason": "named the meter"})
+    assert ok.status_code == 200, ok.text
+    kept = c.get(f"{URL}/{m['id']}/history", headers=env["hdr"]).json()["revisions"]
+    assert {r["action"]: r["reason"] for r in kept} == {
+        "registered": None, "retired": None, "corrected": "named the meter"}
+    assert all(r["actor"] for r in kept)
+    for change, body in (("correct", {"label": "Boiler"}), ("withdraw", {})):
+        r = c.post(f"{URL}/{m['id']}/{change}", headers=env["hdr"], json=body)
+        assert r.status_code == 400, r.text
+        claim = next(s for s in r.json()["detail"].split(". ") if "who made it and why" in s)
+        # Nothing kept without a why (a registration, a retirement) is said to have one.
+        assert not any(w in claim for w in ("every change", "registration", "retire"))
+        assert "correction" in claim and "withdrawal" in claim

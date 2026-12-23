@@ -74,8 +74,9 @@ def valid_reason(reason: Optional[str]) -> str:
     if not why:
         raise RegisterRefused(400, (
             "reason is required, in the JSON body: say why the registration is wrong. "
-            "The register decides whether an hourly total is published, so every change "
-            "to it is kept with who made it and why"))
+            "The register decides whether an hourly total is published, so each "
+            "correction and withdrawal is kept in the meter's history (GET "
+            "/hourly/meters/{id}/history) with who made it and why"))
     if len(why) > MAX_REASON_CHARS or any(ord(c) < 32 and c not in "\t\n\r" for c in why):
         raise RegisterRefused(400, f"reason must be at most {MAX_REASON_CHARS} characters "
                                    f"with no control characters")
