@@ -1,10 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, isSessionGone, Settings } from "../api";
+import { Access, api, readOnly, Settings } from "../api";
 import type { Page } from "../App";
-
-export const SESSION_GONE =
-  "Your session is no longer valid — the workspace it belonged to no longer exists (this demo " +
-  "resets its database on each redeploy). Create a new workspace below to continue.";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 const fmt = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : v.toLocaleString(undefined, { maximumFractionDigits: d });
@@ -12,50 +9,69 @@ const fmt = (v: number | null | undefined, d = 1) =>
 // The guided landing INSIDE the app: a 4-step checklist that always says what to do next,
 // plus a snapshot once there is a footprint.
 export default function Home({ settings, go, version, hasData, hasRun, reviewCount,
-                              onChanged, onSelectRun, onAuthError }: {
+                              onChanged, onSelectRun, reached, access, meError }: {
   settings: Settings; go: (p: Page) => void; version: number;
   hasData: boolean; hasRun: boolean; reviewCount: number;
   onChanged: () => void; onSelectRun: (id?: number) => void;
-  onAuthError: (why: string) => void;
+  reached: boolean; access: Access | null; meError: string | null;
 }) {
+  const ro = readOnly(access);
   const [summary, setSummary] = useState<any>(null);
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!hasRun) { setSummary(null); return; }
-    api.summary(settings).then(setSummary).catch(() => {});
+    // `version` moves after every write, so an older ask can answer after a newer one.
+    let live = true;
+    api.summary(settings).then((s) => { if (live) setSummary(s); }).catch(() => {});
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version, hasRun]);
 
+  // A 401 is App's (it signs out, with the server's reason); anything else is shown here.
   const loadDemo = async () => {
     setSeeding(true); setError(null);
     try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setSeeding(false);
   };
 
-  // step state: done | next (the first incomplete one) | todo
+  // A read-only credential can see where setup stands but cannot do the next step, so
+  // the steps that WRITE say so instead of offering a button that would be refused.
+  const needsWrite = <span className="muted">Needs a credential with write access</span>;
+  // step state: done | next (the first incomplete one there is something to do about) | todo
+  // Step 1 is a fact, not a task: nothing here creates a workspace. It is done, and says
+  // the credential is active, once a read made with it has answered (`reached`). Before
+  // that it is unknown, not undone: a /me that failed or has not answered yet is not a
+  // missing workspace, so step 1 is never the one marked next, and never hides the step
+  // there is something to do about.
   const steps = [
-    { done: true, title: "Create your workspace",
-      body: "Your organisation is set up and your API key is active.", action: null as any },
+    { done: reached, title: "Create your workspace",
+      body: reached ? "Your organisation is set up and this credential is active."
+        : meError ? `Could not confirm this credential with the server: ${meError}`
+        : "Checking this credential with the server…", action: null as any },
     { done: hasData, title: "Add your activity data",
       body: "Upload a CSV of energy, travel, fuel and waste — or load our sample dataset.",
-      action: <button className="primary" onClick={() => go("data")}>Add data →</button> },
+      action: ro ? needsWrite
+        : <button className="primary" onClick={() => go("data")}>Add data →</button> },
     { done: hasRun, title: "Calculate your footprint",
       body: "We match every line to an emission factor and produce an immutable run.",
-      action: <button className="primary" onClick={() => go("footprint")}>Go to footprint →</button> },
+      action: ro ? needsWrite
+        : <button className="primary" onClick={() => go("footprint")}>Go to footprint →</button> },
     { done: false, title: "Generate a disclosure",
       body: "Pick a framework — SECR, CSRD, ISSB, CDP and 23 more — and generate the report.",
       action: <button className="primary" onClick={() => go("reports")}>Browse reports →</button> },
   ];
-  const nextIdx = steps.findIndex((s) => !s.done);
+  const nextIdx = steps.findIndex((s) => !s.done && s.action !== null);
 
   return (
     <>
-      {!hasRun && (
+      {!hasRun && ro && (
+        <ReadOnlyNote access={ro} cannot={"You can see this workspace's setup and anything " +
+          "it has calculated, but loading data and calculating need a credential with " +
+          "write access."} />
+      )}
+      {!hasRun && !ro && (
         <div className="card" style={{ background: "var(--brand-soft)", borderColor: "transparent" }}>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <div>
@@ -96,8 +112,10 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
 
       {reviewCount > 0 && (
         <div className="callout warn" style={{ marginBottom: 16 }}>
-          <b>{reviewCount} item{reviewCount === 1 ? "" : "s"} need your review.</b>{" "}
-          They are excluded from your totals until you approve a factor match.{" "}
+          <b>{reviewCount} {reviewCount === 1 ? "item needs" : "items need"} review.</b>{" "}
+          {ro ? "They are excluded from your totals until someone with write access "
+                + "approves a factor match."
+              : "They are excluded from your totals until you approve a factor match."}{" "}
           <button className="link" onClick={() => go("review")}>Open the review queue →</button>
         </div>
       )}

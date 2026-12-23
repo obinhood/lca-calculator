@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, Settings } from "../api";
+import { Access, api, readOnly, Settings } from "../api";
 import type { Page } from "../App";
 
 type Test = {
@@ -140,13 +140,19 @@ function Card({ r }: { r: Result }) {
   );
 }
 
-export default function Obligations({ settings, go, version }:
-    { settings: Settings; go: (p: Page) => void; version: number }) {
+export default function Obligations({ settings, go, version, access }:
+    { settings: Settings; go: (p: Page) => void; version: number; access: Access | null }) {
+  const ro = readOnly(access);
   const [a, setA] = useState<Assessment | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
+  // `version` moves after a write elsewhere, even while this page is open: only the
+  // newest assessment may be shown.
   useEffect(() => {
-    api.applicability(settings).then(setA).catch((e) => setErr(String(e.message || e)));
+    let live = true;
+    api.applicability(settings).then((r) => { if (live) setA(r); })
+      .catch((e) => { if (live) setErr(String(e.message || e)); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
 
   if (err) return <div className="card"><div className="notice warn">{err}</div></div>;
@@ -176,9 +182,15 @@ export default function Obligations({ settings, go, version }:
               Missing: {a.profile_missing.join(", ")}. These are <i>unanswered</i>, not ruled
               out — an unknown is never a "no".
             </div>
-            <button className="primary" style={{ marginTop: 10 }} onClick={() => go("settings")}>
-              Complete your entity profile
-            </button>
+            {ro ? (
+              <div className="muted" style={{ marginTop: 10 }}>
+                Completing the entity profile needs a credential with write access.
+              </div>
+            ) : (
+              <button className="primary" style={{ marginTop: 10 }} onClick={() => go("settings")}>
+                Complete your entity profile
+              </button>
+            )}
           </div>
         )}
 

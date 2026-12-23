@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { AddCrosswalkRowsResult, api, CodePair, CrosswalkRowInput, Settings } from "../api";
-import { SESSION_GONE } from "./Home";
 import RefusalNotice from "./RefusalNotice";
 
 // THE ENTRY FORMAT, one row per line:  from_code,to_code[,partial][,note]
@@ -60,9 +59,9 @@ type Outcome =
   | { kind: "no-answer"; error: any };
 
 export default function CrosswalkAddRows({ settings, crosswalkId, toScheme, onAdded,
-                                           onReadOnly, onAuthError }:
+                                           onReadOnly }:
     { settings: Settings; crosswalkId: number; toScheme: string; onAdded: () => void;
-      onReadOnly: (why: string) => void; onAuthError: (why: string) => void }) {
+      onReadOnly: (why: string) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -78,8 +77,8 @@ export default function CrosswalkAddRows({ settings, crosswalkId, toScheme, onAd
       setText("");
       onAdded();
     } catch (e: any) {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      else if (e?.status === 403) onReadOnly(e.message);
+      // A 401 is App's (api.ts hands it over before this runs): it signs out.
+      if (e?.status === 403) onReadOnly(e.message);
       else if (e?.status && e.status < 500) setOutcome({ kind: "refused", error: e, sent: parsed });
       else setOutcome({ kind: "no-answer", error: e });
     } finally {

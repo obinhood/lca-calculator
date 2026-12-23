@@ -52,6 +52,31 @@ export type Me = {
   scopes: string; may_write: boolean; may_administer: boolean; actor: string;
 };
 
+/** What a page needs from GET /me: whether to offer write controls and, when not, which
+ *  credential the API resolved. Decided HERE and nowhere else, so every page tells a
+ *  read-only user the same thing. A page given `null` (not asked yet, or /me could not be
+ *  read) shows its controls and lets the API's write gate decide: a refused write is a
+ *  403 that says why and leaves the user signed in. What `null` must never do is put a
+ *  claim about the credential into words: nothing has said what it may do.
+ *  `mayAdminister`, `kind`, `role` and `scopes` are /me's own, for Settings to say what
+ *  this credential is. */
+export type Access = {
+  mayWrite: boolean; mayAdminister: boolean;
+  kind: string; tokenId: number | null; role: string | null; scopes: string; actor: string;
+  why?: string;
+};
+export const accessFrom = (me: Me): Access => ({
+  mayWrite: me.may_write, mayAdminister: me.may_administer,
+  kind: me.credential.kind, tokenId: me.credential.token_id ?? null,
+  role: me.user ? me.user.role : null, scopes: me.scopes, actor: me.actor,
+  ...(me.may_write ? {} : {
+    why: `Signed in as ${me.actor} (scope '${me.scopes}'` +
+         (me.user ? `, role '${me.user.role}'` : "") + ").",
+  }),
+});
+/** The access to act on when it is read-only, else null: `if (ro)` reads as intended. */
+export const readOnly = (a: Access | null): Access | null => (a && !a.mayWrite ? a : null);
+
 /** One version of this organisation's OWN chart-of-accounts crosswalk. Add-only: there is
  *  no edit or delete, so a changed mapping is a new `table_version`. `actor` names who
  *  registered it, as the API records it (`user:<email>`, `token:<id>` or `org_key`).
@@ -102,9 +127,35 @@ export type RetireCrosswalkResult = {
   frozen_runs: string;
 };
 
+/** A 401 says the credential a request carried is no longer accepted: unknown, rotated,
+ *  revoked, expired, or its user suspended. ONE place decides what that means for the
+ *  session. App registers it here; `request` and `exportReport` call it with the error
+ *  and the settings the request was SENT with, before they throw, so no page needs (or
+ *  has) a 401 branch of its own, reads included. The sent-with settings are the point:
+ *  the 401 can answer a credential the user has already left, and only App knows which
+ *  credential is live now. A request that carried no key has no session to lose (the
+ *  sign-up's 401 means registration is closed), and a caller that judges a key itself,
+ *  before admitting it (SignIn), opts out with `ownAuth`. */
+export type SessionGone = (e: ApiError, sentWith: Settings) => void;
+let sessionGone: SessionGone | null = null;
+export const onSessionGone = (handler: SessionGone | null) => { sessionGone = handler; };
+const failed = (s: Settings, e: ApiError, ownAuth = false): ApiError => {
+  if (e.status === 401 && s.apiKey && !ownAuth) sessionGone?.(e, s);
+  return e;
+};
+
+/** What the API answers, on purpose, for an unknown key, a rotated organisation key and a
+ *  revoked one alike. It does not say the workspace is gone. */
+export const KEY_NOT_ACCEPTED = "invalid or revoked API key";
+/** What the API answers for a token whose ORGANISATION was revoked: every credential the
+ *  organisation issued stops, its administrators' included, and only an operator can lift
+ *  it (rotating the key needs a live admin credential). */
+export const ORG_REVOKED = "the organisation this token belongs to is revoked";
+
 async function request<T = any>(s: Settings, method: string, path: string,
                        opts: { params?: Record<string, string | number | undefined>,
-                               body?: FormData, json?: unknown } = {}): Promise<T> {
+                               body?: FormData, json?: unknown,
+                               ownAuth?: boolean } = {}): Promise<T> {
   const url = new URL(s.baseUrl + path);
   for (const [k, v] of Object.entries(opts.params || {})) {
     if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
@@ -127,8 +178,9 @@ async function request<T = any>(s: Settings, method: string, path: string,
     const msg = typeof detail === "string" ? detail
       : detail ? JSON.stringify(detail) : `${res.status}: ${text.slice(0, 200)}`;
     const ctx = json?.error?.context;
-    throw new ApiError(msg, res.status,
-                       ctx && typeof ctx === "object" && !Array.isArray(ctx) ? ctx : undefined);
+    throw failed(s, new ApiError(msg, res.status,
+                       ctx && typeof ctx === "object" && !Array.isArray(ctx) ? ctx : undefined),
+                 opts.ownAuth);
   }
   return json as T;
 }
@@ -146,11 +198,10 @@ export class ApiError extends Error {
   }
 }
 
+// Only a 401 means the session is gone, and `onSessionGone` above is the one place that
+// acts on it. A 403 is a credential that works but may not do this (read-only, or an
+// auditor's), so a page shows the server's reason and keeps the user signed in.
 export const isAuthError = (e: any) => e?.status === 401 || e?.status === 403;
-// After a WRITE, only a 401 means the session is gone (an unknown, expired, revoked or
-// suspended credential). A 403 is a credential that works but may not write — read-only,
-// or an auditor's — so the page shows the server's reason and keeps the user signed in.
-export const isSessionGone = (e: any) => e?.status === 401;
 
 export const api = {
   register: (s: Settings, name: string, sector?: string) =>
@@ -161,7 +212,8 @@ export const api = {
   // Prove a key works before admitting it. Accepting a key optimistically and only
   // discovering it is dead on the next screen turns "wrong key" into "the app is broken":
   // /runs is org-scoped and cheap, so a 200 means the key resolves to a live tenant.
-  verifyKey: (s: Settings) => request(s, "GET", "/runs", { params: { limit: 1 } }),
+  // `ownAuth`: a key not yet admitted has no session to end; the caller words the 401.
+  verifyKey: (s: Settings) => request(s, "GET", "/runs", { params: { limit: 1 }, ownAuth: true }),
   upload: (s: Settings, file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -283,7 +335,7 @@ export const api = {
     if (!res.ok) {
       let msg = `${res.status}`;
       try { const j = JSON.parse(await res.text()); msg = j?.detail || msg; } catch { /* binary */ }
-      throw new ApiError(String(msg), res.status);
+      throw failed(s, new ApiError(String(msg), res.status));
     }
     return res.blob();
   },

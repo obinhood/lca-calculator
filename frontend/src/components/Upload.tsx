@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { api, isSessionGone, Settings } from "../api";
+import { Access, api, readOnly, Settings } from "../api";
 import type { Page } from "../App";
-import { SESSION_GONE } from "./Home";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 const TEMPLATE =
   "date,category,subcategory,description,quantity,unit,geo\n" +
@@ -32,9 +32,12 @@ const EXAMPLES: [string, string, string, string][] = [
   ["🗑️ Waste", "waste", "kg", "Landfill, recycling, incineration"],
 ];
 
-export default function Upload({ settings, onChanged, go, onAuthError }:
+// A 401 from either write is App's (it signs out, with the server's reason). The page
+// shows every other failure, a 403 included: that credential stays signed in.
+export default function Upload({ settings, onChanged, go, access }:
     { settings: Settings; onChanged: () => void; go: (p: Page) => void;
-      onAuthError: (why: string) => void }) {
+      access: Access | null }) {
+  const ro = readOnly(access);
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
@@ -45,20 +48,14 @@ export default function Upload({ settings, onChanged, go, onAuthError }:
     if (!f) return;
     setBusy("upload"); setError(null); setResult(null);
     try { setResult(await api.upload(settings, f)); onChanged(); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setBusy(null);
   };
 
   const loadDemo = async () => {
     setBusy("demo"); setError(null);
     try { await api.seedDemo(settings); onChanged(); go("footprint"); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setBusy(null);
   };
 
@@ -123,6 +120,10 @@ export default function Upload({ settings, onChanged, go, onAuthError }:
 
       <div className="card">
         <h2>Upload your file</h2>
+        {ro ? (
+          <ReadOnlyNote access={ro} cannot={"Uploading activity data, or loading the " +
+            "sample dataset, needs a credential with write access."} />
+        ) : (
         <div className={"drop" + (over ? " over" : "")}
              onDragOver={(e) => { e.preventDefault(); setOver(true); }}
              onDragLeave={() => setOver(false)}
@@ -144,6 +145,7 @@ export default function Upload({ settings, onChanged, go, onAuthError }:
             </button>
           </div>
         </div>
+        )}
 
         {result && (
           <div className="callout info" style={{ marginTop: 14 }}>
@@ -167,7 +169,7 @@ export default function Upload({ settings, onChanged, go, onAuthError }:
         {error && <div className="callout bad" style={{ marginTop: 14 }}>{error}</div>}
       </div>
 
-      <div className="card">
+      {!ro && <div className="card">
         <div className="row" style={{ justifyContent: "space-between" }}>
           <div>
             <h3>Don't have data ready?</h3>
@@ -179,7 +181,7 @@ export default function Upload({ settings, onChanged, go, onAuthError }:
             {busy === "demo" ? "Loading…" : "✨ Load sample data"}
           </button>
         </div>
-      </div>
+      </div>}
     </>
   );
 }

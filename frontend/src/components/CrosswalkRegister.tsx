@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { api, RegisterCrosswalkResult, Settings } from "../api";
-import { SESSION_GONE } from "./Home";
 import RefusalNotice from "./RefusalNotice";
 
 export const FROM_SCHEME = "CHART_OF_ACCOUNTS";
@@ -21,9 +20,9 @@ export const TO_SCHEMES: [string, string][] = [
 
 // Register a new VERSION of this organisation's own table. There is no edit: a version,
 // once registered, stays as it is, so the form says so before anything is sent.
-export default function CrosswalkRegister({ settings, onRegistered, onReadOnly, onAuthError }:
+export default function CrosswalkRegister({ settings, onRegistered, onReadOnly }:
     { settings: Settings; onRegistered: (t: RegisterCrosswalkResult) => void;
-      onReadOnly: (why: string) => void; onAuthError: (why: string) => void }) {
+      onReadOnly: (why: string) => void }) {
   const [to, setTo] = useState("");
   const [source, setSource] = useState("");
   const [version, setVersion] = useState("");
@@ -44,8 +43,8 @@ export default function CrosswalkRegister({ settings, onRegistered, onReadOnly, 
       setSource(""); setVersion(""); setLicence(""); setUrl("");
       onRegistered(t);
     } catch (e: any) {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      else if (e?.status === 403) onReadOnly(e.message);
+      // A 401 is App's (api.ts hands it over before this runs): it signs out.
+      if (e?.status === 403) onReadOnly(e.message);
       else setErr(e);
     } finally {
       setBusy(false);

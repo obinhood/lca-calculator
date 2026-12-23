@@ -1,16 +1,14 @@
 import { useState } from "react";
 import { api, OwnCrosswalk, RetireCrosswalkResult, Settings } from "../api";
-import { SESSION_GONE } from "./Home";
 import RefusalNotice from "./RefusalNotice";
 
 // Retire one version (POST /crosswalks/own/{id}/retire). The API requires a reason and
 // records who retired it and when. There is no undo, so the action asks for the reason,
 // says what retiring does, and then asks once more before anything is sent.
-export default function CrosswalkRetire({ settings, table, onRetired, onReadOnly,
-                                          onAuthError }:
+export default function CrosswalkRetire({ settings, table, onRetired, onReadOnly }:
     { settings: Settings; table: OwnCrosswalk;
       onRetired: (r: RetireCrosswalkResult) => void;
-      onReadOnly: (why: string) => void; onAuthError: (why: string) => void }) {
+      onReadOnly: (why: string) => void }) {
   const [reason, setReason] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -23,8 +21,8 @@ export default function CrosswalkRetire({ settings, table, onRetired, onReadOnly
     try {
       onRetired(await api.retireOwnCrosswalk(settings, table.id, reason.trim()));
     } catch (e: any) {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      else if (e?.status === 403) onReadOnly(e.message);
+      // A 401 is App's (api.ts hands it over before this runs): it signs out.
+      if (e?.status === 403) onReadOnly(e.message);
       else { setErr(e); setConfirming(false); }
     } finally {
       setBusy(false);

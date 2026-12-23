@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, isAuthError, isSessionGone, ReportingPeriod, Settings } from "../api";
+import { Access, api, readOnly, ReportingPeriod, Settings } from "../api";
 import type { Page } from "../App";
-import { SESSION_GONE } from "./Home";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 const fmt = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : v.toLocaleString(undefined, { maximumFractionDigits: d });
@@ -16,13 +16,20 @@ const periodLabel = (p: ReportingPeriod) =>
   `${p.label}${p.start_date ? ` · ${p.start_date} → ${p.end_date ?? "?"}` : ""}` +
   (p.frozen ? " · frozen" : "");
 
+// For a reader who cannot pick a period: every period, with its dates and whether it is
+// frozen or still open, which the picker's labels say only for a writer.
+const periodLine = (p: ReportingPeriod) =>
+  `${p.label} · ${p.start_date ?? "no start date"} → ${p.end_date ?? "no end date"} · `
+  + (p.frozen ? "frozen" : "open");
 
+// A 401 anywhere on this page is App's (it signs out, with the server's reason).
 export default function Dashboard({ settings, runId, onSelectRun, version, onChanged, go,
-                                   onAuthError }: {
+                                   access }: {
   settings: Settings; runId?: number; onSelectRun: (id?: number) => void;
   version: number; onChanged: () => void; go: (p: Page) => void;
-  onAuthError: (why: string) => void;
+  access: Access | null;
 }) {
+  const ro = readOnly(access);
   const [runs, setRuns] = useState<any[]>([]);
   const [summary, setSummary] = useState<any>(null);
   const [gwpSet, setGwpSet] = useState("AR6");
@@ -35,6 +42,8 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const [fallback, setFallback] = useState<string | null>(null);
   useEffect(() => { if (runId !== undefined) setFallback(null); }, [runId]);
   const [periods, setPeriods] = useState<ReportingPeriod[]>([]);
+  // Whether `periods` was READ: until then an empty list says nothing about the workspace.
+  const [periodsRead, setPeriodsRead] = useState(false);
   // "" = nothing chosen yet, which DISABLES the run button. Deliberately not
   // pre-selected: silently choosing for the preparer is how the unscoped run became
   // universal in the first place.
@@ -46,20 +55,20 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const loadDemo = async () => {
     setSeeding(true); setError(null);
     try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setSeeding(false);
   };
 
+  // runId and version change while this page is mounted, so an answer for a superseded
+  // run (or an older refetch) can land after the current one: it must not replace it.
+  // Without the guard, choosing #4 then #5 showed #4's late summary under #5's selector.
   useEffect(() => {
     let live = true;
-    api.runs(settings).then((r) => setRuns(r.runs))
-      .catch((e) => { if (isAuthError(e)) onAuthError(SESSION_GONE); else setError(e.message); });
+    api.runs(settings).then((r) => { if (live) setRuns(r.runs); })
+      .catch((e) => { if (live) setError(e.message); });
     api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
       .catch((e) => {
-        if (!live || isAuthError(e)) return;
+        if (!live) return;
         // The picked run is not this organisation's (a run chosen under another key, say):
         // a 404 now, where it used to be an empty summary shown as "No emissions inventory
         // yet". Drop the pick and show the latest run, saying so.
@@ -70,8 +79,9 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
         }
         setError(e.message);
       });
-    api.reportingPeriods(settings).then((r) => setPeriods(r.items))
-      .catch((e) => { if (!isAuthError(e)) setError(e.message); });
+    api.reportingPeriods(settings)
+      .then((r) => { if (live) { setPeriods(r.items); setPeriodsRead(true); } })
+      .catch((e) => { if (live) setError(e.message); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
@@ -120,6 +130,12 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
     <>
       <div className="panel">
         <div className="row">
+          {ro ? (
+            <span className="muted">
+              Read-only: you can view this workspace's runs and reporting periods; a new
+              calculation run or reporting period needs a credential with write access.
+            </span>
+          ) : (<>
           <label className="muted">Reporting period</label>
           <select value={periodChoice} onChange={(e) => setPeriodChoice(e.target.value)}>
             <option value="">— choose —</option>
@@ -142,6 +158,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             {busy ? "Computing…" : "New calculation run"}
           </button>
           <span className="muted">|</span>
+          </>)}
           <label className="muted">Run</label>
           <select value={runId ?? ""} onChange={(e) => onSelectRun(e.target.value ? Number(e.target.value) : undefined)}>
             <option value="">latest</option>
@@ -155,7 +172,17 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
           </select>
           <span className="muted">runs are immutable — recomputing creates a new one</span>
         </div>
-        {newPeriod && (
+        {ro && periodsRead && (
+          <div className="muted" style={{ marginTop: 10 }}>
+            {periods.length === 0 ? "No reporting periods have been recorded." : (<>
+              Reporting periods:
+              <ul style={{ margin: "4px 0 0" }}>
+                {periods.map((p) => <li key={p.id}>{periodLine(p)}</li>)}
+              </ul>
+            </>)}
+          </div>
+        )}
+        {newPeriod && !ro && (
           <div className="row" style={{ alignItems: "flex-end", gap: 10, marginTop: 10 }}>
             <label className="field">Label
               <input style={{ width: 120 }} placeholder="FY2025" value={newPeriod.label}
@@ -297,6 +324,11 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
         <div className="panel">
           <div className="empty">
             <h3>No emissions inventory yet</h3>
+            {ro ? (
+              <ReadOnlyNote access={ro} cannot={"Nothing has been calculated in this " +
+                "workspace yet, and loading data or calculating needs a credential with " +
+                "write access."} />
+            ) : (<>
             <p>
               Load the sample dataset to see a complete inventory and reports in one click, or add
               your own activity data and run a calculation.
@@ -307,6 +339,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
               </button>
               <button className="big" onClick={() => go("data")}>Add my own data →</button>
             </div>
+            </>)}
           </div>
         </div>
       )}

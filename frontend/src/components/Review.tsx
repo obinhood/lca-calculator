@@ -1,29 +1,52 @@
-import { useEffect, useState } from "react";
-import { api, Page, Settings } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { Access, api, Page, readOnly, Settings } from "../api";
+import { ReadOnlyNote } from "./RefusalNotice";
 
 // The review gate's human half: approve the resolver's suggestion or override
 // with an explicitly chosen factor. Unreviewed rows stay OUT of totals.
-export default function Review({ settings, version, onChanged }:
-    { settings: Settings; version: number; onChanged: () => void }) {
+export default function Review({ settings, version, onChanged, access }:
+    { settings: Settings; version: number; onChanged: () => void; access: Access | null }) {
+  const ro = readOnly(access);
   const [queue, setQueue] = useState<any[]>([]);
   const [page, setPage] = useState<Page | null>(null);
+  // `loaded`: the latest read of the queue answered. Before that, and after a read that
+  // failed, the page knows nothing about the queue, so it says nothing about emptiness:
+  // an empty `queue` is also what a 5xx, a network failure or a pending read leaves.
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [factors, setFactors] = useState<any[]>([]);
   const [factorQuery, setFactorQuery] = useState("");
   const [overrideSel, setOverrideSel] = useState<Record<number, number>>({});
   const [error, setError] = useState<string | null>(null);
+  // Only the newest ask may answer: a refetch after an approval, or the factor search as
+  // the user types, can be overtaken by the next one.
+  const queueAsk = useRef(0);
+  const factorAsk = useRef(0);
 
   // Both of these are ENVELOPES now — { activities, page } and { factors, page }. The
   // rows have to be taken out of them; handing the envelope itself to a state hook
   // typed as an array is what blanked this screen, and the api types now make that a
   // compile error rather than a TypeError in the browser.
   const refresh = () => {
+    const q = ++queueAsk.current;
     api.reviewQueue(settings)
-      .then((d) => { setQueue(d.activities); setPage(d.page); })
-      .catch((e) => setError(e.message));
+      .then((d) => {
+        if (q !== queueAsk.current) return;
+        setQueue(d.activities); setPage(d.page); setLoadError(null); setLoaded(true);
+      })
+      .catch((e) => {
+        if (q !== queueAsk.current) return;
+        setQueue([]); setPage(null); setLoaded(false); setLoadError(e.message);
+      });
+    const f = ++factorAsk.current;
     api.factors(settings, { q: factorQuery })
-      .then((d) => setFactors(d.factors)).catch(() => {});
+      .then((d) => { if (f === factorAsk.current) setFactors(d.factors); }).catch(() => {});
   };
-  useEffect(refresh, [settings.apiKey, settings.baseUrl, version, factorQuery]);
+  useEffect(() => {
+    refresh();
+    // Unmounting (or a new credential) retires every ask still out.
+    return () => { queueAsk.current++; factorAsk.current++; };
+  }, [settings.apiKey, settings.baseUrl, version, factorQuery]);
 
   const act = async (fn: () => Promise<any>) => {
     setError(null);
@@ -33,22 +56,31 @@ export default function Review({ settings, version, onChanged }:
   return (
     <div className="panel">
       <h2>Mapping review queue</h2>
+      {ro && loaded && queue.length > 0 && (
+        <ReadOnlyNote access={ro} cannot={"You can see what awaits review, but approving or " +
+          "overriding a match needs a credential with write access."} />
+      )}
       {error && <p className="bad">{error}</p>}
-      {page && page.has_more && (
+      {loaded && page && page.has_more && (
         <p className="muted">
-          Showing {page.returned} of {page.total_matched} activities awaiting review.
-          Clearing this page does not empty the queue — the next {page.total_matched - page.returned} are
-          at offset {page.next_offset}.
+          Showing {page.returned} of {page.total_matched} activities awaiting review.{" "}
+          {ro ? `The other ${page.total_matched - page.returned} are at offset ${page.next_offset}.`
+            : `Clearing this page does not empty the queue — the next `
+              + `${page.total_matched - page.returned} are at offset ${page.next_offset}.`}
         </p>
       )}
-      {queue.length === 0 ? (
+      {loadError ? (
+        <p className="bad">Could not load the review queue: {loadError}</p>
+      ) : !loaded ? (
+        <p className="muted">Loading…</p>
+      ) : page?.total_matched === 0 ? (
         <p className="ok">Queue is empty — every mapped activity was an exact match or human-reviewed.</p>
       ) : (
         <table>
           <thead>
             <tr>
               <th>Activity</th><th>Qty</th><th>Suggestion</th>
-              <th>Basis / confidence</th><th>Decision</th>
+              <th>Basis / confidence</th>{!ro && <th>Decision</th>}
             </tr>
           </thead>
           <tbody>
@@ -74,7 +106,7 @@ export default function Review({ settings, version, onChanged }:
                     {q.mapping_basis}<br />
                     <span className="muted">confidence {q.mapping_confidence}</span>
                   </td>
-                  <td>
+                  {!ro && <td>
                     <div className="row">
                       <button className="primary" disabled={!sf}
                               onClick={() => act(() => api.approve(settings, q.activity_id))}>
@@ -97,7 +129,7 @@ export default function Review({ settings, version, onChanged }:
                         Override
                       </button>
                     </div>
-                  </td>
+                  </td>}
                 </tr>
               );
             })}

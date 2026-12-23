@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import Derivations from "./Derivations";
-import { api, ReportingPeriod, Settings } from "../api";
+import { Access, api, readOnly, ReportingPeriod, Settings } from "../api";
 import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests } from "../frameworks";
 import type { Page } from "../App";
 
@@ -8,8 +8,9 @@ import type { Page } from "../App";
 // a runner for the one you pick. The runner is generic — it reads the registry entry for the
 // endpoint + its inputs, then shows the fail-closed gate, the numbers, and the raw payload.
 
-export default function Reports({ settings, runId, go, hasRun }:
-    { settings: Settings; runId?: number; go: (p: Page) => void; hasRun: boolean }) {
+export default function Reports({ settings, runId, go, hasRun, access }:
+    { settings: Settings; runId?: number; go: (p: Page) => void; hasRun: boolean;
+      access: Access | null }) {
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [cat, setCat] = useState<string>("All");
@@ -32,7 +33,13 @@ export default function Reports({ settings, runId, go, hasRun }:
 
   return (
     <>
-      {!hasRun && (
+      {!hasRun && readOnly(access) && (
+        <div className="callout warn" style={{ marginBottom: 16 }}>
+          <b>This workspace has no calculation run yet.</b> Most reports need one, and adding
+          data and calculating need a credential with write access.
+        </div>
+      )}
+      {!hasRun && !readOnly(access) && (
         <div className="callout warn" style={{ marginBottom: 16 }}>
           <b>You don't have a calculation run yet.</b> Most reports need one — add data and
           calculate first, and they'll fill in automatically.{" "}

@@ -1,11 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
-import { api, OwnCrosswalk, RegisterCrosswalkResult, Settings } from "../api";
+import { Access, api, OwnCrosswalk, readOnly, RegisterCrosswalkResult, Settings } from "../api";
 import CrosswalkRegister, { FROM_SCHEME } from "./CrosswalkRegister";
 import CrosswalkTable, { Actor, Retirement, When } from "./CrosswalkTable";
-import { SESSION_GONE } from "./Home";
-import RefusalNotice from "./RefusalNotice";
-
-type Access = { mayWrite: boolean; why?: string };
+import RefusalNotice, { ReadOnlyNote } from "./RefusalNotice";
 
 // Which version an UNPINNED hop for each pair resolves against: the newest (highest id)
 // version that is not retired, the rule `select_table` applies. null: every version of
@@ -25,39 +22,35 @@ export function answering(tables: OwnCrosswalk[]): Map<string, OwnCrosswalk | nu
 // mapped to UNSPSC, CPC, NAICS and the rest. Versions are add-only: this page registers
 // them, adds rows and retires them, and never offers an edit or a delete.
 //
-// Write controls are shown only when GET /me says the credential may write. Should a
-// write be refused 403 anyway, the page turns read-only then; a 401 signs out.
-export default function Crosswalks({ settings, version, onAuthError }:
-    { settings: Settings; version: number; onAuthError: (why: string) => void }) {
+// Write controls are shown only when GET /me said the credential may write: App asks it
+// and passes the answer down, so this page and the top bar's 'Read-only' badge cannot
+// disagree. `null` (not answered yet, or /me failed) is not a yes: no write control, and
+// no claim either way. After a failure App asks again when a page is opened, and here on
+// 'Check again' (`onRecheck`). Should a write be refused 403 anyway, the page turns
+// read-only then; a 401 is App's, and signs out.
+export default function Crosswalks({ settings, version, access, meError, onRecheck }:
+    { settings: Settings; version: number; access: Access | null; meError: string | null;
+      onRecheck: () => void }) {
   const [tables, setTables] = useState<OwnCrosswalk[] | null>(null);
   const [err, setErr] = useState<any>(null);
-  const [access, setAccess] = useState<Access | null>(null);   // null: still asking
+  const [refused, setRefused] = useState<string | null>(null);   // a 403's reason
   const [open, setOpen] = useState<{ id: number; flash?: string } | null>(null);
   const [reload, setReload] = useState(0);
 
+  // `reload` moves while this page is mounted: only the newest list may be shown.
   useEffect(() => {
-    setAccess(null);
-    api.me(settings).then((me) => setAccess(me.may_write ? { mayWrite: true } : {
-      mayWrite: false,
-      why: `Signed in as ${me.actor} (scope '${me.scopes}'` +
-           (me.user ? `, role '${me.user.role}'` : "") + ").",
-    })).catch((e) => {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      // Not known: show the controls and let the API's write gate decide.
-      else setAccess({ mayWrite: true });
-    });
-  }, [settings.apiKey, settings.baseUrl]);
-
-  useEffect(() => {
+    let live = true;
     setErr(null);
-    api.allOwnCrosswalks(settings).then(setTables).catch((e) => {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      else setErr(e);
-    });
+    api.allOwnCrosswalks(settings)
+      .then((t) => { if (live) setTables(t); })
+      .catch((e) => { if (live) setErr(e); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version, reload]);
 
-  const readOnly = (why: string) => setAccess({ mayWrite: false, why });
-  const canWrite = access?.mayWrite === true;
+  const shown: Access | null = refused && access ? { ...access, mayWrite: false, why: refused }
+    : access;
+  const ro = readOnly(shown);
+  const canWrite = shown?.mayWrite === true;
 
   const registered = (t: RegisterCrosswalkResult) => {
     setReload((r) => r + 1);
@@ -69,12 +62,13 @@ export default function Crosswalks({ settings, version, onAuthError }:
         `mapping, register a new version.` });
   };
 
-  const readOnlyNotice = access && !access.mayWrite && (
-    <div className="callout warn" style={{ marginBottom: 16 }}>
-      <b>This credential is read-only.</b> You can view these tables, but registering,
-      adding rows and retiring need a credential with write access.
-      {access.why && <div className="muted" style={{ marginTop: 4 }}>{access.why}</div>}
-    </div>
+  const readOnlyNotice = ro ? (
+    <ReadOnlyNote access={ro} cannot={"You can view these tables, but registering, " +
+      "adding rows and retiring need a credential with write access."} />
+  ) : shown === null && (
+    <p className="muted">Registering, adding rows and retiring are offered once the server
+      has said this credential may write.{meError && <> Asking it failed: {meError}.{" "}
+        <button className="link" onClick={onRecheck}>Check again</button></>}</p>
   );
 
   if (open) {
@@ -83,7 +77,7 @@ export default function Crosswalks({ settings, version, onAuthError }:
         {readOnlyNotice}
         <CrosswalkTable settings={settings} id={open.id} canWrite={canWrite} flash={open.flash}
                         onBack={() => { setOpen(null); setReload((r) => r + 1); }}
-                        onReadOnly={readOnly} onAuthError={onAuthError} />
+                        onReadOnly={setRefused} />
       </>
     );
   }
@@ -173,7 +167,7 @@ export default function Crosswalks({ settings, version, onAuthError }:
 
       {canWrite && (
         <CrosswalkRegister settings={settings} onRegistered={registered}
-                           onReadOnly={readOnly} onAuthError={onAuthError} />
+                           onReadOnly={setRefused} />
       )}
     </>
   );

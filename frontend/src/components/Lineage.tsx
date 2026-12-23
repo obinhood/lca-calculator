@@ -12,18 +12,26 @@ export default function Lineage({ settings, runId, version }:
   const [open, setOpen] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // `version` and the selected run change while this page is mounted, so an answer for
+  // a run (or a refetch) already superseded must not replace the current one's.
   useEffect(() => {
+    let live = true;
     api.runs(settings).then((r) => {
+      if (!live) return;
       const rs = r.runs;
       setRuns(rs);
       if (!selected && rs.length) setSelected(rs[0].id);
-    }).catch((e) => setError(e.message));
+    }).catch((e) => { if (live) setError(e.message); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
 
   useEffect(() => {
     if (!selected) return;
-    api.lineage(settings, selected).then(setData).catch((e) => setError(e.message));
-  }, [selected, settings.apiKey, version]);
+    let live = true;
+    api.lineage(settings, selected).then((d) => { if (live) setData(d); })
+      .catch((e) => { if (live) setError(e.message); });
+    return () => { live = false; };
+  }, [selected, settings.apiKey, settings.baseUrl, version]);
 
   return (
     <div className="panel">

@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
-import { api, isAuthError, loadSettings, saveSettings, Settings } from "./api";
+import { useEffect, useRef, useState } from "react";
+import {
+  Access, accessFrom, api, loadSettings, onSessionGone, readOnly, saveSettings, Settings,
+} from "./api";
 import Landing from "./components/Landing";
-import SignIn from "./components/SignIn";
+import SignIn, { signedOutNotice } from "./components/SignIn";
 import Homepage from "./components/Homepage";
 import { Route as SiteRoute, scrollToId } from "./components/SiteChrome";
-import Home, { SESSION_GONE } from "./components/Home";
+import Home from "./components/Home";
 import Upload from "./components/Upload";
 import Review from "./components/Review";
 import Dashboard from "./components/Dashboard";
@@ -33,11 +35,17 @@ const NAV: { group: string; items: { key: Page; label: string; ico: string }[] }
       { key: "reports", label: "Reports", ico: "📄" } ] },
 ];
 
-const TITLES: Record<Page, { title: string; sub: string }> = {
-  home: { title: "Get started", sub: "Your setup progress and what to do next" },
-  data: { title: "Activity data", sub: "Upload the energy, travel and waste data behind your footprint" },
-  review: { title: "Review queue", sub: "Approve factor matches that need a human decision" },
-  crosswalks: { title: "Chart-of-accounts crosswalks", sub: "Map your own ledger codes to UNSPSC, CPC, NAICS and other schemes" },
+// `roSub`: the same page described to a read-only credential, for a `sub` that tells the
+// reader to do something only a credential with write access can do.
+const TITLES: Record<Page, { title: string; sub: string; roSub?: string }> = {
+  home: { title: "Get started", sub: "Your setup progress and what to do next",
+          roSub: "Where this workspace's setup stands" },
+  data: { title: "Activity data", sub: "Upload the energy, travel and waste data behind your footprint",
+          roSub: "The energy, travel and waste data behind this footprint" },
+  review: { title: "Review queue", sub: "Approve factor matches that need a human decision",
+            roSub: "Factor matches that await a human decision" },
+  crosswalks: { title: "Chart-of-accounts crosswalks", sub: "Map your own ledger codes to UNSPSC, CPC, NAICS and other schemes",
+                roSub: "This organisation's ledger codes mapped to UNSPSC, CPC, NAICS and other schemes" },
   footprint: { title: "Carbon footprint", sub: "Your emissions inventory by scope, with coverage and data quality" },
   audit: { title: "Audit trail", sub: "Trace every number back to its source record and emission factor" },
   obligations: { title: "What applies to you", sub: "Which disclosure regimes compel a filing from your entity, and which merely apply" },
@@ -57,8 +65,15 @@ const viewFromHash = (): SiteRoute => {
   return "home";
 };
 
+// One credential: the server and the key together. Anything that answers for another
+// one is that credential's business, not the live session's.
+const credKey = (s: Settings) => `${s.baseUrl}\u0000${s.apiKey}`;
+
 export default function App() {
-  const [settings, setSettings] = useState<Settings>(loadSettings());
+  const [settings, setSettings] = useState<Settings>(loadSettings);
+  // The credential that is live NOW. It changes in the same call that changes `settings`,
+  // not at the next render, so an answer that lands in between is already "previous".
+  const liveCred = useRef<Settings>(settings);
   const [view, setView] = useState<SiteRoute>(viewFromHash);
   const [authMode, setAuthMode] = useState<"signin" | "create">("signin");
   // Set when a cross-page link targets a section; consumed AFTER that page mounts.
@@ -68,12 +83,29 @@ export default function App() {
   const [version, setVersion] = useState(0);            // bump -> siblings refetch
   const [reviewCount, setReviewCount] = useState(0);
   const [hasData, setHasData] = useState(false);
+  // What this credential may do, from GET /me. null until asked, and when /me cannot be
+  // read: pages then show their controls and the API's write gate decides. `meError` is
+  // why /me could not be read, so Settings can say so instead of claiming anything.
+  const [access, setAccess] = useState<Access | null>(null);
+  const [meError, setMeError] = useState<string | null>(null);
+  const [meAsk, setMeAsk] = useState(0);                // moved by `recheck`: ask /me again
+  // Whether a read made with this credential has answered (/me, /runs or the review
+  // queue): that is what says its workspace exists and it reaches it. Until one has, that
+  // is unknown, which is not the same as "not created".
+  const [reached, setReached] = useState(false);
   const [hasRun, setHasRun] = useState(false);
 
   const [notice, setNotice] = useState<string | null>(null);
 
   const bump = () => setVersion((v) => v + 1);
-  const update = (s: Settings) => { saveSettings(s); setSettings(s); };
+  // Uses only the ref and state setters, so a closure from any render does the same thing.
+  const adopt = (s: Settings) => { liveCred.current = s; saveSettings(s); setSettings(s); };
+  const update = (s: Settings) => {
+    // A NEW key is a new session: the previous one's notice (why it ended) and page are
+    // not this one's. A base-URL edit, or signing out, keeps the page it is on.
+    if (s.apiKey && s.apiKey !== liveCred.current.apiKey) { setNotice(null); setPage("home"); }
+    adopt(s);
+  };
 
   useEffect(() => {
     const onHash = () => setView(viewFromHash());
@@ -117,37 +149,107 @@ export default function App() {
     setView("home");
   };
 
-  // A stored key can be DEAD — most often because the demo database was reset by a redeploy,
-  // so the organisation it belonged to no longer exists. Without this the app would sail past
-  // the sign-in screen on a saved key and then fail every action with no explanation.
-  const signOut = (why?: string) => {
-    saveSettings({ ...settings, apiKey: "" });
-    setSettings({ ...settings, apiKey: "" });
-    setNotice(why || null);
+  // A stored key can be DEAD: revoked, expired, its user suspended, rotated, or unknown
+  // because the demo database was reset by a redeploy. Without this the app would sail
+  // past the sign-in screen on a saved key and then fail every action with no
+  // explanation. Built from the LIVE settings, not a render's copy, so it can only ever
+  // clear the key that is current.
+  const signOut = (why: string) => {
+    adopt({ ...liveCred.current, apiKey: "" });
+    setNotice(why);
   };
 
-  // Drives the sidebar badge + the Get-started checklist, and validates the key.
+  // THE one place a 401 is acted on, for every request any page makes (api.ts calls it
+  // before the request throws). Only a 401 for the LIVE credential ends the session: one
+  // that answers a credential the user has already left (an upload started before signing
+  // into another workspace, say) is that credential's, and signing out on it would end
+  // the new session and erase its key.
+  useEffect(() => {
+    onSessionGone((e, sentWith) => {
+      if (credKey(sentWith) !== credKey(liveCred.current)) return;
+      signOut(signedOutNotice(e.message));
+    });
+    return () => onSessionGone(null);
+  }, []);
+
+  // Forgotten the moment the credential changes, so a previous user's access never governs
+  // the next one's controls. The same goes for what the previous credential's WORKSPACE
+  // had: its selected run (another tenant's id, which this one cannot read), whether it
+  // had data or a run, and its review count. hasData was only ever set, never cleared, so
+  // an empty workspace showed "Add your activity data" as done after signing in over one
+  // that had data. An effect of its own: asking /me again is not a new credential, and
+  // must not drop the run the user picked.
+  useEffect(() => {
+    setAccess(null);
+    setMeError(null);
+    setReached(false);
+    setRunId(undefined);
+    setHasData(false);
+    setHasRun(false);
+    setReviewCount(0);
+  }, [settings.apiKey, settings.baseUrl]);
+
+  // GET /me, once per credential, and again after an ask failed when the user opens a
+  // page or asks to check again (`meAsk`). Asked only once, one transient failure withheld
+  // a writer's crosswalk controls, and kept Settings at "Not confirmed", until the next
+  // sign-in. An answer that lands after the credential changed is the PREVIOUS
+  // credential's, and one for a superseded ask is stale: neither may set this one's
+  // access. Without the guard, a slow /me for a read-only key answered after switching to
+  // a write key marked the new session read-only, under the old credential's name. (A 401
+  // is onSessionGone's, which applies the same rule.)
   useEffect(() => {
     if (!settings.apiKey) return;
+    let live = true;
+    api.me(settings).then((me) => { if (live) { setAccess(accessFrom(me)); setReached(true); } })
+      .catch((e) => { if (live) setMeError(e?.message || String(e)); });
+    return () => { live = false; };
+  }, [settings.apiKey, settings.baseUrl, meAsk]);
+
+  // Drives the sidebar badge + the Get-started checklist, and validates the key (a 401
+  // here signs out through onSessionGone). Same guard as above: a late answer for a
+  // previous credential, or an older refetch, must not set this credential's checklist.
+  useEffect(() => {
+    if (!settings.apiKey) return;
+    let live = true;
     api.runs(settings)
       .then((r) => {
+        if (!live) return;
+        setReached(true);
         setHasRun(r.runs.length > 0);
         if (r.runs.length > 0) setHasData(true);
       })
-      .catch((e) => {
-        if (isAuthError(e)) {
-          signOut(SESSION_GONE);
-        }
-      });
+      .catch(() => {});
     api.reviewQueue(settings)
       // total_matched, not the page length: the badge counts the whole queue, so it no
       // longer under-reports once the queue is larger than one page.
       .then((q) => {
+        if (!live) return;
+        setReached(true);
         setReviewCount(q.page.total_matched);
         if (q.page.total_matched) setHasData(true);
       })
       .catch(() => {});
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
+
+  // Ask /me again. Only setters, so a closure from any render does the same thing.
+  const recheck = () => { setMeError(null); setMeAsk((n) => n + 1); };
+  // Opening a page asks /me again when the last ask failed, so one transient failure does
+  // not stand until the next sign-in.
+  const openPage = (p: Page) => { setPage(p); if (meError) recheck(); };
+
+  // Every callback App hands a page belongs to the credential of the render that made it.
+  // A page can call one long after: a calculation or an upload answers seconds later, and
+  // by then the user may have signed out and into another workspace. Such a call is the
+  // previous credential's, and must not set the next one's run, checklist or page.
+  const mine = credKey(settings);
+  const scoped = <A extends unknown[]>(f: (...a: A) => void) => (...a: A) => {
+    if (credKey(liveCred.current) === mine) f(...a);
+  };
+  const go = scoped(openPage);
+  const selectRun = scoped(setRunId);
+  const changed = scoped(bump);
+  const checkAgain = scoped(recheck);
 
   if (!settings.apiKey) {
     // A dead key drops the user straight onto the auth screen with the reason, rather
@@ -165,6 +267,7 @@ export default function App() {
   }
 
   const t = TITLES[page];
+  const ro = readOnly(access);
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -179,7 +282,7 @@ export default function App() {
             {g.items.map((it) => (
               <button key={it.key}
                       className={"nav-item" + (page === it.key ? " active" : "")}
-                      onClick={() => setPage(it.key)}>
+                      onClick={() => openPage(it.key)}>
                 <span className="ico">{it.ico}</span>{it.label}
                 {it.key === "review" && reviewCount > 0 && (
                   <span className="count">{reviewCount}</span>
@@ -191,7 +294,7 @@ export default function App() {
 
         <div className="sidebar-foot">
           <button className={"nav-item" + (page === "settings" ? " active" : "")}
-                  onClick={() => setPage("settings")}>
+                  onClick={() => openPage("settings")}>
             <span className="ico">⚙️</span>Settings
           </button>
         </div>
@@ -201,38 +304,53 @@ export default function App() {
         <header className="topbar">
           <div>
             <h1>{t.title}</h1>
-            <div className="sub">{t.sub}</div>
+            <div className="sub">{ro && t.roSub ? t.roSub : t.sub}</div>
           </div>
           <div className="spacer" />
           {hasRun && page !== "home" && (
             <span className="badge brand">{runId ? `Run #${runId}` : "Latest run"}</span>
           )}
+          {access && !access.mayWrite && (
+            <span className="badge warn" title={access.why} style={{ marginLeft: 8 }}>
+              Read-only
+            </span>
+          )}
         </header>
 
         <div className="content">
           {page === "home" && (
-            <Home settings={settings} go={setPage} version={version}
+            <Home settings={settings} go={go} version={version}
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
-                  onChanged={() => { setHasData(true); setHasRun(true); bump(); }}
-                  onSelectRun={setRunId} onAuthError={signOut} />
+                  onChanged={scoped(() => { setHasData(true); setHasRun(true); bump(); })}
+                  onSelectRun={selectRun} reached={reached} access={access} meError={meError} />
           )}
           {page === "data" && (
-            <Upload settings={settings} go={setPage} onAuthError={signOut}
-                    onChanged={() => { setHasData(true); bump(); }} />
+            <Upload settings={settings} go={go} access={access}
+                    onChanged={scoped(() => { setHasData(true); bump(); })} />
           )}
-          {page === "review" && <Review settings={settings} version={version} onChanged={bump} />}
+          {page === "review" && (
+            <Review settings={settings} version={version} onChanged={changed} access={access} />
+          )}
           {page === "crosswalks" && (
-            <Crosswalks settings={settings} version={version} onAuthError={signOut} />
+            <Crosswalks settings={settings} version={version} access={access} meError={meError}
+                        onRecheck={checkAgain} />
           )}
           {page === "footprint" && (
-            <Dashboard settings={settings} runId={runId} onSelectRun={setRunId} version={version}
-                       onChanged={() => { setHasRun(true); bump(); }} go={setPage}
-                       onAuthError={signOut} />
+            <Dashboard settings={settings} runId={runId} onSelectRun={selectRun} version={version}
+                       onChanged={scoped(() => { setHasRun(true); bump(); })} go={go}
+                       access={access} />
           )}
           {page === "audit" && <Lineage settings={settings} runId={runId} version={version} />}
-          {page === "obligations" && <Obligations settings={settings} go={setPage} version={version} />}
-          {page === "reports" && <Reports settings={settings} runId={runId} go={setPage} hasRun={hasRun} />}
-          {page === "settings" && <SettingsPage settings={settings} onChange={update} onSaved={bump} />}
+          {page === "obligations" && (
+            <Obligations settings={settings} go={go} version={version} access={access} />
+          )}
+          {page === "reports" && (
+            <Reports settings={settings} runId={runId} go={go} hasRun={hasRun} access={access} />
+          )}
+          {page === "settings" && (
+            <SettingsPage settings={settings} onChange={scoped(update)} onSaved={changed}
+                          access={access} meError={meError} onRecheck={checkAgain} />
+          )}
         </div>
       </div>
     </div>
