@@ -391,6 +391,7 @@ def _fail_after(real, call):
 
 @pytest.mark.parametrize("module, attr, call, step", [
     ("app.services.mapping_pass", "write_mapping", 1, "mapping the sample activities"),
+    ("app.services.screening", "screen", 1, "screening the sample activities"),
     ("app.services.calc", "compute_co2e", 1, "the first-pass calculation"),
     ("app.services.demo_seed", "ensure_prior_period", 1, "the reporting periods"),
     ("app.services.demo_seed", "seed_hourly", 1, "the hourly Scope 2 day"),
@@ -423,6 +424,26 @@ def test_a_seed_that_fails_at_any_step_leaves_nothing_and_says_where(
     monkeypatch.undo()
     assert client.post("/demo/seed", headers=hdr).status_code == 200
     assert _rows_of(path, org_id)["calculation_runs"] == 2
+
+
+def test_the_sample_is_screened_before_its_runs_are_computed(shared):
+    """Both runs the seed computes froze a statement warning that no screening pass was
+    recorded, so the demo showed its own screening register as never used. The sample is
+    screened as a preparer would screen it, once, before the first run: each run's
+    statement names that pass and says its data is the data screened."""
+    client, path = shared
+    org_id, hdr = _org(client, "Screened")
+    assert client.post("/demo/seed", headers=hdr).status_code == 200
+    passes = _sql(path, "SELECT id, activities_screened FROM screening_passes "
+                        "WHERE organisation_id = ?", org_id)
+    assert [n for _, n in passes] == [len(main_mod._DEMO_ACTIVITIES)]
+    runs = client.get("/runs", headers=hdr).json()["runs"]
+    assert len(runs) == 2
+    for r in runs:
+        st = client.get("/reports/screening", headers=hdr, params={"run_id": r["id"]}).json()
+        assert st["statement"]["screening_pass_id"] == passes[0][0]
+        assert st["statement"]["screened_against_run_data"] is True, st
+        assert not any("no screening pass" in w for w in st["warnings"]), st["warnings"]
 
 
 # A reference the sample gives an organisation can no longer be known to any other tenant,

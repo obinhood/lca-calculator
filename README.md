@@ -14,7 +14,7 @@ refused with a reason instead of estimated.
 | | |
 |---|---|
 | Framework registry | 42 entries — 24 `built`, 16 `partial`, 2 `reference` |
-| API | 181 endpoints over 53 ORM models |
+| API | 181 endpoints over 54 ORM models |
 | Engine | 45,000+ lines of Python across 120+ modules |
 | Tests | 4,500+, including property-based (Hypothesis) and calculation oracles |
 
