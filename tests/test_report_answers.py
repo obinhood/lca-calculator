@@ -96,3 +96,41 @@ def test_another_organisation_s_object_answers_404_like_a_missing_one(w):  # noq
         if _ask(w, key, {name: own}, None, hdr=H)[0].status_code != 200:
             failures.append(f"{key}: the owner's own {name} is refused")
     assert failures == [], "\n".join(failures)
+
+
+# Every input a builder refuses, with values it must refuse. Written out, not read from
+# the builders: a table derived from their source shrinks with the gate it should catch.
+_REFUSED = {
+    ("secr", "intensity_denominator"): ("nan", "inf", "0", "-1"),
+    ("gri", "intensity_denominator"): ("nan", "inf", "0", "-1"),
+    ("gri", "intensity_denominator_period_days"): ("0", "-1"),
+    ("cdp", "intensity_denominator"): ("nan", "inf", "0", "-1"),
+    ("ecovadis", "intensity_denominator"): ("nan", "inf", "0", "-1"),
+    ("esrs_e1", "net_revenue_millions"): ("nan", "inf", "0", "-1"),
+    ("sfdr_pai", "portfolio_value_millions"): ("nan", "inf", "0", "-1"),
+    ("iso_14064_2", "leakage_tco2e"): ("nan", "inf", "-inf"),
+    ("neutrality", "basis"): ("both", ""),
+    ("ets_mrv", "scheme"): ("EU-ETS", ""),
+}
+
+
+def test_every_input_a_builder_refuses_is_refused_on_all_three(w):  # noqa: F811
+    """Each refusal lives in the report's builder, the one place its route, export and
+    checklist share. Agreement alone would pass if a builder stopped refusing (all three
+    would file the same document over a NaN), so each refusal is pinned: a 400 that
+    names the input, on all three."""
+    import inspect
+    import re
+    from tests.test_exports_agree_with_reports import _ask
+    gated = {(k, n) for k, fn in BUILDERS.items() for n in re.findall(
+        r'(?:require_finite_positive|require_one_of)\(a\["(\w+)"\]', inspect.getsource(fn))}
+    assert gated and gated <= set(_REFUSED), sorted(gated - set(_REFUSED))
+    failures = []
+    for (key, name), bad in sorted(_REFUSED.items()):
+        full = {n: w.values[n] for n in _declared(key)}
+        for value in bad:
+            said = {(r.status_code, name in r.text)
+                    for r in _ask(w, key, {**full, name: value}, None, hdr=H)}
+            if said != {(400, True)}:
+                failures.append(f"{key}.{name}={value!r}: {sorted(said)}")
+    assert failures == [], "\n".join(failures)
