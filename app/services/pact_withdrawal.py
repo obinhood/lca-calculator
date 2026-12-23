@@ -25,6 +25,13 @@ def reproposable():
     return ActivityRecord.mapping_basis.is_distinct_from(WITHDRAWN_BASIS)
 
 
+# What a released line becomes: written by the release's conditional UPDATE, then set on
+# the loaded object as committed state, so the journal and a run in the same session read
+# what was written without reading it back.
+_RELEASED = {"factor_id": None, "suggested_factor_id": None, "mapping_status": "needs_review",
+             "mapping_basis": WITHDRAWN_BASIS, "mapping_confidence": None}
+
+
 def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
     """Unbind every activity of this tenant that still rests on a withdrawn PACT figure.
 
@@ -43,7 +50,19 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
     in the calculation engine, which this module exists not to have. Released, the line is
     one the next run counts as unmapped — an exclusion it reports, never a silent figure —
     and the person who bound it rebinds it to the correction.
+
+    ONE CONDITIONAL WRITE PER LINE. The lines are read, then written, and between the two a
+    person can rebind one (POST /mappings/{id}/override) or a concurrent release — another
+    run's, or an import's — can get there first. So each write names what it read,
+    ``UPDATE ... WHERE id = ? AND factor_id = ? AND mapping_status IS ?``, and only a write
+    that took is journalled. Written unconditionally, the release undid a person's committed
+    decision and journalled a transition from a factor the line had already left, and two
+    releases racing journalled one release twice. A line that moved is not chased: it moved
+    by a decision made after this look, and the next look sees wherever it went.
     """
+    from sqlalchemy import update
+    from sqlalchemy.orm.attributes import set_committed_value
+
     from ..models import ActivityRecord, factor_visible_to
     from .mapping_audit import record as _audit
     withdrawn_factors = db.query(EmissionFactor.id).filter(
@@ -54,23 +73,29 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
         ActivityRecord.factor_id.in_(withdrawn_factors)).order_by(ActivityRecord.id).all()
     why, released = {}, []
     for a in acts:
-        fid = a.factor_id
+        fid, before = a.factor_id, a.mapping_status
         if fid not in why:
             why[fid] = withdrawn_footprint(db, db.get(EmissionFactor, fid))
         w = why[fid]
-        if w is None:                 # the two forms of the rule agree; never unbind on doubt
+        took = 0
+        if w is not None:             # the two forms of the rule agree; never unbind on doubt
+            took = db.execute(
+                update(ActivityRecord)
+                .where(ActivityRecord.id == a.id, ActivityRecord.factor_id == fid,
+                       ActivityRecord.mapping_status.is_not_distinct_from(before))
+                .values(**_RELEASED)
+                .execution_options(synchronize_session=False)).rowcount
+        if took != 1:
+            # Not released here, or it moved since it was read: whoever reads it next in
+            # this session (the run this release precedes) reads it as it is now.
+            db.expire(a)
             continue
-        before = a.mapping_status
-        a.factor_id = a.suggested_factor_id = None
-        a.mapping_status, a.mapping_basis, a.mapping_confidence = (
-            "needs_review", WITHDRAWN_BASIS, None)
+        for column, value in _RELEASED.items():
+            set_committed_value(a, column, value)
+        # The FK columns are cleared; a relationship loaded earlier in this session would
+        # still hand the run the withdrawn factor object.
+        db.expire(a, ["factor", "suggested_factor"])
         _audit(db, a, "unmapped", from_factor_id=fid, from_status=before, actor="engine",
                note=f"binding released for review: {w['reason']}", commit=False)
         released.append({"activity_id": a.id, "factor_id": fid, "pf_id": w["pf_id"]})
-    if released:
-        db.flush()
-        # The FK columns are cleared; a relationship loaded earlier in this session would
-        # still hand the run the withdrawn factor object.
-        for a in acts:
-            db.expire(a, ["factor", "suggested_factor"])
     return released
