@@ -6,12 +6,18 @@ inventory is immutable and version-pinned — marks an OLDER vintage of each
 matching platform factor as superseded, so the resolver (which excludes
 superseded rows) picks the newest automatically without ever mutating a factor
 in place. Which row is older is decided by vintage (year, then version), never
-by the order the files happened to be loaded in.
+by the order the files happened to be loaded in; and two loads of one source in
+flight at once run one after the other, so neither writes on a look the other
+has made stale.
 """
+import hashlib
+import math
 import re
+import sqlite3
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ...models import EmissionFactor, FactorGasMass, factor_visible_to
@@ -24,6 +30,8 @@ _KEY = ("category", "subcategory", "geography", "unit", "gwp_set")
 # A version tag with a DEFINED order: integers joined by ".", "-" or "_", with an
 # optional leading "v" ("2024", "2024.1", "v1.3"). Any other tag has no order.
 _ORDERABLE_VERSION = re.compile(r"^[vV]?(\d+(?:[._-]\d+)*)$")
+ORDERABLE_VERSIONS = ("integers joined by '.', '-' or '_', optionally after a 'v' "
+                      "(e.g. '2024', '2024.1', 'v1.3')")
 
 
 def refuse_reserved_source(source: Optional[str]) -> None:
@@ -52,15 +60,51 @@ def _version_order(version: Optional[str]) -> Optional[Tuple[int, ...]]:
     return tuple(parts)
 
 
-def _supersede_target(session: Session, source: str, version: str, r: "FactorRow"):
-    """(the live platform row ``r`` supersedes or None, a conflict message or None).
+def refuse_unorderable_version(version: Optional[str]) -> None:
+    """Raise unless ``version`` has a defined order.
 
-    Candidates are the LIVE platform rows of the same source and key under another
-    version. A candidate of an earlier year is older; one of a later year is newer
-    and stays live (the resolver's newest-year order prefers it). Within one year
-    the version order decides — and where it cannot (a tag with no order, or a
-    back-fill behind a newer live version), the row is a conflict: left live beside
-    the other, the resolver would price whichever row was loaded LAST.
+    A row supersedes the live row of its key that it is NEWER than, and within one year
+    only the version says which is newer. A tag with no order ("2024-final", "operator-1")
+    could never be placed before or after the next load of its year, so it is refused
+    before anything is fetched or written: by load_factors whether or not it supersedes,
+    and by refresh_source, a dry run included. A tag loaded before this rule keeps the
+    place insertion order gave it (``_supersede_target``).
+    """
+    if _version_order(version) is None:
+        raise ValueError(
+            f"version {version!r} has no defined order, so no later load of the same year "
+            f"could be placed before or after it. Use {ORDERABLE_VERSIONS}")
+
+
+# Why a row cannot be placed against the live factor of its key.
+_OLDER, _SAME, _UNDATED = "older", "same", "undated"
+
+
+def _vintage(p: EmissionFactor) -> tuple:
+    """Sort key of a live row: year, then version order (a tag with none first), then id."""
+    return int(p.year or 0), _version_order(p.version) or (), p.id
+
+
+def _supersede_target(session: Session, source: str, version: str,
+                      order: Tuple[int, ...], r: "FactorRow"):
+    """(the live platform row ``r`` supersedes or None, (kind, what, live version) or None).
+
+    ``order`` is the sortable form of ``version`` (refuse_unorderable_version has passed
+    it). Candidates are the LIVE platform rows of the same source and key under another
+    version. One of an earlier year is older; one of a later year is newer and stays live
+    (the resolver's newest-year order prefers it). Within one year the version order
+    decides. Where nothing can decide, the row is a conflict, because left live beside the
+    other the resolver would price whichever was loaded LAST, or the newer-year row it
+    prefers, so that the load silently changes nothing:
+
+      * ``older``: a version of the same year that sorts AFTER this one is live;
+      * ``same``: a version of the same year that sorts alike is live ("v2024" and "2024");
+      * ``undated``: the row has no year (0) and the live row has one.
+
+    A live row with no year is older than a dated one, as the resolver ranks it; rows with
+    no year at all are ordered by version alone. A live tag with no order was loaded before
+    tags needed one, when every load superseded the one before it; it keeps that place,
+    older than any ordered tag of its year, so a correction can still supersede it.
     """
     superseded = session.query(EmissionFactor.supersedes_id).filter(
         EmissionFactor.supersedes_id.isnot(None))
@@ -75,27 +119,88 @@ def _supersede_target(session: Session, source: str, version: str, r: "FactorRow
         EmissionFactor.gwp_set == r.gwp_set,
         ~EmissionFactor.id.in_(superseded),
     ).all()
-    year, order = int(r.year or 0), _version_order(version)
+    label = f"{r.category}/{r.subcategory or '-'} {r.geography} {r.unit}"
+    year = int(r.year or 0)
+    dated = [p for p in live if int(p.year or 0) > 0]
+    if year == 0 and dated:
+        p = max(dated, key=_vintage)
+        return None, (_UNDATED, f"{label}: {p.version!r} (year {p.year}) is live", p.version)
     older = []
     for p in live:
         p_year = int(p.year or 0)
-        if p_year < year:
-            older.append(p)
-        elif p_year == year:
+        if p_year > year:
+            continue                        # newer: stays live, and the resolver prefers it
+        if p_year == year:
             p_order = _version_order(p.version)
-            if order is None or p_order is None or order == p_order:
-                return None, (f"{r.category}/{r.subcategory or '-'} {r.geography} {r.unit}: "
-                              f"version {version!r} has no defined order against the live "
-                              f"version {p.version!r} of the same year ({year})")
-            if order < p_order:
-                return None, (f"{r.category}/{r.subcategory or '-'} {r.geography} {r.unit}: "
-                              f"version {p.version!r} of the same year ({year}) is already "
-                              f"live and newer than {version!r}")
-            older.append(p)
+            if p_order is not None and p_order == order:
+                return None, (_SAME, f"{label}: {p.version!r} is live", p.version)
+            if p_order is not None and p_order > order:
+                return None, (_OLDER, f"{label}: {p.version!r} is live", p.version)
+        older.append(p)                     # an earlier year, no year, or an older version
     if not older:
         return None, None
-    return max(older, key=lambda p: (int(p.year or 0), _version_order(p.version) or (),
-                                     p.id)), None
+    return max(older, key=_vintage), None
+
+
+_CONFLICTS = {
+    _OLDER: ("{n} row(s) are OLDER than the version of the same year already live ({shown}). "
+             "That version already supersedes these figures, so there is nothing to load: "
+             "loaded under a version that sorts after it, this file's older figures would "
+             "replace the newer ones."),
+    _SAME: ("{n} row(s) carry a version that sorts the same as the live one of the same year "
+            "({shown}). If this file is that version, it is already loaded; if it corrects "
+            "it, load it under a version that sorts after the live one (e.g. {example!r})."),
+    _UNDATED: ("{n} row(s) have no year while the live factor of their key has one "
+               "({shown}), so they cannot be placed before or after it: loaded, they would "
+               "change nothing. Give every row its year (the generic CSV's year column; a "
+               "DESNZ file states it in its 'GHG Conversion Factor <year>' header)."),
+}
+
+
+def _conflict_message(source: str, version: str, conflicts: list) -> str:
+    """One refusal for a load, each kind of conflict with the way out it has."""
+    by_kind: Dict[str, list] = {}
+    for kind, what, live_version in conflicts:
+        by_kind.setdefault(kind, []).append((what, live_version))
+    parts = []
+    for kind, items in by_kind.items():
+        shown = "; ".join(w for w, _v in items[:3]) + (
+            f"; and {len(items) - 3} more" if len(items) > 3 else "")
+        parts.append(_CONFLICTS[kind].format(n=len(items), shown=shown,
+                                             example=f"{items[0][1]}.1"))
+    return (f"{source} version {version!r}: {len(conflicts)} row(s) cannot be placed "
+            f"against the live factor of their key, so nothing was loaded. "
+            + " ".join(parts))
+
+
+def _lock_key(source: str) -> int:
+    """A stable 64-bit advisory-lock key for one source (Python's hash() is per process)."""
+    digest = hashlib.sha256(f"ef_catalog.load_factors:{source}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def _hold_the_catalogue(session: Session, source: str) -> None:
+    """Make every other load of ``source`` wait until this one commits or rolls back.
+
+    load_factors decides what each row supersedes by LOOKING at what is live, then writes.
+    Two loads in flight at once (an operator's and a scheduled refresh) could each look
+    before the other committed: both supersede the same row, both stay live, and the
+    resolver prices whichever was inserted last. Taken before the look, this lock makes
+    the second load wait, and its look then sees what the first committed.
+
+    SQLite: the transaction is opened IMMEDIATE, as a writer (as database.one_transaction
+    does), so a second writer waits for it (sqlite3's busy timeout) and fails loudly past
+    it. A connection already in a transaction is left in it, since BEGIN cannot nest: the
+    sqlite3 module opens one only before a write, which already holds the write lock.
+    PostgreSQL: an advisory lock keyed on the source, held to the end of the transaction.
+    """
+    conn = session.connection()
+    raw = conn.connection.dbapi_connection
+    if isinstance(raw, sqlite3.Connection):
+        if not raw.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+    elif conn.dialect.name == "postgresql":
+        conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _lock_key(source)})
 
 
 def _gas_masses_ok(gas_masses: Optional[Dict[str, float]]) -> bool:
@@ -107,7 +212,6 @@ def _gas_masses_ok(gas_masses: Optional[Dict[str, float]]) -> bool:
     removal into the gross total or poison every line using the factor. Rejecting
     the row at load time puts the failure where an operator can see and fix it.
     """
-    import math
     for gas, kg in (gas_masses or {}).items():
         if not gas or gas in COLUMN_BACKED_GASES or not is_known_gas(gas):
             return False
@@ -147,6 +251,66 @@ class FactorRow:
     # and never part of ``value``. None means the source published none, which for a
     # biogenic fuel leaves a run's pool NOT DETERMINED (services/biogenic), never 0.
     kg_co2_biogenic: Optional[float] = None
+    # Set by an adapter for a published figure it could not place: nothing is loaded for
+    # the row, and load_factors counts it as skipped and reports why.
+    skip_reason: Optional[str] = None
+
+
+def _why_skipped(r: FactorRow) -> Optional[str]:
+    """Why ``r`` cannot load (fail-closed on obviously bad values), or None."""
+    label = f"{r.category}/{r.subcategory or '-'} {r.geography} {r.unit}"
+    if r.skip_reason:
+        return r.skip_reason
+    if r.value is None or not math.isfinite(r.value) or r.value < 0:
+        return f"{label}: value {r.value!r} is not a finite, non-negative number"
+    if not _gas_masses_ok(r.gas_masses):
+        return f"{label}: a gas mass names no known gas or is not a finite, non-negative number"
+    if r.kg_co2_biogenic is not None and (not math.isfinite(r.kg_co2_biogenic)
+                                          or r.kg_co2_biogenic < 0):
+        return (f"{label}: biogenic CO2 {r.kg_co2_biogenic!r} is not a finite, "
+                f"non-negative number")
+    return None
+
+
+class LoadPlan(NamedTuple):
+    rows: List[FactorRow]                       # the rows that load...
+    targets: List[Optional[EmissionFactor]]     # ...and the live row each supersedes
+    skip_reasons: List[str]                     # one per row that does not load
+
+    def summary(self, source: str, version: str) -> dict:
+        return {"source": source, "version": version, "added": len(self.rows),
+                "skipped": len(self.skip_reasons), "skip_reasons": list(self.skip_reasons),
+                "superseded": sum(1 for t in self.targets if t is not None)}
+
+
+def plan_load(session: Session, rows: List[FactorRow], source: str, version: str,
+              supersede: bool = True) -> LoadPlan:
+    """What load_factors would write for ``rows``, refusing exactly what it refuses.
+
+    Reads the catalogue and writes nothing, so a dry run (refresh_source) previews the
+    real load: the same rows skipped, the same supersessions, the same refusal.
+    """
+    refuse_reserved_source(source)
+    refuse_unorderable_version(version)
+    order = _version_order(version)
+    accepted, reasons = [], []
+    for r in rows:
+        why = _why_skipped(r)
+        if why is None:
+            accepted.append(r)
+        else:
+            reasons.append(why)
+
+    targets, conflicts = [], []
+    for r in accepted:
+        target, conflict = (_supersede_target(session, source, version, order, r)
+                            if supersede else (None, None))
+        targets.append(target)
+        if conflict:
+            conflicts.append(conflict)
+    if conflicts:
+        raise ValueError(_conflict_message(source, version, conflicts))
+    return LoadPlan(accepted, targets, reasons)
 
 
 def load_factors(session: Session, rows: List[FactorRow], source: str, version: str,
@@ -154,17 +318,20 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
     """Insert ``rows`` under (source, version); supersede matching OLDER vintages.
 
     Returns a summary. Fail-closed on obviously bad values (non-finite/negative
-    factor values are skipped and counted) rather than poisoning the catalog.
+    factor values are skipped and counted, each with its reason) rather than poisoning
+    the catalog.
 
     Supersession compares VINTAGES, so the order files are loaded in never decides
     which figure is live: a row supersedes the newest live platform row of the same
     source and key that is older than it (an earlier year, or the same year under a
     lower version). A back-fill of an earlier year supersedes nothing newer: both
-    stay live and the resolver's newest-year order picks the newer one. A same-year
-    row that cannot be placed after the live one (a version with no defined order,
-    or one older than the live version) is refused — ValueError, nothing written —
-    because the resolver would otherwise price whichever was loaded last. Tenant
-    rows are never candidates, and the label reserved for them is refused outright.
+    stay live and the resolver's newest-year order picks the newer one. A version with
+    no defined order is refused outright, and a row that cannot be placed against the
+    live one (older than the live version of its year, the same version, or no year at
+    all) is refused — ValueError, nothing written — because left live beside it the
+    resolver would price whichever was loaded last. Tenant rows are never candidates,
+    and the label reserved for them is refused outright. The decision and the writes
+    run under ``_hold_the_catalogue``, so an overlapping load of the source waits.
 
     A row's ``gas_masses`` become ``FactorGasMass`` association rows, which is how
     every gas without a dedicated column (HFCs, PFCs, SF6, NF3) reaches the engine.
@@ -175,41 +342,16 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
     a non-finite or negative figure skips the row rather than poisoning the separate pool
     or netting an uptake into it.
     """
-    import math
-    refuse_reserved_source(source)
-    accepted, skipped = [], 0
-    for r in rows:
-        if r.value is None or not math.isfinite(r.value) or r.value < 0:
-            skipped += 1
-            continue
-        if not _gas_masses_ok(r.gas_masses):
-            skipped += 1
-            continue
-        if r.kg_co2_biogenic is not None and (not math.isfinite(r.kg_co2_biogenic)
-                                              or r.kg_co2_biogenic < 0):
-            skipped += 1
-            continue
-        accepted.append(r)
+    fresh = not session.in_transaction()
+    _hold_the_catalogue(session, source)
+    try:
+        plan = plan_load(session, rows, source, version, supersede)
+    except ValueError:
+        if fresh:
+            session.rollback()      # nothing was written: end the transaction the lock opened
+        raise
 
-    # Decide every supersession BEFORE writing, so a refused load writes nothing.
-    targets, conflicts = [], []
-    for r in accepted:
-        target, conflict = (_supersede_target(session, source, version, r)
-                            if supersede else (None, None))
-        targets.append(target)
-        if conflict:
-            conflicts.append(conflict)
-    if conflicts:
-        shown = "; ".join(conflicts[:5]) + (f"; and {len(conflicts) - 5} more"
-                                            if len(conflicts) > 5 else "")
-        raise ValueError(
-            f"{source} version {version!r}: {len(conflicts)} row(s) cannot "
-            f"be ordered after the live factor of the same year, and left live beside it "
-            f"the resolver would price whichever was loaded last ({shown}). Load it under "
-            f"a version tag that sorts after the live one (e.g. 2024.1 after 2024)")
-
-    added = []
-    for r, target in zip(accepted, targets):
+    for r, target in zip(plan.rows, plan.targets):
         ef = EmissionFactor(
             source=source, version=version, geography=r.geography, year=r.year,
             category=r.category, subcategory=r.subcategory, unit=r.unit,
@@ -222,9 +364,6 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
         if target is not None:
             ef.supersedes_id = target.id
         session.add(ef)
-        added.append(ef)
-    n_superseded = sum(1 for ef in added if ef.supersedes_id is not None)
 
     session.commit()
-    return {"source": source, "version": version,
-            "added": len(added), "skipped": skipped, "superseded": n_superseded}
+    return plan.summary(source, version)
