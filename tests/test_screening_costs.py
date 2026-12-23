@@ -62,7 +62,8 @@ def test_the_same_months_with_december_in_kwh_raise_nothing(client, migrated):
 
 @pytest.mark.parametrize("category,quantities,offender,sibling,label", [
     ("electricity", [1, 1000, 1100], 0, 1, "kWh<->MWh"),    # 1000/1 exact; 1100/1 is 10% off
-    ("gas", [3600, 3700, 1.0], 2, 0, "kWh<->GJ"),           # 3600/1 exact; 3700/1 is 2.8% off
+    ("gas", [3600, 3700, 1.0], 2, 0,                        # 3600/1 exact; 3700/1 is 2.8% off
+     "kWh<->kJ, MWh<->MJ, GWh<->GJ"),
     ("gas", [2.0, 2000, 2100], 0, 1, "kWh<->MWh"),          # 2000/2 exact; 2100/2 is 5% off
 ])
 def test_a_wrong_unit_row_is_found_whatever_its_siblings(client, migrated, category,

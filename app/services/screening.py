@@ -97,7 +97,7 @@ DEFAULT_TRIVIAL_FLOOR_PCT = 0.25
 #                                finding says so rather than asserting a diagnosis.
 UNIT_SIGNATURES = {
     1000.0: "kWh<->MWh, g<->kg, kg<->tonne, L<->m3 (x1000)",
-    3600.0: "kWh<->GJ",
+    3600.0: "kWh<->kJ, MWh<->MJ, GWh<->GJ",
     293.1: "kWh<->MMBtu",
     35.3147: "m3<->ft3",
     29.3: "kWh<->therm",
