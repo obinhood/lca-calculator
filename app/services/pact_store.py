@@ -147,7 +147,8 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
 
     The release (`pact_withdrawal.release_withdrawn_bindings`) covers the whole tenant, so it
     also catches a binding that committed after an earlier import's own look; every run
-    looks again before it computes, which is the guarantee.
+    releases again before it computes and looks once more as it commits
+    (`pact_withdrawal.compute_current`), which is the guarantee.
 
     Two imports of one chain can commit concurrently, each having looked before the other
     committed — N2 found no N1 to deprecate, N1 found no N2 naming it — and both rows were
