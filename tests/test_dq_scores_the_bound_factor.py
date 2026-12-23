@@ -128,6 +128,21 @@ def test_an_override_to_the_suggestion_itself_scores_as_approving_it(api):
     assert scores["override"]["sigma_log"] == _sigma(5, 4)
 
 
+def test_an_override_to_the_factor_already_bound_changes_no_score(api):
+    """The same request twice must score the same. An overridden line's basis describes
+    the factor it is on (a PACT binding writes 'exact' with status overridden), so
+    re-choosing that factor keeps it, as re-choosing an auto-bound one does."""
+    api.load_factors([_grid("FR", 0.05)])
+    hdr = api.org("SameFactor")
+    api.upload(hdr, ROW_FR)
+    (activity_id,) = api.activity_ids(hdr)
+    first = _frozen_dq(api, hdr)[1]
+    assert (first["indicators"]["technological"], first["sigma_log"]) == (1, _sigma(1, 1))
+    for _ in range(2):                                   # auto -> overridden -> overridden
+        _override(api, hdr, activity_id, api.factor_id("FR"))
+        assert _frozen_dq(api, hdr)[1]["indicators"] == first["indicators"]
+
+
 # --- UNC-03: a vintage-fallback match scores as the match it is -------------------------
 
 def _approved_run(api, name, category, gwp_set):
