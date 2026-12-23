@@ -33,6 +33,10 @@ from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJ
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
                                      ReportInputInvalid as _ReportInputInvalid,
                                      ReportObjectNotFound as _ReportObjectNotFound)
+from .services.request_boundary import (Answered as _Answered, body_framed as _body_framed,
+                                        boundary_route as _boundary_route,
+                                        column_int as _column_int,
+                                        refuse_unless_json as _refuse_unless_json)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
@@ -130,8 +134,13 @@ async def _request_body(request: Request) -> bytes:
     """The raw request body, read on the loop so the handler can be a plain `def`.
 
     Listed AFTER the credential in a handler's signature, it is read only once the
-    credential has been checked (`_narrative_body`)."""
-    return await request.body()
+    credential has been checked (`_narrative_body`). A body it hands over is JSON by its
+    media type, for every route that takes one this way: the PACT host's /3/events checks
+    its own, CloudEvents, after its bearer token."""
+    body = await request.body()
+    if body and not _is_pact_path(request):
+        _refuse_unless_json(request)
+    return body
 
 
 async def _request_form(request: Request) -> dict:
@@ -166,23 +175,16 @@ def _narrative_body(request: Request, raw: bytes, model):
     A body FastAPI parses itself is decoded before any dependency runs, so a malformed
     one was a 422 to a caller with no credential, or one that may not write, instead of
     401 or 403. A handler that takes its body this way checks the credential first.
-    Refusals keep FastAPI's: 422 naming the body, and the same content types."""
+    Refusals keep FastAPI's: 422 naming the body, and the same content types, which
+    `_request_body` has checked."""
     from pydantic import ValidationError
     if not raw:
         return None
-    ctype = (request.headers.get("content-type") or "application/json").split(";")[0]
-    ctype, problem = ctype.strip().lower(), None
-    if ctype != "application/json" and not (ctype.startswith("application/")
-                                            and ctype.endswith("+json")):
-        problem = "the body must be JSON, sent as Content-Type: application/json"
-    else:
-        try:
-            data = _json.loads(raw)
-        except ValueError as exc:
-            problem = f"JSON decode error: {exc}"
-    if problem:
+    try:
+        data = _json.loads(raw)
+    except ValueError as exc:
         raise RequestValidationError([{"type": "json_invalid", "loc": ("body",),
-                                       "msg": problem}])
+                                       "msg": f"JSON decode error: {exc}"}])
     if data is None:
         return None
     try:
@@ -246,13 +248,10 @@ def _refuse_get_body(request: Request, *names: str) -> None:
     the same GET: GET /export/sb253 then answered 200 with the assurance provider dropped
     from the filed CSV. Whether a body came is read from the message framing (RFC 9112
     §6.3: a Content-Length above zero, or any Transfer-Encoding), never from the body.
-    `names` are the narrative keys of this report, which its POST form takes.
+    `names` are the narrative keys of this report, which its POST form takes. Every other
+    route that reads no body refuses one at its boundary (services.request_boundary).
     """
-    try:
-        sized = int(request.headers.get("content-length") or 0) > 0
-    except ValueError:
-        sized = True                     # framing it cannot read is not "no body"
-    if not sized and "transfer-encoding" not in request.headers:
+    if not _body_framed(request):
         return
     post, path = _post_form(request), request.url.path
     if names and post:
@@ -266,6 +265,62 @@ def _refuse_get_body(request: Request, *names: str) -> None:
                  + ("" if names else ", and this report takes no narrative input")
                  + ". Send the request without one.",
             remedy="send no request body", body_keys=[])
+
+
+# A route that checks its caller in its handler has the check run first, before anything
+# else is decided about the request (services/request_boundary.py: the credential first).
+def _pact_bearer_first(request: Request, db: Session = Depends(get_db)) -> None:
+    """The PACT host's bearer token, in the host's own words."""
+    from .services.pact_host import error, resolve_token
+    auth = resolve_token(db, request.headers.get("authorization"))
+    if not auth["ok"]:
+        raise _Answered(JSONResponse(error(auth["code"], auth["message"]), status_code=401))
+
+
+def _engagement_reader_first(request: Request, db: Session = Depends(get_db)) -> None:
+    """An engagement's reader (`_engagement_for_reader`). An id no engagement can have
+    admits no assuror's token, and leaves a live key to hear why the id is refused."""
+    engagement_id = _column_int(request.path_params.get("engagement_id"))
+    try:
+        _engagement_for_reader(db, engagement_id, request.headers.get("x-api-key"),
+                               request.headers.get("x-assurance-token"))
+    except HTTPException as exc:
+        if exc.status_code != 404 or engagement_id is not None:
+            raise
+
+
+def _require_registration_token(given: Optional[str]) -> None:
+    """When REGISTRATION_TOKEN is configured, registration requires a matching
+    X-Registration-Token (prevents open squatting/abuse)."""
+    import hmac
+    reg_token = _os.environ.get("REGISTRATION_TOKEN")
+    if reg_token and not (given and hmac.compare_digest(given, reg_token)):
+        raise HTTPException(status_code=401,
+                            detail="registration requires a valid X-Registration-Token")
+
+
+def _registration_first(request: Request) -> None:
+    _require_registration_token(request.headers.get("x-registration-token"))
+
+
+def _credential_in_handler(methods, path: str):
+    """The check a route makes of its caller in its own handler, as a dependency, or None
+    where the credential is a dependency already or there is none."""
+    if path.startswith("/3/"):
+        return _pact_bearer_first
+    if "GET" in methods and path in ("/assurance/engagements/{engagement_id}",
+                                     "/assurance/engagements/{engagement_id}/lineage"):
+        return _engagement_reader_first
+    if "POST" in methods and path == "/organisations":
+        return _registration_first
+    return None
+
+
+# Every route below is declared with the boundary's route class, which holds each request
+# to one set of rules before its handler reads it (services/request_boundary.py).
+app.router.route_class = _boundary_route(raw_body=_request_body, form_body=_request_form,
+                                         refuses_own_body=_refuse_get_body,
+                                         credential_first=_credential_in_handler)
 
 
 def _page_args(limit=None, offset=None):
@@ -722,6 +777,11 @@ def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
     return BUILDERS[key](db, org.id, inputs)
 
 
+@app.exception_handler(_Answered)        # a route's own credential check, run first
+async def _on_answered(request: Request, exc: _Answered):
+    return exc.response
+
+
 @app.exception_handler(NotFoundForThisOrganisation)    # services.tenant_ids, before a write
 async def _on_not_found_for_this_organisation(request: Request, exc: LookupError):
     return await _on_http_exception(request, StarletteHTTPException(404, detail=str(exc)))
@@ -953,11 +1013,7 @@ def register_organisation(name: str = Query(...), sector: Optional[str] = None,
     Gated: if REGISTRATION_TOKEN is configured, registration requires a matching
     X-Registration-Token (prevents open squatting/abuse). Left open only when no
     token is configured (dev)."""
-    import hmac
-    reg_token = _os.environ.get("REGISTRATION_TOKEN")
-    if reg_token:
-        if not x_registration_token or not hmac.compare_digest(x_registration_token, reg_token):
-            raise HTTPException(status_code=401, detail="registration requires a valid X-Registration-Token")
+    _require_registration_token(x_registration_token)
     if db.query(Organisation).filter(Organisation.name == name).first():
         raise HTTPException(status_code=409, detail=f"organisation {name!r} already exists")
     _check_sector(sector)
@@ -3469,7 +3525,7 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     import hmac
     from .models import AssuranceEngagement
     from .services.assurance import assuror_access
-    eng = db.get(AssuranceEngagement, engagement_id)
+    eng = db.get(AssuranceEngagement, engagement_id) if engagement_id is not None else None
     if eng is not None:
         # The assuror's token is a credential this tenant issued, so it dies with the
         # tenant's kill switch like every other one (`organisation_accepts_credentials`),
@@ -6605,8 +6661,12 @@ def delete_own_organisation(confirm_org_name: str = Query(...),
 # the SAME origin as the API so one container/host is a complete demo. This mount is added
 # LAST, so every API route above matches first; it is the catch-all for the SPA and its
 # assets. Guarded by existence, so dev and the test suite (no build present) are unaffected.
+# It answers GET and HEAD on no path the API serves (request_boundary.SpaMount).
 _frontend_dist = _os.path.join(
     _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "frontend", "dist")
 if _os.path.isdir(_frontend_dist):
     from fastapi.staticfiles import StaticFiles
-    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")
+
+    from .services.request_boundary import SpaMount
+    app.router.routes.append(SpaMount("/", app=StaticFiles(directory=_frontend_dist, html=True),
+                                      name="frontend"))
