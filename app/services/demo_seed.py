@@ -388,7 +388,8 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
 
 
 def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
-    """Waits until no other load of the sample into this organisation is unfinished.
+    """Waits until no other load of the sample into this organisation is unfinished,
+    and holds off every write of the organisation's own until this one ends.
 
     Two clicks of 'Load sample data' overlap (two tabs, a page changed mid-load, a
     retrying client). On PostgreSQL under READ COMMITTED, its default (the engine sets
@@ -396,13 +397,19 @@ def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
     it wrote the sample again, then found the hourly day the first had committed by
     then, so nothing collided: the sample twice, under two 200s. This row lock, taken
     before anything is read, makes the second wait for the first to commit or roll
-    back, and every later statement reads what it committed. FOR NO KEY UPDATE, not FOR
-    UPDATE: each row inserted for the organisation takes FOR KEY SHARE on it, left free.
-    SQLite renders no clause and needs none: `one_transaction`'s BEGIN IMMEDIATE already
-    makes a second writer wait for the first.
+    back, and every later statement reads what it committed.
+
+    FOR UPDATE, which conflicts with the FOR KEY SHARE that every insert of a row
+    referencing the organisation takes through its foreign key (every table own_data
+    counts has one). FOR NO KEY UPDATE left those free: a certificate, period, hourly
+    load or nature site of the organisation's own, written after the look and before the
+    commit, went in beside the sample under a 200, and an hourly load made the seed skip
+    the sample's day. Such a write now waits, and lands after the sample, as a write a
+    moment later would. SQLite renders no clause and needs none: `one_transaction`'s
+    BEGIN IMMEDIATE already makes every other writer wait.
     """
     db.query(Organisation.id).filter(Organisation.id == organisation_id) \
-        .with_for_update(key_share=True).one()
+        .with_for_update().one()
 
 
 def _load(db: Session, organisation_id: int, activities) -> dict:

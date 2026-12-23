@@ -1,11 +1,13 @@
-"""POST /demo/seed while another load of the sample is still running.
+"""POST /demo/seed while another load of the sample, or a write of the organisation's
+own data, is still running.
 
 `load_sample_data` writes in ONE transaction. These tests hold one request INSIDE it,
 every write made and the commit not, while a second request runs: the window two clicks
 of 'Load sample data' meet in (two tabs, a page changed while the seed was slow, an API
-client retrying), and the one two visitors seeding at once meet in.
+client retrying), and the one two visitors seeding at once meet in. And the window in
+which the organisation's own data is written while the sample loads.
 
-Each runs on SQLite, a file behind the engine the app builds, and on PostgreSQL when
+They run on SQLite, a file behind the engine the app builds, and on PostgreSQL when
 TEST_POSTGRES_URL names a server whose user may create databases. PostgreSQL is what
 production runs, and there nothing makes the second request wait unless the seed does:
 under READ COMMITTED its count of the organisation's activities cannot see the first's
@@ -116,7 +118,42 @@ def _rows(engine, org_id):
                              {"o": org_id}).scalar_one() for t in _SEEDED}
 
 
-class _Interleaving:
+class _Statements:
+    """The statements in flight on `engine`, by connection: a request waiting for a lock
+    is one whose statement has not returned."""
+
+    def __init__(self, engine):
+        self.mutex, self.in_flight = threading.Lock(), {}
+        self.listeners = [(engine, "before_cursor_execute", self._started),
+                          (engine, "after_cursor_execute", self._returned),
+                          (engine, "handle_error", self._failed)]
+        for target, name, fn in self.listeners:
+            event.listen(target, name, fn)
+
+    def _started(self, conn, *_):
+        with self.mutex:
+            self.in_flight[conn] = time.monotonic()
+
+    def _returned(self, conn, *_):
+        with self.mutex:
+            self.in_flight.pop(conn, None)
+
+    def _failed(self, ctx):
+        with self.mutex:
+            self.in_flight.pop(ctx.connection, None)
+
+    def waiting(self, blocked):
+        """Whether a statement has not returned for `blocked` seconds."""
+        with self.mutex:
+            started = list(self.in_flight.values())
+        return any(time.monotonic() - t > blocked for t in started)
+
+    def close(self):
+        for target, name, fn in self.listeners:
+            event.remove(target, name, fn)
+
+
+class _Interleaving(_Statements):
     """Request A held inside its transaction, every write made and the commit not, and
     what request B does meanwhile.
 
@@ -128,7 +165,8 @@ class _Interleaving:
     """
 
     def __init__(self, engine, monkeypatch):
-        self.mutex, self.calls, self.in_flight = threading.Lock(), 0, {}
+        super().__init__(engine)
+        self.calls = 0
         self.a_held, self.release_a = threading.Event(), threading.Event()
         self.b_read, self.release_b = threading.Event(), threading.Event()
         real = calc.compute_co2e
@@ -146,28 +184,11 @@ class _Interleaving:
                 self._wait(self.release_a)
             return out
         monkeypatch.setattr(calc, "compute_co2e", compute)
-        self.listeners = [(engine, "before_cursor_execute", self._started),
-                          (engine, "after_cursor_execute", self._returned),
-                          (engine, "handle_error", self._failed)]
-        for target, name, fn in self.listeners:
-            event.listen(target, name, fn)
 
     @staticmethod
     def _wait(released):
         if not released.wait(60):
             raise RuntimeError("the test never released this request")
-
-    def _started(self, conn, *_):
-        with self.mutex:
-            self.in_flight[conn] = time.monotonic()
-
-    def _returned(self, conn, *_):
-        with self.mutex:
-            self.in_flight.pop(conn, None)
-
-    def _failed(self, ctx):
-        with self.mutex:
-            self.in_flight.pop(ctx.connection, None)
 
     def b_meanwhile(self, b, blocked=1.0, timeout=60.0):
         """What B did while A was held: 'read the organisation', 'finished', or 'waited'
@@ -179,16 +200,10 @@ class _Interleaving:
                 return "read the organisation"
             if not b.is_alive():
                 return "finished"
-            with self.mutex:
-                started = list(self.in_flight.values())
-            if any(time.monotonic() - t > blocked for t in started):
+            if self.waiting(blocked):
                 return "waited"
             time.sleep(0.01)
         raise AssertionError("request B neither waited, read the organisation, nor finished")
-
-    def close(self):
-        for target, name, fn in self.listeners:
-            event.remove(target, name, fn)
 
 
 def _in_thread(answers, key, hdr):
@@ -248,10 +263,12 @@ def test_a_load_that_starts_while_another_is_unfinished_gets_what_it_would_after
 
 @pytest.mark.parametrize("api", ["sqlite"], indirect=True)
 def test_the_seed_locks_its_organisation_before_reading_what_it_holds(api):
-    """The suite CI runs has no PostgreSQL server, so the case above that needs the lock
-    is skipped there. This one runs on SQLite and reads what the seed actually asked the
+    """The suite CI runs has no PostgreSQL server, so the cases here that need the lock
+    are skipped there. This one runs on SQLite and reads what the seed actually asked the
     database, compiled for PostgreSQL by SQLAlchemy's own dialect: before its first read
-    of the organisation's activities, it locked the organisation's row."""
+    of the organisation's activities, it locked the organisation's row FOR UPDATE. FOR NO
+    KEY UPDATE let another request write a row of the organisation's own while the
+    sample loaded (test_own_data_written_while_the_sample_loads_lands_after_it)."""
     from sqlalchemy.dialects import postgresql
     engine = api
     _id, hdr = _org(_client(), "Alpha")
@@ -273,7 +290,7 @@ def test_the_seed_locks_its_organisation_before_reading_what_it_holds(api):
             break
     assert "FROM activities " in said[-1], said
     assert any("FROM organisations WHERE organisations.id = " in s
-               and s.endswith(" FOR NO KEY UPDATE") for s in said[:-1]), said
+               and s.endswith(" FOR UPDATE") for s in said[:-1]), said
 
 
 @pytest.mark.parametrize("api", ["sqlite"], indirect=True)
@@ -303,3 +320,92 @@ def test_a_run_computed_again_for_a_withdrawn_figure_keeps_the_sample_it_prices(
     assert r.json()["seeded_activities"] == _SAMPLE["activities"]
     assert _rows(engine, org_id) == _SAMPLE
     assert r.json()["total_co2e_kg"] > 0
+
+
+# --- the organisation's own data, written while the sample loads ----------------------------
+
+def _own_nature_site(c, hdr, _org_id=None):
+    return c.post("/nature/sites", headers=hdr, params={"name": "Wetland"})
+
+
+def _own_writes():
+    from tests.test_demo_seed_own_data import _own_certificate, _own_load, _own_period
+    return {"a certificate": (_own_certificate, "granular_certificates", 1),
+            "a reporting period": (_own_period, "reporting_periods", 1),
+            "an hourly load": (_own_load, "hourly_loads", 24),
+            "a nature site": (_own_nature_site, "nature_sites", 1)}
+
+
+@pytest.mark.parametrize("api", ["postgresql"], indirect=True)
+@pytest.mark.parametrize("kind", ["a certificate", "a reporting period", "an hourly load",
+                                  "a nature site"])
+def test_own_data_written_while_the_sample_loads_lands_after_it(api, monkeypatch, kind):
+    """The seed looks at what the organisation holds, then writes the sample: between
+    the two, on PostgreSQL, another request of the organisation's own wrote a
+    certificate, a period, an hourly load or a nature site and committed while the seed
+    was still loading. The seed's lock, FOR NO KEY UPDATE, left free the FOR KEY SHARE
+    lock that every insert referencing the organisation takes. The sample was loaded
+    beside the organisation's own data under a 200, and after an hourly load the
+    seed skipped the sample's day, its answer shaped by data that was not the sample's.
+
+    Now the write waits for the seed to commit, then lands after the sample, as a write
+    made a moment later would, and the next load of the sample is refused for it."""
+    from app.services import demo_sample
+    write, table, written = _own_writes()[kind]
+    engine = api
+    org_id, hdr = _org(_client(), "Alpha")
+    looked, release = threading.Event(), threading.Event()
+    real = demo_sample.refusal
+
+    def look_then_hold(db, organisation_id):
+        out = real(db, organisation_id)
+        looked.set()
+        if not release.wait(60):
+            raise RuntimeError("the test never released the seed")
+        return out
+    monkeypatch.setattr(demo_sample, "refusal", look_then_hold)
+    statements, answers = _Statements(engine), {}
+    try:
+        a = _in_thread(answers, "A", hdr)
+        assert looked.wait(60), "the seed never looked at what the organisation holds"
+        b = threading.Thread(target=lambda: answers.__setitem__(
+            "B", write(_client(), hdr, org_id)), daemon=True)
+        b.start()
+        end, meanwhile = time.monotonic() + 60, None
+        while meanwhile is None and time.monotonic() < end:
+            meanwhile = "finished" if not b.is_alive() else \
+                "waited" if statements.waiting(1.0) else None
+            time.sleep(0.01)
+        release.set()
+        a.join(60)
+        b.join(60)
+    finally:
+        release.set()
+        statements.close()
+    assert not a.is_alive() and not b.is_alive()
+    assert meanwhile == "waited", (
+        f"while the seed was loading, the organisation's own write {meanwhile}")
+    assert answers["A"].status_code == 200, answers["A"].text[:300]
+    assert answers["A"].json()["also_seeded"]["hourly_scope2"]["seeded"] is True
+    assert answers["B"].status_code == 200, answers["B"].text[:300]
+    expected = dict(_SAMPLE)
+    if table in expected:
+        expected[table] += written
+    assert _rows(engine, org_id) == expected
+    again = _client().post("/demo/seed", headers=hdr)
+    assert again.status_code == 409, again.text[:300]
+    assert again.json()["error"]["context"]["own_data"] == {table: written}
+
+
+def test_every_table_the_seed_reads_for_own_data_references_the_organisation():
+    """The seed's FOR UPDATE holds off a write of the organisation's own only through the
+    key-share lock its foreign key takes: a table counted as own data without one would
+    be written while the sample loads. alembic check keeps the migrations to the models."""
+    from app.models import Base
+    from app.services.demo_sample import _NOT_DATA
+    from app.services.lifecycle import MIXED_TENANCY, TENANT_DIRECT
+    counted = [t for t in TENANT_DIRECT if t not in _NOT_DATA] + list(MIXED_TENANCY)
+    assert len(counted) > 20, counted
+    unreferenced = [t for t in counted if "organisations.id" not in {
+        fk.target_fullname for fk in Base.metadata.tables[t].c.organisation_id.foreign_keys}]
+    assert unreferenced == []
