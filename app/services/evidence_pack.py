@@ -70,12 +70,12 @@ from ..models import (
 # The stamp is inside content_hash, so the hash of every unchanged run moves once, here.
 # Old packs keep evp-v9.
 # evp-v11: section 8 names the pedigree compilation its bands rest on (pedigree_method)
-# and warns when it is the superseded one, and both bands are drawn under propagation
-# mc-v2: an unscored line takes its run's own compilation's all-poor sigma and the seed
-# covers the compilation, so every band is reseeded once, and each band's
-# reproducibility names its propagation version. No frozen figure moves. Section 8 is
-# inside content_hash, so the hash of an unchanged run moves once, here. Old packs keep
-# evp-v10.
+# and warns when it is not the current one, and both bands are drawn under propagation
+# mc-v2: an unscored line takes its category's all-poor sigma on its run's pedigree
+# scale and the seed covers the compilation, so every band is reseeded once, and each
+# band's reproducibility names its propagation version. No frozen figure moves. Section
+# 8 is inside content_hash, so the hash of an unchanged run moves once, here. Old packs
+# keep evp-v10.
 PACK_VERSION = "evp-v11"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
