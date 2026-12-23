@@ -33,9 +33,14 @@ from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJ
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
                                      ReportInputInvalid as _ReportInputInvalid,
                                      ReportObjectNotFound as _ReportObjectNotFound)
+from .services.request_boundary import (Answered as _Answered, body_framed as _body_framed,
+                                        boundary_route as _boundary_route,
+                                        column_int as _column_int,
+                                        refuse_unless_json as _refuse_unless_json)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
+from .services.dates import canonical_day, reporting_period_bounds
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.pact_validity import LIST_FOOTPRINTS_CONTRACT
@@ -95,9 +100,12 @@ async def _rate_limit_mw(request, call_next):
             request.client.host if request.client else "anon")
         allowed, retry_after = limiter.check(key, _time.monotonic())
         if not allowed:
-            return JSONResponse(
-                _error_body(429, f"rate limit exceeded — retry in {retry_after}s"),
-                status_code=429, headers={"Retry-After": str(retry_after)})
+            from .services.pact_host import error as _pact_error, error_code_for
+            message = f"rate limit exceeded — retry in {retry_after}s"
+            body = (_pact_error(error_code_for(429), message) if _is_pact_path(request)
+                    else _error_body(429, message))     # /3 serves the PACT Error object
+            return JSONResponse(body, status_code=429,
+                                headers={"Retry-After": str(retry_after)})
     return await call_next(request)
 
 # Request logging + correlation, registered LAST of the HTTP middlewares, which makes it
@@ -130,8 +138,13 @@ async def _request_body(request: Request) -> bytes:
     """The raw request body, read on the loop so the handler can be a plain `def`.
 
     Listed AFTER the credential in a handler's signature, it is read only once the
-    credential has been checked (`_narrative_body`)."""
-    return await request.body()
+    credential has been checked (`_narrative_body`). A body it hands over is JSON by its
+    media type, for every route that takes one this way: the PACT host's /3/events checks
+    its own, CloudEvents, after its bearer token."""
+    body = await request.body()
+    if body and not _is_pact_path(request):
+        _refuse_unless_json(request)
+    return body
 
 
 async def _request_form(request: Request) -> dict:
@@ -166,23 +179,16 @@ def _narrative_body(request: Request, raw: bytes, model):
     A body FastAPI parses itself is decoded before any dependency runs, so a malformed
     one was a 422 to a caller with no credential, or one that may not write, instead of
     401 or 403. A handler that takes its body this way checks the credential first.
-    Refusals keep FastAPI's: 422 naming the body, and the same content types."""
+    Refusals keep FastAPI's: 422 naming the body, and the same content types, which
+    `_request_body` has checked."""
     from pydantic import ValidationError
     if not raw:
         return None
-    ctype = (request.headers.get("content-type") or "application/json").split(";")[0]
-    ctype, problem = ctype.strip().lower(), None
-    if ctype != "application/json" and not (ctype.startswith("application/")
-                                            and ctype.endswith("+json")):
-        problem = "the body must be JSON, sent as Content-Type: application/json"
-    else:
-        try:
-            data = _json.loads(raw)
-        except ValueError as exc:
-            problem = f"JSON decode error: {exc}"
-    if problem:
+    try:
+        data = _json.loads(raw)
+    except ValueError as exc:
         raise RequestValidationError([{"type": "json_invalid", "loc": ("body",),
-                                       "msg": problem}])
+                                       "msg": f"JSON decode error: {exc}"}])
     if data is None:
         return None
     try:
@@ -246,13 +252,10 @@ def _refuse_get_body(request: Request, *names: str) -> None:
     the same GET: GET /export/sb253 then answered 200 with the assurance provider dropped
     from the filed CSV. Whether a body came is read from the message framing (RFC 9112
     §6.3: a Content-Length above zero, or any Transfer-Encoding), never from the body.
-    `names` are the narrative keys of this report, which its POST form takes.
+    `names` are the narrative keys of this report, which its POST form takes. Every other
+    route that reads no body refuses one at its boundary (services.request_boundary).
     """
-    try:
-        sized = int(request.headers.get("content-length") or 0) > 0
-    except ValueError:
-        sized = True                     # framing it cannot read is not "no body"
-    if not sized and "transfer-encoding" not in request.headers:
+    if not _body_framed(request):
         return
     post, path = _post_form(request), request.url.path
     if names and post:
@@ -266,6 +269,62 @@ def _refuse_get_body(request: Request, *names: str) -> None:
                  + ("" if names else ", and this report takes no narrative input")
                  + ". Send the request without one.",
             remedy="send no request body", body_keys=[])
+
+
+# A route that checks its caller in its handler has the check run first, before anything
+# else is decided about the request (services/request_boundary.py: the credential first).
+def _pact_bearer_first(request: Request, db: Session = Depends(get_db)) -> None:
+    """The PACT host's bearer token, in the host's own words."""
+    from .services.pact_host import error, resolve_token
+    auth = resolve_token(db, request.headers.get("authorization"))
+    if not auth["ok"]:
+        raise _Answered(JSONResponse(error(auth["code"], auth["message"]), status_code=401))
+
+
+def _engagement_reader_first(request: Request, db: Session = Depends(get_db)) -> None:
+    """An engagement's reader (`_engagement_for_reader`). An id no engagement can have
+    admits no assuror's token, and leaves a live key to hear why the id is refused."""
+    engagement_id = _column_int(request.path_params.get("engagement_id"))
+    try:
+        _engagement_for_reader(db, engagement_id, request.headers.get("x-api-key"),
+                               request.headers.get("x-assurance-token"))
+    except HTTPException as exc:
+        if exc.status_code != 404 or engagement_id is not None:
+            raise
+
+
+def _require_registration_token(given: Optional[str]) -> None:
+    """When REGISTRATION_TOKEN is configured, registration requires a matching
+    X-Registration-Token (prevents open squatting/abuse)."""
+    import hmac
+    reg_token = _os.environ.get("REGISTRATION_TOKEN")
+    if reg_token and not (given and hmac.compare_digest(given, reg_token)):
+        raise HTTPException(status_code=401,
+                            detail="registration requires a valid X-Registration-Token")
+
+
+def _registration_first(request: Request) -> None:
+    _require_registration_token(request.headers.get("x-registration-token"))
+
+
+def _credential_in_handler(methods, path: str):
+    """The check a route makes of its caller in its own handler, as a dependency, or None
+    where the credential is a dependency already or there is none."""
+    if path.startswith("/3/"):
+        return _pact_bearer_first
+    if "GET" in methods and path in ("/assurance/engagements/{engagement_id}",
+                                     "/assurance/engagements/{engagement_id}/lineage"):
+        return _engagement_reader_first
+    if "POST" in methods and path == "/organisations":
+        return _registration_first
+    return None
+
+
+# Every route below is declared with the boundary's route class, which holds each request
+# to one set of rules before its handler reads it (services/request_boundary.py).
+app.router.route_class = _boundary_route(raw_body=_request_body, form_body=_request_form,
+                                         refuses_own_body=_refuse_get_body,
+                                         credential_first=_credential_in_handler)
 
 
 def _page_args(limit=None, offset=None):
@@ -675,14 +734,27 @@ async def _on_http_exception(request: Request, exc: StarletteHTTPException):
     # lose information on — see _refuse.
     message, context = _detail_parts(exc.detail)
     if _is_pact_path(request):
-        from .services.pact_host import error as _pact_error
-        code = {400: "BadRequest", 401: "Unauthorized", 403: "AccessDenied",
-                404: "NotFound"}.get(exc.status_code, "InternalError")
-        return JSONResponse(_pact_error(code, message), status_code=exc.status_code,
+        from .services.pact_host import error as _pact_error, error_code_for
+        return JSONResponse(_pact_error(error_code_for(exc.status_code), message),
+                            status_code=exc.status_code,
                             headers=getattr(exc, "headers", None))
     return JSONResponse(_error_body(exc.status_code, message, context=context),
                         status_code=exc.status_code,
                         headers=getattr(exc, "headers", None))
+
+
+@app.exception_handler(Exception)
+async def _on_unhandled(request: Request, exc: Exception):
+    # What nothing caught: observability's answer (Starlette's body, the correlation id),
+    # but on /3 the PACT Error object, as every refusal there. It is raised on regardless.
+    from .observability import unhandled_exception_handler
+    answer = await unhandled_exception_handler(request, exc)
+    if not _is_pact_path(request):
+        return answer
+    from .services.pact_host import error as _pact_error
+    rid = answer.headers.get(_REQUEST_ID_HEADER)
+    return JSONResponse(_pact_error("InternalError", "internal error"), status_code=500,
+                        headers={_REQUEST_ID_HEADER: rid} if rid else None)
 
 
 @app.exception_handler(RunNotFound)
@@ -720,6 +792,11 @@ def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
     route's own declaration (`services.report_inputs.read_inputs`)."""
     from .reports.export import BUILDERS
     return BUILDERS[key](db, org.id, inputs)
+
+
+@app.exception_handler(_Answered)        # a route's own credential check, run first
+async def _on_answered(request: Request, exc: _Answered):
+    return exc.response
 
 
 @app.exception_handler(NotFoundForThisOrganisation)    # services.tenant_ids, before a write
@@ -953,11 +1030,7 @@ def register_organisation(name: str = Query(...), sector: Optional[str] = None,
     Gated: if REGISTRATION_TOKEN is configured, registration requires a matching
     X-Registration-Token (prevents open squatting/abuse). Left open only when no
     token is configured (dev)."""
-    import hmac
-    reg_token = _os.environ.get("REGISTRATION_TOKEN")
-    if reg_token:
-        if not x_registration_token or not hmac.compare_digest(x_registration_token, reg_token):
-            raise HTTPException(status_code=401, detail="registration requires a valid X-Registration-Token")
+    _require_registration_token(x_registration_token)
     if db.query(Organisation).filter(Organisation.name == name).first():
         raise HTTPException(status_code=409, detail=f"organisation {name!r} already exists")
     _check_sector(sector)
@@ -1328,11 +1401,19 @@ def upload_activities(file: UploadFile = File(...),
     the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
     exactly as POST /activities/coverage_window would.
 
+    A file the reader would misread is refused (400) before a row of it is stored: one
+    holding a NUL byte (`error.context.row` names the first row that does), one whose
+    header names a column twice (`amount` and `qty` are read as `quantity`, `country` and
+    `region` as `geo`), one without the date, category, quantity and unit columns (as a
+    semicolon- or tab-delimited file is, read as one column), or one whose first row has
+    more cells than the header has columns.
+
     `mapping` counts the rows of this organisation this upload's mapping pass decided, by
     the status it left them in. A row another writer changed while the pass ran is theirs,
     not counted, and `issues` says how many.
     """
     from .database import lock_organisation
+    from .services.csv_identifiers import UploadRefused
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
@@ -1343,6 +1424,8 @@ def upload_activities(file: UploadFile = File(...),
         df = parse_csv(content, filename=file.filename)
     except CoverageWindowRefused as exc:
         _refuse(400, str(exc), refused=len(exc.refusals), refusals=exc.refusals[:50])
+    except UploadRefused as exc:
+        _refuse(400, str(exc), **exc.context)
     except Exception:
         raise HTTPException(status_code=400, detail="unable to parse CSV file")
     if len(df) > MAX_UPLOAD_ROWS:
@@ -1525,6 +1608,16 @@ def _refuse_a_withdrawn_footprint(db: Session, factor: Optional[EmissionFactor])
         _refuse(409, w["reason"], **{k: v for k, v in w.items() if k != "reason"})
 
 
+def _refuse_outside_validity(db: Session, factor: Optional[EmissionFactor], activity) -> None:
+    """400 when `factor` carries a PACT footprint that is not valid for the activity's date
+    (services/pact_expiry), asked before the write. The dates can move after it (a coverage
+    window), which the run's release and its last look catch (services/pact_withdrawal)."""
+    from .services.pact_expiry import outside_validity_of
+    why = outside_validity_of(db, factor, activity)
+    if why is not None:
+        _refuse(400, why["reason"], **{k: v for k, v in why.items() if k != "reason"})
+
+
 @app.post("/mappings/{activity_id}/approve")
 def approve_mapping(activity_id: int,
                     principal: "Principal" = Depends(current_principal),
@@ -1545,6 +1638,7 @@ def approve_mapping(activity_id: int,
         _refuse(400, nothing_to_approve(a), activity_id=a.id, mapping_status=a.mapping_status,
                 mapping_basis=a.mapping_basis, suggested_factor_id=None)
     suggested = a.suggested_factor
+    _refuse_outside_validity(db, suggested, a)
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = a.suggested_factor_id
@@ -1566,14 +1660,15 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     org = principal.org
     a = _get_own_activity(db, org, activity_id, to_decide=True)
     factor = _visible_factor(db, org, factor_id)
+    _refuse_outside_validity(db, factor, a)
     from .services.mapping_audit import record as _audit
-    from .services.pact_withdrawal import WITHDRAWN_BASES
+    from .services.mapping_decision import override_basis
     prev_factor, prev_status = a.factor_id, a.mapping_status
+    basis = override_basis(a, factor.id)        # read off the binding it replaces
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
-    if a.mapping_basis in WITHDRAWN_BASES:  # why it was queued, not how this factor matched
-        a.mapping_basis = None
+    a.mapping_basis = basis
     _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
@@ -1588,13 +1683,9 @@ def create_reporting_period(label: str = Query(...),
                             org: Organisation = Depends(current_org),
                             db: Session = Depends(get_db)):
     # Validate dates at the boundary: a malformed start/end silently mis-scopes or
-    # zeroes a period-scoped run's footprint (the run still reports "complete").
-    for nm, val in (("start_date", start_date), ("end_date", end_date)):
-        if val is not None and _parse_iso_date(val) is None:
-            raise HTTPException(status_code=400,
-                                detail=f"{nm} must be an ISO date (YYYY-MM-DD)")
-    if start_date and end_date and _parse_iso_date(start_date) > _parse_iso_date(end_date):
-        raise HTTPException(status_code=400, detail="start_date must be on or before end_date")
+    # zeroes a period-scoped run's footprint (the run still reports "complete"). Stored
+    # as the dates read, YYYY-MM-DD, at most two years apart (services/dates.py).
+    start_date, end_date = reporting_period_bounds(start_date, end_date)
     # Where label and dates agree, the id tells periods apart: the sample data's year is
     # the first (demo_sample.sample_period). Drawn after the wait, a period made while
     # the sample loads comes after it.
@@ -1723,8 +1814,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
     if gwp_set not in SUPPORTED_GWP_SETS:
         raise HTTPException(status_code=400,
                             detail=f"gwp_set must be one of {list(SUPPORTED_GWP_SETS)}")
-    if financed_as_of is not None and _parse_iso_date(financed_as_of) is None:
-        raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
+    financed_as_of = canonical_day(financed_as_of, "financed_as_of")
     _own_records(db, org.id, (ReportingPeriod, reporting_period_id))   # 404 before any write
     # A line still resting on a PACT figure its supplier has withdrawn goes to review
     # before the run counts it, and the run looks again as it commits: one that priced a
@@ -1740,7 +1830,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
         raise HTTPException(status_code=400, detail=str(exc))
     except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
         db.rollback()
-        _refuse(503, str(exc), withdrawn=exc.withdrawn)
+        _refuse(503, str(exc), withdrawn=exc.withdrawn, outside_validity=exc.outside_validity)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 
@@ -1795,6 +1885,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
     """
     import json as _json
     from .models import CalculationRun, EmissionLineItem
+    from .services.biogenic import run_pool as biogenic_pool
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                           CalculationRun.organisation_id == org.id).first()
     if run is None:
@@ -1812,6 +1903,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
                 "status": run.status, "total_co2e": run.total_co2e,
                 "total_co2e_market": run.total_co2e_market,
                 "total_biogenic_co2e": run.total_biogenic_co2e,
+                **biogenic_pool(db, run).reason_entry("total_biogenic_co2e_reason"),
                 "reporting_period_id": run.reporting_period_id},
         "exclusions": _json.loads(run.notes or "[]"),
         "page": page_block(page, limit, offset),
@@ -2312,6 +2404,7 @@ def add_financed_position(investee_name: str = Query(...), asset_class: str = Qu
             raise HTTPException(status_code=400, detail=f"{name} must be a finite number >= 0")
     if attribution_denominator <= 0:
         raise HTTPException(status_code=400, detail="attribution_denominator must be > 0")
+    as_of_date = canonical_day(as_of_date, "as_of_date")   # the date a cutoff compares
     p = FinancedPosition(organisation_id=org.id, investee_name=investee_name,
                          asset_class=asset_class, currency=currency.upper(),
                          outstanding_amount=outstanding_amount,
@@ -2793,6 +2886,7 @@ def upsert_scope3_declaration(
     period = db.get(ReportingPeriod, reporting_period_id)
     if period is None or period.organisation_id != org.id:
         raise HTTPException(status_code=404, detail="reporting period not found for this organisation")
+    screened_at = canonical_day(screened_at or None, "screened_at")    # none: today, below
 
     if status in ("not_applicable", "not_material", "not_measured") and is_boilerplate(justification):
         raise HTTPException(
@@ -3457,7 +3551,7 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     import hmac
     from .models import AssuranceEngagement
     from .services.assurance import assuror_access
-    eng = db.get(AssuranceEngagement, engagement_id)
+    eng = db.get(AssuranceEngagement, engagement_id) if engagement_id is not None else None
     if eng is not None:
         # The assuror's token is a credential this tenant issued, so it dies with the
         # tenant's kill switch like every other one (`organisation_accepts_credentials`),
@@ -4395,6 +4489,8 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
                        fte: Optional[int] = None,
                        balance_sheet_eur: Optional[float] = None,
                        high_income_country: Optional[bool] = None,
+                       target_id: Optional[int] = None,
+                       scope3_target_categories: Optional[str] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """SBTi V2.0 significance, company categorisation and target boundary.
@@ -4402,8 +4498,12 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
     Significance is 5% of scope 3 categories 1-14 in the PHYSICAL inventory — never
     total Scope 3, never the whole inventory, and never including category 15. There
     is no aggregate coverage floor: the old 67% rule is gone and nothing backstops it.
+    The C14.1 boundary is judged over `target_id` (a near-term target) or
+    `scope3_target_categories` ("5,7" or "none"); with neither it is not determinable.
     """
     from .reports.sbti_v2 import sbti_v2_report
+    from .services.sbti_v2 import check_company_inputs
+    from .services.sbti_v2_boundary import scope3_target_boundary_input
     if run_id is not None:
         run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                               CalculationRun.organisation_id == org.id).first()
@@ -4420,22 +4520,35 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
         if base_run is None:
             raise HTTPException(status_code=404,
                                 detail="base_run_id not found for this organisation")
+    try:
+        check_company_inputs(turnover_eur=turnover_eur, fte=fte,
+                             balance_sheet_eur=balance_sheet_eur)
+        covered, basis = scope3_target_boundary_input(
+            db, org.id, target_id=target_id,
+            scope3_target_categories=scope3_target_categories)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return JSONResponse(with_guidance(sbti_v2_report(
         db, run, turnover_eur=turnover_eur, fte=fte,
         balance_sheet_eur=balance_sheet_eur, high_income_country=high_income_country,
-        base_run=base_run)))
+        base_run=base_run, covered_categories=covered, covered_basis=basis)))
 
 
 @app.post("/sbti_v2/scope2_conformance")
 def check_scope2_conformance(target_types: str = Query(...),
                              company_category: Optional[str] = None,
                              projected_electricity_growth: Optional[float] = None,
-                             coverage_pct: float = 100.0,
+                             coverage_pct: Optional[float] = None,
                              org: Organisation = Depends(current_org)):
     """C12 Scope 2 target conformance. `target_types` is comma-separated.
 
     ONE target suffices — V2.0 does NOT require a location-based plus market-based
-    pair. That appeared in the consultation drafts and was dropped.
+    pair. That appeared in the consultation drafts and was dropped. `coverage_pct` has
+    no default: an unstated coverage is not 100%, and an input that decides the answer
+    and was not given makes it `determinable: false`. Non-finite or out-of-range values
+    are a 400.
     """
     from .services.sbti_v2 import scope2_target_conformance
     types = [t.strip() for t in target_types.split(",") if t.strip()]
@@ -4443,10 +4556,13 @@ def check_scope2_conformance(target_types: str = Query(...),
         raise HTTPException(status_code=400,
                             detail="company_category must be 'A' or 'B' — V2.0 defines "
                                    "exactly two categories, there is no Category C")
-    return JSONResponse(scope2_target_conformance(
-        types, company_cat=company_category,
-        projected_electricity_growth=projected_electricity_growth,
-        coverage_pct=coverage_pct))
+    try:
+        return JSONResponse(scope2_target_conformance(
+            types, company_cat=company_category,
+            projected_electricity_growth=projected_electricity_growth,
+            coverage_pct=coverage_pct))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # --- Period-over-period screening over DECLARED series -----------------------
@@ -4886,18 +5002,23 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
 
 
 @app.post("/pact/validate")
-def validate_product_footprint(org: Organisation = Depends(current_org),
+def validate_product_footprint(direction: str = "received",
+                               org: Organisation = Depends(current_org),
                                raw: bytes = Depends(_request_body)):
     """Validate a document against the v3 spec WITHOUT storing it.
 
     Errors block an import; warnings do not. Useful before publishing one of your
-    own footprints to a customer.
+    own footprints to a customer: `direction=published` answers as that import would,
+    refusing a JSON-number quantity a received footprint is only warned of.
     """
     from .services.pact import parse_document, validate
+    if direction not in ("received", "published"):
+        raise HTTPException(status_code=422,
+                            detail="direction must be 'received' or 'published'")
     doc, err = parse_document(raw)
     if err:
         raise HTTPException(status_code=400, detail=err)
-    return JSONResponse(validate(doc))
+    return JSONResponse(validate(doc, direction=direction))
 
 
 # --- Hourly Scope 2 (proposed GHG Protocol revision: temporal matching) -------
@@ -5013,25 +5134,25 @@ def upload_hourly_load(file: UploadFile = File(...),
     means the default meter; a placeholder grid_region ("N/A", "null") is missing. A row
     whose metering_point the meter register would refuse (over 1,024 characters, or a
     control character) is rejected: load under it could never be checked against the
-    register.
+    register. A file holding a NUL byte, whose header names a column twice or lacks one
+    of the three required columns, or whose first row is wider than its header, is
+    refused (400) and nothing in it stored: the activity upload's rules, one reader.
     """
-    from .services.csv_identifiers import read_csv_keeping_text, region_cell, text_cell
+    from .services.csv_identifiers import (UploadRefused, read_upload_csv, region_cell,
+                                           text_cell)
     from .services.hourly_load_store import store_csv_rows
     raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
-        df = read_csv_keeping_text(raw, {"metering_point", "grid_region"})
+        df = read_upload_csv(raw, text_columns={"metering_point", "grid_region"},
+                             required={"hour_start", "kwh", "grid_region"})
+    except UploadRefused as exc:
+        _refuse(400, str(exc), **exc.context)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"could not parse CSV: {exc}")
     if len(df) > MAX_UPLOAD_ROWS:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_ROWS} rows")
-    df.columns = [c.strip().lower() for c in df.columns]
-    required = {"hour_start", "kwh", "grid_region"}
-    missing = required - set(df.columns)
-    if missing:
-        raise HTTPException(status_code=400,
-                            detail=f"CSV is missing required column(s): {sorted(missing)}")
     # hour_start is read with pandas' default missing values, so an empty cell is NaN —
     # TRUTHY, so `x or ""` would yield "nan" (_csv_str). The two identifier columns are
     # read as text (csv_identifiers): a blank cell is "". A meter may be named "NA" or
@@ -5488,10 +5609,11 @@ def get_uncertainty_report(run_id: Optional[int] = None,
                            correlation: str = DEFAULT_CORRELATION,
                            iterations: int = DEFAULT_ITERATIONS,
                            confidence: float = 0.95,
+                           top_n: int = 10,
                            include_crosswalk: bool = False,
                            org: Organisation = Depends(current_org),
                            db: Session = Depends(get_db)):
-    """Run-scoped alias of /runs/{run_id}/uncertainty, include_crosswalk included.
+    """Run-scoped alias of /runs/{run_id}/uncertainty, top_n and include_crosswalk included.
 
     Same payload and parameters; `run_id` moves from the path to a query parameter so the
     registry-driven report UI can call it like every other report instead of
@@ -5507,7 +5629,7 @@ def get_uncertainty_report(run_id: Optional[int] = None,
     if run is None:
         raise HTTPException(status_code=404, detail="run not found for this organisation")
     result = propagate(db, run.id, method=method, correlation=correlation,
-                       iterations=iterations, confidence=confidence,
+                       iterations=iterations, confidence=confidence, top_n=top_n,
                        include_crosswalk=include_crosswalk)
     if not result.get("available") and "run_id" not in result:
         raise HTTPException(status_code=400, detail=result.get("reason", "invalid request"))
@@ -5559,10 +5681,16 @@ def create_target(name: str = Query(...), target_type: str = Query(...),
 @app.get("/reports/sbti")
 def get_sbti_report(target_id: DbInt, current_run_id: Optional[DbInt] = None,
                     current_year: Optional[DbInt] = None,
+                    submission_year: Optional[DbInt] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+    """`submission_year`: the year the target was or will be submitted for validation,
+    from which the near-term timeframe criterion (C13) counts. Not stored; without it
+    that criterion is undetermined unless the target year is 2030 (R7). A year before the
+    base year, or not before the target year, is refused (400)."""
     return JSONResponse(with_guidance(_report("sbti", db, org, target_id=target_id,
                                               current_run_id=current_run_id,
-                                              current_year=current_year)))
+                                              current_year=current_year,
+                                              submission_year=submission_year)))
 
 
 @app.post("/credits")
@@ -5763,13 +5891,20 @@ def get_esrs_e1_report(run_id: Optional[DbInt] = None,
                        net_revenue_millions: Optional[float] = None,
                        revenue_period_days: Optional[DbInt] = None,
                        revenue_currency: str = "EUR",
-                       credits_as_of: Optional[str] = None,
+                       credits_as_of: Optional[str] = Query(None, description=(
+                           "ISO 8601 date or date-time: only credits retired at or before "
+                           "this instant are counted in E1-7. No offset means UTC; a date "
+                           "alone is midnight UTC at its start, so 2026-12-23 means "
+                           "2026-12-23T00:00:00Z and a credit retired later that day is "
+                           "not counted. Echoed normalised to UTC. Anything else is a 400.")),
                        comparative_run_id: Optional[DbInt] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """CSRD ESRS E1 quantitative disclosure payload with pre-submission gates.
 
-    credits_as_of (ISO timestamp) freezes the E1-7 credits section for a filing.
+    credits_as_of (an ISO 8601 instant) freezes the E1-7 credits section for a filing;
+    a date alone means midnight UTC at its start, so retirements later that day are
+    excluded.
 
     comparative_run_id names the run holding the PRIOR period's figures (ESRS 1 ¶78).
     The payload's `e1_6_comparative` block is present either way and says which of the
@@ -6575,8 +6710,12 @@ def delete_own_organisation(confirm_org_name: str = Query(...),
 # the SAME origin as the API so one container/host is a complete demo. This mount is added
 # LAST, so every API route above matches first; it is the catch-all for the SPA and its
 # assets. Guarded by existence, so dev and the test suite (no build present) are unaffected.
+# It answers GET and HEAD on no path the API serves (request_boundary.SpaMount).
 _frontend_dist = _os.path.join(
     _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "frontend", "dist")
 if _os.path.isdir(_frontend_dist):
     from fastapi.staticfiles import StaticFiles
-    app.mount("/", StaticFiles(directory=_frontend_dist, html=True), name="frontend")
+
+    from .services.request_boundary import SpaMount
+    app.router.routes.append(SpaMount("/", app=StaticFiles(directory=_frontend_dist, html=True),
+                                      name="frontend"))

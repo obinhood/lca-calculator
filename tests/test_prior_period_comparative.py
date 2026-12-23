@@ -461,9 +461,11 @@ def test_each_half_of_the_incomplete_gate_fires_on_its_own(db, two_years):
     So each condition is exercised with the other disabled. The status is forced back
     to the flat 'complete' the engine used to report, which is the state this gate was
     written for and the one no longer reachable through the engine; and the counters
-    are stubbed to zero to leave the status branch alone.
+    are stubbed to zero to leave the status branch alone. The stub goes where the rule
+    lives — services.run_integrity, the one completeness gate every consumer asks — so
+    it disables the counters for this gate and not for a copy of it.
     """
-    from app.reports import comparative as C
+    from app.services import run_integrity as C
 
     org, p24, _p25, _r24, r25 = two_years
     bad = compute_co2e(db, org.id, gwp_set="AR5", reporting_period_id=p24.id)
@@ -477,6 +479,12 @@ def test_each_half_of_the_incomplete_gate_fires_on_its_own(db, two_years):
 
     assert _verdict()["reason_code"] == "prior_run_incomplete"
 
+    # The shared gate also reads the summary's own `partial` condition, mapped <
+    # total_activities. Neutralised for the two halves below so each isolates its branch;
+    # exercised on its own last.
+    _mapped = bad.mapped
+    bad.mapped = bad.total_activities
+
     # COUNTERS alone: the pre-correction status, forced back on. A gate that reads only
     # the status passes here — that is the fail-open this branch was added to close,
     # and it is no longer reachable through the engine, so only a test can hold it.
@@ -489,13 +497,21 @@ def test_each_half_of_the_incomplete_gate_fires_on_its_own(db, two_years):
     # STATUS alone: counters stubbed to zero, so only the status can refuse.
     bad.status = "complete_with_exclusions"
     db.commit()
-    _real = C._excluded_lines
+    _real = C.excluded_lines
     try:
-        C._excluded_lines = lambda r: 0
+        C.excluded_lines = lambda r: 0
         assert _verdict()["reason_code"] == "prior_run_incomplete", (
             "the status branch does not fire on its own")
+        # MAPPED alone: 'complete', no exclusions, but fewer lines computed than covered.
+        bad.status, bad.mapped = "complete", _mapped
+        db.commit()
+        assert _verdict()["reason_code"] == "prior_run_incomplete", (
+            "the mapped < total_activities branch does not fire on its own")
+        # And the run the builder refuses is not offered as the remedy: the candidate
+        # list asks the same gate, not a copy of one half of it.
+        assert bad.id not in [c["run_id"] for c in prior_period_candidates(db, org.id, r25)]
     finally:
-        C._excluded_lines = _real
+        C.excluded_lines = _real
 
 
 def test_the_incomplete_gate_lets_a_clean_run_through(db, two_years):

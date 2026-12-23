@@ -159,7 +159,9 @@ def test_a_release_leaves_a_decision_committed_after_it_looked(live, trigger):
                                        json=b_doc)
     assert fired and fired[0].status_code == 200, "the override never ran"
     assert done.status_code == 200, done.text
-    assert _row(live, aid) == (industry, "overridden", "category_only")
+    # The person's override stands. It keeps no basis written for a factor the line had
+    # left (dq scores a human override as one), so the release's own basis is not here.
+    assert _row(live, aid) == (industry, "overridden", None)
     assert [e[0] for e in _journal(live, aid)] == ["overridden"], _journal(live, aid)
     if trigger == "run":
         assert done.json()["total_co2e"] == pytest.approx(150.0)
@@ -235,9 +237,9 @@ def _upload(live, line):
 def _a_person_binds(live, path):
     """Footprint A materialised, a line, and the call by which a person binds the line to
     A's factor: (A, A's factor, the line, the call, the journal action it writes)."""
-    if path == "approve":           # suggested while A is Active: the only polymer factor
+    if path == "approve":           # suggested while A is Active: the row names its supplier
         a, fa = _materialised(live, category="polymer")
-        aid = _upload(live, "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
+        aid = _upload(live, "2027-03-01,polymer,Acme Chemicals GmbH,named PP purchase,100,kg,GB")
         with live["Session"]() as db:
             assert db.get(ActivityRecord, aid).suggested_factor_id == fa
         return a, fa, aid, (lambda: _post(live, f"/mappings/{aid}/approve")), "approved"

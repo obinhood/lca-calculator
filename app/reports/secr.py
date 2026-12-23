@@ -21,14 +21,17 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, CalculationRun, EmissionLineItem
-from ..services.units import convert, UnitConversionError
+from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
+from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from ..services.calc import scope_declaration_completeness
 from .comparative import comparative_derivations, prior_period_comparative
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
+from ..services.units import NET_CV_SUFFIX
 from ..services.frozen import parse_detail
 
 # Energy content used to express transport fuel as kWh for the SECR energy
@@ -42,7 +45,8 @@ _ENERGY_CARRIERS = ("electricity", "gas", "diesel")
 # figure omits — never to convert them, which would need an audited calorific value.
 # Matched case-INSENSITIVELY on a normalised token, because the units that actually appear
 # in a SECR filing are the ones an exact-case list misses: m3 for gas by volume, tonne and
-# kg for solid fuel, and lowercase kwh/l from a spreadsheet export.
+# kg for solid fuel, and lowercase kwh/l from a spreadsheet export. On either calorific-value
+# basis: a net-CV energy unit ("kWh_net_CV") carries the basis as a suffix of the token.
 _ENERGY_UNITS = {
     "kwh", "mwh", "gwh", "wh", "gj", "mj", "kj", "therm", "therms", "btu", "mmbtu",
     "l", "litre", "litres", "liter", "liters", "gal", "gallon", "gallons",
@@ -109,6 +113,9 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
     # own-operations total it was never part of, and asserted its emissions sat in
     # Scope 1/2, which was simply false, in a filed CSRD disclosure.
     omitted: dict = {}
+    # ... and a line of a reported carrier whose quantity has no kWh here (a net-CV quantity,
+    # gas by volume): priced in the emissions beside the figure, left out of the figure.
+    unconverted: dict = {}
     for _aid, _live_cat, _live_unit, _live_qty, details in rows:
         _d = parse_detail(details)
         # `in`, not a truthiness test: a run frozen before the category/unit freeze has
@@ -120,7 +127,8 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
             # A NULL carrier is in NEITHER bucket: it is not one of the reported carriers,
             # and naming it as an omitted one would assert a carrier nobody recorded.
             # (The SQL `~in_()` this replaced dropped it the same way, via NULL logic.)
-            if cat is not None and (unit or "").strip().lower().replace(" ", "") in _ENERGY_UNITS:
+            if cat is not None and (unit or "").strip().lower().replace(" ", "").removesuffix(
+                    NET_CV_SUFFIX.lower()) in _ENERGY_UNITS:
                 omitted[cat] = omitted.get(cat, 0) + 1
             continue
         share = 1.0
@@ -134,24 +142,36 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
         # periods for a 1000 kWh invoice. Falls back for runs frozen before proration
         # existed, whose details carry no `quantity` key, so those stay byte-identical.
         _qty = _d["quantity"] if "quantity" in _d else _live_qty
+        # convert_frozen: the line was priced under the unit rules of its run, so a unit
+        # a later rule refuses ("gals") keeps the energy figure filed beside it.
         try:
             if cat == "diesel":
-                litres = convert(_qty, unit, "L")
+                litres = convert_frozen(_qty, unit, "L")
                 out["diesel"] += litres * DIESEL_KWH_PER_LITRE_DEMO * share
                 notes.append(f"diesel converted at DEMO constant "
                              f"{DIESEL_KWH_PER_LITRE_DEMO} kWh/L")
             else:
-                out[cat] += convert(_qty, unit, "kWh") * share
+                out[cat] += convert_frozen(_qty, unit, "kWh") * share
         except UnitConversionError as exc:
             notes.append(f"activity {_aid} excluded from energy figure: {exc}")
+            unconverted[cat] = unconverted.get(cat, 0) + 1
+    _where = ("the Scope 1/2 figures" if scopes is None or set(scopes) <= {"1", "2"}
+              else f"the Scope {'/'.join(sorted(scopes))} figures")
     if omitted:
         out["carriers_omitted"] = omitted
-        _where = ("the Scope 1/2 figures" if scopes is None or set(scopes) <= {"1", "2"}
-                  else f"the Scope {'/'.join(sorted(scopes))} figures")
         notes.append(
             f"energy-denominated activities outside the reported carriers "
             f"({', '.join(sorted(omitted))}) are NOT in this kWh total, though their "
             f"emissions ARE in {_where} — the energy figure is therefore incomplete "
+            f"relative to the emissions beside it")
+    if unconverted:
+        # Named beside the other omissions (the keys differ: a reported carrier here, an
+        # unreported one there), so every renderer's completeness gate reads both.
+        out["carriers_omitted"] = {**omitted, **unconverted}
+        notes.append(
+            f"activities of the reported carriers ({', '.join(sorted(unconverted))}) whose "
+            f"quantity has no kWh on this figure's basis are NOT in this kWh total, though "
+            f"their emissions ARE in {_where} — the energy figure is therefore incomplete "
             f"relative to the emissions beside it")
     out["total_kwh"] = sum(v for k, v in out.items() if k in _ENERGY_CARRIERS)
     out["carriers_reported"] = list(_ENERGY_CARRIERS)
@@ -207,7 +227,7 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
             blockers.append(_msg)
             notes.append(_msg)
     out["determinable"] = determinable
-    out["complete"] = (not omitted) if determinable else None
+    out["complete"] = (not (omitted or unconverted)) if determinable else None
     out["blockers"] = blockers
 
     out["notes"] = sorted(set(notes))
@@ -269,7 +289,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     if cov["coverage_pct"] < 100.0:
         blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
                         f"resolve unmapped/errored activities or document exclusions")
@@ -304,7 +324,10 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         extract=_secr_comparative_figures,
         clause="SECR prior-year comparative",
         quantity="the year-on-year change",
-        measures="a real change in emissions")
+        measures="a real change in emissions",
+        # The one figure a Scope 2 pricing change moves; a refusal on that ground alone
+        # withholds it and differences the headline and the rest (comparative.py).
+        market_figures=("scope2_market_based_tco2e",))
     comparative = _comp["comparative"]
     blockers.extend(_comp["blockers"])
 
@@ -411,6 +434,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         figures=(("scope1_and_2_location_tco2e", "Scope 1 + 2 (location-based)"),
                  ("total_location_based_tco2e", "Total (location-based)"))))
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "UK SECR",
         "derivations": D.summarise(derivations),
@@ -440,7 +464,8 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             "financed_emissions_excluded": run.financed_co2e is not None,
             # Reported separately across ALL renderers (ISO 14067) — omission
             # here would be a silent cross-framework inconsistency.
-            "biogenic_co2_separate": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "biogenic_co2_separate": _biogenic.tco2,
+            **_biogenic.reason_entry("biogenic_co2_separate_reason"),
         },
         "energy_use_kwh": energy,
         "intensity_ratio": intensity,

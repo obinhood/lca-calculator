@@ -14,9 +14,9 @@ refused with a reason instead of estimated.
 | | |
 |---|---|
 | Framework registry | 42 entries — 24 `built`, 16 `partial`, 2 `reference` |
-| API | 183 endpoints over 54 ORM models |
-| Engine | 40,000+ lines of Python across 110+ modules |
-| Tests | 4,000+, including property-based (Hypothesis) and calculation oracles |
+| API | 183 endpoints over 55 ORM models |
+| Engine | 50,000+ lines of Python across 130+ modules |
+| Tests | 5,000+, including property-based (Hypothesis) and calculation oracles |
 
 `GET /frameworks` is the authoritative inventory and each entry states its own
 `platform_support` level. `partial` means partial — the guidance says what is not
@@ -57,7 +57,14 @@ produced.
   pricing for uncovered load, plus **hourly temporal matching** as a parallel
   method (`GET /reports/hourly_scope2`) for the proposed GHG Protocol revision:
   granular certificates, a CFE score, and deliverability gating. Surplus in one
-  hour never offsets a deficit in another. A missing hour is unknown consumption,
+  hour never offsets a deficit in another, with one stated exception: a
+  certificate whose production window spans several hours is spread over them at
+  an even rate, and `certificates.apportioned` gives how much of the match rests
+  on that, with the CFE score and total without it. Within an hour, certificates
+  are spent highest intensity first, so registration order never moves a score or
+  total; between certificates of equal intensity, which one a match is attributed
+  to follows the lowest certificate id.
+  A missing hour is unknown consumption,
   not zero, and coverage is counted per meter: every meter with load in the
   period is expected in every hour of it, and the period's hourly emissions total
   is withheld until each has load data in every hour and every hour is priced.
@@ -93,8 +100,10 @@ produced.
   the network: `GET /3/footprints`, OAuth2 client credentials, CloudEvents.
 - **SBTi Corporate Net-Zero Standard V2.0** — the ≥5% significance test on
   categories 1–14 with the WTW-uplift denominator, company categorisation,
-  C14.2/3 exclusion validation and C12 Scope 2 conformance. (C8.3 recalculation
-  triggers are implemented in the service layer but no endpoint emits them yet.)
+  C14.2/3 exclusion validation and C12 Scope 2 conformance. With a `base_run_id`
+  it reports the C8.3 recalculation triggers: a category crossing the 5% line, and
+  a ≥5% change in any scope of a base year whose data was corrected, measured
+  against a recomputation of the base period.
 - **Versioned classification crosswalks** whose uncertainty is *measured* —
   σ = ln(GSD) of the candidate set's own factors, so a one-to-one hop is exactly
   zero. A direct UNSPSC→NAICS hop is flagged uncitable, because UNSPSC classifies

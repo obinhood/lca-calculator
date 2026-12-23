@@ -16,7 +16,7 @@ from app.models import (
 )
 from app.services.calc import compute_co2e
 from app.services.uncertainty import (
-    propagate, SIGMA_UNSCORED, PROPAGATION_VERSION, DEFAULT_CORRELATION,
+    propagate, PROPAGATION_VERSION, DEFAULT_CORRELATION,
     MIN_ITERATIONS, MAX_ITERATIONS,
 )
 
@@ -270,8 +270,12 @@ def test_line_without_a_pedigree_score_uses_the_all_poor_sigma(db):
 
     r = propagate(db, run.id, iterations=MIN_ITERATIONS)
     assert r["lines"]["unscored"] == 1
-    # Payload rounds to 4 dp for readability; the applied sigma is the full value.
-    assert r["lines"]["unscored_sigma_applied"] == pytest.approx(SIGMA_UNSCORED, abs=5e-5)
+    # Derived by hand, never read back from the module: every pedigree indicator at 5
+    # (1.50, 1.20, 1.50, 1.10, 2.00) with the default basic uncertainty 1.05, halved
+    # as ecoinvent's SDg95 = exp(2 sigma) requires.
+    all_poor = 0.5 * math.sqrt(sum(math.log(u) ** 2
+                                   for u in (1.50, 1.20, 1.50, 1.10, 2.00, 1.05)))
+    assert r["lines"]["unscored_sigma_applied"] == round(all_poor, 4) == 0.4621
     assert "widens the band" in r["lines"]["unscored_note"]
 
 

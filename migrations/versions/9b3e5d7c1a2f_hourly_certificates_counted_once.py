@@ -2,7 +2,7 @@
 spelling
 
 Revision ID: 9b3e5d7c1a2f
-Revises: d41c7a9e2b10
+Revises: 91a6b71f09e4
 Create Date: 2026-12-23 18:00:00.000000
 
 Each of the three unique keys compared what was typed, and the matcher reads the value
@@ -68,7 +68,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '9b3e5d7c1a2f'
-down_revision: Union[str, None] = 'd41c7a9e2b10'
+down_revision: Union[str, None] = '91a6b71f09e4'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

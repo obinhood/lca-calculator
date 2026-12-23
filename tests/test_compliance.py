@@ -97,6 +97,23 @@ def test_verdict_never_claims_compliance():
     assert "not a compliance opinion" in got["scope_note"]
 
 
+
+@pytest.mark.parametrize("flag", [{}, {"disclosure_ready": True}],
+                         ids=["no_readiness_key", "ready_flag_beside_blockers"])
+def test_a_listed_blocker_is_never_a_complete_checklist(flag):
+    """A report's blockers are its refusal whether or not it also publishes a readiness
+    flag: the checklist called a report complete while the report listed what stops it
+    being filed. A ready flag beside a blocker is read closed, never open."""
+    got = evaluate("secr", {"energy_use_kwh": {"total_kwh": 1}, "emissions_tco2e":
+                            {"scope1": 1, "scope2_location_based": 1},
+                            "intensity_ratio": {"x": 1}, "methodology_statement": "m",
+                            "coverage": {"coverage_pct": 100.0},
+                            "blockers": ["run is STALE relative to current activity data"],
+                            **flag})
+    assert got["data_complete"] is False
+    assert got.get("report_blockers") == ["run is STALE relative to current activity data"]
+    assert "the report itself is not ready" in got["verdict"], got["verdict"]
+
 # --- numeric gaps: "by how much are we off?" ---
 
 def test_threshold_reports_the_shortfall():

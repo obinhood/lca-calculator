@@ -160,6 +160,21 @@ def test_load_and_supersede_via_resolver(db):
     assert new.supersedes_id == old.id
 
 
+def test_out_of_order_load_keeps_the_newest_vintage(db):
+    # The same two vintages loaded the other way round: v2026 first, then a v2024
+    # back-fill. The back-fill is OLDER, so it supersedes nothing and the newest wins.
+    load_factors(db, [FactorRow(category="electricity", subcategory="", unit="kWh",
+                                value=0.131, geography="GB", year=2026, gwp_set="AR5")],
+                 source="DEFRA_DESNZ", version="2026")
+    res = load_factors(db, [FactorRow(category="electricity", subcategory="", unit="kWh",
+                                      value=0.207, geography="GB", year=2024, gwp_set="AR5")],
+                       source="DEFRA_DESNZ", version="2024")
+    assert res["superseded"] == 0
+    assert [f.supersedes_id for f in db.query(EmissionFactor)] == [None, None]
+    factor, _basis, _ = propose_mapping(db, "electricity", "", None, "GB", gwp_set="AR5")
+    assert (factor.version, factor.value) == ("2026", pytest.approx(0.131))
+
+
 def test_load_skips_bad_values(db):
     rows = [
         FactorRow(category="a", subcategory="", unit="kWh", value=0.1),

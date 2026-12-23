@@ -13,6 +13,7 @@ the full volume against the same load, which is exactly the double-count this is
 
 import hashlib
 import json
+from typing import Optional
 
 #: Bumped if the identifying field set changes. Rows carry the hash their version
 #: produced, so a bump must be accompanied by a backfill, not a silent re-interpretation.
@@ -77,6 +78,43 @@ def find_duplicate(db, model, organisation_id: int, *, instrument_type, kg_co2e_
     return q.first()
 
 
+def unidentified_carrier_blocker(cov) -> Optional[str]:
+    """The blocker a run's frozen statement calls for on Scope 2 load whose energy carrier
+    nothing identified, or None.
+
+    Market instruments and the residual mix price electricity alone, and a line the engine
+    cannot identify as electricity is priced at the grid average. That is its market figure
+    only if it is not electricity. A REC for the whole load, held against 'UK electricity',
+    surfaced nowhere (CC-05), and with no instrument held a published residual mix never
+    priced 'power' either. Either way the market figure is not known, so it blocks. None
+    for a statement that predates the check, or when identifying the carrier could not
+    move the figure."""
+    u = (cov or {}).get("unidentified_carrier") or {}
+    unused = list(u.get("instruments_not_applied") or [])
+    residual = list(u.get("residual_mix_not_applied") or [])
+    if not (unused or residual):
+        return None
+    lines = list(u.get("activity_ids") or [])
+    named = sorted(set(lines if unused else []) | set(residual))
+    routes = ", ".join(f"POST /mappings/{i}/override?factor_id=" for i in named[:5])
+    more = f" (and {len(named) - 5} more)" if len(named) > 5 else ""
+    why = []
+    if unused:
+        why.append(f"contractual instrument(s) {unused} were applied to nothing: they are "
+                   f"eligible for Scope 2 line(s) {lines}, and no certificate reached that load")
+    if residual:
+        why.append(f"the residual mix would price uncovered electricity in Scope 2 line(s) "
+                   f"{residual}, and it was not applied (or their market or date is unknown, "
+                   "so it cannot be ruled out)")
+    return ("market-based Scope 2 priced load at the grid average whose energy carrier "
+            "nothing identifies (neither the activity category nor the bound factor names "
+            "electricity, heat, steam or cooling), and as electricity it would be priced "
+            f"otherwise: {'; '.join(why)}. Bind each line to a factor that names its carrier "
+            f"({routes}{more}): an electricity factor brings the instruments and the residual "
+            "mix to it, a heat, steam or cooling one states that they do not apply. Then "
+            "recompute.")
+
+
 def over_declaration_gate(db, run) -> dict:
     """Blockers + warnings for one run's DECLARED contractual volume.
 
@@ -132,5 +170,11 @@ def over_declaration_gate(db, run) -> dict:
             f"{cov.get('unbounded_contractual_instruments')} declare no coverage_kwh, "
             "so the volume claimed over this inventory is unbounded and cannot be "
             "compared with the load consumed")
+    # The run's own frozen verdict, never one made at render time: a run frozen before
+    # the carrier check renders as it always did, so the content_hash of its evidence
+    # pack (which holds this block) cannot move under it.
+    carrier_blocker = unidentified_carrier_blocker(cov)
+    if carrier_blocker:
+        blockers.append(carrier_blocker)
     return {"assessable": True, "legacy": False, "blockers": blockers,
             "warnings": warnings, "statement": cov}

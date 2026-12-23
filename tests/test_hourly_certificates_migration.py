@@ -16,7 +16,7 @@ from app.database import _make_engine
 from tests.postgres_util import BACKENDS
 from tests.test_hourly_load_uniqueness import _alembic
 
-MIGRATION, PREVIOUS = "9b3e5d7c1a2f", "d41c7a9e2b10"
+MIGRATION, PREVIOUS = "9b3e5d7c1a2f", "91a6b71f09e4"
 INDEX = "uq_gc_issuer_lower_ref"
 H0, H1 = "2027-01-01T00:00:00", "2027-01-01T01:00:00"
 

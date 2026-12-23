@@ -61,7 +61,10 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, CalculationRun, ReportingPeriod
 
-SERIES_SCREEN_VERSION = "ser-v1"
+# ser-v2 (December 2026): a row is attributed to a period as the run attributes it, by its
+# consumption window and prorated (_series_quantities), so the same data can give other
+# quantities than ser-v1 did. Nothing freezes this payload; the stamp says which rule.
+SERIES_SCREEN_VERSION = "ser-v2"
 
 # Croux-Rousseeuw / Akinshin finite-sample correction for the MAD scale estimate.
 # Omitting it understates sigma by ~7% at n=12 and over-flags by about as much.
@@ -126,28 +129,37 @@ def band(deviations: list) -> dict:
 
 def _series_quantities(db: Session, organisation_id: int,
                        period: ReportingPeriod) -> dict:
-    """{(series_key, unit): summed quantity} for one period.
+    """{(series_key, unit): summed quantity} for one period, attributed as the run is.
 
     Units are part of the key deliberately: summing kWh with m3 would be a
     dimensional error, and two rows in different units are not the same series
     even when they carry the same declared key.
+
+    A row belongs to the period by the engine's own rules, not a second copy of them:
+    calc.activities_in_scope, where a declared consumption window decides membership,
+    and calc.coverage_overlap, which counts the share of the window inside the period
+    (inclusive calendar days). Read by `date` alone, an annual bill dated 15 January for
+    the year before was counted in the wrong year and the series read as absent, and a
+    year of bills each dated the 5th of the next month was shifted a month, so a 4.25x
+    December the run counts was never compared (audit UNC-10). A row with neither a
+    readable date nor a window is a data_error in a period-scoped run, so it is left out
+    here as well; a window places a row that has no date, as it does in the run.
     """
-    rows = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id,
-        ActivityRecord.series_key.isnot(None)).all()
+    from .calc import _parse_iso_date, activities_in_scope, coverage_overlap, window_declared
+    p_start = _parse_iso_date(period.start_date)
+    p_end = _parse_iso_date(period.end_date)
     out = defaultdict(float)
-    start, end = period.start_date, period.end_date
-    for a in rows:
+    for a in activities_in_scope(db, organisation_id, period):
+        if a.series_key is None:
+            continue
         if a.quantity is None or not isinstance(a.quantity, (int, float)):
             continue
         if not math.isfinite(a.quantity) or a.quantity <= 0:
             continue
-        d = a.date or ""
-        if start and d < start:
+        if _parse_iso_date(a.date) is None and not window_declared(a):
             continue
-        if end and d > end:
-            continue
-        out[(a.series_key, (a.unit or "").strip())] += float(a.quantity)
+        share, _ = coverage_overlap(a, p_start, p_end)
+        out[(a.series_key, (a.unit or "").strip())] += float(a.quantity) * share
     return dict(out)
 
 
@@ -196,10 +208,12 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
     if cur.id == base.id:
         return {"available": False, "status": "same_period",
                 "reason": "a period cannot be screened against itself"}
-    if not (cur.start_date and cur.end_date and base.start_date and base.end_date):
+    from .calc import _parse_iso_date
+    if None in [_parse_iso_date(d) for d in (cur.start_date, cur.end_date,
+                                             base.start_date, base.end_date)]:
         return {"available": False, "status": "period_not_dated",
-                "reason": "both periods need a start and end date; a comparison "
-                          "cannot be scoped without one"}
+                "reason": "both periods need a start and end date that can be read as "
+                          "dates; a comparison cannot be scoped without one"}
 
     # Period LENGTH comparability is a prior question, and the platform already has
     # exactly one detector for it. Do not write a second — services/comparability.py
@@ -312,12 +326,11 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
 
 
 def _days(start: Optional[str], end: Optional[str]) -> Optional[int]:
-    """Inclusive day count between two ISO dates, or None."""
-    from datetime import datetime
-    try:
-        a = datetime.strptime((start or "")[:10], "%Y-%m-%d")
-        b = datetime.strptime((end or "")[:10], "%Y-%m-%d")
-    except ValueError:
+    """Inclusive day count between two ISO dates, or None: read by the rule every other
+    reader of a period uses (calc._parse_iso_date)."""
+    from .calc import _parse_iso_date
+    a, b = _parse_iso_date(start), _parse_iso_date(end)
+    if a is None or b is None:
         return None
     return (b - a).days + 1 if b >= a else None
 
