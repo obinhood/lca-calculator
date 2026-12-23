@@ -19,6 +19,8 @@ read as it took the next write to ask again, those resets read as facts:
 * The sector card called the stored industry missing from a list it had not read.
 * Footprint and Audit trail kept a failed read's reason on screen while the next read was
   out, and Audit trail after it had answered.
+* The sector card's "unlisted" and "no jurisdiction" saved nothing: api.ts dropped the ""
+  the card sends for them.
 
 Each fact is now null until its own read answers, every page gives unknown wording of its
 own, a failed read is asked again when a page opens, and a run's period is named from what
@@ -454,3 +456,30 @@ def test_the_stored_industry_is_called_missing_from_the_list_only_once_one_was_r
     assert len(effect) == 1, effect
     reset = effect[0].find("setCat(null); setVocab(null);")
     assert -1 < reset < effect[0].find("api.sectors("), effect[0]
+
+
+def test_the_sector_card_records_unlisted_and_no_jurisdiction(env):
+    """The card says to record "unlisted" by clicking a market and clicking it again, and
+    its save then sends `listed_markets` as "": how the API records "answered: none". The
+    same for a jurisdiction clicked off. api.ts dropped every "" from a query string, so
+    the save sent `employees=50` alone and both stayed unanswered (reproduced in the card).
+    What the card's save passes to api.setProfile, sent by api.ts, replayed on the app."""
+    client = env
+    key = client.post("/organisations", params={"name": "Unlisted"}).json()["api_key"]
+    org = {"X-API-Key": key}
+    before = client.get("/applicability", headers=org).json()["entity_profile"]
+    assert (before.get("jurisdictions"), before.get("listed_markets")) == (None, None), before
+    card = flat(source("components/SectorCard.tsx"))
+    for line in ("if (touchedJur) p.jurisdictions = jur.join(\",\");",
+                 "if (touchedMkt) p.listed_markets = mkt.join(\",\");"):
+        assert line in card, line
+    out = _node("spa_call.mjs", {"module": "api", "fn": "api.setProfile", "record": True,
+                                 "calls": [[{"baseUrl": "http://testserver", "apiKey": key},
+                                            {"employees": 50, "jurisdictions": "",
+                                             "listed_markets": ""}]]}, ["typescript"])
+    req, = out["sent"]
+    saved = client.request(req["method"], req["url"], headers=req["headers"])
+    assert saved.status_code == 200, saved.text
+    after = client.get("/applicability", headers=org).json()["entity_profile"]
+    assert (after.get("employees"), after.get("jurisdictions"),
+            after.get("listed_markets")) == (50, [], []), (req["url"], after)
