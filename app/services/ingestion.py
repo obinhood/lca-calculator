@@ -31,10 +31,10 @@ class CoverageWindowRefused(ValueError):
         more = f"; and {len(refusals) - 10} more" if len(refusals) > 10 else ""
         super().__init__(
             f"{len(refusals)} row(s) give a coverage window that cannot be stored as "
-            f"written, so nothing in this file was stored (rows are counted from 0, the "
-            f"first row under the header): {shown}{more}. A window needs both "
+            f"written, so nothing in this file was stored. A window needs both "
             f"coverage_start and coverage_end, each YYYY-MM-DD or day-first DD/MM/YYYY, "
-            f"with the end on or after the start — or neither.")
+            f"with the end on or after the start — or neither. The rows (counted from 0, "
+            f"the first row under the header): {shown}{more}.")
 
 
 # The columns a factor is matched on, read as the text in the file (csv_identifiers).

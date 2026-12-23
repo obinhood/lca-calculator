@@ -222,6 +222,8 @@ def test_a_window_cell_that_is_not_a_date_is_quoted_back_cut(api):
     r = _acts(client, hdr, body.encode())
     assert r.status_code == 400, r.text[:300]
     assert len(r.content) < 16_000, f"a {len(body):,} byte file answered {len(r.content):,}"
+    detail = r.json()["detail"]                 # its remedy first, then up to ten rows
+    assert detail.index("A window needs both") < detail.index("row 0: "), detail
     refusals = _context(r).get("refusals") or []
     assert [x["row"] for x in refusals] == [0, 1, 2, 3], refusals
     for x in refusals:
