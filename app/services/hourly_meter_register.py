@@ -29,8 +29,9 @@ Matched by (metering point, entity), exactly as coverage counts meters (hourly_i
 meter_of): load stored as "7" is not registered meter "007", and is flagged as such.
 
 CORRECTED, WITHDRAWN, AND READ AS IT STANDS NOW
-A registration is corrected or withdrawn by hourly_meter_corrections. A withdrawn meter
-was never the organisation's, or was registered in error: it is in no period's register.
+A registration is retired, corrected or withdrawn by hourly_meter_corrections, only as
+it was read. A withdrawn meter was never the organisation's, or was registered in
+error: it is in no period's register.
 Every read of the register goes through `registered_rows`, which leaves it out. Every
 change (register, retire, correct, withdraw) writes an append-only revision naming who
 made it and each changed field's value before and after. The hourly report is computed
@@ -288,36 +289,6 @@ def add(db: Session, organisation_id: int, *, metering_point: Optional[str],
         reason=reason, actor=actor, actor_user_id=actor_user_id, now=now)
     db.flush()
     return m
-
-
-def retire(db: Session, organisation_id: int, meter_id: int, *,
-           active_to: Optional[str], actor: str, actor_user_id: Optional[int],
-           now: str) -> dict:
-    """Set a meter's last active day. The row stays: earlier periods still expect it.
-
-    Calling it again moves the day (a correction) and returns the day it replaced. Each
-    call writes a `retired` revision with who moved it, and is logged."""
-    stop = parse_day(active_to, "active_to")
-    if stop is None:
-        raise RegisterRefused(400, "active_to is required: the last day the meter was "
-                                   "active, YYYY-MM-DD")
-    m = own_meter(db, organisation_id, meter_id)
-    refuse_if_withdrawn(m)
-    if m.active_from and stop < m.active_from:
-        raise RegisterRefused(400, f"active_to {stop} is before the meter's active_from "
-                                   f"{m.active_from}")
-    previous, previous_at = m.active_to, m.retired_at
-    m.active_to, m.retired_at = stop, now
-    rev = record(db, m, "retired", {
-        k: {"before": b, "after": a} for k, b, a in (
-            ("active_to", previous, stop), ("retired_at", previous_at, now)) if b != a},
-        reason=None, actor=actor, actor_user_id=actor_user_id, now=now)
-    db.commit()
-    db.refresh(m)
-    log.info("hourly meter retired", extra={"fields": {
-        "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor,
-        "active_to": stop, "previous_active_to": previous}})
-    return {**view(m), "previous_active_to": previous, "revision_id": rev.id}
 
 
 # --- what the hourly report expects ---------------------------------------------------

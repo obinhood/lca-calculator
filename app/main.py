@@ -4964,15 +4964,17 @@ def retire_hourly_meter(meter_id: int, active_to: Optional[str] = Query(None),
     the meter was active in still expects it, and a later one does not. Calling it again
     moves the day and returns the one it replaced (`previous_active_to`). Each call is a
     `retired` revision naming who made it. To un-retire, correct `active_to` to null
-    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409."""
+    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409, and so is one another
+    request changed after this one read it: nothing is changed."""
+    from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     actor, actor_user_id = actor_fields(principal)
     try:
-        return register.retire(db, principal.org.id, meter_id, active_to=active_to,
-                               actor=actor, actor_user_id=actor_user_id,
-                               now=_utcnow_iso())
+        return corrections.retire(db, principal.org.id, meter_id, active_to=active_to,
+                                  actor=actor, actor_user_id=actor_user_id,
+                                  now=_utcnow_iso())
     except register.RegisterRefused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
@@ -5006,7 +5008,7 @@ def correct_hourly_meter(meter_id: int, request: Request,
     Refused, changing nothing: nothing would change (400); the window inverts (400); the
     corrected point and entity are another live registration (409); the entity is not
     this organisation's (404); the meter is not this organisation's (404); the meter was
-    withdrawn (409).
+    withdrawn (409); another request changed the meter after this one read it (409).
 
     The hourly report is computed live, so a correction changes the report for every
     period the meter's days touch, past ones included. Each correction is a revision
@@ -5043,10 +5045,10 @@ def withdraw_hourly_meter(meter_id: int, request: Request,
     A withdrawn meter is in no period's register: no period expects it, and load under
     its point is judged as if it had never been registered. Its row stays, listed by GET
     /hourly/meters with `withdrawn_at` and `withdrawal_reason`, and so does its history.
-    Withdrawal is final (a second one, a correction or a retirement is 409), and the
-    meter holds no point: the same point and entity can be registered again. A meter
-    that existed and stopped is retired, not withdrawn. Same write gate as the other
-    hourly configuration writes.
+    Withdrawal is final (a second one, a correction or a retirement is 409, also when it
+    read the meter before the withdrawal), and the meter holds no point: the same point
+    and entity can be registered again. A meter that existed and stopped is retired, not
+    withdrawn. Same write gate as the other hourly configuration writes.
     """
     from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
