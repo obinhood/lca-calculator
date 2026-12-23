@@ -261,6 +261,13 @@ def unresolved_on_lines(db: Session, run) -> Optional[dict]:
             "activities_whose_chain_could_not_be_read": len(unreadable)}
 
 
+def on_lines(db: Session, run, statement) -> tuple:
+    """What the run's own frozen lines add to its reviewer-identity gap, in the order
+    evidence_pack._identity_gap takes them: (not_measured_for_statement,
+    unresolved_on_lines). Read from the lines, never from the tables."""
+    return not_measured_for_statement(db, run, statement), unresolved_on_lines(db, run)
+
+
 # --- how the pack's reviewer-identity gap words the class ---------------------------------
 
 def record_of(attribution: dict) -> Optional[dict]:

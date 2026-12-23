@@ -69,11 +69,7 @@ from ..models import (
 # the run applies to crosswalk rows.
 # The stamp is inside content_hash, so the hash of every unchanged run moves once, here.
 # Old packs keep evp-v9.
-# evp-v11: the reviewer-identity gap (inside the hash) reads OPEN, never CLOSED or NOT
-# APPLICABLE, over a run whose lines rest on a chart-of-accounts hop no row answered, or
-# on a declared chain that could not be read, naming each such hop and what closes it. A
-# run on neither renders its gap exactly as under evp-v10, but the stamp is inside
-# content_hash, so the hash of every unchanged run moves once, here. Old packs keep evp-v10.
+# evp-v11: the identity gap reads OPEN over hops no row answered or chains unread; was evp-v10.
 PACK_VERSION = "evp-v11"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
@@ -734,8 +730,7 @@ def _activity_declarations(attribution: dict):
     return bool(rows), named
 
 
-def _identity_gap(attribution: Optional[dict],
-                  crosswalk_not_measured: Optional[dict] = None,
+def _identity_gap(attribution: Optional[dict], crosswalk_not_measured: Optional[dict] = None,
                   crosswalk_unresolved: Optional[dict] = None) -> dict:
     """Reviewer identity, MEASURED on the judgements THIS RUN rests on, as frozen.
 
@@ -760,18 +755,10 @@ def _identity_gap(attribution: Optional[dict],
     attr-v4 counts the rows of the organisation's own chart-of-accounts crosswalks the
     run's lines rested on (services/attribution_crosswalk.py), and names those added by
     no person. A statement frozen before that renders as it always did unless the run's
-    own lines show a hop the organisation's table answered: `crosswalk_not_measured` then
-    says so, and the gap cannot read CLOSED or NOT APPLICABLE over rows nobody counted.
-
-    Nor over a row nobody added: a line on a chart-of-accounts hop no row answered rests
-    on a judgement never made. `crosswalk_unresolved` (attribution_crosswalk.
-    unresolved_on_lines, from the run's own lines) names those hops and the chains that
-    could not be read; without it, the count an attr-v4 statement froze still keeps the
-    gap OPEN.
+    own lines show a hop the organisation's table answered (`crosswalk_not_measured`). That,
+    or a hop no row answered (`crosswalk_unresolved`), keeps a measured gap OPEN.
     """
-    from .attribution_crosswalk import (
-        MAX_FROZEN_ROWS_PER_HOP, gap_clauses, without_frozen_author,
-    )
+    from .attribution_crosswalk import MAX_FROZEN_ROWS_PER_HOP, gap_clauses, without_frozen_author
     item = "Reviewer identity"
     expected_by = "ISSA 5000 / ISAE 3410 — who made each judgement"
     why_not = _attribution_unusable(attribution)
@@ -823,8 +810,7 @@ def _identity_gap(attribution: Optional[dict],
               "frozen_at": attribution.get("frozen_at")}
     if crosswalk_not_measured:
         common["not_measured_for_this_run"] = [crosswalk_not_measured]
-    if unresolved:
-        common["unresolved_chart_of_accounts_hops"] = unresolved
+    common.update({"unresolved_chart_of_accounts_hops": unresolved} if unresolved else {})
 
     if total == 0 and uncaptured == 0 and not crosswalk_not_measured and not unresolved:
         return {"item": item, "expected_by": expected_by,
@@ -898,8 +884,7 @@ def _identity_gap(attribution: Optional[dict],
 
 def _evidence_gaps(coverage: Optional[dict] = None,
                    attribution: Optional[dict] = None,
-                   crosswalk_not_measured: Optional[dict] = None,
-                   crosswalk_unresolved: Optional[dict] = None) -> list:
+                   *crosswalk: Optional[dict]) -> list:
     """What an ISAE 3410 / ISSA 5000 file expects that this platform cannot produce.
 
     Named explicitly, with the reason and the change that would close each. A pack
@@ -913,7 +898,7 @@ def _evidence_gaps(coverage: Optional[dict] = None,
     list was built to prevent, and the list was committing it.
     """
     return [
-        _identity_gap(attribution, crosswalk_not_measured, crosswalk_unresolved),
+        _identity_gap(attribution, *crosswalk),
         _journal_gap(
             coverage, "Override log with before/after values",
             "Audit trail of changes to the mapping",
@@ -1047,13 +1032,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # run that had not changed. They now read `attribution_statement`, frozen when the run
     # was computed; a run that predates it reads NOT MEASURED.
     statement = run_statement(run)
-    # A statement frozen before crosswalk rows were counted cannot say who added the rows
-    # its lines rested on, nor does any statement name the chart-of-accounts hops no row
-    # answered; both are read from the run's own frozen lines, never from the tables.
-    from .attribution_crosswalk import not_measured_for_statement, unresolved_on_lines
+    # Rows an attr-v3 statement cannot count, and hops no row answered: read from the lines.
+    from .attribution_crosswalk import on_lines
     gaps = _evidence_gaps((statement or {}).get("journal_coverage"), statement,
-                          not_measured_for_statement(db, run, statement),
-                          unresolved_on_lines(db, run))
+                          *on_lines(db, run, statement))
 
     # What the pack MEASURES NOW: the same questions, against the records as they stand.
     # Shown, because an assuror needs to see what has changed since the run — and stamped

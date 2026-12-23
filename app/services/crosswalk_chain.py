@@ -154,16 +154,18 @@ def check_chain(hops: list, refuse_unknown_keys: bool = False) -> list:
     return out
 
 
-def chain_uncertainty(db, hops: list,
-                      org_id: Optional[int] = None, row_authors: bool = False) -> dict:
+def chain_uncertainty(db, hops: list, org_id: Optional[int] = None,
+                      row_authors: bool = False, refuse_unknown_keys: bool = False) -> dict:
     """Combine a chain of hops, e.g. chart of accounts -> UNSPSC -> CPC -> ISIC.
 
     Variances add on the log scale. An UNRESOLVABLE hop makes the whole chain
     unquantifiable rather than contributing zero — a chain is only as citable as
-    its weakest link. A malformed hop raises MalformedChain before any query.
+    its weakest link. A malformed hop raises MalformedChain before any query, as does
+    an unknown key with `refuse_unknown_keys` (the preview); a stored chain is read
+    without it.
     """
     from .crosswalk import CROSSWALK_VERSION, hop_uncertainty
-    hops = check_chain(hops)
+    hops = check_chain(hops, refuse_unknown_keys)
     results, total_var = [], 0.0
     unresolved, uncitable, unmeasurable = [], [], []
     for h in hops:
