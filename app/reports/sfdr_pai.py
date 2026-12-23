@@ -20,6 +20,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import FinancedPosition
+from ..services.finite import ratio as _ratio
 from ..services.pcaf import (portfolio_financed, attribution_factor,
                              amounts_by_currency, fx_lineage)
 
@@ -165,7 +166,8 @@ def sfdr_pai_report(db: Session, organisation_id: int,
             "note": "Financed emissions attributed to the portfolio (PCAF).",
         },
         "pai_2_carbon_footprint": ({
-            "tco2e_per_eur_million_invested": round(financed["total"] / pv_eur, 6),
+            "tco2e_per_eur_million_invested": round(
+                _ratio(financed["total"], pv_eur, "portfolio_value_millions"), 6),
             "portfolio_value_millions": portfolio_value_millions,
             # As SUPPLIED, and the EUR figure the indicator was actually divided by. A
             # denominator in another currency used to be labelled EUR unchecked.

@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from ..models import CalculationRun, EmissionsTarget, MarketInstrument, AssuranceEngagement
 from ..services.boundary import boundary_completeness, boundary_comparable
 from ..services.calc import scope_declaration_completeness
-from ..services.finite import shown as _shown
+from ..services.finite import ratio as _ratio, shown as _shown
 from ..services.residual_mix import residual_mix_comparable
 from ..services.comparability import (period_comparable, period_payload,
                                       cross_run_gates,
@@ -104,10 +104,11 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
 
     # --- RESULTS: the reported KPIs ------------------------------------------
     results_evidence, results_gaps = [], []
-    results_evidence.append(f"GHG inventory reported: Scope 1 {_shown(scope1 / 1000, 't')}, "
-                            f"Scope 2 {_shown(scope2_loc / 1000, 't')} (location) / "
-                            f"{_shown(scope2_mkt / 1000, 't')} (market), "
-                            f"Scope 3 {_shown(scope3 / 1000, 't')}")
+    def _t(kg):
+        return _shown(kg / 1000, "tCO2e", ".3f")
+    results_evidence.append(f"GHG inventory reported: Scope 1 {_t(scope1)}, "
+                            f"Scope 2 {_t(scope2_loc)} (location) / {_t(scope2_mkt)} "
+                            f"(market), Scope 3 {_t(scope3)}")
     if not energy["determinable"]:
         # "No energy reported" and "energy not measurable" are different facts with
         # different remedies, and the first one asserts a consumption of zero that
@@ -118,7 +119,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             "is neither a reported energy figure nor a measured absence of one")
     elif energy["total_kwh"] > 0:
         results_evidence.append(
-            f"Energy consumption reported: {_shown(energy['total_kwh'], 'kWh')} "
+            f"Energy consumption reported: {_shown(energy['total_kwh'], 'kWh', '.0f')} "
             f"(own operations, Scope 1/2; {energy['basis']})")
     else:
         results_gaps.append("no energy-carrier consumption reported (kWh) — EcoVadis "
@@ -139,9 +140,10 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                                             ratio_name="EcoVadis intensity")
         if _dp:
             blockers.append(_dp)
-        intensity = round((scope1 + scope2_loc) / 1000.0 / intensity_denominator, 6)
-        results_evidence.append(f"Intensity: {intensity} tCO2e (Scope 1+2 location) "
-                                f"per {denominator_unit}")
+        intensity = round(_ratio((scope1 + scope2_loc) / 1000.0, intensity_denominator,
+                                 "intensity_denominator"), 6)
+        results_evidence.append(f"Intensity: {_shown(intensity, 'tCO2e')} (Scope 1+2 "
+                                f"location) per {denominator_unit}")
     else:
         results_gaps.append("no intensity metric — supply an intensity_denominator "
                             "(e.g. revenue, FTE) for a normalised KPI")

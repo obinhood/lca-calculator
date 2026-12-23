@@ -113,15 +113,12 @@ class JSONResponse(_StarletteJSON):
             return super().render(sanitise(content, document=gated))
 
 
-_PROSE = {"t": (".3f", "tCO2e"), "kWh": (".0f", "kWh")}
-
-
-def shown(value, unit: str) -> str:
-    """A figure in a sentence, as the report printed it ("0.013 tCO2e", "50 kWh"), or "not
-    a finite number" where it is infinite or not a number: never "inf tCO2e"."""
-    spec, label = _PROSE[unit]
+def shown(value, unit: str, spec: str = "") -> str:
+    """A figure in a sentence, as the report printed it (`spec` is its format: "0.013
+    tCO2e", "50 kWh"), or "not a finite number" where it is infinite or not a number:
+    never "inf tCO2e"."""
     if isinstance(value, (int, float)) and math.isfinite(value):
-        return f"{value:{spec}} {label}"
+        return f"{value:{spec}} {unit}"
     return "not a finite number"
 
 
@@ -130,6 +127,19 @@ def kg(value) -> str:
     if isinstance(value, (int, float)) and math.isfinite(value):
         return f"{value:.2f} kgCO2e"
     return "not stated (not a finite number)" if value is not None else "not stated"
+
+
+def ratio(numerator: float, denominator: float, name: str) -> float:
+    """`numerator / denominator`, or a 400 (ReportInputError) naming the request input
+    `name` when a finite numerator over it overflows: 5e-324 passes "finite and > 0", and
+    an intensity over it is inf. A numerator that is itself not finite is the run's, not
+    the input's, and is returned for `sanitise` to show as null with its reason."""
+    value = numerator / denominator
+    if math.isfinite(value) or not math.isfinite(numerator):
+        return value
+    from .report_inputs import ReportInputError
+    raise ReportInputError(f"{name}={denominator!r} is too small: {numerator!r} over it is "
+                           f"not a finite number; state it in a larger unit")
 
 
 class NonFiniteRun(Exception):

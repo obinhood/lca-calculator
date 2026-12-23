@@ -30,6 +30,7 @@ from ..services.calc import scope_declaration_completeness
 from .comparative import comparative_derivations, prior_period_comparative
 from .summary import summary, run_factor_sources
 from ..services.frozen import parse_detail
+from ..services.finite import ratio as _ratio
 
 # Energy content used to express transport fuel as kWh for the SECR energy
 # figure. DEMO constant (net CV, DEFRA-style); replace with the licensed
@@ -320,8 +321,9 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         if _dp:
             blockers.append(_dp)
         intensity = {
-            "tco2e_scope1_and_2_location": round((scope1_kg + scope2_loc_kg) / 1000.0
-                                                 / intensity_denominator, 6),
+            "tco2e_scope1_and_2_location": round(_ratio(
+                (scope1_kg + scope2_loc_kg) / 1000.0, intensity_denominator,
+                "intensity_denominator"), 6),
             "denominator": intensity_denominator,
             "denominator_unit": intensity_denominator_unit or "unit",
         }

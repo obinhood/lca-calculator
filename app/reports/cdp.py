@@ -22,6 +22,7 @@ from ..services.boundary import boundary_completeness
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
+from ..services.finite import ratio as _ratio
 
 
 def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
@@ -111,7 +112,8 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
             # of total revenue. Computing it over the whole inventory plus financed
             # emissions inflated the filed ratio by the entire value chain.
             "C6.10_intensity": ({
-                "tco2e_per_unit": round(_scope12_tco2e / intensity_denominator, 6),
+                "tco2e_per_unit": round(_ratio(_scope12_tco2e, intensity_denominator,
+                                               "intensity_denominator"), 6),
                 "numerator_tco2e": round(_scope12_tco2e, 6),
                 "numerator_basis": "gross Scope 1 + Scope 2 (location-based), per CDP "
                                    "C6.10 — NOT the whole inventory and NOT including "

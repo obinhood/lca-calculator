@@ -39,6 +39,7 @@ from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
 from ..services.frozen import parse_detail
+from ..services.finite import ratio as _ratio
 
 NOT_COVERED = [
     "E1-1 transition plan for climate change mitigation",
@@ -341,10 +342,12 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         intensity = {
             "tco2e_total_location_per_million_revenue":
                 (None if total_loc_disclosed is None
-                 else round(total_loc_disclosed / net_revenue_millions, 6)),
+                 else round(_ratio(total_loc_disclosed, net_revenue_millions,
+                                   "net_revenue_millions"), 6)),
             "tco2e_total_market_per_million_revenue":
                 (None if total_mkt_disclosed is None
-                 else round(total_mkt_disclosed / net_revenue_millions, 6)),
+                 else round(_ratio(total_mkt_disclosed, net_revenue_millions,
+                                   "net_revenue_millions"), 6)),
             "net_revenue_millions": net_revenue_millions,
             "revenue_currency": revenue_currency,
             "numerator_basis": ("refused — " + disclosed["note"]
