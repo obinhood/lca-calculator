@@ -52,12 +52,13 @@ def test_linear_pathway_and_endpoints():
 
 
 def test_ambition_meets_1p5c_minimum():
-    # 42% over 10y = 4.2%/yr -> exactly the 1.5C minimum
-    a = assess_ambition(0.42, 2020, 2030, "1.5C")
+    # 42% over 10y = 4.2%/yr -> exactly the 1.5C minimum. The target covers Scope 3
+    # itself, so C4's Scope 3 coverage needs no base-run evidence; 2030 is R7's year.
+    a = assess_ambition(0.42, 2020, 2030, "1.5C", scope_coverage="1+2+3")
     assert a["implied_annual_linear_rate"] == pytest.approx(0.042)
     assert a["meets_minimum"] is True
     # 30% over 10y = 3.0%/yr -> below 1.5C minimum
-    b = assess_ambition(0.30, 2020, 2030, "1.5C")
+    b = assess_ambition(0.30, 2020, 2030, "1.5C", scope_coverage="1+2+3")
     assert b["meets_minimum"] is False
 
 
@@ -90,7 +91,13 @@ def test_sbti_report_trajectory_on_and_off_track(db):
     cur = compute_co2e(db, org.id, reporting_period_id=cp.id)
     r = sbti_report(db, org.id, t.id, current_run_id=cur.id, current_year=2030)
     assert r["ok"] is True, r["blockers"]
-    assert r["ambition_assessment"]["meets_minimum"] is True
+    crit = {c["id"]: c for c in r["ambition_assessment"]["criteria"]}
+    assert crit["ambition"]["met"] is True               # 42% / 10 years = 4.2%/yr
+    # 2035 is not R7's 2030, so C13 counts from a submission year nobody gave, and the
+    # base run froze no Scope 3 screen: neither criterion is passed by default.
+    assert crit["near_term_timeframe"]["met"] is None
+    assert crit["scope3_coverage"]["met"] is None
+    assert r["ambition_assessment"]["meets_minimum"] is None
     assert r["trajectory"]["pathway_allowed_tco2e"] == pytest.approx(1.4536)
     assert r["trajectory"]["actual_tco2e"] == pytest.approx(0.92)
     assert r["trajectory"]["on_track"] is True
@@ -196,14 +203,17 @@ def test_esrs_e1_7_reflects_retired_credits(db):
 
 def test_ambition_respects_target_type():
     # net-zero 90% by 2050 must PASS on the net-zero criterion, not the 4.2%/yr floor
-    nz = assess_ambition(0.90, 2020, 2050, "1.5C", target_type="net_zero")
+    nz = assess_ambition(0.90, 2020, 2050, "1.5C", target_type="net_zero",
+                         scope_coverage="1+2+3")
     assert nz["meets_minimum"] is True
     assert nz["minimum_reduction_pct"] == 0.90
     # a weak net-zero (70%) fails
-    weak = assess_ambition(0.70, 2020, 2050, "1.5C", target_type="net_zero")
+    weak = assess_ambition(0.70, 2020, 2050, "1.5C", target_type="net_zero",
+                           scope_coverage="1+2+3")
     assert weak["meets_minimum"] is False
     # near-term still uses the annual floor
-    nt = assess_ambition(0.42, 2020, 2030, "1.5C", target_type="near_term")
+    nt = assess_ambition(0.42, 2020, 2030, "1.5C", target_type="near_term",
+                         scope_coverage="1+2+3")
     assert nt["meets_minimum"] is True
 
 

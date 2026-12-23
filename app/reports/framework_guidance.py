@@ -333,9 +333,9 @@ FRAMEWORKS = {
         "endpoint": "/reports/sbti",
         "applies_to": "Companies setting science-based near-term and net-zero targets.",
         "key_points": [
-            "Near-term absolute contraction: minimum ~4.2%/yr linear reduction for 1.5°C (2.5%/yr for well-below-2°C).",
-            "Net-zero requires ~90% absolute reduction by ~2050 with residual removals; near-term floors don't apply to the long-term target.",
-            "Set a base year and cover Scope 1 & 2 (and Scope 3 where material); validate with SBTi.",
+            "Near-term (Near-Term Criteria V5.3.1): base year no earlier than 2015 and a target year 5 to 10 years from submission, a 2030 target year exempt (C13, R7); Scope 1 & 2 at 1.5°C (C15/C16) and Scope 3 at well-below 2°C (C18), roughly 4.2%/yr and 2.5%/yr linear.",
+            "Scope 3 must be in a near-term target when it is 40% or more of Scope 1+2+3 (C4); all relevant Scope 3 belongs in long-term targets.",
+            "Long-term (Net-Zero Standard V1.3.1): base year no earlier than 2015 (C16), target year no later than 2050 (C17), and a residual consistent with 1.5°C (C14), about a 90% absolute reduction, with residual removals; near-term floors don't apply. Validate with SBTi.",
         ],
     },
 

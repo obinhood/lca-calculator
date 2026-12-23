@@ -74,9 +74,17 @@ THRESHOLDS: Dict[str, List[dict]] = {
     "sbti": [{"metric": "Target ambition vs SBTi criterion", "compute": "sbti_ambition",
               "required": "meets the criterion for this target type", "comparator": "==",
               "unit": "", "provenance": "standard",
-              "note": "judged by the criterion for the target's OWN horizon — the 4.2%/yr linear "
-                      "floor applies to near-term 1.5°C targets; long-term/net-zero targets are "
-                      "assessed against the ~90% absolute-reduction requirement"}],
+              "note": "judged on every criterion for the target's OWN horizon, each a named "
+                      "result in ambition_assessment.criteria. Near-term: base year no "
+                      "earlier than 2015 and 5 to 10 years from submission, a 2030 target "
+                      "year exempt (C13, R7); Scope 1+2 at 1.5°C and Scope 3 at well-below "
+                      "2°C, read as 4.2%/yr and 2.5%/yr linear (C15, C16, C18, C20); the "
+                      "floor of the ambition the target declares; Scope 3 in a near-term "
+                      "target when it is 40% or more of the base run (C4). Long-term and "
+                      "net-zero: base year no earlier than 2015 (C16), target year no later "
+                      "than 2050 (C17), a residual consistent with 1.5°C, read as ~90% "
+                      "absolute reduction (C14), and all relevant Scope 3 (C4). A missing "
+                      "input that could decide a criterion leaves this row not assessable"}],
     "epd": [{"metric": "Core impact indicators covered", "path": None, "required": 13,
              "comparator": ">=", "unit": "of the EN 15804+A2 core set", "actual_override": 1,
              "provenance": "standard",
@@ -152,9 +160,10 @@ def _count_scope3_screened(payload: dict) -> Optional[int]:
 def _sbti_ambition(payload: dict) -> Optional[str]:
     """The SBTi verdict as the engine itself computed it, for the target's OWN horizon.
 
-    app/services/sbti.assess_ambition already picks the right criterion (near-term annual floor
-    vs net-zero absolute reduction); re-deriving a flat 4.2%/yr here false-failed every
-    long-term and net-zero target.
+    app/services/sbti.assess_ambition judges every criterion for the target's horizon
+    (app/services/sbti_criteria.py) and names the ones that fail or cannot be judged in
+    `criterion`; re-deriving a flat 4.2%/yr here false-failed every long-term and net-zero
+    target. None (an undetermined criterion) is not assessable, never met.
     """
     aa = _resolve(payload, "ambition_assessment")
     if not isinstance(aa, dict) or aa.get("meets_minimum") is None:

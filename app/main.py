@@ -4407,6 +4407,8 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
                        fte: Optional[int] = None,
                        balance_sheet_eur: Optional[float] = None,
                        high_income_country: Optional[bool] = None,
+                       target_id: Optional[int] = None,
+                       scope3_target_categories: Optional[str] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """SBTi V2.0 significance, company categorisation and target boundary.
@@ -4414,8 +4416,12 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
     Significance is 5% of scope 3 categories 1-14 in the PHYSICAL inventory — never
     total Scope 3, never the whole inventory, and never including category 15. There
     is no aggregate coverage floor: the old 67% rule is gone and nothing backstops it.
+    The C14.1 boundary is judged over `target_id` (a near-term target) or
+    `scope3_target_categories` ("5,7" or "none"); with neither it is not determinable.
     """
     from .reports.sbti_v2 import sbti_v2_report
+    from .services.sbti_v2 import check_company_inputs
+    from .services.sbti_v2_boundary import scope3_target_boundary_input
     if run_id is not None:
         run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                               CalculationRun.organisation_id == org.id).first()
@@ -4432,22 +4438,35 @@ def get_sbti_v2_report(run_id: Optional[int] = None,
         if base_run is None:
             raise HTTPException(status_code=404,
                                 detail="base_run_id not found for this organisation")
+    try:
+        check_company_inputs(turnover_eur=turnover_eur, fte=fte,
+                             balance_sheet_eur=balance_sheet_eur)
+        covered, basis = scope3_target_boundary_input(
+            db, org.id, target_id=target_id,
+            scope3_target_categories=scope3_target_categories)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return JSONResponse(with_guidance(sbti_v2_report(
         db, run, turnover_eur=turnover_eur, fte=fte,
         balance_sheet_eur=balance_sheet_eur, high_income_country=high_income_country,
-        base_run=base_run)))
+        base_run=base_run, covered_categories=covered, covered_basis=basis)))
 
 
 @app.post("/sbti_v2/scope2_conformance")
 def check_scope2_conformance(target_types: str = Query(...),
                              company_category: Optional[str] = None,
                              projected_electricity_growth: Optional[float] = None,
-                             coverage_pct: float = 100.0,
+                             coverage_pct: Optional[float] = None,
                              org: Organisation = Depends(current_org)):
     """C12 Scope 2 target conformance. `target_types` is comma-separated.
 
     ONE target suffices — V2.0 does NOT require a location-based plus market-based
-    pair. That appeared in the consultation drafts and was dropped.
+    pair. That appeared in the consultation drafts and was dropped. `coverage_pct` has
+    no default: an unstated coverage is not 100%, and an input that decides the answer
+    and was not given makes it `determinable: false`. Non-finite or out-of-range values
+    are a 400.
     """
     from .services.sbti_v2 import scope2_target_conformance
     types = [t.strip() for t in target_types.split(",") if t.strip()]
@@ -4455,10 +4474,13 @@ def check_scope2_conformance(target_types: str = Query(...),
         raise HTTPException(status_code=400,
                             detail="company_category must be 'A' or 'B' — V2.0 defines "
                                    "exactly two categories, there is no Category C")
-    return JSONResponse(scope2_target_conformance(
-        types, company_cat=company_category,
-        projected_electricity_growth=projected_electricity_growth,
-        coverage_pct=coverage_pct))
+    try:
+        return JSONResponse(scope2_target_conformance(
+            types, company_cat=company_category,
+            projected_electricity_growth=projected_electricity_growth,
+            coverage_pct=coverage_pct))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # --- Period-over-period screening over DECLARED series -----------------------
@@ -5562,10 +5584,16 @@ def create_target(name: str = Query(...), target_type: str = Query(...),
 @app.get("/reports/sbti")
 def get_sbti_report(target_id: DbInt, current_run_id: Optional[DbInt] = None,
                     current_year: Optional[DbInt] = None,
+                    submission_year: Optional[DbInt] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+    """`submission_year`: the year the target was or will be submitted for validation,
+    from which the near-term timeframe criterion (C13) counts. Not stored; without it
+    that criterion is undetermined unless the target year is 2030 (R7). A year before the
+    base year, or not before the target year, is refused (400)."""
     return JSONResponse(with_guidance(_report("sbti", db, org, target_id=target_id,
                                               current_run_id=current_run_id,
-                                              current_year=current_year)))
+                                              current_year=current_year,
+                                              submission_year=submission_year)))
 
 
 @app.post("/credits")
