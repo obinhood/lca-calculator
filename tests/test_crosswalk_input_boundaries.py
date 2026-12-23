@@ -8,6 +8,8 @@ An adversarial verifier reproduced, by execution:
     chains froze different verdicts under the unchanged stamp xw-v3.
   * A platform table stored with a padded version, as platform registration once stored
     it, could no longer be pinned at all.
+  * Notes and retirement reasons in Persian, Hindi, Hebrew or Arabic, or holding a soft
+    hyphen or an emoji sequence, were refused; so were names written that way.
 
 Each test drives the real app over HTTP and FAILS by assertion on the tree before these
 fixes. Hop text the database cannot store is sent as JSON's own escapes, so no client
@@ -24,6 +26,7 @@ from tests.test_tenant_crosswalks import (  # noqa: F401  (env is a fixture)
     COA, UNSPSC, _add, _register, env)
 
 GOOD = {"from_scheme": COA, "from_code": "6100", "to_scheme": UNSPSC}
+CODES = {"from_scheme": COA, "to_scheme": UNSPSC, "table_version": "fy27"}
 JSON = {"Content-Type": "application/json"}
 
 
@@ -230,5 +233,75 @@ def test_a_platform_table_stored_with_a_padded_version_is_still_pinned(env):
         "from_scheme": "UNSPSC", "to_scheme": "CPC", "source": "operator",
         "table_version": " 2.2 "})
     assert r.status_code == 200 and r.json().get("table_version") == "2.2", r.text[:300]
+
+
+# --- prose and names in any script ------------------------------------------------------
+
+WRITTEN = {
+    "Persian, with a zero-width non-joiner": "به جز می\u200cخواهم",
+    "Hindi, with a zero-width joiner": "\u0915\u094d\u200d\u0937 \u0915\u0947 \u0905\u0932\u093e\u0935\u093e",
+    "Hebrew, with a right-to-left mark": "\u05de\u05dc\u05d1\u05d3 \u05db\u05e8\u05d5\u05d1 (2027)\u200f.",
+    "Arabic, with an Arabic letter mark": "\u0628\u0627\u0633\u062a\u062b\u0646\u0627\u0621 \u061c(\u0663)",
+    "Khmer, words split by zero-width spaces": "\u178f\u17b6\u179a\u17b6\u1784\u200b\u1781\u17bb\u179f",
+    "a soft hyphen pasted from a document": "except kale and man\u00adgold",
+    "an emoji sequence": "reviewed by \U0001F469\u200d\U0001F4BB",
+    "a flag written with tag characters": "Scotland \U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F",
+}
+# What text a person writes never needs: each changes what is shown, or is not text.
+NOT_TEXT = {"a right-to-left override": "\u202e", "a left-to-right isolate": "\u2066",
+            "a NUL": "\x00", "a line separator": "\u2028", "an escape": "\x1b"}
+
+
+@pytest.mark.parametrize("case", list(WRITTEN))
+def test_notes_and_reasons_are_taken_in_any_script(env, case):
+    text = WRITTEN[case]
+    xw = _register(env, env.preparer)["id"]
+    r = env.c.post(f"/crosswalks/own/{xw}/mappings", headers=env.preparer,
+                   json=[{"from_code": "6100", "to_code": "U1", "note": text}])
+    assert r.status_code == 200, (case, r.text[:300])
+    stored = env.c.get(f"/crosswalks/own/{xw}", headers=env.hdr_a).json()["mappings"]
+    assert [m["note"] for m in stored] == [text]
+    r = env.c.post(f"/crosswalks/own/{xw}/retire", headers=env.preparer,
+                   json={"reason": text})
+    assert r.status_code == 200, (case, r.text[:300])
+    assert r.json()["crosswalk"].get("retirement_reason") == text
+
+
+@pytest.mark.parametrize("case", list(NOT_TEXT))
+def test_the_control_what_is_not_text_is_still_refused_in_prose(env, case):
+    """The same accepted note and reason with one character added."""
+    text = WRITTEN["Persian, with a zero-width non-joiner"]
+    bad = text[:3] + NOT_TEXT[case] + text[3:]
+    xw = _register(env, env.preparer)["id"]
+    r = env.c.post(f"/crosswalks/own/{xw}/mappings", headers=env.preparer,
+                   json=[{"from_code": "6100", "to_code": "U1", "note": bad}])
+    assert r.status_code == 400, (case, r.text[:300])
+    r = env.c.post(f"/crosswalks/own/{xw}/retire", headers=env.preparer,
+                   json={"reason": bad})
+    assert r.status_code == 400, (case, r.text[:300])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("source", "\u062a\u06cc\u0645 \u062d\u0633\u0627\u0628\u062f\u0627\u0631\u06cc "
+               "\u0645\u062d\u0645\u062f\u06cc\u200c\u0646\u0698\u0627\u062f"),
+    ("source", "Grand livre\u00a0: \u00e9quipe comptable"),
+    ("licence", "usage interne\u202fseulement"),
+])
+def test_a_name_or_licence_is_taken_as_written(env, field, value):
+    r = env.c.post("/crosswalks/own", headers=env.preparer, params=CODES,
+                   json={"source": "our ledger", field: value})
+    assert r.status_code == 200 and r.json().get(field) == value, r.text[:300]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("source", "our ledger\u202e"), ("licence", "internal\ninternal"),
+    ("table_version", "fy\u200c27"), ("url", "https://x.test/g\u00a0l"),
+])
+def test_the_control_a_label_is_one_line_and_a_code_prints_as_itself(env, field, value):
+    params, body = dict(CODES), {"source": "our ledger"}
+    (params if field == "table_version" else body)[field] = value
+    r = env.c.post("/crosswalks/own", headers=env.preparer, params=params, json=body)
+    assert r.status_code == 400, r.text[:300]
+    assert env.c.get("/crosswalks/own", headers=env.hdr_a).json().get("items") == []
 
 

@@ -425,11 +425,12 @@ def test_a_label_that_does_not_print_as_itself_is_refused(env, case):
 @pytest.mark.parametrize("reason,status", [
     ("wrong extract\x00", 400),
     ("wrong \u202eextract", 400),
-    ("wrong \u200bextract", 400),
+    # Prose is read, never matched: a zero-width space is how Khmer and Thai separate
+    # words (tests/test_crosswalk_input_boundaries.py has the other scripts).
+    ("wrong \u200bextract", 200),
     ("loaded from the wrong extract.\nSee the FY27 close notes.", 200),   # prose: lines
 ])
-def test_a_retirement_reason_is_prose_without_control_or_format_characters(env, reason,
-                                                                           status):
+def test_a_retirement_reason_is_prose_without_control_characters(env, reason, status):
     xw = _table(env)
     r = env.c.post(f"/crosswalks/own/{xw}/retire", headers=env.preparer,
                    json={"reason": reason})

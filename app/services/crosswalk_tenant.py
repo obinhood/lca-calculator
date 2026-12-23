@@ -134,37 +134,48 @@ def platform_table(db: Session, from_scheme: str, to_scheme: str,
 
 # --- rows: validated as a batch, added once ---------------------------------------------
 
-# What PROSE still refuses: control characters other than tab and line breaks (NUL among
-# them), format characters (zero-width spaces and joiners, bidirectional overrides, the
-# byte-order mark), surrogates, and line and paragraph separators.
-_PROSE_REFUSED = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+# What text a person writes never holds: control characters (NUL among them), surrogates,
+# line and paragraph separators, and the bidirectional embedding, override and isolate
+# controls, each of which reorders the text shown after it, so a sentence holding one can
+# read differently from what it says. The marks a script needs (LRM, RLM, ALM) do not.
+_NOT_TEXT = frozenset(("Cc", "Cs", "Zl", "Zp"))
+_BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+_KINDS = {"code": "which does not print as itself (a control or format character, or a "
+                  "space other than U+0020)",
+          "label": "which is not text on one line (a control character, a line break, or "
+                   "a bidirectional control that reorders the text around it)",
+          "prose": "which is not text (a control character, a line or paragraph separator "
+                   "other than LF and CR, or a bidirectional control that reorders the "
+                   "text around it)"}
 
 
-def _unprintable(value: str, prose: bool = False) -> Optional[str]:
-    """The first character of `value` that does not print as itself ('U+200B'), or None.
+def _unprintable(value: str, kind: str = "code") -> Optional[str]:
+    """The first character of `value` its kind of text refuses ('U+200B'), or None.
 
-    ONE check for every text a crosswalk stores. A code or a label (from_code, to_code,
-    table_version, source, licence, url) must be wholly `str.isprintable()`: no control
-    or format character, and no space but U+0020. Each such character prints as nothing
-    or as a plain space, so 'fy27' and 'fy27' followed by a zero-width space were listed
-    as the same version while hops resolved against both. PROSE (a row's note, a
-    retirement reason) may also break lines, indent and use any space, and refuses the
-    rest.
+    ONE rule set for every text a crosswalk stores, by what the text is for. A CODE
+    (from_code, to_code, table_version, url) names something, so it must be wholly
+    `str.isprintable()`: no control or format character, and no space but U+0020. Each
+    such character prints as nothing or as a plain space, so 'fy27' and 'fy27' followed
+    by a zero-width space were listed as the same version while hops resolved against
+    both. A LABEL (source, licence) and PROSE (a row's note, a retirement reason) are
+    read, never matched, and may be in any script: they refuse only what is not text
+    (`_NOT_TEXT`, `_BIDI_CONTROLS`). The joiners, directional marks, soft hyphens and
+    zero-width spaces that Persian, Hindi, Hebrew, Arabic, Khmer and emoji are written
+    with are text. Prose may also break lines with LF or CR and indent with a tab.
     """
     for ch in value:
-        if ch.isprintable() or (prose and (ch in "\t\n\r" or
-                                           unicodedata.category(ch) not in _PROSE_REFUSED)):
+        if ch.isprintable() or (kind != "code" and ch not in _BIDI_CONTROLS and (
+                unicodedata.category(ch) not in _NOT_TEXT
+                or (kind == "prose" and ch in "\t\n\r"))):
             continue
         return f"U+{ord(ch):04X}"
     return None
 
 
-def _unprintable_problem(name: str, value: str, prose: bool = False) -> Optional[str]:
-    bad = _unprintable(value, prose)
+def _unprintable_problem(name: str, value: str, kind: str = "code") -> Optional[str]:
+    bad = _unprintable(value, kind)
     return None if bad is None else (
-        f"{name} contains the character {bad}, which does not print as itself (a control "
-        f"or format character{'' if prose else ', or a space other than U+0020'}): "
-        f"remove it")
+        f"{name} contains the character {bad}, {_KINDS[kind]}: remove it")
 
 
 def _code_problem(key: str, value) -> Optional[str]:
@@ -182,7 +193,7 @@ def _note(note) -> tuple:
         return None, None
     if not isinstance(note, str) or len(note.strip()) > MAX_NOTE_LENGTH:
         return None, f"note must be a string of at most {MAX_NOTE_LENGTH} characters"
-    return note.strip() or None, _unprintable_problem("note", note.strip(), prose=True)
+    return note.strip() or None, _unprintable_problem("note", note.strip(), "prose")
 
 
 def _contradictory_repeats(valid: list) -> list:
@@ -300,14 +311,14 @@ def insert_rows(db: Session, xw: Crosswalk, rows: list, *, now: str,
 # --- the tenant's own tables ------------------------------------------------------------
 
 def _text(value, name: str, limit: int, required: bool,
-          prose: bool = False) -> Optional[str]:
+          kind: str = "label") -> Optional[str]:
     if value is None or (isinstance(value, str) and not value.strip()):
         if required:
             raise CrosswalkRefused(400, f"{name} is required")
         return None
     if not isinstance(value, str) or len(value.strip()) > limit:
         raise CrosswalkRefused(400, f"{name} must be at most {limit} characters")
-    problem = _unprintable_problem(name, value.strip(), prose)
+    problem = _unprintable_problem(name, value.strip(), kind)
     if problem:
         raise CrosswalkRefused(400, problem)
     return value.strip()
@@ -344,9 +355,9 @@ def register_own(db: Session, org_id: int, *, from_scheme, to_scheme, source,
         raise CrosswalkRefused(400, f"to_scheme must be one of "
                                     f"{[s for s in SCHEMES if s != a]}", to_scheme=b)
     source = _text(source, "source", MAX_LABEL_LENGTH, True)
-    version = _text(table_version, "table_version", MAX_LABEL_LENGTH, True)
+    version = _text(table_version, "table_version", MAX_LABEL_LENGTH, True, "code")
     licence = _text(licence, "licence", MAX_LABEL_LENGTH, False)
-    url = _text(url, "url", MAX_URL_LENGTH, False)
+    url = _text(url, "url", MAX_URL_LENGTH, False, "code")
 
     def _existing():
         return db.query(Crosswalk).filter(
@@ -426,7 +437,7 @@ def retire_own(db: Session, org_id: int, crosswalk_id: int, *, reason, actor: st
     (None: every version is retired, so such a hop is unresolved). Retiring a table
     already retired changes nothing and says when it was."""
     xw = _own(db, org_id, crosswalk_id)
-    reason = _text(reason, "reason", MAX_NOTE_LENGTH, True, prose=True)
+    reason = _text(reason, "reason", MAX_NOTE_LENGTH, True, "prose")
     # Conditional, so of two concurrent retirements exactly one is recorded, and the
     # other reports the first's when, who and why rather than overwriting them.
     retired = db.query(Crosswalk).filter(
