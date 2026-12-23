@@ -401,12 +401,19 @@ def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
 
     FOR UPDATE, which conflicts with the FOR KEY SHARE that every insert of a row
     referencing the organisation takes through its foreign key (every table own_data
-    counts has one). FOR NO KEY UPDATE left those free: a certificate, period, hourly
-    load or nature site of the organisation's own, written after the look and before the
-    commit, went in beside the sample under a 200, and an hourly load made the seed skip
-    the sample's day. Such a write now waits, and lands after the sample, as a write a
-    moment later would. SQLite renders no clause and needs none: `one_transaction`'s
-    BEGIN IMMEDIATE already makes every other writer wait.
+    counts has one), and with `database.lock_organisation`. FOR NO KEY UPDATE left those
+    inserts free: a certificate, period, hourly load or nature site of the organisation's
+    own, written after the look and before the commit, went in beside the sample under a
+    200, and an hourly load made the seed skip the sample's day. Such an insert now
+    waits. One decided by what was read before it would wait with a stale look, so the
+    writes that read to decide wait before they read (demo_sample.wait_for_a_load): an
+    hourly upload, a CSV or a Green Button file, replaces the hours it finds, and had
+    stored the sample's day a second time beside it; a reporting period's id orders it
+    after the sample's year, and it had taken the id before; a calculation prices the
+    inventory it reads, and had priced none of the sample as the newest run. A new write
+    that reads to decide must wait too. Each lands after the sample, as the same write a
+    moment later does. SQLite renders no clause: `one_transaction`'s BEGIN IMMEDIATE makes
+    every other writer wait at its first write, so there those three still read first.
     """
     db.query(Organisation.id).filter(Organisation.id == organisation_id) \
         .with_for_update().one()

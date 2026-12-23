@@ -36,7 +36,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import (
-    ActivityRecord, Base, GranularCertificate, HourlyLoad, ReportingPeriod,
+    ActivityRecord, Base, GranularCertificate, HourlyLoad, Organisation, ReportingPeriod,
     Scope3CategoryDeclaration,
 )
 
@@ -387,3 +387,20 @@ def refusal(db: Session, organisation_id: int) -> Optional[tuple]:
     if fy is not None and fy.frozen:
         return frozen(fy)
     return None
+
+
+def wait_for_a_load(db: Session, organisation_id: int) -> None:
+    """Waits for a load of the sample into the organisation that is unfinished, so that
+    what is read next is what it committed. For a write of the organisation's own that
+    is decided by what it reads first: the hours an hourly upload replaces, the id that
+    orders a new period after the sample's year, the inventory a calculation prices.
+
+    The load holds the organisation's row FOR UPDATE (demo_seed._one_load_at_a_time).
+    This is the FOR KEY SHARE that the write's insert takes through its foreign key
+    anyway, taken before the read rather than at the insert, so only FOR UPDATE makes
+    it wait (the load, or the organisation's deletion): the organisation's other writes
+    do not wait for each other here. PostgreSQL only: SQLite's dialect drops the clause,
+    and there such a write still reads first, then waits at its first write.
+    """
+    db.execute(select(Organisation.id).where(Organisation.id == organisation_id)
+               .with_for_update(read=True, key_share=True))

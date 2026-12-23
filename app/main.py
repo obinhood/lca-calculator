@@ -1563,6 +1563,11 @@ def create_reporting_period(label: str = Query(...),
                                 detail=f"{nm} must be an ISO date (YYYY-MM-DD)")
     if start_date and end_date and _parse_iso_date(start_date) > _parse_iso_date(end_date):
         raise HTTPException(status_code=400, detail="start_date must be on or before end_date")
+    # Where label and dates agree, the id tells periods apart: the sample data's year is
+    # the first (demo_sample.sample_period). Drawn after the wait, a period made while
+    # the sample loads comes after it.
+    from .services.demo_sample import wait_for_a_load
+    wait_for_a_load(db, org.id)
     period = ReportingPeriod(organisation_id=org.id, label=label,
                              start_date=start_date, end_date=end_date, frozen=False)
     db.add(period); db.commit(); db.refresh(period)
@@ -5040,6 +5045,11 @@ def upload_hourly_load(file: UploadFile = File(...),
                 region_cell(row.get("grid_region")),
                 text_cell(row.get("metering_point")) or "default")
                for i, row in df.iterrows()]
+    # The store replaces an hour it finds and inserts one it does not: looked for after
+    # the wait (on PostgreSQL), an hour of an unfinished load of the sample data is
+    # replaced, not stored a second time beside it.
+    from .services.demo_sample import wait_for_a_load
+    wait_for_a_load(db, org.id)
     result = store_csv_rows(db, org.id, records, file.filename)
     db.commit()
     return {"accepted": result["accepted"], "replaced": result["replaced"],
@@ -5116,6 +5126,11 @@ def upload_green_button_load(file: UploadFile = File(...),
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_BYTES} bytes; "
                             "download a shorter date range from the utility")
     actor, actor_user_id = actor_fields(principal)
+    # It decides each source and hour by what the meters already hold, as the CSV upload
+    # does: looked at after the wait (on PostgreSQL), so an unfinished load of the sample
+    # data is seen.
+    from .services.demo_sample import wait_for_a_load
+    wait_for_a_load(db, principal.org.id)
     try:
         report = import_green_button(
             db, principal.org.id, raw, filename=file.filename, grid_region=region,

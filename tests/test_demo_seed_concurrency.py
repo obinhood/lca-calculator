@@ -324,52 +324,110 @@ def test_a_run_computed_again_for_a_withdrawn_figure_keeps_the_sample_it_prices(
 
 # --- the organisation's own data, written while the sample loads ----------------------------
 
-def _own_nature_site(c, hdr, _org_id=None):
-    return c.post("/nature/sites", headers=hdr, params={"name": "Wetland"})
+def _own_green_button(c, hdr):
+    """The sample's day, 10 kWh an hour, in a utility's file, on the sample's meter."""
+    from tests.green_button_util import feed, hourly, post, reading, usage_point
+    day = hourly([10000] * 24, start=1749945600)        # 2025-06-15 00:00 UTC
+    return post(c, hdr, feed(usage_point("UP-1", [reading("MR-1", day)])),
+                metering_point="HQ", grid_region="GB")
+
+
+_CALENDAR_FY2025 = {"label": "FY2025", "start_date": "2025-01-01", "end_date": "2025-12-31"}
 
 
 def _own_writes():
-    from tests.test_demo_seed_own_data import _own_certificate, _own_load, _own_period
-    return {"a certificate": (_own_certificate, "granular_certificates", 1),
-            "a reporting period": (_own_period, "reporting_periods", 1),
-            "an hourly load": (_own_load, "hourly_loads", 24),
-            "a nature site": (_own_nature_site, "nature_sites", 1)}
+    from tests.test_demo_seed_own_data import _own_load, _own_period
+    return {
+        # (issuer, certificate_ref) is unique across the database: each its own reference.
+        "a certificate": lambda c, hdr: c.post("/hourly/certificates", headers=hdr, params={
+            "issuer": "Ofgem REGO", "certificate_ref": f"R-{uuid.uuid4().hex[:8]}",
+            "production_start": "2025-06-15T12:00:00",
+            "production_end": "2025-06-15T13:00:00", "kwh": 5.0, "grid_region": "GB"}),
+        "a reporting period": _own_period,
+        "an hourly load": _own_load,
+        "a nature site": lambda c, hdr: c.post(
+            "/nature/sites", headers=hdr, params={"name": "Wetland"}),
+        # Each decided by what it reads before it writes: the hours it replaces, the
+        # order its year takes among the organisation's periods, the inventory it prices.
+        "a load on the sample's meter": lambda c, hdr: _own_load(c, hdr, point="HQ"),
+        "a Green Button file of the sample's meter": _own_green_button,
+        "a calendar FY2025": lambda c, hdr: c.post("/reporting_periods", headers=hdr,
+                                                   params=_CALENDAR_FY2025),
+        "a calculation": lambda c, hdr: c.post("/calculate/run", headers=hdr),
+    }
 
 
-@pytest.mark.parametrize("api", ["postgresql"], indirect=True)
-@pytest.mark.parametrize("kind", ["a certificate", "a reporting period", "an hourly load",
-                                  "a nature site"])
-def test_own_data_written_while_the_sample_loads_lands_after_it(api, monkeypatch, kind):
-    """The seed looks at what the organisation holds, then writes the sample: between
-    the two, on PostgreSQL, another request of the organisation's own wrote a
-    certificate, a period, an hourly load or a nature site and committed while the seed
-    was still loading. The seed's lock, FOR NO KEY UPDATE, left free the FOR KEY SHARE
-    lock that every insert referencing the organisation takes. The sample was loaded
-    beside the organisation's own data under a 200, and after an hourly load the
-    seed skipped the sample's day, its answer shaped by data that was not the sample's.
-
-    Now the write waits for the seed to commit, then lands after the sample, as a write
-    made a moment later would, and the next load of the sample is refused for it."""
+def _hold_the_seed(monkeypatch, hold):
+    """Holds the first seed, until released, just after it looks at what the
+    organisation holds, or just before it commits (its final run computed)."""
     from app.services import demo_sample
-    write, table, written = _own_writes()[kind]
+    reached, release = threading.Event(), threading.Event()
+    module, name = (demo_sample, "refusal") if hold == "after its look" else (
+        calc, "compute_co2e")
+    real = getattr(module, name)
+
+    def held(db, organisation_id, *args, **kw):
+        out = real(db, organisation_id, *args, **kw)
+        if (hold == "after its look" or kw.get("reporting_period_id")) \
+                and not reached.is_set():
+            reached.set()
+            if not release.wait(60):
+                raise RuntimeError("the test never released the seed")
+        return out
+    monkeypatch.setattr(module, name, held)
+    return reached, release
+
+
+def _what_it_left(engine, org_id, hdr, answer):
+    """A write of the organisation's own beside the sample: what it was told, what the
+    organisation holds, its newest run, and what the next load of the sample says."""
+    told = answer.json() if answer.status_code == 200 else {}
+    with engine.connect() as c:
+        newest = c.execute(text(
+            "SELECT total_activities, reporting_period_id IS NULL FROM calculation_runs "
+            "WHERE organisation_id = :o ORDER BY id DESC LIMIT 1"), {"o": org_id}).one()
+        kwh = c.execute(text("SELECT SUM(kwh) FROM hourly_loads WHERE organisation_id = :o"
+                             ), {"o": org_id}).scalar_one()
+    again = _client().post("/demo/seed", headers=hdr)
+    said = {k: told.get(k) for k in ("accepted", "replaced")}
+    return {"told": (answer.status_code, said),
+            "rows": _rows(engine, org_id), "newest run": tuple(newest), "kWh": kwh,
+            "next load": (again.status_code, again.json().get("error", {}).get("context"))}
+
+
+_UPLOADS = ("a load on the sample's meter", "a Green Button file of the sample's meter")
+
+
+@pytest.mark.parametrize("api,hold,kind", [
+    *(("postgresql", "after its look", kind) for kind in _own_writes()),
+    *(("postgresql", "before its commit", kind)
+      for kind in (*_UPLOADS, "a calculation"))], indirect=["api"])
+def test_own_data_written_while_the_sample_loads_lands_after_it(api, monkeypatch, hold,
+                                                                kind):
+    """The seed looks at what the organisation holds, then writes the sample, and another
+    request of the organisation's own writes in between. On PostgreSQL, under FOR NO KEY
+    UPDATE, a certificate, a period, an hourly load or a nature site went in beside the
+    sample under a 200, and after an hourly load the seed skipped the sample's day. Under
+    FOR UPDATE they wait for the seed, but a write decided by what it read first had read
+    before the sample was there: its upload of the sample's meter stored every hour a
+    second time beside the sample's, its calendar FY2025 took the id before the sample's,
+    so the next load counted the sample's certificates and screen as the organisation's
+    own, and its calculation priced none of the sample and was the newest run. (On
+    SQLite, which holds every other writer at its first write, after its look, those
+    three still read first: demo_sample.wait_for_a_load.)
+
+    Each now lands after the sample, as the same write a moment later does: in another
+    organisation, the seed, then the write."""
+    write = _own_writes()[kind]
     engine = api
     org_id, hdr = _org(_client(), "Alpha")
-    looked, release = threading.Event(), threading.Event()
-    real = demo_sample.refusal
-
-    def look_then_hold(db, organisation_id):
-        out = real(db, organisation_id)
-        looked.set()
-        if not release.wait(60):
-            raise RuntimeError("the test never released the seed")
-        return out
-    monkeypatch.setattr(demo_sample, "refusal", look_then_hold)
+    reached, release = _hold_the_seed(monkeypatch, hold)
     statements, answers = _Statements(engine), {}
     try:
         a = _in_thread(answers, "A", hdr)
-        assert looked.wait(60), "the seed never looked at what the organisation holds"
+        assert reached.wait(60), f"the seed never got {hold}"
         b = threading.Thread(target=lambda: answers.__setitem__(
-            "B", write(_client(), hdr, org_id)), daemon=True)
+            "B", write(_client(), hdr)), daemon=True)
         b.start()
         end, meanwhile = time.monotonic() + 60, None
         while meanwhile is None and time.monotonic() < end:
@@ -383,18 +441,47 @@ def test_own_data_written_while_the_sample_loads_lands_after_it(api, monkeypatch
         release.set()
         statements.close()
     assert not a.is_alive() and not b.is_alive()
-    assert meanwhile == "waited", (
-        f"while the seed was loading, the organisation's own write {meanwhile}")
+    assert meanwhile == "waited", f"while the seed loaded, the own write {meanwhile}"
     assert answers["A"].status_code == 200, answers["A"].text[:300]
     assert answers["A"].json()["also_seeded"]["hourly_scope2"]["seeded"] is True
     assert answers["B"].status_code == 200, answers["B"].text[:300]
-    expected = dict(_SAMPLE)
-    if table in expected:
-        expected[table] += written
-    assert _rows(engine, org_id) == expected
-    again = _client().post("/demo/seed", headers=hdr)
-    assert again.status_code == 409, again.text[:300]
-    assert again.json()["error"]["context"]["own_data"] == {table: written}
+    during = _what_it_left(engine, org_id, hdr, answers["B"])
+
+    later_id, later = _org(_client(), "Bravo")
+    assert _client().post("/demo/seed", headers=later).status_code == 200
+    assert during == _what_it_left(engine, later_id, later, write(_client(), later))
+    if kind != "a calculation":
+        assert during["next load"][0] == 409, during
+
+
+@pytest.mark.parametrize("api", ["postgresql"], indirect=True)
+def test_a_calculation_computed_again_takes_the_organisation_s_lock_again(api, monkeypatch):
+    """A run whose last look meets a figure withdrawn meanwhile is rolled back and computed
+    again, and the rollback releases the key-share lock that made it wait for a sample
+    load. The second attempt takes it again before it reads, or it reads the inventory
+    beside a load that is unfinished, as the calculation in the race above did."""
+    from app.services import pact_withdrawal
+    org_id, hdr = _org(_client(), "Alpha")
+    real, met, seen = pact_withdrawal._withdrawn_lines, [], []
+
+    def once(db, organisation_id, run_ids):
+        met.append(run_ids)
+        return real(db, organisation_id, run_ids) if len(met) > 1 else [
+            {"factor_id": None, "pf_id": "a-footprint", "reason": "withdrawn"}]
+
+    def statement(conn, cursor, sql, *_):
+        q = " ".join(sql.split()).upper()
+        for what, starts, ends in (("lock", "SELECT ORGANISATIONS.ID ", " FOR KEY SHARE"),
+                                   ("run", "INSERT INTO CALCULATION_RUNS ", "")):
+            seen.extend([what] if q.startswith(starts) and q.endswith(ends) else [])
+    monkeypatch.setattr(pact_withdrawal, "_withdrawn_lines", once)
+    event.listen(api, "before_cursor_execute", statement)
+    try:
+        r = _client().post("/calculate/run", headers=hdr)
+    finally:
+        event.remove(api, "before_cursor_execute", statement)
+    assert met and r.status_code == 200, r.text
+    assert seen == ["lock", "run", "lock", "run"]
 
 
 def test_every_table_the_seed_reads_for_own_data_references_the_organisation():
