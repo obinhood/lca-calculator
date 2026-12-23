@@ -166,7 +166,9 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
     differs, and that other PUT's value would stay in each column this one "did not
     change" — its URLs beside this one's secret, a configuration nobody submitted, under
     which a secret is sent to a token endpoint it was never given for. The last PUT to
-    write is the configuration, whole.
+    write is the configuration, whole. What a PUT answers is read back BEFORE it commits:
+    read after, in a new transaction, it was any PUT committed since — its version and
+    URLs shown as this one's.
     """
     client = _client(db, organisation_id, client_id)
     if client is None:
@@ -207,9 +209,11 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
     ep.updated_at = now
     for name in _REPLACED_ON_PUT:
         flag_modified(ep, name)                 # written whatever it was: see above
+    db.flush()
+    db.refresh(ep)                  # read back while this PUT's write still holds the row
+    view = recipient_view(client, ep)
     db.commit()
-    db.refresh(ep)
-    return {"ok": True, "recipient": recipient_view(client, ep)}
+    return {"ok": True, "recipient": view}
 
 
 # --- the decision, and its outbox row --------------------------------------------------

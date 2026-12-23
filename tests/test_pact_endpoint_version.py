@@ -191,6 +191,42 @@ def test_two_concurrent_puts_store_one_whole_configuration_never_a_mix(file_env)
     assert _rows(env)[0].id == row.id and _rows(env)[0].status == "delivered"
 
 
+def test_a_put_answers_with_the_configuration_it_stored_not_one_committed_after_it(
+        file_env):
+    """PUT A commits, and PUT B commits before A has read back what to answer. A read it
+    back in a NEW transaction, after its commit, so it answered B's version and URLs as
+    its own: two admins could each be told version 3, and A shown URLs it never sent. A
+    reads it back inside its own transaction, where its write still holds the row."""
+    env = file_env
+    assert _configure(env).status_code == 200                    # version 1
+    engine, maker = env["Session"].kw["bind"], env["Session"]
+    a_wrote, inner = [], []
+
+    def a_writes(conn, cursor, statement, params, context, many):
+        if statement.lstrip().upper().startswith("UPDATE PACT_RECIPIENT_ENDPOINTS"):
+            a_wrote.append(1)
+
+    def b_puts_once_a_has_committed(session):
+        if a_wrote and not inner:
+            inner.append("B is running")                         # B's commit must not recurse
+            inner[0] = _configure(env, events_url=B_EVENTS, token_url=B_TOKEN,
+                                  recipient_client_secret="b-secret")
+    event.listen(engine, "before_cursor_execute", a_writes)
+    event.listen(maker, "after_commit", b_puts_once_a_has_committed)
+    try:
+        a = _configure(env, recipient_client_secret="a-secret")
+    finally:
+        event.remove(maker, "after_commit", b_puts_once_a_has_committed)
+        event.remove(engine, "before_cursor_execute", a_writes)
+    (b,) = inner
+    assert a.status_code == 200 and b.status_code == 200, (a.text, b.text)
+    shown = [(r.json().get("config_version"), r.json()["events_url"],
+              r.json()["token_url"]) for r in (a, b)]
+    assert shown == [(2, EVENTS_URL, TOKEN_URL), (3, B_EVENTS, B_TOKEN)]
+    stored = _recipient(env)
+    assert (stored.get("config_version"), stored["events_url"]) == (3, B_EVENTS)
+
+
 def test_every_put_bumps_the_version_and_the_attempt_records_the_one_it_used(env):
     assert _recipient(env)["configured"] is False
     row = _queued(env)
