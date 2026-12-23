@@ -20,10 +20,17 @@ from tests.claims_util import (  # noqa: F401  (api, claims_template: fixtures)
 GAS_T = 10_000 * GAS_KG_PER_KWH / 1000              # 1.84 t per 10,000 kWh
 
 
-def _corrected_base(api, name, *, recompute=True):
+def _corrected_base(api, name, *, recompute=True, screen=False):
+    """With `screen`, every Scope 3 category of both years is declared, so C8.3's
+    crossing test has two significance sets to compare (nothing is significant in a
+    screen that measured none). Unscreened, that test is withheld and "no recalculation
+    is due" cannot be said."""
     o = api.org(name)
     fy25 = o.period("FY25", "2025-01-01", "2025-12-31")
     fy26 = o.period("FY26", "2026-01-01", "2026-12-31")
+    if screen:
+        o.screen(fy25)
+        o.screen(fy26)
     o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB")], "fy25.csv")
     o.upload([("2025-01-05", "gas", "", 10_000, "kWh", "GB")], "jan_bill.csv")
     o.upload([("2026-06-01", "gas", "", 10_000, "kWh", "GB")], "fy26.csv")
@@ -63,7 +70,7 @@ def test_sbti_v1_on_the_recomputed_base_is_the_control(api):
 
 
 def test_sbti_v2_c83_reports_the_base_year_scope_variation(api):
-    o, stale, fresh, cur = _corrected_base(api, "V2StaleBase")
+    o, stale, fresh, cur = _corrected_base(api, "V2StaleBase", screen=True)
     rc = o.get("/reports/sbti_v2", run_id=cur, base_run_id=stale)["recalculation"]
     assert rc["determinable"] is True, rc
     sv = [t for t in rc["triggers"] if t["trigger"] == "scope_variation"]
@@ -75,7 +82,7 @@ def test_sbti_v2_c83_reports_the_base_year_scope_variation(api):
 
 
 def test_sbti_v2_c83_on_the_recomputed_base_is_the_control(api):
-    o, stale, fresh, cur = _corrected_base(api, "V2FreshBase")
+    o, stale, fresh, cur = _corrected_base(api, "V2FreshBase", screen=True)
     rc = o.get("/reports/sbti_v2", run_id=cur, base_run_id=fresh)["recalculation"]
     assert rc["determinable"] is True, rc
     assert not [t for t in rc["triggers"] if t["trigger"] == "scope_variation"], rc
