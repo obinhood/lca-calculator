@@ -1,7 +1,8 @@
-"""How the SPA treats a credential that stops working.
+"""How the SPA treats a credential that stops working, and answers that arrive late.
 
-A 401 was interpreted by whichever page happened to catch it, and applied to whatever
-session was live when it ARRIVED, not the one it was sent for.
+Three defects shared one shape: a request's answer was applied to whatever session was
+live when it ARRIVED, not the one it was sent for, and a 401 was interpreted by whichever
+page happened to catch it.
 
 * A 401 said "the workspace no longer exists, create a new one" whatever the server said:
   a revoked, expired or suspended token was sent to make an empty tenant, cut off from
@@ -10,13 +11,14 @@ session was live when it ARRIVED, not the one it was sent for.
 * Only some pages signed out on a 401. Reads and three writes left the user signed in on
   a session the server had ended, so the review queue, the summary and Settings went on
   as if nothing had happened.
-* A late 401 for a credential the user had already left (a slow upload, say) signed out
-  the new one and erased its key, which is shown only once.
+* A write started under one credential set the NEXT credential's run, checklist and page
+  when it answered after a sign-out and sign-in, and a late 401 for the old credential
+  signed out the new one and erased its key, which is shown only once.
 
 The fix is one 401 handler in api.ts, registered by App, which acts only for the
-credential the request was SENT with and shows the server's own reason. These pins read
-the sources (the backend job has no node), and one test asks the real API what it says
-for an unknown key.
+credential the request was SENT with; and every callback App hands a page is bound to
+the credential of the render that made it. These pins read the sources (the backend job
+has no node), and one test asks the real API what it says for an unknown key.
 """
 import re
 
@@ -174,3 +176,29 @@ def test_the_unknown_key_wording_matches_what_the_api_answers(client):
     dead = client.get("/me", headers={"X-API-Key": tok.json()["api_key"]})
     assert dead.status_code == 401
     assert dead.json().get("detail") != m.group(1)
+
+
+# --- what App hands a page belongs to one credential ------------------------------------
+
+def test_every_callback_app_hands_a_page_is_bound_to_its_credential():
+    app = source("App.tsx")
+    scoped = flat(definition(app, "scoped"))
+    assert "if (credKey(liveCred.current) === mine) f(...a);" in scoped, scoped
+    assert "const mine = credKey(settings);" in app
+    bound = set(re.findall(r"const (\w+) = scoped\(", app))
+    content = app[app.index('<div className="content">'):]
+    props = re.findall(r"\b(go|on[A-Z]\w*)=\{", content)
+    assert props, "no page callbacks found"
+    for prop in sorted(set(props)):
+        for m in re.finditer(r"\b" + prop + r"=\{", content):
+            value = content[m.end():m.end() + 80]
+            assert value.startswith("scoped(") or re.match(r"(\w+)\}", value) and \
+                re.match(r"(\w+)\}", value).group(1) in bound, (prop, value)
+
+
+def test_a_new_key_is_a_new_session():
+    """The previous session's sign-out notice and page are not the next one's: a key
+    saved over another (or over none) clears the notice and opens Get started."""
+    update = flat(definition(source("App.tsx"), "update"))
+    assert re.search(r"if \(s\.apiKey && s\.apiKey !== liveCred\.current\.apiKey\) "
+                     r"\{ setNotice\(null\); setPage\(\"home\"\); \}", update), update

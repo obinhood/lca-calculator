@@ -87,7 +87,12 @@ export default function App() {
   const bump = () => setVersion((v) => v + 1);
   // Uses only the ref and state setters, so a closure from any render does the same thing.
   const adopt = (s: Settings) => { liveCred.current = s; saveSettings(s); setSettings(s); };
-  const update = (s: Settings) => adopt(s);
+  const update = (s: Settings) => {
+    // A NEW key is a new session: the previous one's notice (why it ended) and page are
+    // not this one's. A base-URL edit, or signing out, keeps the page it is on.
+    if (s.apiKey && s.apiKey !== liveCred.current.apiKey) { setNotice(null); setPage("home"); }
+    adopt(s);
+  };
 
   useEffect(() => {
     const onHash = () => setView(viewFromHash());
@@ -201,6 +206,18 @@ export default function App() {
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
 
+  // Every callback App hands a page belongs to the credential of the render that made it.
+  // A page can call one long after: a calculation or an upload answers seconds later, and
+  // by then the user may have signed out and into another workspace. Such a call is the
+  // previous credential's, and must not set the next one's run, checklist or page.
+  const mine = credKey(settings);
+  const scoped = <A extends unknown[]>(f: (...a: A) => void) => (...a: A) => {
+    if (credKey(liveCred.current) === mine) f(...a);
+  };
+  const go = scoped(setPage);
+  const selectRun = scoped(setRunId);
+  const changed = scoped(bump);
+
   if (!settings.apiKey) {
     // A dead key drops the user straight onto the auth screen with the reason, rather
     // than onto the marketing page, where the explanation would have nowhere to live.
@@ -268,31 +285,32 @@ export default function App() {
 
         <div className="content">
           {page === "home" && (
-            <Home settings={settings} go={setPage} version={version}
+            <Home settings={settings} go={go} version={version}
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
-                  onChanged={() => { setHasData(true); setHasRun(true); bump(); }}
-                  onSelectRun={setRunId} access={access} />
+                  onChanged={scoped(() => { setHasData(true); setHasRun(true); bump(); })}
+                  onSelectRun={selectRun} access={access} />
           )}
           {page === "data" && (
-            <Upload settings={settings} go={setPage} access={access}
-                    onChanged={() => { setHasData(true); bump(); }} />
+            <Upload settings={settings} go={go} access={access}
+                    onChanged={scoped(() => { setHasData(true); bump(); })} />
           )}
           {page === "review" && (
-            <Review settings={settings} version={version} onChanged={bump} access={access} />
+            <Review settings={settings} version={version} onChanged={changed} access={access} />
           )}
           {page === "crosswalks" && (
             <Crosswalks settings={settings} version={version} />
           )}
           {page === "footprint" && (
-            <Dashboard settings={settings} runId={runId} onSelectRun={setRunId} version={version}
-                       onChanged={() => { setHasRun(true); bump(); }} go={setPage}
+            <Dashboard settings={settings} runId={runId} onSelectRun={selectRun} version={version}
+                       onChanged={scoped(() => { setHasRun(true); bump(); })} go={go}
                        access={access} />
           )}
           {page === "audit" && <Lineage settings={settings} runId={runId} version={version} />}
-          {page === "obligations" && <Obligations settings={settings} go={setPage} version={version} />}
-          {page === "reports" && <Reports settings={settings} runId={runId} go={setPage} hasRun={hasRun} />}
+          {page === "obligations" && <Obligations settings={settings} go={go} version={version} />}
+          {page === "reports" && <Reports settings={settings} runId={runId} go={go} hasRun={hasRun} />}
           {page === "settings" && (
-            <SettingsPage settings={settings} onChange={update} onSaved={bump} access={access} />
+            <SettingsPage settings={settings} onChange={scoped(update)} onSaved={changed}
+                          access={access} />
           )}
         </div>
       </div>
