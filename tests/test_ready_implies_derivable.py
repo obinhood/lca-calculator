@@ -83,11 +83,16 @@ _PARAMS = {
     "intensity_denominator_unit": "revenue_musd",
     "intensity_denominator_period_days": 365,
     "net_revenue_millions": 1.0,
+    "revenue_period_days": 365,
     "revenue_currency": "EUR",
     "assurance_level": "limited",
     "current_year": 2025,
     "as_of": "2025-12-31",
     "credits_as_of": "2025-12-31",
+    # Required by the CBAM and EU Taxonomy routes, whose declaration every builder now
+    # reads its inputs with; the builders used to default to these same two years.
+    "year": 2026,
+    "reporting_year": 2025,
 }
 
 # Builders that cannot be reached from a run alone: they report on an object this gate
@@ -96,6 +101,9 @@ _PARAMS = {
 # starts or stops raising — so this set cannot quietly absorb a renderer that broke.
 _NEEDS_ANOTHER_OBJECT = {
     "lca": "assessment_id",     # a product assessment, not an organisational run
+    "epd": "assessment_id",     # likewise: their routes cannot be asked without one, and
+    "rics": "assessment_id",    # the builders used to render an "assessment not found"
+    "pef": "assessment_id",     # payload for the id they were never given
     "sbti": "target_id",        # a specific emissions target
 }
 

@@ -78,7 +78,11 @@ try {
                    () => api.exportReport(s, fw.key, { format, ...rq.export }, rq.json));
       }
     }
-    out.push({ key: fw.key, params: fw.params.map((p) => p.name), vals, calls });
+    // `choices`: the inputs the form offers as a fixed choice (a select), with the choices.
+    const choices = Object.fromEntries(fw.params.filter((p) => p.options)
+                                         .map((p) => [p.name, p.options]));
+    out.push({ key: fw.key, path: fw.path, params: fw.params.map((p) => p.name), choices,
+               vals, calls });
   }
   process.stdout.write(JSON.stringify(out));
 } finally {
