@@ -1644,8 +1644,8 @@ class GranularCertificate(Base):
     check: a certificate carries the ONE period it was retired against, and the
     matcher will not consider a certificate retired against a different period.
     (issuer, certificate_ref) is globally unique so the same certificate cannot be
-    loaded twice under two ids and matched twice: stored stripped, and the issuer
-    compared without case (services.hourly_certificate_register).
+    loaded twice under two ids and matched twice: stored stripped and composed (NFC), and
+    the issuer compared without case (services.hourly_certificate_register).
 
     `kg_co2e_per_kwh` is usually 0 for renewables but is stored rather than
     assumed — a carbon-free-energy claim covering nuclear or biomass is not

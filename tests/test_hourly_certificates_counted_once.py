@@ -21,6 +21,7 @@ Every expected figure is worked by hand in the test. The races are in
 test_hourly_certificate_races.py, the migration in test_hourly_certificates_migration.py.
 """
 import io
+import unicodedata
 from types import SimpleNamespace
 
 import pytest
@@ -160,6 +161,37 @@ def test_an_identity_is_stored_stripped_and_a_reference_keeps_its_case(env):
     assert cert(env, env.a, "EnergyTagCo", "gc-0001").status_code == 200
     assert sql(env, "SELECT issuer, certificate_ref FROM granular_certificates ORDER BY id") \
         == [("EnergyTagCo", "GC-0001"), ("EnergyTagCo", "gc-0001")]
+
+
+def test_one_certificate_is_one_row_however_its_accents_are_encoded(env):
+    """'É' is one code point (U+00C9), or 'E' and a combining acute (U+0301), as text
+    from macOS often comes: canonically equivalent, the same text by Unicode's own
+    definition (UAX #15), shown alike. Both were stored, and both matched."""
+    nfc = "\u00c9lectricit\u00e9 Registry"
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfd != nfc and len(nfd) == len(nfc) + 2
+    a_day, b_day = the_day(env, env.a), the_day(env, env.b)
+    first = cert(env, env.a, nfc, "GO-77")
+    assert first.status_code == 200, first.text
+    r = cert(env, env.b, nfd, "GO-77")
+    assert r.status_code == 409, r.text
+    assert "already registered, by another organisation" in r.json()["detail"], r.text
+    r = cert(env, env.a, nfd, "GO-77")
+    assert r.status_code == 409, r.text
+    assert f"already registered (id {first.json()['id']}, stored as {nfc}/GO-77)" \
+        in r.json()["detail"], r.text
+    # A's one certificate is matched once, by A; B matches nothing: 2,600 x 0.3 = 780.0.
+    assert figures(report(env, env.a, a_day)) == ONE_CERTIFICATE
+    assert figures(report(env, env.b, b_day)) == (0.0, 0.0, 780.0)
+    # Stored composed however it was typed, the reference too.
+    ref = "GO-\u00c91"
+    made = cert(env, env.b, nfd, unicodedata.normalize("NFD", ref))
+    assert made.status_code == 200, made.text
+    assert (made.json()["issuer"], made.json()["certificate_ref"]) == (nfc, ref)
+    assert cert(env, env.a, nfc, ref).status_code == 409
+    assert sql(env, "SELECT organisation_id, issuer, certificate_ref FROM "
+                    "granular_certificates ORDER BY id") == [
+        (env.a_id, nfc, "GO-77"), (env.b_id, nfc, ref)]
 
 
 @pytest.mark.parametrize("issuer,ref,blamed", [

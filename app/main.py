@@ -4919,9 +4919,9 @@ def create_granular_certificate(
     UTC, two hours late — and the window's SQL check compared the strings, not the
     instants. A window off the hour is accepted (sub-hourly certificates exist) and
     apportioned at an even rate over the time it covers; one longer than a day is 422
-    (a market instrument's). Issuer and reference are stored stripped, and the issuer
-    compared without case: one certificate is one row however it is spelled, across
-    organisations (services.hourly_certificate_register, services.hourly_bounds).
+    (a market instrument's). Issuer and reference are stored stripped and composed
+    (NFC), the issuer compared without case: one certificate is one row however it is
+    spelled, across organisations (services.hourly_certificate_register, hourly_bounds).
     """
     from .services import hourly_certificate_register as certificates
     from .services.calc import _utcnow_iso

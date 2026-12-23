@@ -14,7 +14,8 @@ refuse a blank one (services.hourly_certificate_register). This revision makes t
 already stored hold to the same rule:
 
 granular_certificates
-    issuer and certificate_ref stripped of surrounding whitespace (str.strip) and
+    issuer and certificate_ref composed (Unicode NFC: 'É' stored as one code point or as
+    'E' and a combining accent is one text) and stripped of surrounding whitespace, and
     grid_region stripped and upper case, as the writer now stores them; then
     uq_gc_issuer_lower_ref, UNIQUE (lower(issuer), certificate_ref). uq_gc_issuer_ref
     stays: the new index implies it, and dropping a table constraint rebuilds the table
@@ -53,6 +54,7 @@ every withdrawal record (the earlier schema has no place for one), and restores 
 this upgrade removed and no spelling it normalised.
 """
 import logging
+import unicodedata
 from datetime import datetime, timezone
 from typing import Sequence, Union
 
@@ -80,8 +82,10 @@ def _region(value) -> str:
     return (value or "").strip().upper()
 
 
-def _strip(value) -> str:
-    return (value or "").strip()
+def _identity(value) -> str:
+    """An issuer or reference as the writer stores it (hourly_certificate_register.
+    identity_part): composed, then stripped."""
+    return unicodedata.normalize("NFC", value or "").strip()
 
 
 def _ids(rows) -> str:
@@ -135,8 +139,9 @@ def _certificates(bind) -> None:
     rows = list(bind.execute(sa.text(
         f"SELECT {', '.join(_CERT_COLUMNS)} FROM granular_certificates")))
     lower = {v: bind.execute(sa.text("SELECT lower(:v)"), {"v": v}).scalar()
-             for v in {_strip(r.issuer) for r in rows}}
-    groups = _groups(rows, lambda r: (lower[_strip(r.issuer)], _strip(r.certificate_ref)))
+             for v in {_identity(r.issuer) for r in rows}}
+    groups = _groups(rows, lambda r: (lower[_identity(r.issuer)],
+                                      _identity(r.certificate_ref)))
     now = datetime.now(timezone.utc).isoformat()
     insert = sa.text(
         f"INSERT INTO {WITHDRAWALS} (organisation_id, certificate_id, issuer, "
@@ -168,7 +173,8 @@ def _certificates(bind) -> None:
     update = sa.text("UPDATE granular_certificates SET issuer = :i, certificate_ref = :c, "
                      "grid_region = :g WHERE id = :id")
     for kept, *_ in groups.values():
-        norm = (_strip(kept.issuer), _strip(kept.certificate_ref), _region(kept.grid_region))
+        norm = (_identity(kept.issuer), _identity(kept.certificate_ref),
+                _region(kept.grid_region))
         if norm != (kept.issuer, kept.certificate_ref, kept.grid_region):
             bind.execute(update, {"i": norm[0], "c": norm[1], "g": norm[2], "id": kept.id})
     op.create_index(CERT_INDEX, 'granular_certificates',
@@ -185,9 +191,9 @@ def _certificates(bind) -> None:
                 + f") duplicated id {k.id} (organisation {k.organisation_id})"
                 for r, k in copies))
     blank = [kept for kept, *_ in groups.values()
-             if not _strip(kept.issuer) or not _strip(kept.certificate_ref)
+             if not _identity(kept.issuer) or not _identity(kept.certificate_ref)
              or not _region(kept.grid_region)
-             or not (_strip(kept.issuer) + _strip(kept.certificate_ref)).isprintable()]
+             or not (_identity(kept.issuer) + _identity(kept.certificate_ref)).isprintable()]
     if blank:
         log.warning(
             "granular_certificates: %d certificate(s) with a blank issuer, reference or "

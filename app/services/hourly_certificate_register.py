@@ -7,8 +7,12 @@ the market-based figure. So the register makes sure each is counted once.
 ONE CERTIFICATE, ONE ROW
 (issuer, certificate_ref) was unique as typed, so 'EnergyTagCo'/'GC-0001',
 'EnergyTagCo '/'GC-0001' and 'energytagco'/'GC-0001' were three certificates, each
-matched: one organisation's CFE score doubled. Both parts are now stripped, and a blank
-one, or one holding a character that does not print, is refused. The issuer is compared
+matched: one organisation's CFE score doubled. Both parts are now stripped and composed
+(Unicode NFC: 'É' sent as one code point, or as 'E' and a combining accent as text from
+macOS often is, is one text by Unicode's own definition, canonical equivalence, UAX #15),
+and a blank one, or one holding a character that does not print, is refused. NFC, not
+NFKC: compatibility folding would read a fullwidth or superscript character as another,
+and could merge two references that differ. The issuer is compared
 without case: it names a registry or issuing body, and no registry tells two issuers
 apart by case. The reference keeps its case: no registry rule says references are
 case-insensitive (EnergyTag's scheme standard asks only that each certificate carry a
@@ -40,6 +44,7 @@ at the database's refusal alike.
 """
 import logging
 import math
+import unicodedata
 from datetime import timedelta
 from typing import Optional
 
@@ -71,10 +76,11 @@ class Refused(Exception):
 # --- what may be stored -------------------------------------------------------------
 
 def identity_part(value: Optional[str], name: str) -> str:
-    """One part of a certificate's identity as it is stored and compared: stripped, and
-    refused blank or holding a character that does not print (str.isprintable: a control
-    or format character, or a space other than U+0020, such as a no-break space)."""
-    v = (value or "").strip()
+    """One part of a certificate's identity as it is stored and compared: composed
+    (NFC) and stripped, and refused blank or holding a character that does not print
+    (str.isprintable: a control or format character, or a space other than U+0020, such
+    as a no-break space)."""
+    v = unicodedata.normalize("NFC", value or "").strip()
     if not v:
         raise Refused(400, f"{name} must not be blank: a certificate is known by its "
                            f"issuer and reference")
@@ -155,8 +161,8 @@ def _already(held: GranularCertificate, organisation_id: int, issuer: str, ref: 
         return Refused(409, (
             f"certificate {issuer}/{ref} is already registered{when} (id {held.id}, "
             f"stored as {held.issuer}/{held.certificate_ref}): one certificate is counted "
-            f"once. The issuer is compared without case or surrounding spaces, the "
-            f"reference without surrounding spaces. {then}"))
+            f"once. Both are compared without surrounding spaces and however their accents "
+            f"are encoded (Unicode NFC), the issuer without case too. {then}"))
     return Refused(409, (
         f"certificate {issuer}/{ref} is already registered{when}, by another "
         f"organisation: one certificate is counted once, by the one organisation that "
