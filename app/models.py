@@ -1687,10 +1687,6 @@ class HourlyLoad(Base):
     matched (load 0, matched 0) would inflate every score toward 100%, and an unmetered
     hour's consumption is unknown, not zero. A meter that drew nothing in an hour is
     recorded with an explicit 0 kWh row: a zero is a statement, a missing row is not.
-
-    One row per meter-hour. The unique key treats a NULL entity as distinct, on SQLite
-    and PostgreSQL alike, so the second index, on (organisation, metering point, hour)
-    where entity_id IS NULL, is what refuses a second row for a meter with no entity.
     """
     __tablename__ = "hourly_loads"
     __table_args__ = (
