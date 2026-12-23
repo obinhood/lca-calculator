@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 from ..database import one_transaction, savepoint
 from ..models import (
     ReportingPeriod, HourlyLoad, GranularCertificate, HourlyGridIntensity,
-    ActivityRecord, Scope3CategoryDeclaration,
+    ActivityRecord, Scope3CategoryDeclaration, Organisation,
 )
 
 log = logging.getLogger("app.demo_seed")
@@ -391,10 +391,29 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
             failed_step=step) from exc
 
 
+def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
+    """Waits until no other load of the sample into this organisation is unfinished.
+
+    Two clicks of 'Load sample data' overlap (two tabs, a page changed mid-load, a
+    retrying client). On PostgreSQL under READ COMMITTED, its default (the engine sets
+    no other), the second's count could not see the first's uncommitted activities, so
+    it wrote the sample again, then found the hourly day the first had committed by
+    then, so nothing collided: the sample twice, under two 200s. This row lock, taken
+    before anything is read, makes the second wait for the first to commit or roll
+    back, and every later statement reads what it committed. FOR NO KEY UPDATE, not FOR
+    UPDATE: each row inserted for the organisation takes FOR KEY SHARE on it, left free.
+    SQLite renders no clause and needs none: `one_transaction`'s BEGIN IMMEDIATE already
+    makes a second writer wait for the first.
+    """
+    db.query(Organisation.id).filter(Organisation.id == organisation_id) \
+        .with_for_update(key_share=True).one()
+
+
 def _load(db: Session, organisation_id: int, activities) -> dict:
     from . import calc
     from .resolver import auto_map_activity
     with _step("the sample activities"):
+        _one_load_at_a_time(db, organisation_id)
         existing = db.query(ActivityRecord).filter(
             ActivityRecord.organisation_id == organisation_id).count()
         seeded = 0
