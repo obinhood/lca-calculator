@@ -6105,6 +6105,7 @@ def list_factors(request: Request, org: Organisation = Depends(current_org),
 # Everything here is organisation-scoped through `current_org`, and the list endpoints get
 # their scoping from ONE factory below rather than each handler remembering it.
 
+from .services import finite_values as _finite_values
 from .services import lifecycle as _lifecycle
 from .services.calc import _utcnow_iso as _lc_now
 
@@ -6138,7 +6139,9 @@ def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
     page = _lifecycle.paginate(q, limit, offset)
     cols = model.__table__.columns
     return {
-        "items": [{**_lifecycle.safe_row({c.name: getattr(r, c.name) for c in cols}),
+        # A stored infinity or NaN is null with the reason (services/finite_values).
+        "items": [{**_finite_values.listed(
+                       _lifecycle.safe_row({c.name: getattr(r, c.name) for c in cols})),
                    **(derived(r) if derived is not None else {})}
                   for r in page["rows"]],
         "total_matched": page["total_matched"],

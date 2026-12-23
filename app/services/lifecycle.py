@@ -1167,6 +1167,17 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         notes.append(
             f"assurance_engagements: {unrecorded} engagement(s) have an assuror access "
             "grant whose access_granted_actor is NULL. " + GRANTED_BY_UNKNOWN_REASON)
+    # A stored infinity or NaN would make the whole export a 500 (services/finite_values).
+    from .finite_values import exported_note, finite_row
+
+    def carried(name, row):
+        clean, non_finite = finite_row(row)
+        if non_finite:
+            notes.append(exported_note(name, row.get("id"), non_finite))
+        return clean
+    for name in list(data):
+        data[name] = [carried(name, row) for row in data[name]]
+    org_row = carried("organisations", org_row) if org_row is not None else None
     if withheld:
         notes.append(
             "This export is PARTIAL. The credential that requested it may not administer "

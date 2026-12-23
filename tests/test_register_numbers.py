@@ -1,4 +1,5 @@
-"""POST /removals, /targets and /credits store only numbers a statement can use.
+"""POST /removals, /targets and /credits store only numbers a statement can use, and a value
+stored before that rule was kept is read back as null with the reason, never as a 500.
 
 `uncertainty_pct=inf` was stored, and from then on GET /removals and the tenant export
 were 500s (JSON carries no infinity); a buffer of -300% and a durability of -1,000 years
@@ -20,7 +21,7 @@ from datetime import datetime, timezone
 import pytest
 
 from tests.credit_register_util import (  # noqa: F401  (api and its template are fixtures)
-    api, credit, inventory, message, org, register_template, removal, report, run)
+    api, credit, inventory, message, org, register_template, removal, report, run, sql)
 
 YEAR = datetime.now(timezone.utc).year
 REMOVAL = {"removal_category": "technological", "method": "dac", "scope": "1",
@@ -123,3 +124,29 @@ def test_a_removal_as_of_date_is_one_day_written_yyyy_mm_dd_and_is_counted_in_it
     rep = report(api, a, "removals", run_id=run(api, a, period))
     assert rep["inventory_removals_kg"] == 5000.0                    # 5.0 t x 1000
 
+
+def test_a_stored_infinity_is_read_back_as_null_with_the_reason(api):
+    """SQLite keeps an infinity (and stores a NaN as NULL); PostgreSQL keeps both."""
+    a = org(api, "Alpha")
+    rec = removal(api, a, uncertainty_pct=5.0, buffer_pct=10.0)
+    sql(api, "UPDATE removal_records SET uncertainty_pct = ?, buffer_pct = ? WHERE id = ?",
+        (float("inf"), float("-inf"), rec["id"]))
+    r = api.c.get("/removals", headers=a)
+    assert r.status_code == 200, r.text[:200]
+    item = r.json()["items"][0]
+    assert (item["uncertainty_pct"], item["buffer_pct"]) == (None, None)
+    reasons = item.get("null_reasons") or {}
+    assert sorted(reasons) == ["buffer_pct", "uncertainty_pct"], item
+    assert "inf" in reasons["uncertainty_pct"] and "-inf" in reasons["buffer_pct"]
+    exported = api.c.get("/organisations/export", headers=a)
+    assert exported.status_code == 200, exported.text[:200]
+    body = exported.json()
+    row = body["data"]["removal_records"][0]
+    assert (row["uncertainty_pct"], row["buffer_pct"]) == (None, None)
+    said = [n for n in body["notes"] if "removal_records" in n and f"id {rec['id']}" in n]
+    assert said and "uncertainty_pct" in said[0] and "buffer_pct" in said[0], body["notes"]
+    # The control: a finite value is served as it is stored.
+    sql(api, "UPDATE removal_records SET uncertainty_pct = 7.5, buffer_pct = NULL")
+    item = api.c.get("/removals", headers=a).json()["items"][0]
+    assert (item["uncertainty_pct"], item["buffer_pct"], item.get("null_reasons")) == (
+        7.5, None, None)
