@@ -80,8 +80,11 @@ def test_org_names_are_not_credentials(env):
 def test_cross_tenant_run_id_is_blocked_over_http(env):
     client, hdr_a, _, run_b_id = env
     r = client.get("/results/summary", params={"run_id": run_b_id}, headers=hdr_a)
-    assert r.status_code == 200
-    assert r.json()["run"] is None        # B's run is invisible to A
+    # B's run is invisible to A, and is answered as one that does not exist: a 404, not
+    # a 200 saying A has no run (tests/test_tenant_id_reads_404.py covers every report).
+    assert r.status_code == 404
+    assert r.json()["detail"] == "run not found for this organisation"
+    assert "total_co2e" not in r.json()
 
 
 def test_owner_can_read_own_run(env):

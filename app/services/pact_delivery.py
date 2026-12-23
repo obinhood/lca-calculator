@@ -64,9 +64,11 @@ CLASSIFICATION (an HTTP status at the token or event stage)
                               revoked after the decision must not receive its answer.
   no endpoint, no usable key,
   undecryptable secret,
-  refused destination         configuration -> `undeliverable`. Nothing is sent: not
-                              without the credential the recipient requires, and not
-                              to an address the SSRF guard refused.
+  refused destination, a host
+  that is no valid DNS name   configuration -> `undeliverable`. Nothing is sent: not
+                              without the credential the recipient requires, not to an
+                              address the SSRF guard refused, and not to a name that can
+                              never resolve (a URL saved before PUT refused such hosts).
 
 A retryable failure on attempt MAX_ATTEMPTS makes the row `dead`. `failed`, `dead` and
 `undeliverable` are the dead-letter queue, read by a tenant admin at GET /pact/outbox;

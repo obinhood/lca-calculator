@@ -194,14 +194,17 @@ def test_staleness_detects_remap_without_count_change(db):
 
 
 def test_cross_tenant_run_id_is_blocked(db):
-    """OrgA must not be able to read OrgB's run by id (IDOR)."""
+    """OrgA must not be able to read OrgB's run by id (IDOR) — and is refused exactly as
+    for an id that exists nowhere: never B's figures, and never a "no run yet" zero."""
     orgA, orgB = _org(db, "A"), _org(db, "B")
     f = _seed_electricity_factor(db)
     _activity(db, orgB.id, f.id, quantity=9999, unit="kWh")
     run_b = compute_co2e(db, orgB.id)
-    s = summary(db, organisation_id=orgA.id, run_id=run_b.id)
-    assert s["run"] is None
-    assert s["total_co2e"] == 0.0
+    for run_id in (run_b.id, run_b.id + 1000):      # B's run, and one that exists nowhere
+        with pytest.raises(LookupError) as refused:
+            summary(db, organisation_id=orgA.id, run_id=run_id)
+        assert type(refused.value).__name__ == "RunNotFound"
+    assert summary(db, organisation_id=orgB.id, run_id=run_b.id)["run"]["id"] == run_b.id
 
 
 def test_exclusions_are_surfaced(db):

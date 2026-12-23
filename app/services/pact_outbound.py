@@ -40,6 +40,11 @@ delivery of that SAME answer (same CloudEvents id, same bytes) with a fresh retr
 and a fresh 72-hour window. So a 200 always means an answer is queued or was delivered:
 never "acknowledged, and nothing will ever be sent".
 
+A resend is checked first, like any event (`pact_host.validate_event`): one that fails a
+check is refused with 400 and re-arms nothing, even if its request was accepted before the
+check existed. Section 5.8 makes an invalid event a 4xx, and no request data is kept to
+tell it from a new malformed event under that id. Corrected, the resend re-arms as usual.
+
 ABANDONED AFTER 72 HOURS
 ------------------------
 Section 5.8 says a data owner SHOULD abandon an event 72 hours after it was triggered.
@@ -269,8 +274,14 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
         return _tell_current(db, organisation_id, client.id, _answered_ids(prior),
                              source) or out
 
+    try:
+        # validate_event has refused a malformed filter already; this keeps the refusal
+        # (nothing written) true for whatever this is handed.
+        filters = request_filters(event.get("data") or {})
+    except ValueError as exc:
+        return _refuse("BadRequest", str(exc))
     page = list_footprints(db, organisation_id, limit=MAX_CALLBACK_FOOTPRINTS, offset=0,
-                           **request_filters(event.get("data") or {}))
+                           **filters)
     if page["total_matched"] > MAX_CALLBACK_FOOTPRINTS:
         return _refuse(
             "BadRequest",
