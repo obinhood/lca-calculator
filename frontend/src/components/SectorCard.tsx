@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Access, api, readOnly, Settings } from "../api";
 import { ReadOnlyNote } from "./RefusalNotice";
 
@@ -48,11 +48,17 @@ export default function SectorCard({ settings, onSaved, access }:
   const [profileRead, setProfileRead] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
   const [profileAsk, setProfileAsk] = useState(0);
+  // The current save. A save that answers after the credential it was made with was left
+  // (this card sits on the page where the base URL is edited) is that credential's
+  // business: it must not say "Saved" under the one now shown.
+  const saveAsk = useRef(0);
 
   useEffect(() => {
     // This card sits on the page where the base URL is edited, so an answer from a URL
     // (or a key) already left behind must not fill the form for the current one.
     let live = true;
+    saveAsk.current += 1;
+    setSaved(null); setErr(null); setBusy(false);
     setProfileRead(false); setProfileError(null);
     api.sectors(settings).then((c) => { if (live) setCat(c); })
       .catch((e) => { if (live) setErr(String(e.message || e)); });
@@ -81,6 +87,7 @@ export default function SectorCard({ settings, onSaved, access }:
     set(list.includes(key) ? list.filter((x) => x !== key) : [...list, key]);
 
   const save = async () => {
+    const mine = ++saveAsk.current;
     setBusy(true); setErr(null);
     try {
       // Only send what was actually filled in — an untouched field must stay absent
@@ -100,12 +107,13 @@ export default function SectorCard({ settings, onSaved, access }:
       if (touchedMkt) p.listed_markets = mkt.join(",");
       if (!Object.keys(p).length) { setErr("Nothing to save yet."); return; }
       const r = await api.setProfile(settings, p);
+      if (mine !== saveAsk.current) return;
       setSaved(r.sector_label || "Profile saved");
       onSaved?.();
     } catch (e: any) {
-      setErr(String(e.message || e));
+      if (mine === saveAsk.current) setErr(String(e.message || e));
     } finally {
-      setBusy(false);
+      if (mine === saveAsk.current) setBusy(false);
     }
   };
 

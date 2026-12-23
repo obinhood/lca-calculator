@@ -269,6 +269,18 @@ export default function App() {
     if (Object.values(readErrors).some(Boolean)) reread();
   };
 
+  // Which run the pages show. A click whose answer picks a run (a calculation, the sample
+  // data) claims the pick when it is made, and a later claim, or a run picked by hand,
+  // supersedes it. Without this, a calculation that answered after the user had picked
+  // another run replaced that pick, and of two calculations the one answering last won.
+  const runPicks = useRef(0);
+  const claimRun = () => ++runPicks.current;
+  const pickRun = (id?: number, claim?: number) => {
+    if (claim === undefined) runPicks.current += 1;
+    else if (claim !== runPicks.current) return;
+    setRunId(id);
+  };
+
   // Every callback App hands a page belongs to the credential of the render that made it.
   // A page can call one long after: a calculation or an upload answers seconds later, and
   // by then the user may have signed out and into another workspace. Such a call is the
@@ -278,7 +290,7 @@ export default function App() {
     if (credKey(liveCred.current) === mine) f(...a);
   };
   const go = scoped(openPage);
-  const selectRun = scoped(setRunId);
+  const selectRun = scoped(pickRun);
   const changed = scoped(bump);
   const checkAgain = scoped(recheck);
 
@@ -357,7 +369,8 @@ export default function App() {
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
                   readErrors={readErrors}
                   onChanged={scoped(() => { setHasData(true); setHasRun(true); bump(); })}
-                  onSelectRun={selectRun} reached={reached} access={access} meError={meError} />
+                  onSelectRun={selectRun} claimRun={claimRun} reached={reached} access={access}
+                  meError={meError} />
           )}
           {page === "data" && (
             <Upload settings={settings} go={go} access={access}
@@ -371,7 +384,8 @@ export default function App() {
                         onRecheck={checkAgain} />
           )}
           {page === "footprint" && (
-            <Dashboard settings={settings} runId={runId} onSelectRun={selectRun} version={version}
+            <Dashboard settings={settings} runId={runId} onSelectRun={selectRun}
+                       claimRun={claimRun} version={version}
                        onChanged={scoped(() => { setHasRun(true); bump(); })} go={go}
                        access={access} />
           )}

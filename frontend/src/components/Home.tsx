@@ -14,11 +14,12 @@ const unknown = (what: string, why?: string) =>
 // plus a snapshot once there is a footprint. `hasData`, `hasRun` and `reviewCount` are
 // App's reads: null until each answers, and while it has failed (`readErrors` says why).
 export default function Home({ settings, go, version, hasData, hasRun, reviewCount,
-                              readErrors, onChanged, onSelectRun, reached, access,
+                              readErrors, onChanged, onSelectRun, claimRun, reached, access,
                               meError }: {
   settings: Settings; go: (p: Page) => void; version: number;
   hasData: boolean | null; hasRun: boolean | null; reviewCount: number | null;
-  readErrors: ReadErrors; onChanged: () => void; onSelectRun: (id?: number) => void;
+  readErrors: ReadErrors; onChanged: () => void;
+  onSelectRun: (id?: number, claim?: number) => void; claimRun: () => number;
   reached: boolean; access: Access | null; meError: string | null;
 }) {
   const ro = readOnly(access);
@@ -35,9 +36,12 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
   }, [settings.apiKey, settings.baseUrl, version, hasRun]);
 
   // A 401 is App's (it signs out, with the server's reason); anything else is shown here.
+  // The sample data's run is picked when it answers, unless the user picked another since
+  // (App's `claimRun`).
   const loadDemo = async () => {
     setSeeding(true); setError(null);
-    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
+    const claim = claimRun();
+    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id, claim); onChanged(); }
     catch (e: any) { setError(e.message); }
     setSeeding(false);
   };

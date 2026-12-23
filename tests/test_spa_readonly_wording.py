@@ -214,9 +214,11 @@ def test_footprint_lists_the_reporting_periods_to_a_reader():
                   r"\(<> Reporting periods: <ul[^>]*> "
                   r"\{periods\.map\(\(p\) => <li key=\{p\.id\}>\{periodLine\(p\)\}</li>\)\}", dash)
     assert m, "a read-only credential is shown no reporting periods"
-    # Only a successful read can say there are none.
+    # Only a successful read can say there are none (and only the newest one's answer is
+    # kept: tests/test_spa_late_answers.py).
     reads = [c for c in re.findall(r"setPeriodsRead\(true\)", dash)]
-    assert len(reads) == 1 and "if (live) { setPeriods(r.items); setPeriodsRead(true); }" in dash
+    assert len(reads) == 1 and "if (live) takePeriods(ask, r.items);" in dash
+    assert "if (ask !== periodsAsk.current) return; setPeriods(items); setPeriodsRead(true);" in dash
 
 
 def test_footprint_promises_no_more_runs_than_its_picker_lists():

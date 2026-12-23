@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
 import type { Page } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
@@ -23,10 +23,10 @@ const periodLine = (p: ReportingPeriod) =>
   + (p.frozen ? "frozen" : "open");
 
 // A 401 anywhere on this page is App's (it signs out, with the server's reason).
-export default function Dashboard({ settings, runId, onSelectRun, version, onChanged, go,
-                                   access }: {
-  settings: Settings; runId?: number; onSelectRun: (id?: number) => void;
-  version: number; onChanged: () => void; go: (p: Page) => void;
+export default function Dashboard({ settings, runId, onSelectRun, claimRun, version,
+                                   onChanged, go, access }: {
+  settings: Settings; runId?: number; onSelectRun: (id?: number, claim?: number) => void;
+  claimRun: () => number; version: number; onChanged: () => void; go: (p: Page) => void;
   access: Access | null;
 }) {
   const ro = readOnly(access);
@@ -54,10 +54,24 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const [newPeriod, setNewPeriod] = useState<{ label: string; start: string; end: string }
     | null>(null);
   const [creating, setCreating] = useState(false);
+  // Every read of the periods takes a number, and only the newest one's answer is kept.
+  // The page's first read could answer after the read a new period made, and replaced
+  // the list with one that did not have the new period.
+  const periodsAsk = useRef(0);
+  const takePeriods = (ask: number, items: ReportingPeriod[]) => {
+    if (ask !== periodsAsk.current) return;
+    setPeriods(items); setPeriodsRead(true);
+  };
+  // How often the user has changed the period choice: a new period is chosen for them
+  // only if they did not choose another while it was being created.
+  const choiceMoves = useRef(0);
 
+  // A click whose answer picks a run claims the pick first (App's `claimRun`): a run
+  // picked meanwhile, or a later click, wins over this one's answer.
   const loadDemo = async () => {
     setSeeding(true); setError(null);
-    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
+    const claim = claimRun();
+    try { const r = await api.seedDemo(settings); onSelectRun(r.run_id, claim); onChanged(); }
     catch (e: any) { setError(e.message); }
     setSeeding(false);
   };
@@ -83,9 +97,10 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
         // Not the inventory shown before (another run's, or an older read's).
         setSummary(null); setSummaryError(e.message);
       });
+    const ask = ++periodsAsk.current;
     api.reportingPeriods(settings)
-      .then((r) => { if (live) { setPeriods(r.items); setPeriodsRead(true); } })
-      .catch((e) => { if (live) setError(e.message); });
+      .then((r) => { if (live) takePeriods(ask, r.items); })
+      .catch((e) => { if (live && ask === periodsAsk.current) setError(e.message); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
@@ -96,11 +111,12 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
       return;
     }
     setBusy(true); setError(null);
+    const claim = claimRun();
     try {
       // undefined for the whole-history case, so no reporting_period_id is sent.
       const r = await api.run(settings, gwpSet,
         periodChoice === WHOLE_HISTORY ? undefined : Number(periodChoice));
-      onSelectRun(r.run?.id);
+      onSelectRun(r.run?.id, claim);
       onChanged();
     } catch (e: any) { setError(e.message); }
     setBusy(false);
@@ -115,11 +131,13 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
       return;
     }
     setCreating(true); setError(null);
+    const moves = choiceMoves.current;
     try {
       const p = await api.createReportingPeriod(settings, label.trim(), start, end);
-      const r = await api.reportingPeriods(settings);
-      setPeriods(r.items);
-      setPeriodChoice(String(p.id));          // select what was just created
+      const ask = ++periodsAsk.current;
+      takePeriods(ask, (await api.reportingPeriods(settings)).items);
+      // Select what was just created, unless the user chose another period meanwhile.
+      if (moves === choiceMoves.current) setPeriodChoice(String(p.id));
       setNewPeriod(null);
     } catch (e: any) { setError(e.message); }
     setCreating(false);
@@ -141,7 +159,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             </span>
           ) : (<>
           <label className="muted">Reporting period</label>
-          <select value={periodChoice} onChange={(e) => setPeriodChoice(e.target.value)}>
+          <select value={periodChoice} onChange={(e) => { choiceMoves.current += 1; setPeriodChoice(e.target.value); }}>
             <option value="">— choose —</option>
             {periods.map((p) => (
               <option key={p.id} value={String(p.id)} disabled={p.frozen}>

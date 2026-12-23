@@ -97,6 +97,10 @@ function Runner({ fw, settings, runId, back }:
     () => Object.fromEntries(fw.params.map((p) => [p.name, p.def])));
   const [assessmentId, setAssessmentId] = useState("");
   const [report, setReport] = useState<any>(null);
+  // The request the report on screen answered. Its PDF and CSV are that report's: built
+  // from the inputs as they are at the click, a download exported another document than
+  // the one shown (change a denominator after generating, and the CSV carried the new one).
+  const [shownRq, setShownRq] = useState<ReturnType<typeof reportRequests> | null>(null);
   const [check, setCheck] = useState<any>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -121,7 +125,7 @@ function Runner({ fw, settings, runId, back }:
     `#${r.id} · ${runPeriodLabel(r, periods, true)} · ${r.gwp_set} · ${r.created_at?.slice(0, 10)}`;
 
   const generate = async () => {
-    setError(null); setReport(null); setCheck(null); setCheckError(null);
+    setError(null); setReport(null); setShownRq(null); setCheck(null); setCheckError(null);
     if (fw.assessmentScoped && !assessmentId.trim()) {
       setError("Enter the LCA assessment ID this report should cover."); return;
     }
@@ -132,6 +136,7 @@ function Runner({ fw, settings, runId, back }:
       // carries it, in the body of a POST; every other report's is undefined: a GET.
       const rq = reportRequests(fw, vals, runId, assessmentId);
       setReport(await api.report(settings, rq.path, rq.report, rq.json));
+      setShownRq(rq);
       // Awaited, with its own error state: a silently-swallowed failure would just hide the
       // checklist and read as "this framework has no requirements".
       // A report with no required-data checklist has nothing to show here, and
@@ -170,10 +175,11 @@ function Runner({ fw, settings, runId, back }:
   // copy of the payload), so a downloaded document can't contain client-edited figures.
   const [exporting, setExporting] = useState<null | "csv" | "pdf">(null);
   const downloadServer = async (format: "csv" | "pdf") => {
+    if (!shownRq) return;
     setExporting(format); setError(null);
     try {
-      const rq = reportRequests(fw, vals, runId, assessmentId);
-      const blob = await api.exportReport(settings, fw.key, { format, ...rq.export }, rq.json);
+      const blob = await api.exportReport(settings, fw.key, { format, ...shownRq.export },
+                                          shownRq.json);
       saveBlob(blob, `${fw.key}_report.${format}`);
     } catch (e: any) { setError(e.message); }
     finally { setExporting(null); }
