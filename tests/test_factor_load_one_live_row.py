@@ -22,24 +22,37 @@ import threading
 import pytest
 from sqlalchemy.exc import OperationalError
 
+import scripts.refresh_factors as RF
+from app.database import one_transaction
 from app.ef_catalog.loaders.base import FactorRow, load_factors
 from app.models import EmissionFactor
 from tests.test_factor_load_vintage import (  # noqa: F401  (env is the shared fixture)
-    GRID_2024, _load_cli, _org, _refresh_cli, _rows, _run_total, _upload, env)
+    GRID_2024, HEADER, _load_cli, _org, _refresh_cli, _rows, _run_total, _upload, env)
 from tests.test_factor_load_vintage_edges import (  # noqa: F401  (the race's tools)
     _PG, _HeldAfterItsLook, _grid, _live, _pg_admin, catalogue)
 
 
-def _cli(env, cli, version, body):
-    return (_load_cli(env, version, body) if cli == "load_factors"
-            else _refresh_cli(env, version, body))
+_CLIS = ["load_factors", "refresh_factors", "refresh_factors --dry-run"]
+
+
+def _cli(env, cli, version, body, *, first=False):
+    """Load through `cli`. The dry run must refuse what the real run refuses and write
+    nothing, so the live row it is judged against is loaded by the real refresh."""
+    if cli == "load_factors":
+        return _load_cli(env, version, body)
+    if cli == "refresh_factors" or first:
+        return _refresh_cli(env, version, body)
+    path = env[2] / f"dry_{version}.csv"
+    path.write_text(HEADER + body)
+    return RF.main(["--source", "generic", "--version", version, "--file", str(path),
+                    "--dry-run"])
 
 
 # --- one row per factor and vintage ---------------------------------------------------------
 
-@pytest.mark.parametrize("cli", ["load_factors", "refresh_factors"])
+@pytest.mark.parametrize("cli", _CLIS)
 def test_two_rows_of_one_factor_and_year_in_one_file_are_refused(env, capsys, cli):
-    assert _cli(env, cli, "2024", GRID_2024) in (None, 0)
+    assert _cli(env, cli, "2024", GRID_2024, first=True) in (None, 0)
     rc = _cli(env, cli, "2024.1", "electricity,,kWh,0.190,GB,2024,AR6,average_data\n"
                                   "electricity,,kWh,0.180,GB,2024,AR6,average_data\n")
     err = capsys.readouterr().err
@@ -67,9 +80,9 @@ def test_one_factor_in_two_years_of_one_file_loads_both(env, capsys):
                    unit="kWh") == ("2024", 2024, 0.170)
 
 
-@pytest.mark.parametrize("cli", ["load_factors", "refresh_factors"])
+@pytest.mark.parametrize("cli", _CLIS)
 def test_reloading_the_live_version_is_refused_as_already_loaded(env, capsys, cli):
-    assert _cli(env, cli, "2024", GRID_2024) in (None, 0)
+    assert _cli(env, cli, "2024", GRID_2024, first=True) in (None, 0)
     rc = _cli(env, cli, "2024", "electricity,,kWh,0.220,GB,2024,AR6,average_data\n")
     err = capsys.readouterr().err
     assert rc == 2, err
@@ -127,6 +140,32 @@ def test_a_load_that_fails_on_anything_else_releases_the_catalogue(env):
     finally:
         s.close()
     assert _rows(env) == []
+
+
+# --- a load composed with other work -------------------------------------------------------
+
+def test_a_load_inside_one_transaction_lands_with_the_work_or_not_at_all(catalogue):
+    """As load_factors' docstring says: inside database.one_transaction its commit only
+    releases a savepoint, so a failure later in the block takes the load back with it."""
+    engine, Session = catalogue
+    s = Session()
+    try:
+        with pytest.raises(RuntimeError, match="the rest of the work failed"):
+            with one_transaction(s) as work:
+                assert load_factors(work, _grid(0.170), source="DESNZ",
+                                    version="2024")["added"] == 1
+                raise RuntimeError("the rest of the work failed")
+        assert s.query(EmissionFactor).count() == 0
+        s.rollback()
+        with one_transaction(s) as work:
+            load_factors(work, _grid(0.170), source="DESNZ", version="2024")
+    finally:
+        s.close()
+    s = Session()
+    try:
+        assert [(f.version, f.value) for f in s.query(EmissionFactor)] == [("2024", 0.170)]
+    finally:
+        s.close()
 
 
 # --- overlapping loads at REPEATABLE READ -----------------------------------------------------
