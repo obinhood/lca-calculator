@@ -54,6 +54,10 @@ a write (`live_duplicate`) only lets the 409 name the registration already there
 requests can both pass it, and every writer turns the database's refusal into an answer,
 never a 500: register and the correction a 409, a Green Button import a point reported
 as already registered (`registered_meanwhile` names the registration where it can).
+Only a refusal by one of those indexes means "registered" (`refused_as_live_duplicate`),
+and only while the registration it met is still live: an entity deleted after the check
+fails the row's foreign key, and is the 404 a request after the deletion gets
+(`insert_refusal`). Anything else is raised as it came: a reason is never guessed.
 
 REGISTERED AS PART OF SOMETHING ELSE
 `add` registers a meter, with its `registered` revision, WITHOUT committing: a Green
@@ -186,6 +190,49 @@ def registered_meanwhile(db: Session, organisation_id: int, point: str,
         f"live registration"))
 
 
+# The live-point indexes (models.HourlyMeter): PostgreSQL names the one that refused a
+# row; SQLite names its columns instead.
+LIVE_POINT_INDEXES = ("uq_hourly_meter_live_point", "uq_hourly_meter_live_point_no_entity")
+_SQLITE_LIVE_POINT = tuple(f"UNIQUE constraint failed: {columns}" for columns in (
+    "hourly_meters.organisation_id, hourly_meters.entity_id, hourly_meters.metering_point",
+    "hourly_meters.organisation_id, hourly_meters.metering_point"))
+
+
+def refused_as_live_duplicate(exc: IntegrityError) -> bool:
+    """Whether the database refused a write to hourly_meters because a live registration
+    of the same (point, entity) exists: one of the live-point unique indexes, and nothing
+    else (a foreign key, a CHECK, another key)."""
+    said = str(getattr(exc, "orig", exc))
+    return (any(f'"{name}"' in said for name in LIVE_POINT_INDEXES)
+            or said.strip() in _SQLITE_LIVE_POINT)
+
+
+def no_longer_live(point: str, entity_id: Optional[int], then: str) -> RegisterRefused:
+    """The 409 for a live-point refusal whose registration is no longer live (withdrawn
+    since): there is none to name, and the meter is not "already registered"."""
+    return RegisterRefused(409, (
+        f"the database refused the registration: another request made a live "
+        f"registration of {_name(point, entity_id)} while this one ran, and there may be "
+        f"only one. That registration is no longer live; {then}"))
+
+
+def insert_refusal(db: Session, exc: IntegrityError, organisation_id: int, point: str,
+                   entity_id: Optional[int]) -> Exception:
+    """What to raise once the database refused a new registration (rolled back), with the
+    true reason: a live registration of (point, entity) another request made (named while
+    it is live), or an entity deleted since the check (the 404 a request after the
+    deletion gets). Anything else is raised as it came: a reason is never guessed."""
+    if refused_as_live_duplicate(exc):
+        return (registered_meanwhile(db, organisation_id, point, entity_id)
+                or no_longer_live(point, entity_id, "nothing was registered: repeat the "
+                                                    "registration if it still applies."))
+    try:
+        valid_entity(db, organisation_id, entity_id)
+    except RegisterRefused as gone:
+        return gone
+    return exc
+
+
 def own_meter(db: Session, organisation_id: int, meter_id: int) -> HourlyMeter:
     """This organisation's meter, or 404: another organisation's id is the same 404 as an
     id that does not exist."""
@@ -245,11 +292,9 @@ def register(db: Session, organisation_id: int, *, metering_point: Optional[str]
                 label=label, active_from=active_from, active_to=active_to, reason=None,
                 actor=actor, actor_user_id=actor_user_id, now=now)
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        point = text_cell(metering_point)
-        raise registered_meanwhile(db, organisation_id, point, entity_id) or \
-            RegisterRefused(409, f"{_name(point, entity_id)} is already registered")
+        raise insert_refusal(db, exc, organisation_id, text_cell(metering_point), entity_id)
     db.refresh(m)
     log.info("hourly meter registered", extra={"fields": {
         "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor}})

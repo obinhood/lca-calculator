@@ -13,6 +13,11 @@ nothing at the database refused any of them.
 
 The tests below assert status codes and row counts, so on main they FAIL rather than
 error. The migration tests run the real chain with `alembic` in a subprocess.
+
+A refusal that said the wrong thing, reproduced on 9671389:
+  * POST /hourly/meters for an entity deleted after the check: the database refused the
+    row's foreign key, and the answer was 409 "already registered", with nothing
+    registered at all.
 """
 import json
 import os
@@ -22,6 +27,7 @@ import subprocess
 import sys
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
@@ -197,6 +203,81 @@ def test_an_import_whose_only_point_was_registered_meanwhile_did_not_create_the_
     assert "created the organisation's meter register" not in (block["warning"] or "")
     assert _live(env, RESIDENTIAL_METER) == [(other["id"], None)]
     assert _loads(env, RESIDENTIAL_METER) == 4
+
+
+def _entity(client, hdr):
+    made = client.post("/entities", headers=hdr,
+                       params={"name": "Site", "accounting_category": "subsidiary"})
+    assert made.status_code == 200, made.text
+    return made.json()["id"]
+
+
+def _entity_deleted_after_the_check(monkeypatch, engine):
+    """Another connection deletes the entity, and commits, just after `add` found it."""
+    from sqlalchemy.orm import sessionmaker
+    real, fired = reg.valid_entity, []
+
+    def check(db, organisation_id, entity_id):
+        real(db, organisation_id, entity_id)
+        if entity_id is not None and not fired:
+            fired.append(entity_id)
+            with sessionmaker(bind=engine)() as other:
+                other.execute(text("DELETE FROM reporting_entities WHERE id = :i"),
+                              {"i": entity_id})
+                other.commit()
+    monkeypatch.setattr(reg, "valid_entity", check)
+    return fired
+
+
+def test_an_entity_deleted_meanwhile_is_a_404_not_already_registered(tmp_path, monkeypatch):
+    """The foreign key refused the row, not a live-point index: nothing is registered, so
+    "already registered" was false. The answer is the one a request after the deletion
+    gets."""
+    try:
+        _, hdr, engine = _app_engine_api(tmp_path)
+        client = TestClient(main_mod.app, raise_server_exceptions=False)  # a 500 is an answer
+        site = _entity(client, hdr)
+        fired = _entity_deleted_after_the_check(monkeypatch, engine)
+        r = client.post("/hourly/meters", headers=hdr,
+                        params={"metering_point": "M", "entity_id": site})
+        assert fired == [site], "the entity was not deleted inside the window"
+        assert r.status_code == 404, r.text
+        assert r.json()["detail"] == "entity not found for this organisation"
+        with engine.connect() as c:
+            assert c.execute(text("SELECT COUNT(*) FROM hourly_meters")).scalar() == 0
+        again = client.post("/hourly/meters", headers=hdr,
+                            params={"metering_point": "M", "entity_id": site})
+        assert (again.status_code, again.json()["detail"]) == (r.status_code,
+                                                               r.json()["detail"])
+    finally:
+        main_mod.app.dependency_overrides.clear()
+
+
+def test_a_registration_made_and_withdrawn_meanwhile_is_not_called_registered(
+        env, monkeypatch):
+    """The live-point index refused the row, but the registration it collided with was
+    withdrawn before the answer was written: there is no live registration to name, so
+    "already registered" is false. The caller is told to repeat the registration, and
+    repeating it registers the meter."""
+    first = register(env, "M")
+    real, calls = reg.live_duplicate, []
+
+    def check(*a, **k):
+        calls.append(a)
+        if len(calls) == 1:
+            return None                    # the check ran before the other commit
+        env["client"].post(f"/hourly/meters/{first['id']}/withdraw", headers=env["hdr"],
+                           json={"reason": "registered in error"})
+        return real(*a, **k)
+    monkeypatch.setattr(reg, "live_duplicate", check)
+    r = env["client"].post("/hourly/meters", headers=env["hdr"],
+                           params={"metering_point": "M"})
+    assert len(calls) == 2, "the race was not simulated"
+    assert r.status_code == 409, r.text
+    assert "is already registered" not in r.json()["detail"], r.text
+    assert "no longer live" in r.json()["detail"], r.text
+    monkeypatch.setattr(reg, "live_duplicate", real)
+    assert register(env, "M")["id"] != first["id"]
 
 
 # --- the savepoint, on the app's own SQLite engine ---------------------------------------------
