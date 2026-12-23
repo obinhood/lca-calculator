@@ -123,6 +123,24 @@ def get_db():
         db.close()
 
 
+# Every handler is a plain `def`, which Starlette runs in a worker thread. An `async def`
+# handler runs ON the event loop, so its Session queries, pandas and JSON parsing held up
+# every other request on the worker: a 40,000-row upload stalled an unrelated GET for 27 s.
+# A handler that needs the raw body takes it from one of these instead, which only AWAIT
+# the request (tests/test_handlers_off_event_loop.py pins both rules).
+async def _request_body(request: Request) -> bytes:
+    """The raw request body, read on the loop so the handler can be a plain `def`."""
+    return await request.body()
+
+
+async def _request_form(request: Request) -> dict:
+    """The submitted form fields, or {} when the body is not a readable form."""
+    try:
+        return dict(await request.form())
+    except Exception:
+        return {}
+
+
 def _hash_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -1017,9 +1035,9 @@ def who_am_i(principal: "Principal" = Depends(current_principal)):
 
 
 @app.post("/activities/upload_csv")
-async def upload_activities(file: UploadFile = File(...),
-                            principal: "Principal" = Depends(current_principal),
-                            db: Session = Depends(get_db)):
+def upload_activities(file: UploadFile = File(...),
+                      principal: "Principal" = Depends(current_principal),
+                      db: Session = Depends(get_db)):
     """Upload activity data. CSV: date,category,subcategory,description,quantity,unit,geo
     [,coverage_start,coverage_end].
 
@@ -1049,7 +1067,7 @@ async def upload_activities(file: UploadFile = File(...),
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
-    content = await file.read()
+    content = file.file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
@@ -3408,9 +3426,10 @@ def register_crosswalk(from_scheme: str = Query(...), to_scheme: str = Query(...
 
 
 @app.post("/crosswalks/{crosswalk_id}/mappings")
-async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
-                                 _: None = Depends(require_admin),
-                                 db: Session = Depends(get_db)):
+def add_crosswalk_mappings(crosswalk_id: int,
+                           _: None = Depends(require_admin),
+                           db: Session = Depends(get_db),
+                           raw: bytes = Depends(_request_body)):
     """Add concordance rows. Body is a JSON array of
     {from_code, to_code, partial?, note?}.
 
@@ -3426,7 +3445,7 @@ async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
     from .services.crosswalk import add_mappings
     from .services.crosswalk_tenant import CrosswalkRefused
     try:
-        out = add_mappings(db, crosswalk_id, await _json_body(request))
+        out = add_mappings(db, crosswalk_id, _json_body(raw))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
     if out.get("reason"):
@@ -3434,10 +3453,10 @@ async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
     return JSONResponse(out)
 
 
-async def _json_body(request: Request):
+def _json_body(raw: bytes):
     """The parsed JSON body, or a 400."""
     try:
-        return _json.loads(await request.body())
+        return _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array")
 
@@ -3475,9 +3494,10 @@ def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
 
 
 @app.post("/crosswalks/own/{crosswalk_id}/mappings")
-async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
-                                     principal: "Principal" = Depends(current_principal),
-                                     db: Session = Depends(get_db)):
+def add_own_crosswalk_mappings(crosswalk_id: int,
+                               principal: "Principal" = Depends(current_principal),
+                               db: Session = Depends(get_db),
+                               raw: bytes = Depends(_request_body)):
     """Add rows to one of this organisation's own tables. Body is a JSON array of
     {from_code, to_code, partial?, note?}, at most 5,000 rows.
 
@@ -3493,7 +3513,7 @@ async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(add_own_mappings(
-            db, principal.org.id, crosswalk_id, await _json_body(request), actor=actor,
+            db, principal.org.id, crosswalk_id, _json_body(raw), actor=actor,
             actor_user_id=actor_user_id, now=_utcnow_iso()))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
@@ -3549,12 +3569,12 @@ def read_own_crosswalk(crosswalk_id: int, limit: Optional[int] = None,
 
 
 @app.post("/activities/crosswalk_chain")
-async def declare_crosswalk_chain(request: Request,
-                                  activity_ids: Optional[str] = None,
-                                  category: Optional[str] = None,
-                                  source_file: Optional[str] = None,
-                                  principal: "Principal" = Depends(current_principal),
-                                  db: Session = Depends(get_db)):
+def declare_crosswalk_chain(activity_ids: Optional[str] = None,
+                            category: Optional[str] = None,
+                            source_file: Optional[str] = None,
+                            principal: "Principal" = Depends(current_principal),
+                            db: Session = Depends(get_db),
+                            raw: bytes = Depends(_request_body)):
     """Declare the classification chain a set of activities was mapped through.
 
     Body is a JSON array of hops: {from_scheme, from_code, to_scheme,
@@ -3578,7 +3598,7 @@ async def declare_crosswalk_chain(request: Request,
     from .services.crosswalk import chain_uncertainty
     org = principal.org
     try:
-        hops = _json.loads(await request.body())
+        hops = _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array of hops")
     if not isinstance(hops, list) or not hops:
@@ -3641,14 +3661,14 @@ def resolve_crosswalk(from_scheme: str, from_code: str, to_scheme: str,
 
 
 @app.post("/crosswalks/chain")
-async def resolve_crosswalk_chain(request: Request,
-                                  org: Organisation = Depends(current_org),
-                                  db: Session = Depends(get_db)):
+def resolve_crosswalk_chain(org: Organisation = Depends(current_org),
+                            db: Session = Depends(get_db),
+                            raw: bytes = Depends(_request_body)):
     """Combine a chain of hops. Body is a JSON array of
     {from_scheme, from_code, to_scheme, table_version?}."""
     from .services.crosswalk import chain_uncertainty
     try:
-        hops = _json.loads(await request.body())
+        hops = _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array")
     if not isinstance(hops, list) or not hops:
@@ -3705,7 +3725,8 @@ def revoke_pact_client(client_id: str,
 
 
 @app.post("/auth/token")
-async def pact_token(request: Request, db: Session = Depends(get_db)):
+def pact_token(request: Request, db: Session = Depends(get_db),
+               form: dict = Depends(_request_form)):
     """OAuth2 client-credentials grant (PACT v3 section 5.5.1).
 
     Credentials arrive as HTTP Basic. The prose implies form fields named
@@ -3714,11 +3735,6 @@ async def pact_token(request: Request, db: Session = Depends(get_db)):
     a host reading the body alone fails immediately. Both are accepted.
     """
     from .services.pact_host import issue_token, parse_basic_auth
-    form = {}
-    try:
-        form = dict(await request.form())
-    except Exception:
-        pass
     if (form.get("grant_type") or "").strip() not in ("client_credentials", ""):
         return JSONResponse({"error": "unsupported_grant_type",
                              "error_description": "only client_credentials is supported"},
@@ -3859,7 +3875,8 @@ def pact_get_footprint(footprint_id: str, request: Request,
 
 
 @app.post("/3/events")
-async def pact_events(request: Request, db: Session = Depends(get_db)):
+def pact_events(request: Request, db: Session = Depends(get_db),
+                raw: bytes = Depends(_request_body)):
     """Events endpoint, CloudEvents structured content mode (PACT v3 section 5.8).
 
     WHAT A PARTNER CAN RELY ON — this description is what a partner integrates against.
@@ -3955,7 +3972,7 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
                   "media type application/cloudevents+json"),
             status_code=400)
     try:
-        body = _json.loads(await request.body())
+        body = _json.loads(raw)
     except ValueError:
         return JSONResponse(error("BadRequest", "event body is not valid JSON"),
                             status_code=400)
@@ -4193,9 +4210,9 @@ def declare_series_key(series_key: str = Query(...),
 
 
 @app.post("/bills/validate")
-async def validate_utility_bill(request: Request,
-                                provenance_tier: str = "text_layer",
-                                org: Organisation = Depends(current_org)):
+def validate_utility_bill(provenance_tier: str = "text_layer",
+                          org: Organisation = Depends(current_org),
+                          raw: bytes = Depends(_request_body)):
     """Validate a PARSED utility bill and return candidate activity rows.
 
     This is the validation half of bill extraction, and the half that is actually built:
@@ -4218,7 +4235,6 @@ async def validate_utility_bill(request: Request,
     if provenance_tier not in PROVENANCE_TIERS:
         raise HTTPException(status_code=400,
                             detail=f"provenance_tier must be one of {list(PROVENANCE_TIERS)}")
-    raw = await request.body()
     try:
         bill = _json.loads(raw or b"{}")
     except ValueError:
@@ -4423,11 +4439,12 @@ def get_screening_report(run_id: Optional[int] = None,
 # factor with primary data.
 
 @app.post("/pact/footprints/import")
-async def import_product_footprint(request: Request,
-                                   direction: str = "received",
-                                   source_url: Optional[str] = None,
-                                   org: Organisation = Depends(current_org),
-                                   db: Session = Depends(get_db)):
+def import_product_footprint(request: Request,
+                             direction: str = "received",
+                             source_url: Optional[str] = None,
+                             org: Organisation = Depends(current_org),
+                             db: Session = Depends(get_db),
+                             body: bytes = Depends(_request_body)):
     """Import a PACT v3 ProductFootprint document (JSON body).
 
     A non-conforming document is REFUSED with its errors, never stored and flagged:
@@ -4439,7 +4456,6 @@ async def import_product_footprint(request: Request,
     did not complete. Re-importing the identical document retries it.
     """
     from .services.pact_store import import_footprint
-    body = await request.body()
     result = import_footprint(db, org.id, body, direction=direction,
                               source_url=source_url,
                               event_source=f"//{request.url.netloc}/3/events")
@@ -4570,15 +4586,15 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
 
 
 @app.post("/pact/validate")
-async def validate_product_footprint(request: Request,
-                                     org: Organisation = Depends(current_org)):
+def validate_product_footprint(org: Organisation = Depends(current_org),
+                               raw: bytes = Depends(_request_body)):
     """Validate a document against the v3 spec WITHOUT storing it.
 
     Errors block an import; warnings do not. Useful before publishing one of your
     own footprints to a customer.
     """
     from .services.pact import parse_document, validate
-    doc, err = parse_document(await request.body())
+    doc, err = parse_document(raw)
     if err:
         raise HTTPException(status_code=400, detail=err)
     return JSONResponse(validate(doc))
