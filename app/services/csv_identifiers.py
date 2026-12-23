@@ -38,6 +38,8 @@ from typing import Iterable, Mapping, Optional
 
 import pandas as pd
 
+from .csv_lines import BOM as _BOM, lone_crs_as_lf
+
 DEFAULT_METER = "default"
 
 # pandas' default missing-value spellings for read_csv. Written out rather than imported
@@ -112,7 +114,7 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
     default missing values, as it always was. A blank header cell (a trailing comma) is
     a column named "unnamed: <position>", as pandas has always named it.
     """
-    raw = _lone_crs_as_lf(raw)
+    raw = lone_crs_as_lf(raw)
     _refuse_nul(raw)
     renames = renames or {}
     first = pd.read_csv(io.BytesIO(raw), header=None, nrows=1, dtype=str,
@@ -203,25 +205,10 @@ def _delimiter_hint(written) -> str:
 
 _LINE_END = re.compile(rb"\r\n|\r|\n")
 _HEADER = -1
-_BOM = b"\xef\xbb\xbf"
 # A line pandas reads as no row (skip_blank_lines): nothing but spaces and tabs. Measured
 # with pandas 2.2.3: a quoted "" or " ", a quoted line break, a form feed, a vertical tab
 # and \x1c-\x1f are each a row, though str.strip() takes the last four for blank.
 _SKIPPED_LINE = re.compile(r"[ \t]*(?:\r\n|\r|\n)?")
-
-
-# A quoted cell (a quote opens one only at the start of a cell, as both readers take it),
-# kept whole; or a CR that does not end a CRLF.
-_QUOTED_OR_LONE_CR = re.compile(rb'(?:(?<=[,\r\n])|\A)"(?:[^"]+|"")*"?|\r(?!\n)')
-
-
-def _lone_crs_as_lf(raw: bytes) -> bytes:
-    """`raw` with every CR that ends a line on its own, outside a quoted cell, as LF."""
-    if not re.search(rb"\r(?!\n)", raw):
-        return raw
-    body = raw[len(_BOM):] if raw.startswith(_BOM) else raw
-    return raw[:len(raw) - len(body)] + _QUOTED_OR_LONE_CR.sub(
-        lambda m: b"\n" if m.group() == b"\r" else m.group(), body)
 
 
 def _refuse_nul(raw: bytes) -> None:

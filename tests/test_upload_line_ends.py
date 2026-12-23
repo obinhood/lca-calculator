@@ -11,11 +11,15 @@ stored what it read (found by the second verifier of the ingestion branch):
     rows, and an 89-byte file was refused as over 50,000 rows.
 A CR inside a quoted cell is the cell's text, as it always was.
 """
+import csv
+import io
 import random
 import shutil
+import tracemalloc
 
 import pytest
 
+from app.services import csv_lines
 from app.services.csv_identifiers import UploadRefused, read_upload_csv
 from tests.test_demo_seed import _api_over, _sql, migrated_db  # noqa: F401  (fixture)
 
@@ -146,3 +150,56 @@ def test_the_nul_refusal_names_the_row_the_quantity_check_reads_whatever_the_lin
             read_upload_csv(body.replace(b"MARK", b"\x00"), text_columns={"category"},
                             required=required)
         assert refused.value.context.get("row") == marked[0], body
+
+
+# Quoted cells as the csv module reads them: escaped quotes, a line break of each kind
+# inside one, a quote inside an unquoted cell, a cell left open to the end of the file.
+_PIECES = [b"a", b"b1", b" ", b",", b'"', b'""', b"\r", b"\n", b"\r\n", b'"x\ry"',
+           b'"x\r\ny"', b'"x\ny"', b'"q""r"', b'5" pipe', b'"open', b'"g""', b"\t"]
+
+
+def _csv_records(raw: bytes) -> list:
+    text = (raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw).decode("latin-1")
+    return list(csv.reader(io.StringIO(text, newline="")))
+
+
+def test_the_csv_module_reads_the_rewritten_file_as_it_reads_the_file():
+    """Seeded: every record and cell, the CRs inside quoted cells among them, is the one
+    the csv module (which reads a lone CR as a line end) reads in the file as uploaded."""
+    rng = random.Random(20261224)
+    for _ in range(3000):
+        raw = rng.choice([b"", b"\xef\xbb\xbf"]) + b"".join(
+            rng.choice(_PIECES) for _ in range(rng.randint(0, 14)))
+        assert _csv_records(csv_lines.lone_crs_as_lf(raw)) == _csv_records(raw), raw
+
+
+_LIMIT = 5 * 1024 * 1024
+_COSTLY = {
+    "5M lone CRs": b"\r" * _LIMIT,
+    "one cell of escaped quotes": b'h\r"' + b'""' * (_LIMIT // 2 - 3) + b'"\r',
+    "quotes inside a quoted cell, alternating": b'h\r"' + b'a""' * (_LIMIT // 3 - 2) + b'"\r',
+    "1.3M quoted cells": b'h\r' + b'"a",' * (_LIMIT // 4 - 1) + b'"a"\r',
+    "a CR-only export with quoted cells": b"date,category,quantity,unit\r"
+                                          + b'2025-01-01,"diesel, red",5,L\r' * (_LIMIT // 30),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_COSTLY))
+def test_reading_lone_crs_as_lf_costs_about_a_copy_of_the_file(shape):
+    """A 5 MB file is rewritten in at most two more copies of itself. Matching each lone
+    CR, and each quoted cell, as its own re.sub match spent 270 to 560 MB on these. (The
+    costliest file left is one of 1.3M quoted cells that each hold a CR: 160 MB.)"""
+    raw = _COSTLY[shape]
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    base = tracemalloc.get_traced_memory()[0]
+    try:
+        out = csv_lines.lone_crs_as_lf(raw)
+        peak = tracemalloc.get_traced_memory()[1] - base
+    finally:
+        if started:
+            tracemalloc.stop()
+    assert b"\r" not in out and len(out) == len(raw)
+    assert peak <= 2 * len(raw), f"{peak:,} bytes to rewrite a {len(raw):,}-byte file"
