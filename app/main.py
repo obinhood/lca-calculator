@@ -1805,6 +1805,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
     """
     import json as _json
     from .models import CalculationRun, EmissionLineItem
+    from .services.biogenic import run_pool as biogenic_pool
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                           CalculationRun.organisation_id == org.id).first()
     if run is None:
@@ -1822,6 +1823,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
                 "status": run.status, "total_co2e": run.total_co2e,
                 "total_co2e_market": run.total_co2e_market,
                 "total_biogenic_co2e": run.total_biogenic_co2e,
+                **biogenic_pool(db, run).reason_entry("total_biogenic_co2e_reason"),
                 "reporting_period_id": run.reporting_period_id},
         "exclusions": _json.loads(run.notes or "[]"),
         "page": page_block(page, limit, offset),

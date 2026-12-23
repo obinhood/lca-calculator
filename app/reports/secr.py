@@ -29,6 +29,7 @@ from ..services.comparability import denominator_period_comparable, period_scope
 from ..services.calc import scope_declaration_completeness
 from .comparative import comparative_derivations, prior_period_comparative
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail
 
 # Energy content used to express transport fuel as kWh for the SECR energy
@@ -411,6 +412,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         figures=(("scope1_and_2_location_tco2e", "Scope 1 + 2 (location-based)"),
                  ("total_location_based_tco2e", "Total (location-based)"))))
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "UK SECR",
         "derivations": D.summarise(derivations),
@@ -440,7 +442,8 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             "financed_emissions_excluded": run.financed_co2e is not None,
             # Reported separately across ALL renderers (ISO 14067) — omission
             # here would be a silent cross-framework inconsistency.
-            "biogenic_co2_separate": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "biogenic_co2_separate": _biogenic.tco2,
+            **_biogenic.reason_entry("biogenic_co2_separate_reason"),
         },
         "energy_use_kwh": energy,
         "intensity_ratio": intensity,
