@@ -57,15 +57,20 @@ export default function SignIn({ settings, onChange, onBack, notice, initialMode
   // sign-up rather than leaving it to be discovered in Settings. /sectors is open
   // precisely because a caller needs it before it has a key.
   useEffect(() => {
+    // The base URL can be edited on this screen (Advanced), so an answer from a URL
+    // already left behind must not replace the current one's.
+    let live = true;
     api.publicSectors(settings)
       .then((rows: any) => {
+        if (!live) return;
         const list = Array.isArray(rows) ? rows : rows?.sectors || [];
         setSectors(list.map((r: any) => ({
           key: r.key ?? r.sector ?? String(r),
           label: r.label ?? r.name ?? r.key ?? String(r),
         })).filter((r: any) => r.key));
       })
-      .catch(() => setSectors([]));   // optional field; never block sign-up on it
+      .catch(() => { if (live) setSectors([]); });   // optional; never block sign-up on it
+    return () => { live = false; };
   }, [settings.baseUrl]);
 
   const admit = (apiKey: string) => onChange({ ...settings, apiKey });

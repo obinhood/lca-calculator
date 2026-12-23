@@ -145,8 +145,13 @@ export default function Obligations({ settings, go, version }:
   const [a, setA] = useState<Assessment | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
+  // `version` moves after a write elsewhere, even while this page is open: only the
+  // newest assessment may be shown.
   useEffect(() => {
-    api.applicability(settings).then(setA).catch((e) => setErr(String(e.message || e)));
+    let live = true;
+    api.applicability(settings).then((r) => { if (live) setA(r); })
+      .catch((e) => { if (live) setErr(String(e.message || e)); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
 
   if (err) return <div className="card"><div className="notice warn">{err}</div></div>;

@@ -47,13 +47,19 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
     setSeeding(false);
   };
 
+  // runId and version change while this page is mounted, so an answer for a superseded
+  // run (or an older refetch) can land after the current one: it must not replace it.
+  // Without the guard, choosing #4 then #5 showed #4's late summary under #5's selector.
   useEffect(() => {
-    api.runs(settings).then((r) => setRuns(r.runs))
-      .catch((e) => setError(e.message));
-    api.summary(settings, runId).then(setSummary)
-      .catch((e) => setError(e.message));
-    api.reportingPeriods(settings).then((r) => setPeriods(r.items))
-      .catch((e) => setError(e.message));
+    let live = true;
+    api.runs(settings).then((r) => { if (live) setRuns(r.runs); })
+      .catch((e) => { if (live) setError(e.message); });
+    api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
+      .catch((e) => { if (live) setError(e.message); });
+    api.reportingPeriods(settings)
+      .then((r) => { if (live) setPeriods(r.items); })
+      .catch((e) => { if (live) setError(e.message); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
   const compute = async () => {

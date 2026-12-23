@@ -43,12 +43,17 @@ export default function SectorCard({ settings, onSaved, access }:
                                        listing_markets: Record<string, string> } | null>(null);
 
   useEffect(() => {
-    api.sectors(settings).then(setCat).catch((e) => setErr(String(e.message || e)));
-    api.applicabilityVocab(settings).then(setVocab).catch(() => {});
+    // This card sits on the page where the base URL is edited, so an answer from a URL
+    // (or a key) already left behind must not fill the form for the current one.
+    let live = true;
+    api.sectors(settings).then((c) => { if (live) setCat(c); })
+      .catch((e) => { if (live) setErr(String(e.message || e)); });
+    api.applicabilityVocab(settings).then((v) => { if (live) setVocab(v); }).catch(() => {});
     // Load what is ALREADY saved. Rendering an empty form over a stored profile tells
     // the user nothing is set when something is — and they would then have to retype
     // values they already gave us, or leave fields blank and lose them.
     api.applicability(settings).then((a: any) => {
+      if (!live) return;
       const p = a.entity_profile || {};
       if (p.sector) setChosen(p.sector);
       if (p.employees != null) setEmp(String(p.employees));
@@ -58,6 +63,7 @@ export default function SectorCard({ settings, onSaved, access }:
       if (p.jurisdictions) { setJur(p.jurisdictions); setTouchedJur(true); }
       if (p.listed_markets) { setMkt(p.listed_markets); setTouchedMkt(true); }
     }).catch(() => {});
+    return () => { live = false; };
   }, [settings.baseUrl, settings.apiKey]);
 
   const toggle = (list: string[], set: (v: string[]) => void, key: string) =>

@@ -1,6 +1,6 @@
 """How the SPA treats a credential that stops working, and answers that arrive late.
 
-Three defects shared one shape: a request's answer was applied to whatever session was
+Four defects shared one shape: a request's answer was applied to whatever session was
 live when it ARRIVED, not the one it was sent for, and a 401 was interpreted by whichever
 page happened to catch it.
 
@@ -14,11 +14,14 @@ page happened to catch it.
 * A write started under one credential set the NEXT credential's run, checklist and page
   when it answered after a sign-out and sign-in, and a late 401 for the old credential
   signed out the new one and erased its key, which is shown only once.
+* An answer for a superseded run, refetch or search replaced the current one's, so
+  Footprint showed run #4's figures under run #5's selector.
 
 The fix is one 401 handler in api.ts, registered by App, which acts only for the
-credential the request was SENT with; and every callback App hands a page is bound to
-the credential of the render that made it. These pins read the sources (the backend job
-has no node), and one test asks the real API what it says for an unknown key.
+credential the request was SENT with; every callback App hands a page is bound to the
+credential of the render that made it; and each page effect whose inputs can change while
+it is mounted drops answers it has superseded. These pins read the sources (the backend
+job has no node), and one test asks the real API what it says for an unknown key.
 """
 import re
 
@@ -210,3 +213,73 @@ def test_crosswalks_uses_apps_access_and_unknown_is_not_a_yes():
     assert re.search(r"const canWrite = shown\?\.mayWrite === true;", xw), xw
     assert re.search(r"<Crosswalks settings=\{settings\} version=\{version\} access=\{access\} />",
                      source("App.tsx"))
+
+
+# --- an answer a page has superseded is dropped -----------------------------------------
+
+# Every page effect that asks the API, by file and dependency list. Each can see an input
+# change while its component stays mounted (a run picked, a refetch after a write, a page
+# of rows, the base URL edited on Settings or the sign-in screen), so each checks that its
+# answer is still the newest before it sets anything.
+GUARDED = {
+    ("App.tsx", "[settings.apiKey, settings.baseUrl]"),                          # /me
+    ("App.tsx", "[settings.apiKey, settings.baseUrl, version]"),                 # /runs, queue
+    ("components/Home.tsx", "[settings.apiKey, settings.baseUrl, version, hasRun]"),
+    ("components/Dashboard.tsx", "[settings.apiKey, settings.baseUrl, runId, version]"),
+    ("components/Lineage.tsx", "[settings.apiKey, settings.baseUrl, version]"),
+    ("components/Lineage.tsx", "[selected, settings.apiKey, settings.baseUrl, version]"),
+    ("components/Obligations.tsx", "[settings.apiKey, settings.baseUrl, version]"),
+    ("components/SectorCard.tsx", "[settings.baseUrl, settings.apiKey]"),
+    ("components/Crosswalks.tsx", "[settings.apiKey, settings.baseUrl, version, reload]"),
+    ("components/CrosswalkTable.tsx",
+     "[settings.apiKey, settings.baseUrl, id, offset, reload]"),
+    ("components/SignIn.tsx", "[settings.baseUrl]"),
+}
+# Effects whose inputs cannot change while the component is mounted, and why.
+UNGUARDED = {
+    # The runner is mounted for ONE framework (back to the catalogue unmounts it), and the
+    # credential changes only on Settings or the sign-in screen, where Reports is not.
+    ("components/Reports.tsx", "[needsRuns, settings.apiKey, settings.baseUrl]"),
+}
+
+
+def _guarded(callback: str) -> bool:
+    return bool(re.search(r"\bif \(!?live\)|!== \w+\.current|=== \w+\.current", callback))
+
+
+def test_page_effects_drop_answers_they_have_superseded():
+    """Home's summary, Footprint's runs, summary and periods, Audit trail's runs and
+    lineage, What applies to you, the sector card, the crosswalk list and table, the
+    sign-in sectors and App's own /me and /runs: every answer is checked first. (Review's
+    queue and factor search are the next test: its effect calls `refresh`.)"""
+    found, unguarded = set(), []
+    for rel in COMPONENTS + ["App.tsx"]:
+        text = source(rel)
+        for effect in calls(text, "useEffect"):
+            if "api." not in effect:
+                continue
+            deps = flat(effect[effect.rindex("["):])[:-1].strip()
+            found.add((rel, deps))
+            if (rel, deps) in UNGUARDED:
+                continue
+            for cb in calls(effect, ".then") + [c for c in calls(effect, ".catch")
+                                                 if re.search(r"\bset[A-Z]|\bon[A-Z]", c)]:
+                if not _guarded(cb):
+                    unguarded.append((rel, flat(cb)[:90]))
+            if "let live = true;" in effect:
+                assert "return () => { live = false; };" in flat(effect), (rel, deps)
+    # A new effect that asks the API has to be classified here, guarded or not.
+    assert found == GUARDED | UNGUARDED
+    assert unguarded == []
+
+
+def test_review_drops_superseded_queue_and_factor_answers():
+    review = source("components/Review.tsx")
+    refresh = flat(definition(review, "refresh"))
+    queue_then, factor_then = calls(refresh, ".then")
+    assert "if (q !== queueAsk.current) return;" in queue_then, queue_then
+    assert "if (f === factorAsk.current) setFactors(d.factors);" in factor_then, factor_then
+    assert "if (q !== queueAsk.current) return;" in calls(refresh, ".catch")[0]
+    effect = [e for e in calls(review, "useEffect") if "refresh()" in e]
+    assert effect and "return () => { queueAsk.current++; factorAsk.current++; };" in \
+        flat(effect[0]), effect

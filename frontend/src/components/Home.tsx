@@ -22,7 +22,10 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
 
   useEffect(() => {
     if (!hasRun) { setSummary(null); return; }
-    api.summary(settings).then(setSummary).catch(() => {});
+    // `version` moves after every write, so an older ask can answer after a newer one.
+    let live = true;
+    api.summary(settings).then((s) => { if (live) setSummary(s); }).catch(() => {});
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version, hasRun]);
 
   // A 401 is App's (it signs out, with the server's reason); anything else is shown here.

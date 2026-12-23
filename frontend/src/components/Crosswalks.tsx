@@ -35,9 +35,14 @@ export default function Crosswalks({ settings, version, access }:
   const [open, setOpen] = useState<{ id: number; flash?: string } | null>(null);
   const [reload, setReload] = useState(0);
 
+  // `reload` moves while this page is mounted: only the newest list may be shown.
   useEffect(() => {
+    let live = true;
     setErr(null);
-    api.allOwnCrosswalks(settings).then(setTables).catch((e) => setErr(e));
+    api.allOwnCrosswalks(settings)
+      .then((t) => { if (live) setTables(t); })
+      .catch((e) => { if (live) setErr(e); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version, reload]);
 
   const shown: Access | null = refused && access ? { ...access, mayWrite: false, why: refused }

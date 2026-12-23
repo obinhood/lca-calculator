@@ -49,9 +49,16 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
   const [showFlash, setShowFlash] = useState(true);   // "add its rows" goes stale once added
   const [retired, setRetired] = useState<RetireCrosswalkResult | null>(null);
 
+  // Paging and a reload change `offset`/`reload` while this is mounted, so only the
+  // newest ask may set the page: an older one answering late would show the wrong rows
+  // under the newer page's numbers. A 401 is App's (it signs out).
   useEffect(() => {
+    let live = true;
     setErr(null);
-    api.ownCrosswalk(settings, id, PAGE, offset).then(setView).catch((e) => setErr(e));
+    api.ownCrosswalk(settings, id, PAGE, offset)
+      .then((v) => { if (live) setView(v); })
+      .catch((e) => { if (live) setErr(e); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, id, offset, reload]);
 
   const xw = view?.crosswalk;

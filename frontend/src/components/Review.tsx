@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Access, api, Page, readOnly, Settings } from "../api";
 import { ReadOnlyNote } from "./RefusalNotice";
 
@@ -13,19 +13,35 @@ export default function Review({ settings, version, onChanged, access }:
   const [factorQuery, setFactorQuery] = useState("");
   const [overrideSel, setOverrideSel] = useState<Record<number, number>>({});
   const [error, setError] = useState<string | null>(null);
+  // Only the newest ask may answer: a refetch after an approval, or the factor search as
+  // the user types, can be overtaken by the next one.
+  const queueAsk = useRef(0);
+  const factorAsk = useRef(0);
 
   // Both of these are ENVELOPES now — { activities, page } and { factors, page }. The
   // rows have to be taken out of them; handing the envelope itself to a state hook
   // typed as an array is what blanked this screen, and the api types now make that a
   // compile error rather than a TypeError in the browser.
   const refresh = () => {
+    const q = ++queueAsk.current;
     api.reviewQueue(settings)
-      .then((d) => { setQueue(d.activities); setPage(d.page); })
-      .catch((e) => setError(e.message));
+      .then((d) => {
+        if (q !== queueAsk.current) return;
+        setQueue(d.activities); setPage(d.page);
+      })
+      .catch((e) => {
+        if (q !== queueAsk.current) return;
+        setError(e.message);
+      });
+    const f = ++factorAsk.current;
     api.factors(settings, { q: factorQuery })
-      .then((d) => setFactors(d.factors)).catch(() => {});
+      .then((d) => { if (f === factorAsk.current) setFactors(d.factors); }).catch(() => {});
   };
-  useEffect(refresh, [settings.apiKey, settings.baseUrl, version, factorQuery]);
+  useEffect(() => {
+    refresh();
+    // Unmounting (or a new credential) retires every ask still out.
+    return () => { queueAsk.current++; factorAsk.current++; };
+  }, [settings.apiKey, settings.baseUrl, version, factorQuery]);
 
   const act = async (fn: () => Promise<any>) => {
     setError(null);
