@@ -23,7 +23,12 @@ from tests.postgres_util import BACKENDS
 from tests.test_pact_factor import _activity, _doc
 
 UNHELD = "ffffffff-0000-4000-8000-000000000000"     # a footprint this tenant never held
-FIRST_WRITE = ("UPDATE ACTIVITIES", "INSERT INTO MAPPING_AUDIT_EVENTS")
+# A path's first write. A person's approve, override or bind now takes the lock its write
+# takes BEFORE it reads the line (services/mapping_pass.read_to_decide), and on SQLite that
+# lock is itself a write, `lock_organisation`'s: the last moment a correction can commit
+# between the path's first look and its write is just before it.
+FIRST_WRITE = ("UPDATE ACTIVITIES", "INSERT INTO MAPPING_AUDIT_EVENTS",
+               "UPDATE ORGANISATIONS")
 
 
 @pytest.fixture(params=BACKENDS)
@@ -366,11 +371,12 @@ def test_a_bind_an_import_and_a_run_racing_never_price_the_withdrawn_figure(live
     assert bind.status_code == 409, bind.text           # and the person is told why
 
 
-@pytest.mark.parametrize("path", ["/calculate/run", "/demo/seed"])
+@pytest.mark.parametrize("path", ["/calculate/run"])
 def test_a_run_that_keeps_meeting_withdrawals_writes_nothing_and_says_so(live, monkeypatch,
                                                                         path):
     """Bounded: when every attempt finds a withdrawn figure priced, the run answers 503 and
-    nothing of any attempt is written. The demo computes through the same wrapper."""
+    nothing of any attempt is written. (The demo computes through the same wrapper, but
+    refuses a workspace that holds a supplier's figure before it computes: below.)"""
     from app.services import pact_withdrawal
     a, fa = _materialised(live)
     _import(live, _correction(a))
@@ -390,6 +396,28 @@ def test_a_run_that_keeps_meeting_withdrawals_writes_nothing_and_says_so(live, m
     with live["Session"]() as db:
         assert db.query(CalculationRun).count() == 0
     assert _row(live, aid)[0] == fa and _journal(live, aid) == []
+
+
+def test_the_demo_seed_that_keeps_meeting_withdrawals_writes_nothing_and_says_so(live,
+                                                                               monkeypatch):
+    """The sample loads only into a workspace that holds nothing of its own, so this one
+    is empty; its runs go through the same wrapper, and the same bound applies: a 503
+    naming the figures, and nothing of the sample or of any attempt written."""
+    from app.services import pact_withdrawal
+    tries = []
+
+    def always(db, organisation_id, run_ids):
+        tries.append(run_ids)
+        return [{"factor_id": 1, "pf_id": "urn:withdrawn", "reason": "withdrawn meanwhile"}]
+
+    monkeypatch.setattr(pact_withdrawal, "_withdrawn_lines", always)
+    r = _post(live, "/demo/seed")
+    assert r.status_code == 503, r.text
+    assert len(tries) == pact_withdrawal.ATTEMPTS
+    assert r.json()["error"]["context"]["withdrawn"][0]["pf_id"] == "urn:withdrawn"
+    with live["Session"]() as db:
+        assert db.query(CalculationRun).count() == 0
+        assert db.query(ActivityRecord).count() == 0
 
 
 # --- an import whose post-commit pass failed ----------------------------------------------

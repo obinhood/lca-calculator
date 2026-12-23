@@ -228,6 +228,8 @@ def evaluate(framework_key: str, payload: dict) -> dict:
         row = {"ref": r["ref"], "requirement": r["what"], "source": r["source"]}
         if r["source"] == "platform":
             ok = _present(_resolve(payload, r.get("path")))
+            if ok and r.get("unless") and _present(_resolve(payload, r["unless"])):
+                ok, row["incomplete_per"] = False, r["unless"]
             row["status"] = "present" if ok else "missing"
             row["field"] = r.get("path")
             satisfied += ok

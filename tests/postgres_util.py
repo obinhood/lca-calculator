@@ -1,5 +1,5 @@
-"""The suite's one way to get a PostgreSQL database: `postgres_engine`, and
-`seeded_postgres_engine`.
+"""The suite's one way to get a PostgreSQL database: `postgres_engine`,
+`seeded_postgres_engine`, and `empty_postgres_url` for a test that migrates one itself.
 
 TEST_POSTGRES_URL names a server whose user may create databases, for example
 postgresql+psycopg2://lca:lca@localhost:5432/lca. CI's backend job runs a postgres:16
@@ -12,7 +12,8 @@ Each test gets a database of its own, dropped afterwards. It is a copy (CREATE D
 `alembic upgrade head` for `postgres_engine`, and `scripts.init_db` (the migration chain,
 then the demo factor catalogue, as the container's boot command runs it) for
 `seeded_postgres_engine`. Copying costs a file copy; migrating each test's database would
-cost the whole chain every time.
+cost the whole chain every time. `empty_postgres_url` is a new database with nothing in it,
+for a test that runs the migration chain itself, to a revision before head.
 
 The engine is built by the app's own factory (database._make_engine) with the server
 branch's pre-ping. Its sessions carry a `lock_timeout`, so that a test whose interleaving
@@ -171,6 +172,18 @@ def seeded_postgres_engine(postgres_templates):
     one: migrated to head, then the demo factor catalogue."""
     with postgres_database(postgres_templates, "seeded") as engine:
         yield engine
+
+
+@pytest.fixture
+def empty_postgres_url(postgres_templates):
+    """The URL of a database of this test's own with nothing in it, not even the
+    migration chain, then dropped: for a test that runs `alembic` on it itself."""
+    name = f"lca_test_{uuid.uuid4().hex[:12]}"
+    _admin_do(f'CREATE DATABASE "{name}"')
+    try:
+        yield url_of(name)
+    finally:
+        _drop(name)
 
 
 def waiting_for_a_lock(engine) -> list:

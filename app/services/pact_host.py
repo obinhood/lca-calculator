@@ -37,11 +37,12 @@ be any type. So the event's are type-checked (`request_filters`, called by
 `validate_event`) and a malformed one is refused before anything is queued. `status` is
 the SAME string enum, Active or Deprecated, in both (v3.0.3 section 5.8.1); a note here
 used to say the event's was an array, and the code read only an array's first element.
+The three date filters are date-times in both, checked alike and compared as instants
+(`pact_validity`): a query's used to be compared as text, whatever it said.
 """
 import base64
 import hashlib
 import json
-import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Optional
@@ -51,6 +52,8 @@ from sqlalchemy.orm import Session
 
 from ..models import (Organisation, PactClient, PactToken, ProductFootprint,
                       organisation_accepts_credentials)
+from .pact import _UUID_RE  # one rule for what an id is: the whole string
+from .pact_validity import DATE_FILTERS, filter_instant, valid_for
 
 PACT_API_VERSION = "3"
 TOKEN_TTL_SECONDS = 3600
@@ -72,9 +75,6 @@ EVENT_TYPES = {
 }
 CLOUDEVENTS_MEDIA_TYPE = "application/cloudevents+json"
 BASE_EVENT_REQUIRED = ("type", "specversion", "id", "source", "time", "data")
-
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
 def error(code: str, message: str) -> dict:
@@ -232,22 +232,9 @@ def matches(row: ProductFootprint, *, product_ids=None, company_ids=None,
         if not (have & _lower_set(classifications)):
             return False
 
-    start = row.validity_period_start or row.reference_period_start
-    end = row.validity_period_end or row.reference_period_end
-    if valid_on and not (_lte(start, valid_on) and _lte(valid_on, end)):
-        return False
-    if valid_after and not _lte(valid_after, start):
-        return False
-    if valid_before and not _lte(end, valid_before):
-        return False
-    return True
-
-
-def _lte(a: Optional[str], b: Optional[str]) -> bool:
-    """a <= b on ISO strings; an absent bound never excludes."""
-    if not a or not b:
-        return True
-    return a[:19] <= b[:19]
+    # Instants, compared as section 5.6.3 defines the three filters (services/pact_validity).
+    return valid_for(row, valid_on=valid_on, valid_after=valid_after,
+                     valid_before=valid_before)
 
 
 def list_footprints(db: Session, organisation_id: int, *, limit: int = DEFAULT_LIMIT,
@@ -302,6 +289,22 @@ def is_cloudevents_media_type(content_type: Optional[str]) -> bool:
     if not content_type:
         return False
     return content_type.split(";")[0].strip().lower() == CLOUDEVENTS_MEDIA_TYPE
+
+
+class _Object(dict):
+    """A JSON object of an event, and how often it named each name it named more than once."""
+    repeated: dict = {}
+
+
+def event_object(pairs: list) -> dict:
+    """`json.loads` object_pairs_hook for an event body: each object as JSON reads it, the
+    last value of a name named twice, with the names it repeated, so that `request_filters`
+    can refuse a filter named twice, as GET refuses a date filter given twice."""
+    obj = _Object(pairs)
+    if len(obj) < len(pairs):
+        names = [k for k, _ in pairs]
+        obj.repeated = {k: names.count(k) for k in obj if names.count(k) > 1}
+    return obj
 
 
 def validate_event(body) -> dict:
@@ -366,26 +369,8 @@ def validate_event(body) -> dict:
 # RequestCreatedEvent data (section 5.8.1) -> the `matches` argument each filter becomes.
 _ARRAY_FILTERS = (("productId", "product_ids"), ("companyId", "company_ids"),
                   ("geography", "geographies"), ("classification", "classifications"))
-_DATE_TIME_FILTERS = (("validOn", "valid_on"), ("validAfter", "valid_after"),
-                      ("validBefore", "valid_before"))
 _STATUSES = {"active": "Active", "deprecated": "Deprecated"}
-# The one date-time form `_lte` compares correctly, which takes its first 19 characters:
-# ISO 8601 extended format to the second. A fraction and a zone may follow; `t` and `z`
-# may be lower case (RFC 3339 section 5.6) and are upper-cased before comparing.
-_DATE_TIME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
-                        r"(?:\.[0-9]+)?(?:Z|[+-]([0-9]{2}):([0-9]{2}))?", re.IGNORECASE)
-
-
-def _is_date_time(value) -> bool:
-    match = _DATE_TIME.fullmatch(value) if isinstance(value, str) else None
-    if match is None:
-        return False
-    year, month, day, hour, minute, second, off_h, off_m = match.groups()
-    try:
-        datetime(int(year), int(month), int(day), int(hour), int(minute), int(second))
-    except ValueError:                                   # 2027-02-30, 24:00, :60
-        return False
-    return off_h is None or (int(off_h) <= 23 and int(off_m) <= 59)
+_FILTER_NAMES = {k for k, _ in _ARRAY_FILTERS + DATE_FILTERS} | {"status"}
 
 
 def request_filters(data: dict) -> dict:
@@ -395,8 +380,8 @@ def request_filters(data: dict) -> dict:
 
       productId, companyId,       an array of strings, matched case-insensitively, any of
       geography, classification   them
-      validOn, validAfter,        a date-time string, ISO 8601 extended format to the
-      validBefore                 second: 2027-01-01T00:00:00Z
+      validOn, validAfter,        a date-time with its zone (RFC 3339): 2027-01-01T00:00:00Z,
+      validBefore                 read as the instant it names (services/pact_validity)
       status                      a STRING, Active or Deprecated in any case: the same
                                   enum as the ListFootprints query. A non-empty array of
                                   those is accepted too (a one-element one always was),
@@ -405,10 +390,14 @@ def request_filters(data: dict) -> dict:
 
     Nothing else is read as a filter. A `status` of 5 or {} was dropped, answering the
     request unfiltered; a bare-string `productId` was read as its characters, matching
-    nothing; `status` [1], or an array in a validity bound, raised inside `matches`.
+    nothing; `status` [1], or an array in a validity bound, raised inside `matches`. A
+    filter named twice was read as its last value; it is refused (`event_object`).
     """
     if not isinstance(data, dict):
         raise ValueError("event data must be an object")
+    for key, times in getattr(data, "repeated", {}).items():
+        if key in _FILTER_NAMES:
+            raise ValueError(f"data.{key} is one filter, and it was given {times} times")
     out = {}
     for key, kw in _ARRAY_FILTERS:
         value = data.get(key)
@@ -416,12 +405,8 @@ def request_filters(data: dict) -> dict:
                                       and all(isinstance(v, str) for v in value)):
             raise ValueError(f"data.{key} must be an array of strings")
         out[kw] = value
-    for key, kw in _DATE_TIME_FILTERS:
-        value = data.get(key)
-        if value is not None and not _is_date_time(value):
-            raise ValueError(f"data.{key} must be a date-time in ISO 8601 extended format, "
-                             f"to the second, such as 2027-01-01T00:00:00Z")
-        out[kw] = value.upper() if value is not None else None
+    for key, kw in DATE_FILTERS:
+        out[kw] = filter_instant(f"data.{key}", data.get(key))
     status = data.get("status")
     if status is not None:
         given = status if isinstance(status, list) else [status]

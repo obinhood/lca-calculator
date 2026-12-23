@@ -260,18 +260,21 @@ def test_a_put_sent_while_another_is_committing_waits_and_counts_it(file_env):
 
 def test_two_first_puts_at_once_both_land_and_the_second_counts_the_first(file_env):
     """Nothing is configured yet. PUT A has inserted the partner's endpoint and not
-    committed when PUT B looks, finds none, and inserts one too. B's insert waits for A's
-    (on PostgreSQL for A's uncommitted key, which the server shows), and once A commits
-    the unique index refuses B's row: B answered a bare 500. B replaces A's instead, as a
-    PUT arriving just after it would: A answers 1, B 2, and B's is stored."""
+    committed when PUT B looks, finds none, and inserts one too. B's write waits for A's:
+    on PostgreSQL its insert, for A's uncommitted key, which the server shows; on SQLite,
+    which admits one writer, the BEGIN IMMEDIATE that opens the savepoint its insert runs
+    under. Once A commits the unique index refuses B's row: B answered a bare 500. B
+    replaces A's instead, as a PUT arriving just after it would: A answers 1, B 2, and
+    B's is stored."""
     env = file_env
     engine, ins = env["Session"].kw["bind"], "INSERT INTO PACT_RECIPIENT_ENDPOINTS"
+    b_waits_at = ins if engine.dialect.name == "postgresql" else "BEGIN IMMEDIATE"
 
     def configure(**over):                                       # answered as a client sees it
         own = {**env, "client": TestClient(main_mod.app, raise_server_exceptions=False)}
         return InFlight(lambda: _configure(own, **over))
     with AtStatement(engine, ins, hold=True) as a_wrote, \
-            AtStatement(engine, ins, skip=1) as b_writes:
+            AtStatement(engine, b_waits_at, when=a_wrote.reached.is_set) as b_writes:
         a = configure(recipient_client_secret="a-secret")
         assert a_wrote.reached.wait(30), f"PUT A never wrote: {a!r}"
         b = configure(events_url=B_EVENTS, token_url=B_TOKEN)
