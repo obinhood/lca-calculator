@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { api, OwnCrosswalk, OwnCrosswalkView, RetireCrosswalkResult, Settings } from "../api";
 import CrosswalkAddRows from "./CrosswalkAddRows";
 import CrosswalkRetire, { RetireOutcome } from "./CrosswalkRetire";
-import { SESSION_GONE } from "./Home";
 import RefusalNotice from "./RefusalNotice";
 
 const PAGE = 100;
@@ -40,11 +39,9 @@ function Url({ url }: { url: string | null }) {
 // (oldest first, each naming who added it), and, for a credential that may write and a
 // version not retired, the batch form and the retire action. There is no edit or delete
 // here because the API has none.
-export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, onReadOnly,
-                                         onAuthError }:
+export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, onReadOnly }:
     { settings: Settings; id: number; canWrite: boolean; flash?: string;
-      onBack: () => void; onReadOnly: (why: string) => void;
-      onAuthError: (why: string) => void }) {
+      onBack: () => void; onReadOnly: (why: string) => void }) {
   const [view, setView] = useState<OwnCrosswalkView | null>(null);
   const [offset, setOffset] = useState(0);
   const [err, setErr] = useState<any>(null);
@@ -54,10 +51,7 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
 
   useEffect(() => {
     setErr(null);
-    api.ownCrosswalk(settings, id, PAGE, offset).then(setView).catch((e) => {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      else setErr(e);
-    });
+    api.ownCrosswalk(settings, id, PAGE, offset).then(setView).catch((e) => setErr(e));
   }, [settings.apiKey, settings.baseUrl, id, offset, reload]);
 
   const xw = view?.crosswalk;
@@ -149,9 +143,8 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
         <>
           <CrosswalkAddRows settings={settings} crosswalkId={xw.id} toScheme={xw.to_scheme}
                             onAdded={() => { setShowFlash(false); setReload((r) => r + 1); }}
-                            onReadOnly={onReadOnly} onAuthError={onAuthError} />
+                            onReadOnly={onReadOnly} />
           <CrosswalkRetire settings={settings} table={xw} onReadOnly={onReadOnly}
-                           onAuthError={onAuthError}
                            onRetired={(r) => {
                              setRetired(r); setShowFlash(false); setReload((n) => n + 1);
                              window.scrollTo(0, 0);

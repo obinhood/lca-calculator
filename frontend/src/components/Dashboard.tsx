@@ -1,9 +1,6 @@
 import { useEffect, useState } from "react";
-import {
-  Access, api, isAuthError, isSessionGone, readOnly, ReportingPeriod, Settings,
-} from "../api";
+import { Access, api, readOnly, ReportingPeriod, Settings } from "../api";
 import type { Page } from "../App";
-import { SESSION_GONE } from "./Home";
 import { ReadOnlyNote } from "./RefusalNotice";
 
 const fmt = (v: number | null | undefined, d = 1) =>
@@ -20,11 +17,12 @@ const periodLabel = (p: ReportingPeriod) =>
   (p.frozen ? " · frozen" : "");
 
 
+// A 401 anywhere on this page is App's (it signs out, with the server's reason).
 export default function Dashboard({ settings, runId, onSelectRun, version, onChanged, go,
-                                   onAuthError, access }: {
+                                   access }: {
   settings: Settings; runId?: number; onSelectRun: (id?: number) => void;
   version: number; onChanged: () => void; go: (p: Page) => void;
-  onAuthError: (why: string) => void; access: Access | null;
+  access: Access | null;
 }) {
   const ro = readOnly(access);
   const [runs, setRuns] = useState<any[]>([]);
@@ -45,20 +43,17 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const loadDemo = async () => {
     setSeeding(true); setError(null);
     try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setSeeding(false);
   };
 
   useEffect(() => {
     api.runs(settings).then((r) => setRuns(r.runs))
-      .catch((e) => { if (isAuthError(e)) onAuthError(SESSION_GONE); else setError(e.message); });
+      .catch((e) => setError(e.message));
     api.summary(settings, runId).then(setSummary)
-      .catch((e) => { if (!isAuthError(e)) setError(e.message); });
+      .catch((e) => setError(e.message));
     api.reportingPeriods(settings).then((r) => setPeriods(r.items))
-      .catch((e) => { if (!isAuthError(e)) setError(e.message); });
+      .catch((e) => setError(e.message));
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
   const compute = async () => {

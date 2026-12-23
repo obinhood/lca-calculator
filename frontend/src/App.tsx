@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  Access, accessFrom, api, isAuthError, isSessionGone, loadSettings, saveSettings, Settings,
+  Access, accessFrom, api, loadSettings, onSessionGone, saveSettings, Settings,
 } from "./api";
 import Landing from "./components/Landing";
-import SignIn from "./components/SignIn";
+import SignIn, { signedOutNotice } from "./components/SignIn";
 import Homepage from "./components/Homepage";
 import { Route as SiteRoute, scrollToId } from "./components/SiteChrome";
-import Home, { SESSION_GONE } from "./components/Home";
+import Home from "./components/Home";
 import Upload from "./components/Upload";
 import Review from "./components/Review";
 import Dashboard from "./components/Dashboard";
@@ -59,8 +59,15 @@ const viewFromHash = (): SiteRoute => {
   return "home";
 };
 
+// One credential: the server and the key together. Anything that answers for another
+// one is that credential's business, not the live session's.
+const credKey = (s: Settings) => `${s.baseUrl}\u0000${s.apiKey}`;
+
 export default function App() {
-  const [settings, setSettings] = useState<Settings>(loadSettings());
+  const [settings, setSettings] = useState<Settings>(loadSettings);
+  // The credential that is live NOW. It changes in the same call that changes `settings`,
+  // not at the next render, so an answer that lands in between is already "previous".
+  const liveCred = useRef<Settings>(settings);
   const [view, setView] = useState<SiteRoute>(viewFromHash);
   const [authMode, setAuthMode] = useState<"signin" | "create">("signin");
   // Set when a cross-page link targets a section; consumed AFTER that page mounts.
@@ -78,7 +85,9 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const bump = () => setVersion((v) => v + 1);
-  const update = (s: Settings) => { saveSettings(s); setSettings(s); };
+  // Uses only the ref and state setters, so a closure from any render does the same thing.
+  const adopt = (s: Settings) => { liveCred.current = s; saveSettings(s); setSettings(s); };
+  const update = (s: Settings) => adopt(s);
 
   useEffect(() => {
     const onHash = () => setView(viewFromHash());
@@ -122,14 +131,28 @@ export default function App() {
     setView("home");
   };
 
-  // A stored key can be DEAD — most often because the demo database was reset by a redeploy,
-  // so the organisation it belonged to no longer exists. Without this the app would sail past
-  // the sign-in screen on a saved key and then fail every action with no explanation.
-  const signOut = (why?: string) => {
-    saveSettings({ ...settings, apiKey: "" });
-    setSettings({ ...settings, apiKey: "" });
-    setNotice(why || null);
+  // A stored key can be DEAD: revoked, expired, its user suspended, rotated, or unknown
+  // because the demo database was reset by a redeploy. Without this the app would sail
+  // past the sign-in screen on a saved key and then fail every action with no
+  // explanation. Built from the LIVE settings, not a render's copy, so it can only ever
+  // clear the key that is current.
+  const signOut = (why: string) => {
+    adopt({ ...liveCred.current, apiKey: "" });
+    setNotice(why);
   };
+
+  // THE one place a 401 is acted on, for every request any page makes (api.ts calls it
+  // before the request throws). Only a 401 for the LIVE credential ends the session: one
+  // that answers a credential the user has already left (an upload started before signing
+  // into another workspace, say) is that credential's, and signing out on it would end
+  // the new session and erase its key.
+  useEffect(() => {
+    onSessionGone((e, sentWith) => {
+      if (credKey(sentWith) !== credKey(liveCred.current)) return;
+      signOut(signedOutNotice(e.message));
+    });
+    return () => onSessionGone(null);
+  }, []);
 
   // Asked once per credential, and forgotten the moment the credential changes, so a
   // previous user's access never governs the next one's controls. The same goes for what
@@ -145,19 +168,17 @@ export default function App() {
     setReviewCount(0);
     if (!settings.apiKey) return;
     // An answer that lands after the credential changed is the PREVIOUS credential's: it
-    // must neither set this one's access nor sign this one out. Without the guard, a slow
-    // /me for a read-only key answered after switching to a write key marked the new
-    // session read-only, under the old credential's name.
+    // must not set this one's access. Without the guard, a slow /me for a read-only key
+    // answered after switching to a write key marked the new session read-only, under the
+    // old credential's name. (A 401 is onSessionGone's, which applies the same rule.)
     let live = true;
-    api.me(settings).then((me) => { if (live) setAccess(accessFrom(me)); }).catch((e) => {
-      if (live && isSessionGone(e)) signOut(SESSION_GONE);
-    });
+    api.me(settings).then((me) => { if (live) setAccess(accessFrom(me)); }).catch(() => {});
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl]);
 
-  // Drives the sidebar badge + the Get-started checklist, and validates the key.
-  // Same guard as above: a late answer for a previous credential (or an older refetch)
-  // must not set this credential's checklist and badge, nor sign it out.
+  // Drives the sidebar badge + the Get-started checklist, and validates the key (a 401
+  // here signs out through onSessionGone). Same guard as above: a late answer for a
+  // previous credential, or an older refetch, must not set this credential's checklist.
   useEffect(() => {
     if (!settings.apiKey) return;
     let live = true;
@@ -167,11 +188,7 @@ export default function App() {
         setHasRun(r.runs.length > 0);
         if (r.runs.length > 0) setHasData(true);
       })
-      .catch((e) => {
-        if (live && isAuthError(e)) {
-          signOut(SESSION_GONE);
-        }
-      });
+      .catch(() => {});
     api.reviewQueue(settings)
       // total_matched, not the page length: the badge counts the whole queue, so it no
       // longer under-reports once the queue is larger than one page.
@@ -254,22 +271,22 @@ export default function App() {
             <Home settings={settings} go={setPage} version={version}
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
                   onChanged={() => { setHasData(true); setHasRun(true); bump(); }}
-                  onSelectRun={setRunId} onAuthError={signOut} access={access} />
+                  onSelectRun={setRunId} access={access} />
           )}
           {page === "data" && (
-            <Upload settings={settings} go={setPage} onAuthError={signOut} access={access}
+            <Upload settings={settings} go={setPage} access={access}
                     onChanged={() => { setHasData(true); bump(); }} />
           )}
           {page === "review" && (
             <Review settings={settings} version={version} onChanged={bump} access={access} />
           )}
           {page === "crosswalks" && (
-            <Crosswalks settings={settings} version={version} onAuthError={signOut} />
+            <Crosswalks settings={settings} version={version} />
           )}
           {page === "footprint" && (
             <Dashboard settings={settings} runId={runId} onSelectRun={setRunId} version={version}
                        onChanged={() => { setHasRun(true); bump(); }} go={setPage}
-                       onAuthError={signOut} access={access} />
+                       access={access} />
           )}
           {page === "audit" && <Lineage settings={settings} runId={runId} version={version} />}
           {page === "obligations" && <Obligations settings={settings} go={setPage} version={version} />}

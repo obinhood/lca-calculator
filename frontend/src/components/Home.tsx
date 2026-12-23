@@ -1,11 +1,7 @@
 import { useEffect, useState } from "react";
-import { Access, api, isSessionGone, readOnly, Settings } from "../api";
+import { Access, api, readOnly, Settings } from "../api";
 import type { Page } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
-
-export const SESSION_GONE =
-  "Your session is no longer valid — the workspace it belonged to no longer exists (this demo " +
-  "resets its database on each redeploy). Create a new workspace below to continue.";
 
 const fmt = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : v.toLocaleString(undefined, { maximumFractionDigits: d });
@@ -13,11 +9,11 @@ const fmt = (v: number | null | undefined, d = 1) =>
 // The guided landing INSIDE the app: a 4-step checklist that always says what to do next,
 // plus a snapshot once there is a footprint.
 export default function Home({ settings, go, version, hasData, hasRun, reviewCount,
-                              onChanged, onSelectRun, onAuthError, access }: {
+                              onChanged, onSelectRun, access }: {
   settings: Settings; go: (p: Page) => void; version: number;
   hasData: boolean; hasRun: boolean; reviewCount: number;
   onChanged: () => void; onSelectRun: (id?: number) => void;
-  onAuthError: (why: string) => void; access: Access | null;
+  access: Access | null;
 }) {
   const ro = readOnly(access);
   const [summary, setSummary] = useState<any>(null);
@@ -29,13 +25,11 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
     api.summary(settings).then(setSummary).catch(() => {});
   }, [settings.apiKey, settings.baseUrl, version, hasRun]);
 
+  // A 401 is App's (it signs out, with the server's reason); anything else is shown here.
   const loadDemo = async () => {
     setSeeding(true); setError(null);
     try { const r = await api.seedDemo(settings); onSelectRun(r.run_id); onChanged(); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setSeeding(false);
   };
 

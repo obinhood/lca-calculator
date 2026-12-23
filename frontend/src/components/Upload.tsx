@@ -1,7 +1,6 @@
 import { useState } from "react";
-import { Access, api, isSessionGone, readOnly, Settings } from "../api";
+import { Access, api, readOnly, Settings } from "../api";
 import type { Page } from "../App";
-import { SESSION_GONE } from "./Home";
 import { ReadOnlyNote } from "./RefusalNotice";
 
 const TEMPLATE =
@@ -33,9 +32,11 @@ const EXAMPLES: [string, string, string, string][] = [
   ["🗑️ Waste", "waste", "kg", "Landfill, recycling, incineration"],
 ];
 
-export default function Upload({ settings, onChanged, go, onAuthError, access }:
+// A 401 from either write is App's (it signs out, with the server's reason). The page
+// shows every other failure, a 403 included: that credential stays signed in.
+export default function Upload({ settings, onChanged, go, access }:
     { settings: Settings; onChanged: () => void; go: (p: Page) => void;
-      onAuthError: (why: string) => void; access: Access | null }) {
+      access: Access | null }) {
   const ro = readOnly(access);
   const [file, setFile] = useState<File | null>(null);
   const [result, setResult] = useState<any>(null);
@@ -47,20 +48,14 @@ export default function Upload({ settings, onChanged, go, onAuthError, access }:
     if (!f) return;
     setBusy("upload"); setError(null); setResult(null);
     try { setResult(await api.upload(settings, f)); onChanged(); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setBusy(null);
   };
 
   const loadDemo = async () => {
     setBusy("demo"); setError(null);
     try { await api.seedDemo(settings); onChanged(); go("footprint"); }
-    catch (e: any) {
-      if (isSessionGone(e)) { onAuthError(SESSION_GONE); return; }
-      setError(e.message);
-    }
+    catch (e: any) { setError(e.message); }
     setBusy(null);
   };
 

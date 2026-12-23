@@ -1,5 +1,24 @@
 import { useEffect, useState } from "react";
-import { api, isAuthError, Settings } from "../api";
+import { api, isAuthError, KEY_NOT_ACCEPTED, Settings } from "../api";
+
+// For KEY_NOT_ACCEPTED only: the one 401 that does not say the key is a token that was
+// revoked, expired or suspended.
+const NOT_RECOGNISED =
+  "That key was not recognised. Keys are issued once when a workspace is created — if you "
+  + "have lost yours, create a new workspace.";
+
+/** What the auth screen says after a 401 ended a session: the server's own reason and
+ *  what to do about it. A 401 says the CREDENTIAL is not accepted, never that the
+ *  workspace is gone: a revoked, expired or suspended credential's workspace is alive
+ *  behind it, and its holder needs a new credential from that workspace, not a new,
+ *  empty workspace of their own. */
+export const signedOutNotice = (reason: string) =>
+  reason === KEY_NOT_ACCEPTED
+    ? `You were signed out: the server no longer accepts this key ("${reason}"). It may `
+      + "have been rotated or revoked, or this demo's database may have been reset by a "
+      + "redeploy. Sign in with another key, or create a new workspace below."
+    : `You were signed out: the server no longer accepts this credential ("${reason}"). `
+      + "Ask your organisation's administrator for a new credential, then sign in with it.";
 
 /**
  * The auth area. Deliberately NOT an email-and-password form.
@@ -61,9 +80,13 @@ export default function SignIn({ settings, onChange, onBack, notice, initialMode
       await api.verifyKey({ ...settings, apiKey: k });
       admit(k);
     } catch (e: any) {
-      setError(isAuthError(e)
-        ? "That key was not recognised. Keys are issued once when a workspace is created — "
-          + "if you have lost yours, create a new workspace."
+      // The server's reason, as sent: a revoked, expired or suspended token says so, and
+      // its holder needs a new one from their organisation, not a new workspace.
+      setError(e?.status === 401
+        ? (e.message === KEY_NOT_ACCEPTED ? NOT_RECOGNISED
+          : `That key cannot sign in: ${e.message}. Ask your organisation's administrator `
+            + "for a new credential.")
+        : e?.status ? e.message
         : `Could not reach the API at ${settings.baseUrl}. ${e.message}`);
     }
     setBusy(false);

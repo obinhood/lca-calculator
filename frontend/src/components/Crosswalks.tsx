@@ -2,7 +2,6 @@ import { Fragment, useEffect, useState } from "react";
 import { Access, accessFrom, api, OwnCrosswalk, RegisterCrosswalkResult, Settings } from "../api";
 import CrosswalkRegister, { FROM_SCHEME } from "./CrosswalkRegister";
 import CrosswalkTable, { Actor, Retirement, When } from "./CrosswalkTable";
-import { SESSION_GONE } from "./Home";
 import RefusalNotice, { ReadOnlyNote } from "./RefusalNotice";
 
 // Which version an UNPINNED hop for each pair resolves against: the newest (highest id)
@@ -24,9 +23,10 @@ export function answering(tables: OwnCrosswalk[]): Map<string, OwnCrosswalk | nu
 // them, adds rows and retires them, and never offers an edit or a delete.
 //
 // Write controls are shown only when GET /me says the credential may write. Should a
-// write be refused 403 anyway, the page turns read-only then; a 401 signs out.
-export default function Crosswalks({ settings, version, onAuthError }:
-    { settings: Settings; version: number; onAuthError: (why: string) => void }) {
+// write be refused 403 anyway, the page turns read-only then; a 401 is App's, and signs
+// out.
+export default function Crosswalks({ settings, version }:
+    { settings: Settings; version: number }) {
   const [tables, setTables] = useState<OwnCrosswalk[] | null>(null);
   const [err, setErr] = useState<any>(null);
   const [access, setAccess] = useState<Access | null>(null);   // null: still asking
@@ -35,19 +35,14 @@ export default function Crosswalks({ settings, version, onAuthError }:
 
   useEffect(() => {
     setAccess(null);
-    api.me(settings).then((me) => setAccess(accessFrom(me))).catch((e) => {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      // Not known: show the controls and let the API's write gate decide.
-      else setAccess({ mayWrite: true });
-    });
+    // Not known: show the controls and let the API's write gate decide.
+    api.me(settings).then((me) => setAccess(accessFrom(me)))
+      .catch(() => setAccess({ mayWrite: true }));
   }, [settings.apiKey, settings.baseUrl]);
 
   useEffect(() => {
     setErr(null);
-    api.allOwnCrosswalks(settings).then(setTables).catch((e) => {
-      if (e?.status === 401) onAuthError(SESSION_GONE);
-      else setErr(e);
-    });
+    api.allOwnCrosswalks(settings).then(setTables).catch((e) => setErr(e));
   }, [settings.apiKey, settings.baseUrl, version, reload]);
 
   const readOnly = (why: string) => setAccess({ mayWrite: false, why });
@@ -74,7 +69,7 @@ export default function Crosswalks({ settings, version, onAuthError }:
         {readOnlyNotice}
         <CrosswalkTable settings={settings} id={open.id} canWrite={canWrite} flash={open.flash}
                         onBack={() => { setOpen(null); setReload((r) => r + 1); }}
-                        onReadOnly={readOnly} onAuthError={onAuthError} />
+                        onReadOnly={readOnly} />
       </>
     );
   }
@@ -164,7 +159,7 @@ export default function Crosswalks({ settings, version, onAuthError }:
 
       {canWrite && (
         <CrosswalkRegister settings={settings} onRegistered={registered}
-                           onReadOnly={readOnly} onAuthError={onAuthError} />
+                           onReadOnly={readOnly} />
       )}
     </>
   );
