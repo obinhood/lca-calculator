@@ -1562,9 +1562,9 @@ def approve_mapping(activity_id: int,
                 mapping_basis=a.mapping_basis, suggested_factor_id=None)
     suggested = a.suggested_factor
     from .services.mapping_audit import record as _audit
+    from .services.mapping_decision import write_decision
     prev_factor, prev_status = a.factor_id, a.mapping_status
-    a.factor_id = a.suggested_factor_id
-    a.mapping_status = "approved"
+    write_decision(db, a, _refuse, factor_id=a.suggested_factor_id, mapping_status="approved")
     # Suggested while its footprint was Active; approving it now would bind a withdrawn figure.
     _refuse_a_withdrawn_footprint(db, suggested)
     _audit(db, a, "approved", from_factor_id=prev_factor,
@@ -1583,6 +1583,7 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     a = _get_own_activity(db, org, activity_id)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
+    from .services.mapping_decision import write_decision
     from .services.pact_withdrawal import WITHDRAWN_BASIS
     prev_factor, prev_status = a.factor_id, a.mapping_status
     # The basis says how the factor it was written for matched: the suggestion while the
@@ -1592,11 +1593,10 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     # scores the override as a human decision. A withdrawn footprint's basis says why the
     # line was queued, not how any factor matched.
     described = a.suggested_factor_id if a.mapping_status == "needs_review" else a.factor_id
-    if a.mapping_basis == WITHDRAWN_BASIS or described != factor.id:
-        a.mapping_basis = None
-    a.factor_id = factor.id
-    a.mapping_status = "overridden"
-    a.mapping_confidence = 1.0   # human decision
+    keep = a.mapping_basis != WITHDRAWN_BASIS and described == factor.id
+    write_decision(db, a, _refuse, factor_id=factor.id, mapping_status="overridden",
+                   mapping_confidence=1.0,   # human decision
+                   mapping_basis=a.mapping_basis if keep else None)
     _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
