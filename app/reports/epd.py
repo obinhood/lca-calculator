@@ -26,6 +26,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from ..services.biogenic import carry
 from ..services.lca import compute_assessment, en_module_group, EN_MODULES
 
 # The modules an EN 15804 EPD reports against, in declaration order, grouped as the
@@ -178,6 +179,7 @@ def epd_report(db: Session, organisation_id: int, assessment_id: int,
         # A separate PHYSICAL biogenic-CO2 figure — deliberately NOT the signed EN 15804+A2
         # GWP-biogenic sub-indicator, and never added into the GWP-fossil module figures.
         "biogenic_co2_kg_separate": r.get("biogenic_co2_kg_separate", 0.0),
+        **carry(r, "biogenic_co2_kg_separate_reason"),     # None is never shown as 0
         "biogenic_co2_note": ("Physical biogenic CO2 (own line, never in the module "
                               "figures). This is NOT the EN 15804+A2 GWP-biogenic "
                               "sub-indicator, which uses a signed uptake/release convention "

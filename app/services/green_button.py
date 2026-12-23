@@ -321,7 +321,8 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
 
     Pure: touches no database. `rows` carry exact sums (Decimal) converted to float, the
     metering point, and `source_ref` — JSON [host, path, atom id] of the UsagePoint, which
-    the importer uses to tell a re-import from a different meter.
+    the importer uses to tell a re-import from a different meter. `usage_points_if_named`:
+    how many a metering_point would name, which is refused if more than one.
     """
     try:
         root = _parse_xml(raw)
@@ -359,7 +360,7 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
                                f"{shared[0]}: one meter under two hrefs would be stored, "
                                "and counted, twice")
 
-    readings = {}
+    readings, nameable = {}, set()    # nameable: the sources a metering_point would name
     for mr_self, mr in sorted(mrs.items()):
         rt_hits = sorted(h for h in mr.related if h in rts)
         up_hits = _parents(mr, ups, "MeterReading")
@@ -382,6 +383,7 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
                     default_quality=default)
         if status != "imported":
             continue
+        nameable.add(up_self or mr_self)
         if not metering_point and source and not has_identity(source):
             info.update(status="refused", reason="the UsagePoint's href is host-relative and "
                         "it carries no atom id, so nothing identifies its meter across "
@@ -491,4 +493,5 @@ def parse_green_button(raw: bytes, metering_point: Optional[str] = None) -> dict
         r.pop("default_quality", None)
     return {"rows": rows, "rejected_hours": rejected, "refused_intervals": refused,
             "readings": list(readings.values()), "unlinked_interval_blocks": unlinked_blocks,
-            "intervals_read": intervals_read, "quality": dict(sorted(quality.items()))}
+            "intervals_read": intervals_read, "quality": dict(sorted(quality.items())),
+            "usage_points_if_named": len(nameable)}

@@ -26,6 +26,7 @@ from app.services.secret_box import KEY_ENV_VAR
 from tests.pact_outbound_util import (  # noqa: F401  (env is a fixture)
     ACCEPTED_AT, KEY, env, _configure, _request, _rows, _second_tenant,
 )
+from tests.postgres_util import BACKENDS
 from tests.test_pact_host import _doc
 from tests.test_pact_published_event import (
     _auth, _get, _held, _list, _partner, _published, _supersede,
@@ -51,15 +52,19 @@ def _told(env):
     return out
 
 
-@pytest.fixture
-def file_env(tmp_path, monkeypatch):
-    """`env` on a FILE database, where each session has its own connection, so a commit
-    on one is a real concurrent commit to the other."""
+@pytest.fixture(params=BACKENDS)
+def file_env(request, tmp_path, monkeypatch):
+    """`env` on a SQLite FILE, and on PostgreSQL (tests/postgres_util.py), where each
+    session has its own connection, so a commit on one is a real concurrent commit to the
+    other."""
     monkeypatch.setenv(KEY_ENV_VAR, KEY)
     monkeypatch.setattr(O, "utcnow", lambda: ACCEPTED_AT)
-    engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}",
-                           connect_args={"check_same_thread": False, "timeout": 30})
-    Base.metadata.create_all(engine)
+    if request.param == "postgresql":
+        engine = request.getfixturevalue("postgres_engine")
+    else:
+        engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}",
+                               connect_args={"check_same_thread": False, "timeout": 30})
+        Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
 
     def override():

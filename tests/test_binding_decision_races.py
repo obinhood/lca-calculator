@@ -1,18 +1,27 @@
-"""A reviewer's binding decision is written onto the state it was made against.
+"""A reviewer's binding decision is made on the line as it is, never over one it did not see.
 
 approve and override each read the line, decide, then write. A decision committed in
-between is one the writer never saw. Written over it, an approval undid a person's
+between was one the writer never saw: written over it, an approval undid a person's
 committed override and left an approved row carrying that override's basis, scored as the
-override while its journal said 'approved' on the suggestion's basis. Each write now names
-the binding it read and is refused (409) when the line moved, as the PACT release's is.
+override while its journal said 'approved' on the suggestion's basis. Each now reads the
+line under the lock its write takes (main._get_own_activity(to_decide=True)), so a second
+decision, or an upload whose pass re-proposes the line, sent meanwhile waits for the first
+and then decides on the line as the first left it: each transition in the journal starts
+where the one before it ended.
 
-Forced as tests/test_pact_withdrawn_concurrency.py forces its interleavings: a statement
-hook runs the competing request just before the first one writes, on a file database
-where every session is its own connection. Each case is paired with its control, which
-differs in the cause alone: nothing commits inside the window.
+Forced as tests/test_automap_writers.py forces a person's decision against a pass: just
+before the request under test writes, the competing one starts on another thread, on a
+file database where every session is its own connection, and the first holds until the
+second has asked for the organisation's lock and, for a second, not been given it. Each
+case is paired with its control, which differs in the cause alone: nothing is sent inside
+the window.
 """
+import threading
+from contextlib import contextmanager
+
 import pytest
 
+from app import database
 from tests.migrated_api_util import api_on, migrated_schema
 from tests.test_pact_withdrawn_concurrency import before_first
 
@@ -71,32 +80,75 @@ def _scored(api, hdr):
         "technological"]
 
 
-def _refused_as_moved(r, aid):
-    assert r.status_code == 409, (r.status_code, r.text)
-    assert "was not written" in r.json()["detail"], r.text
-    assert f"/mappings/audit?activity_id={aid}" in r.json()["detail"], r.text
-    assert r.json()["error"]["context"]["activity_id"] == aid, r.text
+def _a_chain(events):
+    """Each transition starts where the one before it left the line: none is made twice."""
+    return all(nxt[1:3] == (prev[3], prev[4]) for prev, nxt in zip(events, events[1:]))
+
+
+def _events(api, aid):
+    from app.models import MappingAuditEvent
+    with api.Session() as s:
+        return [(e.action, e.from_factor_id, e.from_status, e.to_factor_id, e.to_status)
+                for e in s.query(MappingAuditEvent).filter(
+                    MappingAuditEvent.activity_id == aid).order_by(MappingAuditEvent.id)]
+
+
+@contextmanager
+def _meanwhile(api, monkeypatch, competing):
+    """Just before the first UPDATE of activities the request under test sends (its
+    decision's write), start `competing` on another thread, and hold the request until
+    `competing` has asked for the organisation's lock and, for a second, not been given it.
+    Yields {"fired": bool, "waited": bool}; on leaving, joins `competing` and adds
+    "result", what it returned."""
+    real, here, took, out, seen = (database.lock_organisation, threading.Event(),
+                                   threading.Event(), [], {"fired": False})
+
+    def lock(session, organisation_id):
+        here.set()
+        real(session, organisation_id)
+        took.set()
+
+    def start():
+        monkeypatch.setattr(database, "lock_organisation", lock)
+        worker = threading.Thread(target=lambda: out.append(competing()), daemon=True)
+        worker.start()
+        assert here.wait(30), "the competing request never asked for the organisation's lock"
+        seen["waited"] = not took.wait(1.0)
+        if not seen["waited"]:
+            worker.join(30)     # nothing held it back: it lands inside the window
+        seen["fired"], seen["worker"] = True, worker
+        return True
+
+    with before_first(api.Session.kw["bind"], "UPDATE ACTIVITIES", start):
+        yield seen
+    if seen["fired"]:
+        seen["worker"].join(60)
+        assert not seen["worker"].is_alive(), "the competing request never finished"
+        seen["result"] = out[0] if out else None
 
 
 @pytest.mark.parametrize("raced", [True, False], ids=["override_inside", "control"])
-def test_an_approval_is_refused_when_an_override_committed_after_it_looked(api, raced):
+def test_an_override_sent_while_an_approval_writes_waits_and_then_overrides_it(
+        api, monkeypatch, raced):
     hdr, aid, gb, heat = _queued(api)
-    engine = api.Session.kw["bind"]
     if not raced:
         assert _approve(api, hdr, aid).status_code == 200
         assert _row(api, aid) == (gb, "approved", "category_only")
         assert [e[0] for e in _journal(api, hdr, aid)] == ["suggested", "approved"]
         assert _scored(api, hdr) == (gb, 5)                 # category only
         return
-    with before_first(engine, "UPDATE ACTIVITIES",
-                      lambda: _override(api, hdr, aid, heat)) as fired:
+    with _meanwhile(api, monkeypatch, lambda: _override(api, hdr, aid, heat)) as seen:
         r = _approve(api, hdr, aid)
-    assert fired and fired[0].status_code == 200, "the override never ran"
-    _refused_as_moved(r, aid)
-    # The person's override stands, and the journal says only what happened.
-    assert _row(api, aid)[:2] == (heat, "overridden")
-    assert [e[:2] for e in _journal(api, hdr, aid)] == [("suggested", None),
-                                                        ("overridden", heat)]
+    assert seen["fired"], "the override never started inside the approval"
+    assert seen["waited"], "an override wrote while the approval decided"
+    assert r.status_code == 200, r.text
+    assert seen["result"].status_code == 200, seen["result"].text
+    # The approval landed, then the override on the approved line: both journalled, each
+    # from the state the other left, and the line scored as the person's choice.
+    events = _events(api, aid)
+    assert [e[0] for e in events] == ["suggested", "approved", "overridden"], events
+    assert _a_chain(events), events
+    assert _row(api, aid) == (heat, "overridden", "rejected:category_only")
     assert _scored(api, hdr) == (heat, 2)                   # a person chose it
 
 
@@ -105,18 +157,18 @@ FR_RENEWABLE = ("electricity", "renewable", "kWh", 0.03, "FR", 2024, "AR6", "ave
 
 
 @pytest.mark.parametrize("raced", [True, False], ids=["reproposed_inside", "control"])
-def test_an_approval_is_refused_when_the_suggestion_was_reproposed_after_it_looked(api,
-                                                                                    raced):
-    """An upload re-proposes every queued line. Re-proposed in between, the row names
-    another factor (an FR electricity factor: category and geography, technological 4)
-    and that factor's basis; an approval written over it bound the GB factor it read
-    under the FR factor's basis, scoring a category-only match (technological 5) as the
-    closer one. The factor_id never moved, so the write must name the suggestion too."""
+def test_an_upload_sent_while_an_approval_writes_waits_and_leaves_the_approval(
+        api, monkeypatch, raced):
+    """An upload re-proposes every queued line. Re-proposed between the approval's read
+    and its write, the row named another factor (an FR electricity factor: category and
+    geography, technological 4) and that factor's basis, and an approval written over it
+    bound the GB factor it read under the FR factor's basis, scoring a category-only match
+    (technological 5) as the closer one. The upload now waits for the approval, and its
+    pass finds the line decided. Control: the upload first, then the approval."""
     hdr, aid, gb, heat = _queued(api)
-    engine = api.Session.kw["bind"]
+    api.load_factors([FR_RENEWABLE], version="2")
 
     def repropose():
-        api.load_factors([FR_RENEWABLE], version="2")
         api.upload(hdr, "2025-02-15,electricity,,Lyon office,500,kWh,FR\n")
         return _row(api, aid)
 
@@ -127,31 +179,41 @@ def test_an_approval_is_refused_when_the_suggestion_was_reproposed_after_it_look
         assert _row(api, aid) == (fr, "approved", "category_geo")
         assert _scored(api, hdr) == (fr, 4)
         return
-    with before_first(engine, "UPDATE ACTIVITIES", repropose) as fired:
+    with _meanwhile(api, monkeypatch, repropose) as seen:
         r = _approve(api, hdr, aid)
-    assert fired and fired[0] == (None, "needs_review", "category_geo"), fired
-    _refused_as_moved(r, aid)
-    assert _row(api, aid) == (None, "needs_review", "category_geo")
-    assert [e[0] for e in _journal(api, hdr, aid)] == ["suggested"]
+    assert seen["fired"], "the upload never started inside the approval"
+    assert seen["waited"], "an upload's pass wrote while the approval decided"
+    assert r.status_code == 200, r.text
+    # The pass found the line approved and left it: the GB factor on its own basis.
+    assert seen["result"] == (gb, "approved", "category_only"), seen["result"]
+    events = _events(api, aid)
+    assert [e[0] for e in events] == ["suggested", "approved"], events
+    assert _a_chain(events), events
+    assert _scored(api, hdr) == (gb, 5)
 
 
 @pytest.mark.parametrize("raced", [True, False], ids=["approval_inside", "control"])
-def test_an_override_is_refused_when_an_approval_committed_after_it_looked(api, raced):
-    """The mirror: written over the approval, the override's journal entry named a
-    transition from a state (awaiting review, no factor) the line had already left."""
+def test_an_approval_sent_while_an_override_writes_waits_and_finds_nothing_to_approve(
+        api, monkeypatch, raced):
+    """The mirror: written over the override, the approval's journal entry named a
+    transition from a state (awaiting review, no factor) the line had already left. It
+    now waits, reads the line overridden, and is refused as not awaiting review."""
     hdr, aid, gb, heat = _queued(api)
-    engine = api.Session.kw["bind"]
     if not raced:
         assert _override(api, hdr, aid, heat).status_code == 200
         assert _row(api, aid)[:2] == (heat, "overridden")
         assert [e[0] for e in _journal(api, hdr, aid)] == ["suggested", "overridden"]
         return
-    with before_first(engine, "UPDATE ACTIVITIES",
-                      lambda: _approve(api, hdr, aid)) as fired:
+    with _meanwhile(api, monkeypatch, lambda: _approve(api, hdr, aid)) as seen:
         r = _override(api, hdr, aid, heat)
-    assert fired and fired[0].status_code == 200, "the approval never ran"
-    _refused_as_moved(r, aid)
-    assert _row(api, aid) == (gb, "approved", "category_only")
-    assert [e[:2] for e in _journal(api, hdr, aid)] == [("suggested", None),
-                                                        ("approved", gb)]
-    assert _scored(api, hdr) == (gb, 5)
+    assert seen["fired"], "the approval never started inside the override"
+    assert seen["waited"], "an approval wrote while the override decided"
+    assert r.status_code == 200, r.text
+    refused = seen["result"]
+    assert refused.status_code == 400, (refused.status_code, refused.text)
+    assert "not awaiting review" in refused.text, refused.text
+    assert _row(api, aid) == (heat, "overridden", "rejected:category_only")
+    events = _events(api, aid)
+    assert [e[0] for e in events] == ["suggested", "overridden"], events
+    assert _a_chain(events), events
+    assert _scored(api, hdr) == (heat, 2)

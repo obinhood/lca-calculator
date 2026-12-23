@@ -22,6 +22,11 @@ export default function Review({ settings, version, onChanged, access }:
   // the user types, can be overtaken by the next one.
   const queueAsk = useRef(0);
   const factorAsk = useRef(0);
+  // One decision at a time. Two out at once (approve one row, then another before the
+  // first answered) could answer in either order, and the older one's answer replaced
+  // the newer one's: the second refusal was lost under the first's.
+  const acting = useRef(false);
+  const [isActing, setActing] = useState(false);
 
   // Both of these are ENVELOPES now — { activities, page } and { factors, page }. The
   // rows have to be taken out of them; handing the envelope itself to a state hook
@@ -49,8 +54,10 @@ export default function Review({ settings, version, onChanged, access }:
   }, [settings.apiKey, settings.baseUrl, version, factorQuery]);
 
   const act = async (fn: () => Promise<any>) => {
-    setError(null);
+    if (acting.current) return;
+    acting.current = true; setActing(true); setError(null);
     try { await fn(); refresh(); onChanged(); } catch (e: any) { setError(e.message); }
+    finally { acting.current = false; setActing(false); }
   };
 
   return (
@@ -108,7 +115,7 @@ export default function Review({ settings, version, onChanged, access }:
                   </td>
                   {!ro && <td>
                     <div className="row">
-                      <button className="primary" disabled={!sf}
+                      <button className="primary" disabled={isActing || !sf}
                               onClick={() => act(() => api.approve(settings, q.activity_id))}>
                         Approve
                       </button>
@@ -124,7 +131,7 @@ export default function Review({ settings, version, onChanged, access }:
                           </option>
                         ))}
                       </select>
-                      <button disabled={!overrideSel[q.activity_id]}
+                      <button disabled={isActing || !overrideSel[q.activity_id]}
                               onClick={() => act(() => api.override(settings, q.activity_id, overrideSel[q.activity_id]))}>
                         Override
                       </button>

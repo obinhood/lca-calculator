@@ -362,8 +362,9 @@ def test_the_evidence_pack_names_the_compilation_of_its_band(api):
     assert "pedigree_method" in s8, sorted(s8)
     assert s8["pedigree_method"] is None
     assert "superseded pedigree compilation" in (s8["pedigree_method_warning"] or "")
-    # Section 8 is inside content_hash, so the stamp moved with it.
-    assert pack["pack"]["pack_version"] != "evp-v10"
+    # Section 8 is inside content_hash, so the stamp moved with it: past evp-v10, and past
+    # evp-v11, which the crosswalk identity gap took first.
+    assert pack["pack"]["pack_version"] not in ("evp-v10", "evp-v11")
 
 
 def test_the_clamp_note_gives_each_compilations_own_widest_sigma(api):

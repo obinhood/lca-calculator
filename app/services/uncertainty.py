@@ -404,7 +404,12 @@ def _coverage(db: Session, run: CalculationRun, method: str, lines: list) -> dic
     removals = sum(
         r.co2e or 0.0
         for r in db.query(RunRemovalLine).filter(RunRemovalLine.run_id == run.id).all())
-    biogenic = run.total_biogenic_co2e or 0.0
+    # The shared pool rule (services/biogenic), read from what the run froze: a pool the
+    # run left NOT DETERMINED is still a pool this interval leaves out, so it is listed
+    # with no amount and its reason, never read as 0 and dropped. A run stored before the
+    # pool existed froze no reasons and is described as it always was.
+    from .biogenic import run_pool
+    pool = run_pool(db, run)
 
     excluded = []
     if financed:
@@ -421,9 +426,11 @@ def _coverage(db: Session, run: CalculationRun, method: str, lines: list) -> dic
             "reason": "Removals are frozen as RunRemovalLine in their own "
                       "positive-signed pool and carry no pedigree sigma.",
         })
-    if biogenic:
+    if pool.kg or (pool.kg is None and pool.undetermined_lines):
         excluded.append({
-            "pool": "biogenic_co2", "co2e_kg": round(biogenic, 3),
+            "pool": "biogenic_co2",
+            "co2e_kg": None if pool.kg is None else round(pool.kg, 3),
+            **pool.reason_entry("co2e_kg_reason"),
             "reason": "ISO 14067 biogenic CO2 is reported separately and is never "
                       "netted into the total this interval describes.",
         })

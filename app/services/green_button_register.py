@@ -55,11 +55,14 @@ from typing import Optional
 from sqlalchemy.exc import IntegrityError
 
 from ..database import savepoint
+from .csv_identifiers import text_cell
 from .hourly_inputs import meter_of
 from .hourly_meter_register import (
     NOT_REGISTERED, OTHER_DATES, RegisterRefused, _active_in, _parse_stored, add,
-    registered_meanwhile, registered_rows, view,
+    no_longer_live, refused_as_live_duplicate, registered_meanwhile, registered_rows,
+    view,
 )
+from .hourly_meter_wording import DATES_REMEDY_EACH, dates_remedy
 from .hourly_time import _parse_hour
 
 log = logging.getLogger("app.hourly_meters")
@@ -105,13 +108,18 @@ def after_import(db, organisation_id: int, stored: list,
                     raise
                 refused[p] = exc.detail     # a live row registered since it was read
                 continue
-            except IntegrityError:
+            except IntegrityError as exc:
                 # Registered by a concurrent request after the check in `add` read the
-                # register: the database refused a second live registration.
-                meanwhile = registered_meanwhile(db, organisation_id, p, None)
-                if meanwhile is None:
+                # register: the database refused a second live registration. Read back
+                # as `add` registered it, stripped: a derived point can carry space the
+                # register never stores.
+                if not refused_as_live_duplicate(exc):
                     raise                   # refused for something else: not this case
-                refused[p] = meanwhile.detail
+                point = text_cell(p)
+                refused[p] = (registered_meanwhile(db, organisation_id, point, None)
+                              or no_longer_live(point, None, (
+                                  "this import did not register it, and its loads "
+                                  "stand."))).detail
                 continue
             new.append(p)
             log.info("hourly meter registered", extra={"fields": {
@@ -229,10 +237,7 @@ def _other_dates_text(entries: list) -> Optional[str]:
         f"{e['hours_outside_active_dates']} of {e['hours_stored']} hours stored outside "
         f"those dates)" + _remedy(e)))
     others = "" if len(entries) <= _NAMED else (
-        " For each of the others: for hours before its first active day, correct that day "
-        "(POST /hourly/meters/{id}/correct, active_from); for hours after its last active "
-        "day, move that day (POST /hourly/meters/{id}/retire) or, if it is still in "
-        "service, clear it (POST /hourly/meters/{id}/correct, active_to: null).")
+        f" For each of the others: {DATES_REMEDY_EACH}.")
     return (f"{len(entries)} metering point(s) this import stored are registered but not "
             f"active on every day stored for them: {named}. A period holding only hours "
             f"outside a meter's active dates reads it as {OTHER_DATES}.{others}")
@@ -244,16 +249,10 @@ def _remedy(e: dict) -> str:
     m = e["registered_as"]
     first, last = _parse_hour(e["first_hour"]), _parse_hour(e["last_hour"])
     start, stop = _parse_stored(m["active_from"]), _parse_stored(m["active_to"])
-    calls = []
-    if first is not None and start is not None and first < start:
-        calls.append(f"for hours before {m['active_from']}, if it was in service then, "
-                     f"correct its first active day (POST /hourly/meters/{m['id']}/"
-                     f"correct, active_from)")
-    if last is not None and stop is not None and last >= stop + timedelta(days=1):
-        calls.append(f"for hours after {m['active_to']}, move its last active day (POST "
-                     f"/hourly/meters/{m['id']}/retire) or, if it is still in service, "
-                     f"clear it (POST /hourly/meters/{m['id']}/correct, active_to: null)")
-    return (": " + ", and ".join(calls)) if calls else ""
+    calls = dates_remedy(
+        m, first is not None and start is not None and first < start,
+        last is not None and stop is not None and last >= stop + timedelta(days=1))
+    return (": " + calls) if calls else ""
 
 
 def _no_start_text(entries: list) -> Optional[str]:

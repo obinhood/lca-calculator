@@ -333,12 +333,12 @@ class EmissionFactor(Base):
         # A negative factor would turn a source into a sink and silently understate
         # the total. NULL is allowed: per-gas factors carry no aggregate `value`.
         CheckConstraint("value >= 0", name="ck_factor_value_nonneg"),
-        # ONE factor per (organisation, received PACT footprint): `version` is the pf_id.
-        # pact_factor.materialise looks for it before inserting, and this is what refuses
-        # the second of two calls that both looked first, so a portfolio is never split
-        # across two identical factors. Partial: other sources reuse a version across
-        # rows by design. NULL organisation_id rows are distinct, as in any unique index.
-        Index("uq_factor_pact_footprint", "organisation_id", "source", "version",
+        # ONE factor per (organisation, received PACT footprint): `version` is the pf_id, in
+        # any letter case. pact_factor.materialise looks for it before inserting, and this
+        # refuses the second of two calls that both looked first, so a portfolio is never
+        # split across two identical factors. Partial: other sources reuse a version by
+        # design. NULL organisation_id rows are distinct, as in any unique index.
+        Index("uq_factor_pact_footprint", "organisation_id", "source", text("lower(version)"),
               unique=True, sqlite_where=text("source = 'PACT'"),
               postgresql_where=text("source = 'PACT'")),
     )
@@ -381,8 +381,11 @@ class EmissionFactor(Base):
     kg_co2 = Column(Float, nullable=True)
     kg_ch4 = Column(Float, nullable=True)
     kg_n2o = Column(Float, nullable=True)
-    # CH4 origin routes the correct GWP variant: "fossil" (combustion sources) or
-    # "biogenic" (landfill/organic). NULL falls back to the blended CH4 GWP.
+    # CH4 origin routes the GWP variant (services/gwp.gas_masses_for_factor). Per the
+    # GHG Protocol's methane instruction: "fossil" ONLY for fossil fugitive sources and
+    # industrial processes; "biogenic" selects the NON-FOSSIL value, which every other
+    # source takes — combustion of fossil fuels included — as do landfill and organic
+    # sources. NULL falls back to the platform-default bare CH4 key (not an IPCC value).
     ch4_origin = Column(String, nullable=True)
     # Biogenic CO2 (kg per unit) — ISO 14067: reported SEPARATELY, never netted
     # into the fossil total. Kept outside total_co2e and surfaced on its own.
@@ -1692,6 +1695,9 @@ class HourlyLoad(Base):
     __table_args__ = (
         UniqueConstraint("organisation_id", "entity_id", "metering_point", "hour_start",
                          name="uq_hourly_load_point_hour"),
+        Index("uq_hourly_load_point_hour_no_entity", "organisation_id", "metering_point",
+              "hour_start", unique=True, sqlite_where=text("entity_id IS NULL"),
+              postgresql_where=text("entity_id IS NULL")),
         CheckConstraint("kwh >= 0", name="ck_hourly_load_nonneg"),
     )
     id = Column(Integer, primary_key=True)
@@ -1879,6 +1885,8 @@ class ProductFootprint(Base):
     __tablename__ = "product_footprints"
     __table_args__ = (
         UniqueConstraint("organisation_id", "pf_id", name="uq_pf_org_pfid"),
+        # And in any letter case (RFC 4122), as the import looks: migration 475c1d8c7c00.
+        Index("uq_pf_org_lower_pfid", "organisation_id", text("lower(pf_id)"), unique=True),
         CheckConstraint("direction IN ('received','published')", name="ck_pf_direction"),
         CheckConstraint("status IN ('Active','Deprecated')", name="ck_pf_status"),
         CheckConstraint("declared_unit_amount > 0", name="ck_pf_declared_amount_pos"),
