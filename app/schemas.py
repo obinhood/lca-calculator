@@ -149,6 +149,15 @@ class CrosswalkRetirementBody(NarrativeBody):
     reason: Optional[str] = None             # why the version was withdrawn; REQUIRED
 
 
+class CrosswalkRegistrationBody(NarrativeBody):
+    """The narrative of an own crosswalk version (POST /crosswalks/own). The schemes and
+    the version stay in the query: they are codes. `source` is REQUIRED, and checked by
+    the service, so a missing, null and blank source are one refusal."""
+    source: Optional[str] = None             # who prepared the mapping; may name a person
+    licence: Optional[str] = None
+    url: Optional[str] = None                # where it is documented; may be a personal link
+
+
 class PactClientBody(NarrativeBody):
     partner_name: Optional[str] = None       # names a counterparty
 

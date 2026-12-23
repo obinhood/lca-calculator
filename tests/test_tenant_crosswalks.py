@@ -88,10 +88,16 @@ def env(monkeypatch):
 
 # --- helpers (called in test bodies, so a missing feature FAILS rather than errors) ---------
 
-def _register(e, hdr, version="fy27", expect=200, **params):
-    r = e.c.post("/crosswalks/own", headers=hdr, params={
-        "from_scheme": COA, "to_scheme": UNSPSC, "source": "our general ledger",
-        "table_version": version, **params})
+NARRATIVE = ("source", "licence", "url")      # in the JSON body; the URL refuses them
+
+
+def _register(e, hdr, version="fy27", expect=200, **fields):
+    """Register a version: the codes in the query, the narrative in the JSON body."""
+    body = {"source": "our general ledger",
+            **{k: v for k, v in fields.items() if k in NARRATIVE}}
+    params = {"from_scheme": COA, "to_scheme": UNSPSC, "table_version": version,
+              **{k: v for k, v in fields.items() if k not in NARRATIVE}}
+    r = e.c.post("/crosswalks/own", headers=hdr, params=params, json=body)
     assert r.status_code == expect, r.text
     return r.json()
 
@@ -174,7 +180,7 @@ def test_a_tenant_registers_its_chart_of_accounts_and_its_lookups_resolve_throug
                                     (COA, COA), (COA, "MADE_UP")])
 def test_a_tenant_registers_only_from_its_chart_of_accounts(env, frm, to):
     r = env.c.post("/crosswalks/own", headers=env.hdr_a, params={
-        "from_scheme": frm, "to_scheme": to, "source": "x", "table_version": "1"})
+        "from_scheme": frm, "to_scheme": to, "table_version": "1"}, json={"source": "x"})
     assert r.status_code == 400, r.text
     assert env.c.get("/crosswalks/own", headers=env.hdr_a).json().get("items") == []
 
@@ -260,8 +266,8 @@ def test_a_read_only_credential_or_an_auditor_cannot_write(env):
     xw = _own_table(env)
     for hdr in (env.reader, env.auditor):
         assert env.c.post("/crosswalks/own", headers=hdr, params={
-            "from_scheme": COA, "to_scheme": UNSPSC, "source": "x",
-            "table_version": "zz"}).status_code == 403
+            "from_scheme": COA, "to_scheme": UNSPSC, "table_version": "zz"},
+            json={"source": "x"}).status_code == 403
         assert env.c.post(f"/crosswalks/own/{xw}/mappings", headers=hdr,
                           json=[{"from_code": "6100", "to_code": "U3"}]).status_code == 403
         assert env.c.get(f"/crosswalks/own/{xw}", headers=hdr).status_code == 200
@@ -376,6 +382,10 @@ def test_tenant_deletion_removes_its_own_tables_and_leaves_the_rest(env):
     assert body["verified_no_orphans"] is True
     assert body["rows_deleted"].get("crosswalks") == 1
     assert body["rows_deleted"].get("crosswalk_mappings") == 2
+    # The inventory taken before the deletion lists the own table it then deletes, as
+    # it lists that table's rows. It listed only the rows.
+    assert body["rows_before"].get("crosswalk_mappings") == 2
+    assert body["rows_before"].get("crosswalks") == 1, body["rows_before"]
     tables, rows = _crosswalk_rows(env)
     assert mine not in tables and tables == {pid: None, theirs: env.b.id}
     assert rows == sorted([pid, pid, theirs, theirs])

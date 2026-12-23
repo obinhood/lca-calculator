@@ -1,5 +1,6 @@
 """The meter register's endpoints: who may write, what a stranger sees, what is refused,
 and that the table is classified and exported like every other tenant table."""
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -194,3 +195,53 @@ def test_the_catalogue_and_guidance_do_not_call_an_unverified_total_complete():
     note = next(line for line in ts.read_text().splitlines()
                 if "The period's emissions total is withheld" in line)
     assert "meter register" in note and "not_verified" in note
+
+
+def test_the_refusal_of_a_change_without_a_reason_claims_only_what_is_kept(env):
+    """A registration and a retirement take no reason (README; the retire tests pin it), so
+    the refusal's "every change to it is kept with who made it and why" was untrue of
+    them. It now claims only what is kept: each correction and withdrawal, with its why."""
+    m = register(env, "A")
+    retire(env, m["id"], "2027-01-31")
+    c = env["client"]
+    ok = c.post(f"{URL}/{m['id']}/correct", headers=env["hdr"],
+                json={"label": "Plant room", "reason": "named the meter"})
+    assert ok.status_code == 200, ok.text
+    kept = c.get(f"{URL}/{m['id']}/history", headers=env["hdr"]).json()["revisions"]
+    assert {r["action"]: r["reason"] for r in kept} == {
+        "registered": None, "retired": None, "corrected": "named the meter"}
+    assert all(r["actor"] for r in kept)
+    for change, body in (("correct", {"label": "Boiler"}), ("withdraw", {})):
+        r = c.post(f"{URL}/{m['id']}/{change}", headers=env["hdr"], json=body)
+        assert r.status_code == 400, r.text
+        claim = next(s for s in r.json()["detail"].split(". ") if "who made it and why" in s)
+        # Nothing kept without a why (a registration, a retirement) is said to have one.
+        assert not any(w in claim for w in ("every change", "registration", "retire"))
+        assert "correction" in claim and "withdrawal" in claim
+
+
+def test_the_history_endpoint_promises_a_why_only_for_the_changes_that_carry_one(env):
+    """GET /hourly/meters/{id}/history described every revision, registered and retired
+    included, as coming "with who made it, when, why". A registration through the API and
+    a retirement take no reason (README), and the history the endpoint serves shows them
+    with none. Its description now promises a why only for a correction and a
+    withdrawal, the two changes that require one."""
+    m = register(env, "A")
+    retire(env, m["id"], "2027-01-31")
+    c = env["client"]
+    for change, body in (("correct", {"label": "Plant room", "reason": "named the meter"}),
+                         ("withdraw", {"reason": "registered twice"})):
+        r = c.post(f"{URL}/{m['id']}/{change}", headers=env["hdr"], json=body)
+        assert r.status_code == 200, r.text
+    kept = c.get(f"{URL}/{m['id']}/history", headers=env["hdr"]).json()["revisions"]
+    assert {r["action"]: r["reason"] is None for r in kept} == {
+        "registered": True, "retired": True, "corrected": False, "withdrawn": False}
+    doc = c.get("/openapi.json").json()["paths"][f"{URL}/{{meter_id}}/history"]["get"]
+    sentences = re.split(r"(?<=[.;])\s+", " ".join(doc["description"].split()))
+    promised = [s for s in sentences if "why" in s]
+    assert promised, doc["description"]
+    for claim in promised:
+        # Nothing served without a why (a registration, a retirement) is said to have one.
+        assert not any(w in claim for w in (
+            "registered", "retired", "registration", "retirement", "each", "every")), claim
+        assert "correction" in claim and "withdrawal" in claim, claim

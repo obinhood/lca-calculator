@@ -25,6 +25,16 @@ Rules, each refusing the WHOLE source and naming the statement that resolves it:
 A caller who passes metering_point has said which meter this is, so hours already
 under that name are replaced — rule 1 still applies, which is what stops a NEW name
 from being a second copy of a meter already stored under its old one.
+
+A metering point the meter register refuses (hourly_load_store.point_refusal: over 1,024
+characters, or a control character) is never stored: load under it could never be
+checked against the register, and registering it would be refused. A caller's point is
+refused with the whole import (400, naming it); a usage point whose derived name fails
+is refused as a source, naming it, and the file's other usage points are stored. Hours
+stored under such a point before this rule can be neither replaced (naming the point is
+refused) nor stored again under another name (rule 1: a second copy), so a refusal that
+meets them names their deletion (DELETE /hourly/loads?metering_point=...) first, never
+the point.
 """
 import json
 from decimal import Decimal
@@ -33,7 +43,9 @@ from typing import Optional
 from ..models import HourlyLoad
 from .green_button import SOURCE_FORMAT, parse_green_button
 from .green_button_register import after_import
-from .hourly_load_store import hours_not_stored_once, store_load_row
+from .hourly_load_store import hours_not_stored_once, point_refusal, store_load_row
+from .hourly_meter_register import RegisterRefused
+from .hourly_meter_wording import DELETE_LOAD
 
 SAME, AMBIGUOUS, DIFFERENT = "same", "ambiguous", "different"
 
@@ -71,19 +83,75 @@ def _stored_sources(db, organisation_id: int) -> dict:
     return out
 
 
+def shown(point: str) -> str:
+    """A metering point as a message names it: quoted with its escapes, so a control
+    character is visible; a long one by its two ends and its length."""
+    if len(point) <= 120:
+        return repr(point)
+    return f"{point[:50]!r} ... {point[-50:]!r} ({len(point)} characters)"
+
+
+def _stored_as(stored: dict, source: Optional[tuple]) -> dict:
+    """{metering point: relations} for each point this usage point is already stored
+    under: SAME (the same usage point) or AMBIGUOUS (its href under another atom id)."""
+    if source is None:
+        return {}
+    out = {}
+    for other, held in sorted(stored.items()):
+        rel = {relation(source, s) for f, s, _ in held if f == SOURCE_FORMAT}
+        if rel & {SAME, AMBIGUOUS}:
+            out[other] = rel
+    return out
+
+
+def _how(rel: set) -> str:
+    """How a usage point is already stored: as itself, or by its href alone."""
+    return ("is already stored" if SAME in rel else
+            "has its href already stored, under a different atom id,")
+
+
+def point_refused(point: str, stored: dict, source: Optional[tuple]) -> Optional[str]:
+    """Why no hour may be stored under a usage point's derived name, or None. If it is
+    already stored under a name the register refuses (stored before its rule), those
+    hours are deleted first: under another name as well they would be a second copy."""
+    rule = point_refusal(point)
+    if not rule:
+        return None
+    said = (f"metering point {shown(point)}, this usage point's host-qualified href, is "
+            f"refused: {rule}. The meter register refuses any other, so its hours could "
+            f"never be checked against the register, and none is stored. ")
+    held = {p: rel for p, rel in _stored_as(stored, source).items() if point_refusal(p)}
+    if not held:
+        return said + ("Import it with metering_point=<a name the register accepts> to "
+                       "store them.")
+    where = ("as that metering point" if list(held) == [point] else
+             "as metering point " + ", ".join(shown(p) for p in held))
+    return said + (
+        f"This usage point {_how(set().union(*held.values()))} {where}, from before that "
+        f"rule, and stored under another name as well it would be counted twice: if it is "
+        f"the same meter, delete those hours ({DELETE_LOAD}), then import it with "
+        f"metering_point=<a name the register accepts>.")
+
+
 def source_refusal(stored: dict, source: Optional[tuple], point: str,
                    named: bool) -> Optional[str]:
     """Why this whole source may not be stored under `point`, or None."""
-    if source is not None:
-        for other, held in sorted(stored.items()):
-            rel = {relation(source, s) for f, s, _ in held if f == SOURCE_FORMAT}
-            if other != point and rel & {SAME, AMBIGUOUS}:
-                how = ("is already stored" if SAME in rel else
-                       "has its href already stored, under a different atom id,")
-                return (f"this usage point {how} as metering point '{other}'. Storing it "
-                        f"as '{point}' as well would count it twice. If it is the same "
-                        f"meter, import with metering_point='{other}' to replace those "
-                        f"hours.")
+    for other, rel in _stored_as(stored, source).items():
+        if other == point:
+            continue
+        refused = point_refusal(other)
+        if refused:
+            # Naming that point to replace those hours is refused (400), so it is never
+            # the advice: deleting them is.
+            return (f"this usage point {_how(rel)} as metering point {shown(other)}, which "
+                    f"the meter register refuses ({refused}): those hours were stored "
+                    f"before that rule, and naming that point to replace them is refused. "
+                    f"Storing it as '{point}' as well would count it twice. If it is the "
+                    f"same meter, delete those hours ({DELETE_LOAD}), then repeat this "
+                    f"import.")
+        return (f"this usage point {_how(rel)} as metering point '{other}'. Storing it as "
+                f"'{point}' as well would count it twice. If it is the same meter, import "
+                f"with metering_point='{other}' to replace those hours.")
     if named:
         return None
     blockers = sorted(
@@ -134,7 +202,14 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
 
     `meter_register` is each stored point's standing in the meter register; with
     `registration` the points not yet registered are registered in the same transaction
-    (green_button_register). RegisterRefused if one cannot be."""
+    (green_button_register). RegisterRefused if one cannot be, or if the caller's
+    metering_point is one the register refuses."""
+    if metering_point is not None and point_refusal(metering_point):
+        raise RegisterRefused(400, (
+            f"metering_point {shown(metering_point)} is refused: "
+            f"{point_refusal(metering_point)}. The meter register refuses any other, so "
+            f"load stored under it could never be checked against the register. Name the "
+            f"meter with a metering point the register accepts."))
     parsed = parse_green_button(raw, metering_point)
     named = metering_point is not None
     stored_sources = _stored_sources(db, organisation_id)
@@ -145,7 +220,8 @@ def import_green_button(db, organisation_id: int, raw: bytes, *, filename: Optio
     for row in parsed["rows"]:
         point, hour, ref = row["metering_point"], row["hour_start"], row["source_ref"]
         if (point, ref) not in decided:
-            why = source_refusal(stored_sources, _source(ref), point, named)
+            why = (point_refused(point, stored_sources, _source(ref))
+                   or source_refusal(stored_sources, _source(ref), point, named))
             decided[(point, ref)] = why
             if why:
                 refused_sources.append({"metering_point": point, "source_ref": ref,

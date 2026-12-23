@@ -29,6 +29,11 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const [busy, setBusy] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Why the latest run is on screen when another was picked: the pick was refused (404).
+  // Not kept in `error`, which nothing clears on a later load: this describes what is
+  // shown, so picking a run ends it, and it is never shown beside a picked run.
+  const [fallback, setFallback] = useState<string | null>(null);
+  useEffect(() => { if (runId !== undefined) setFallback(null); }, [runId]);
   const [periods, setPeriods] = useState<ReportingPeriod[]>([]);
   // "" = nothing chosen yet, which DISABLES the run button. Deliberately not
   // pre-selected: silently choosing for the preparer is how the unscoped run became
@@ -49,12 +54,25 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   };
 
   useEffect(() => {
+    let live = true;
     api.runs(settings).then((r) => setRuns(r.runs))
       .catch((e) => { if (isAuthError(e)) onAuthError(SESSION_GONE); else setError(e.message); });
-    api.summary(settings, runId).then(setSummary)
-      .catch((e) => { if (!isAuthError(e)) setError(e.message); });
+    api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
+      .catch((e) => {
+        if (!live || isAuthError(e)) return;
+        // The picked run is not this organisation's (a run chosen under another key, say):
+        // a 404 now, where it used to be an empty summary shown as "No emissions inventory
+        // yet". Drop the pick and show the latest run, saying so.
+        if (e?.status === 404 && runId !== undefined) {
+          setFallback(`${e.message} — showing the latest run instead.`);
+          onSelectRun(undefined);
+          return;
+        }
+        setError(e.message);
+      });
     api.reportingPeriods(settings).then((r) => setPeriods(r.items))
       .catch((e) => { if (!isAuthError(e)) setError(e.message); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
   const compute = async () => {
@@ -167,6 +185,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             period's.
           </p>
         )}
+        {fallback && runId === undefined && <p className="warn">⚠ {fallback}</p>}
         {error && <p className="bad">{error}</p>}
       </div>
 
