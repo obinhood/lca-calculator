@@ -4045,7 +4045,8 @@ def list_pact_outbox(status: Optional[str] = None,
     will not decrypt, a refused destination, credentials the recipient rejects
     (`credentials_rejected`: its token endpoint answered 400 or 401), a token endpoint
     that refuses the token request with any other 4xx but 408 and 429
-    (`token_endpoint_refused`: almost always a `token_url` that names nothing), a
+    (`token_endpoint_refused`: almost always a `token_url` that names nothing; a 403, a
+    partner that does not allow this client or where it calls from), a
     redirect, which is never followed: `last_error` names the scheme and host it pointed
     to, never its path or query; a token endpoint that answers 2xx without a usable
     bearer token: `last_error` gives its status, media type, length and what was

@@ -46,9 +46,10 @@ CLASSIFICATION (an HTTP status at the token or event stage)
                               was not sent (or, after a 401, not sent again). 400 or 401
                               (`credentials_rejected`): the recipient refuses the
                               credentials it issued. Any other (`token_endpoint_refused`):
-                              almost always a token_url that names nothing (404, 405). No
-                              retry will change either; a fix will, and then a requeue or,
-                              for a notice, the partner's next read.
+                              almost always a token_url that names nothing (404, 405); a
+                              403, a partner that does not allow this client or where it
+                              calls from. No retry will change either; a fix will, and then
+                              a requeue or, for a notice, the partner's next read.
   any other 4xx at the event  permanent -> `failed`: the partner refused this event
   stage
   3xx, at either stage        configuration -> `undeliverable`: the partner refused nothing,
@@ -149,6 +150,11 @@ NO_ENDPOINT_VERSION = 0
 # sent — except the fresh one asked for after the events endpoint's 401 (`_attempt`).
 NOT_SENT, NOT_SENT_AGAIN = "so the event was not sent", "so the event was not sent again"
 AFTER_401 = "events endpoint answered 401, so a fresh token was requested: "
+# What releases a row whose fix is the PARTNER's, which this database cannot see.
+ONCE_IT_DOES = ("once it does, or token_url is corrected, re-save the endpoint (PUT "
+                "/pact/clients/{client_id}/recipient) and requeue the row (POST "
+                "/pact/outbox/{id}/requeue); a notice is also revived by the partner's "
+                "next read after the re-save")
 HELD_REASON = ("held, nothing sent: this organisation's access is revoked (POST "
                "/organisations/revoke_key). It goes once that is lifted, or is abandoned "
                "72 hours after acceptance.")
@@ -191,10 +197,11 @@ def _http_stop(stage: str, resp, request_url: str, unsent: str = NOT_SENT) -> _S
                          f"credentials configured for it, {unsent}: correct "
                          f"recipient_client_id and recipient_client_secret, or token_url "
                          f"(PUT /pact/clients/{{client_id}}/recipient)", code)
+        fix = ("the partner must allow this client (or the address it calls from); "
+               f"{ONCE_IT_DOES}" if code == 403 else    # seldom a wrong URL: a refusal
+               "correct this partner's token_url (PUT /pact/clients/{client_id}/recipient)")
         return _Stop(stage, "configuration", "token_endpoint_refused",
-                     f"token endpoint answered {code}, {unsent}: correct this "
-                     f"partner's token_url (PUT /pact/clients/{{client_id}}/recipient)",
-                     code)
+                     f"token endpoint answered {code}, {unsent}: {fix}", code)
     outcome = classify_status(code)
     if isinstance(code, int) and 300 <= code <= 399:   # a non-int is a retry, not a crash
         field = "token_url" if stage == "token" else "events_url"
@@ -252,11 +259,8 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str,
         size = f"{'more than ' if resp.truncated else ''}{len(resp.body)} bytes"
         ctype = media_type(getattr(resp, "content_type", None))
         fix = ((f"it issued a token that cannot be sent, {unsent}: the partner's token "
-                "endpoint must issue visible-ASCII tokens (RFC 6750 section 2.1); once it "
-                "does, or token_url is corrected, re-save the endpoint (PUT "
-                "/pact/clients/{client_id}/recipient) and requeue the row (POST "
-                "/pact/outbox/{id}/requeue); a notice is also revived by the partner's "
-                "next read after the re-save")
+                "endpoint must issue visible-ASCII tokens (RFC 6750 section 2.1); "
+                f"{ONCE_IT_DOES}")
                if bad.unsendable else
                (f"it issued no bearer token, {unsent}: correct this partner's token_url "
                 "(PUT /pact/clients/{client_id}/recipient)"))

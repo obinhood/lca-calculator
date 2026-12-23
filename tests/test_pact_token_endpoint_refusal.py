@@ -38,9 +38,23 @@ LATER = NOW + timedelta(minutes=5)
 PUT = "(PUT /pact/clients/{client_id}/recipient)"
 
 
-def _refused_by(code):
-    return Partner(b"<html>Not here</html>" if code == 404 else b"", token_url=WRONG,
+ONCE_IT_DOES = ("once it does, or token_url is corrected, re-save the endpoint (PUT "
+                "/pact/clients/{client_id}/recipient) and requeue the row (POST "
+                "/pact/outbox/{id}/requeue); a notice is also revived by the partner's "
+                "next read after the re-save")
+
+
+def _refused_by(code, token_url=WRONG):
+    return Partner(b"<html>Not here</html>" if code == 404 else b"", token_url=token_url,
                    token_status=code)
+
+
+def _reason(code, unsent="so the event was not sent"):
+    """A 403 is seldom a wrong URL: the partner forbids our client, or where we call from."""
+    if code == 403:
+        return (f"token endpoint answered 403, {unsent}: the partner must allow this "
+                f"client (or the address it calls from); {ONCE_IT_DOES}")
+    return f"token endpoint answered {code}, {unsent}: correct this partner's token_url {PUT}"
 
 
 @pytest.mark.parametrize("code", [403, 404, 405, 410])
@@ -54,9 +68,7 @@ def test_a_4xx_from_the_token_endpoint_is_undeliverable_and_revived_once_reconfi
     died = _state(env, row.id)
     assert (died["status"], died["last_error_class"], died["last_status_code"]) == (
         "undeliverable", "token_endpoint_refused", code)
-    assert died["last_error"] == (
-        f"token endpoint answered {code}, so the event was not sent: correct this "
-        f"partner's token_url {PUT}")
+    assert died["last_error"] == _reason(code)
     (a,) = _attempts(env, row.id)
     assert (a.stage, a.outcome, a.status_code, a.error_class) == (
         "token", "configuration", code, "token_endpoint_refused")
@@ -101,6 +113,32 @@ def test_an_answer_refused_at_the_token_stage_goes_after_the_fix_and_a_requeue(
     ok = _issuing(token_url=FIXED)
     assert _deliver(env, ok, now=LATER)["delivered"] == 1
     assert [c["url"] for c in ok.calls] == [FIXED, EVENTS_URL]
+
+
+@pytest.mark.parametrize("kind", ["answer", "notice"])
+def test_a_403_names_the_partner_and_doing_what_it_says_delivers_the_row(
+        env, monkeypatch, kind):
+    """A 403 from a token endpoint at the right URL: the partner forbids our client, or
+    the address we call from. The reason said "correct this partner's token_url", which
+    is the one thing not wrong. It says the partner must allow us, and what releases the
+    row once it has: a re-save and a requeue, token_url unchanged."""
+    assert _configure(env).status_code == 200
+    if kind == "answer":
+        assert _request(env, [env["docs"][0]["productIds"][0]]).status_code == 200
+        (row,) = _rows(env)
+    else:
+        _d0, _n, row = _held_notice(env)
+    assert _deliver(env, _refused_by(403, token_url=TOKEN_URL))["undeliverable"] == 1
+    died = _state(env, row.id)
+    assert (died["last_error_class"], died["last_error"]) == (
+        "token_endpoint_refused", _reason(403))
+    monkeypatch.setattr(O, "utcnow", lambda: LATER)              # the partner allows us
+    assert _configure(env).status_code == 200                    # "re-save the endpoint"
+    r = env["client"].post(f"/pact/outbox/{row.id}/requeue", headers=env["hdr"])
+    assert r.status_code == 200 and r.json()["status"] == "pending", r.text  # "requeue"
+    ok = _issuing()
+    assert _deliver(env, ok, now=LATER)["delivered"] == 1
+    assert [c["url"] for c in ok.calls] == [TOKEN_URL, EVENTS_URL]
 
 
 @pytest.mark.parametrize("code,status,error_class", [
@@ -165,6 +203,8 @@ REFETCH = {
     "not-found": ((404, b""), "token_endpoint_refused",
                   "token endpoint answered 404, so the event was not sent again: correct "
                   f"this partner's token_url {PUT}"),
+    "forbidden": ((403, b""), "token_endpoint_refused",
+                  _reason(403, "so the event was not sent again")),
     "no-token": ((200, HTML), "token_response_invalid",
                  f"token endpoint answered 200 with no Content-Type and {len(HTML)} "
                  "bytes, not JSON; it issued no bearer token, so the event was not sent "
