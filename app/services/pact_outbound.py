@@ -73,6 +73,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
+from ..database import savepoint
 from ..models import PactClient, PactOutboundEvent, PactRecipientEndpoint
 from .outbound_http import check_url_shape
 from .secret_box import SecretKeyUnavailable, encrypt, key_configured
@@ -152,6 +153,35 @@ _REPLACED_ON_PUT = ("events_url", "token_url", "recipient_client_id",
                     "client_secret_ciphertext", "updated_at")
 
 
+def _endpoint(db: Session, client_pk: int) -> Optional[PactRecipientEndpoint]:
+    return db.query(PactRecipientEndpoint).filter(
+        PactRecipientEndpoint.pact_client_id == client_pk).first()
+
+
+def _insert_first(db: Session, organisation_id: int, client_pk: int,
+                  values: dict) -> tuple:
+    """INSERT a partner's first endpoint, version 1: `(row, True)`. Or `(row, False)`, the
+    row another PUT inserted after this one looked, for the caller to replace.
+
+    The INSERT runs under a savepoint, so the database refusing it undoes it alone, and
+    the PUT goes on. That refusal used to escape as a 500. Only that row being there
+    makes the refusal this race; any other is raised as it is.
+    """
+    try:
+        with savepoint(db):
+            db.add(PactRecipientEndpoint(organisation_id=organisation_id,
+                                         pact_client_id=client_pk,
+                                         created_at=values["updated_at"],
+                                         config_version=1, **values))
+            db.flush()
+    except IntegrityError:
+        winner = _endpoint(db, client_pk)
+        if winner is None:
+            raise
+        return winner, False
+    return _endpoint(db, client_pk), True
+
+
 def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
                         events_url: str, token_url: str, recipient_client_id: str,
                         client_secret: str, environ: Optional[dict] = None) -> dict:
@@ -171,7 +201,9 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
     which a secret is sent to a token endpoint it was never given for. The last PUT to
     write is the configuration, whole. What a PUT answers is read back BEFORE it commits:
     read after, in a new transaction, it was any PUT committed since — its version and
-    URLs shown as this one's.
+    URLs shown as this one's. Two FIRST PUTs can both find no row and both INSERT; the
+    one refused by `uq_pact_recipient_client` replaces the other's row instead
+    (`_insert_first`), so they are versions 1 and 2, as if one had followed the other.
     """
     client = _client(db, organisation_id, client_id)
     if client is None:
@@ -195,23 +227,18 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
                 "reason": f"{exc} Nothing was stored: a partner's secret is never kept "
                           f"unencrypted."}
 
-    now = iso(utcnow())
-    ep = db.query(PactRecipientEndpoint).filter(
-        PactRecipientEndpoint.pact_client_id == client.id).first()
+    values = {"events_url": events_url.strip(), "token_url": token_url.strip(),
+              "recipient_client_id": recipient_client_id.strip(),
+              "client_secret_ciphertext": ciphertext, "updated_at": iso(utcnow())}
+    ep = _endpoint(db, client.id)
+    inserted = False
     if ep is None:
-        ep = PactRecipientEndpoint(organisation_id=organisation_id,
-                                   pact_client_id=client.id, created_at=now,
-                                   config_version=1)
-        db.add(ep)
-    else:
+        ep, inserted = _insert_first(db, organisation_id, client.id, values)
+    if not inserted:
         ep.config_version = PactRecipientEndpoint.config_version + 1
-    ep.events_url = events_url.strip()
-    ep.token_url = token_url.strip()
-    ep.recipient_client_id = recipient_client_id.strip()
-    ep.client_secret_ciphertext = ciphertext
-    ep.updated_at = now
-    for name in _REPLACED_ON_PUT:
-        flag_modified(ep, name)                 # written whatever it was: see above
+        for name in _REPLACED_ON_PUT:
+            setattr(ep, name, values[name])
+            flag_modified(ep, name)             # written whatever it was: see above
     db.flush()
     db.refresh(ep)                  # read back while this PUT's write still holds the row
     view = recipient_view(client, ep)
