@@ -30,6 +30,9 @@ from .schemas import (
 from .services import applicability
 from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJSON,
                                         narrative_keys as _narrative_keys)
+from .services.report_inputs import (ReportInputError as _ReportInputError,
+                                     ReportInputInvalid as _ReportInputInvalid,
+                                     ReportObjectNotFound as _ReportObjectNotFound)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
@@ -39,15 +42,6 @@ from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
 )
 from .reports.summary import RunNotFound, summary
-from .reports.secr import secr_report
-from .reports.sb253 import sb253_report
-from .reports.esrs_e1 import esrs_e1_report
-from .reports.cbam import cbam_declaration
-from .reports.issb_s2 import issb_s2_report
-from .reports.gri import gri_report
-from .reports.cdp import cdp_export
-from .reports.sbti import sbti_report
-from .services.neutrality import neutrality_assessment
 from .reports.framework_guidance import (
     FRAMEWORKS, list_frameworks, with_guidance,
 )
@@ -698,6 +692,33 @@ async def _on_run_not_found(request: Request, exc: RunNotFound):
     return await _on_http_exception(
         request, StarletteHTTPException(status_code=404,
                                         detail="run not found for this organisation"))
+
+
+# A report's refusals, raised by its one renderer (`reports.export.BUILDERS`), answered
+# alike on `/reports/<key>`, `/export/<key>` and `/compliance/<key>`.
+@app.exception_handler(_ReportInputInvalid)
+async def _on_report_input_invalid(request: Request, exc: _ReportInputInvalid):
+    return await _on_validation_error(request, RequestValidationError(exc.errors))
+
+
+@app.exception_handler(_ReportInputError)
+async def _on_report_input_error(request: Request, exc: _ReportInputError):
+    return await _on_http_exception(
+        request, StarletteHTTPException(status_code=400, detail=str(exc)))
+
+
+@app.exception_handler(_ReportObjectNotFound)
+async def _on_report_object_not_found(request: Request, exc: _ReportObjectNotFound):
+    return await _on_http_exception(
+        request, StarletteHTTPException(status_code=404, detail=str(exc)))
+
+
+def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
+    """The report `key` for this route's parsed inputs, from the one renderer that also
+    serves its export and its checklist: those two read the same query string with this
+    route's own declaration (`services.report_inputs.read_inputs`)."""
+    from .reports.export import BUILDERS
+    return BUILDERS[key](db, org.id, inputs)
 
 
 @app.get("/healthz")
@@ -2104,8 +2125,8 @@ def get_cbam_declaration(year: int = Query(...),
                          org: Organisation = Depends(current_org),
                          db: Session = Depends(get_db)):
     """CBAM annual declaration payload with fail-closed gates."""
-    return JSONResponse(with_guidance(cbam_declaration(db, org.id, year,
-                                         ets_price_eur_per_t=ets_price_eur_per_t)))
+    return JSONResponse(with_guidance(_report("cbam", db, org, year=year,
+                                              ets_price_eur_per_t=ets_price_eur_per_t)))
 
 
 # A typo'd good_category puts a line outside INDIRECT_IN_OBLIGATION, silently dropping
@@ -2250,11 +2271,7 @@ def add_lca_item(assessment_id: int, request: Request, stage: str = Query(...),
 @app.get("/reports/lca/{assessment_id}")
 def get_lca_report(assessment_id: int, org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
-    from .services.lca import compute_assessment
-    a = _own_assessment(db, org, assessment_id)
-    payload = compute_assessment(db, a)
-    payload["framework"] = payload["framework"]  # keep as-is; guidance maps on prefix
-    return JSONResponse(with_guidance(payload))
+    return JSONResponse(with_guidance(_report("lca", db, org, assessment_id=assessment_id)))
 
 
 @app.get("/reports/rics/{assessment_id}")
@@ -2268,9 +2285,8 @@ def get_rics_report(assessment_id: int, gia_unit: Optional[str] = Query(None),
     and the carbon arithmetic in RICS groupings — not a full RICS-compliant WLCA. See the
     payload's not_covered.
     """
-    from .reports.rics import rics_report
     return JSONResponse(with_guidance(
-        rics_report(db, org.id, assessment_id, gia_unit=gia_unit)))
+        _report("rics", db, org, assessment_id=assessment_id, gia_unit=gia_unit)))
 
 
 @app.get("/reports/pef/{assessment_id}")
@@ -2284,8 +2300,7 @@ def get_pef_report(assessment_id: int,
     weighting, single score, PEFCR compliance or verification). See the payload's
     pef_profile_status / not_produced.
     """
-    from .reports.pef import pef_report
-    return JSONResponse(with_guidance(pef_report(db, org.id, assessment_id)))
+    return JSONResponse(with_guidance(_report("pef", db, org, assessment_id=assessment_id)))
 
 
 @app.get("/reports/epd/{assessment_id}")
@@ -2299,10 +2314,9 @@ def get_epd_report(assessment_id: int, pcr_reference: Optional[str] = Query(None
     and the GWP indicator only (the further EN 15804+A2 impact categories are not
     produced). See the payload's verification_status / not_covered.
     """
-    from .reports.epd import epd_report
     return JSONResponse(with_guidance(
-        epd_report(db, org.id, assessment_id, pcr_reference=pcr_reference,
-                   programme_operator=programme_operator)))
+        _report("epd", db, org, assessment_id=assessment_id, pcr_reference=pcr_reference,
+                programme_operator=programme_operator)))
 
 
 @app.post("/finance/positions")
@@ -2346,9 +2360,8 @@ def add_financed_position(investee_name: str = Query(...), asset_class: str = Qu
 @app.get("/reports/pcaf")
 def get_pcaf_report(include_scope3: bool = True, as_of: Optional[str] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    from .services.pcaf import portfolio_financed
-    return JSONResponse(with_guidance(portfolio_financed(db, org.id, include_scope3=include_scope3,
-                                                         as_of=as_of)))
+    return JSONResponse(with_guidance(_report("pcaf", db, org, include_scope3=include_scope3,
+                                              as_of=as_of)))
 
 
 # --- GHG Protocol Land Sector & Removals: inventory removals ------------------
@@ -2413,28 +2426,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
 def get_removals_report(run_id: Optional[int] = None,
                         org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     """The inventory-removals statement for a run (gross / removals / net + gate)."""
-    from .reports.summary import _resolve_run
-    from .services.removals import removals_completeness
-    run = _resolve_run(db, org.id, run_id)
-    if run is None:
-        return JSONResponse({"framework": "GHG Protocol Land Sector & Removals",
-                             "disclosure_ready": False, "blockers": ["no calculation run exists"]})
-    g = removals_completeness(db, run)
-    ready = bool(g.get("assessable")) and not g.get("blockers")
-    return JSONResponse(with_guidance({
-        "framework": "GHG Protocol Land Sector & Removals",
-        "disclosure_ready": ready, "blockers": g.get("blockers", []),
-        "warnings": g.get("warnings", []),
-        "gross_emissions_kg": run.total_co2e,
-        "inventory_removals_kg": run.total_removals_co2e,
-        "reversed_kg": run.removals_reversed_co2e,
-        "net_removals_kg": g.get("net_removals_kg"),
-        "net_emissions_after_removals_kg": (
-            (run.total_co2e or 0.0) - g.get("net_removals_kg", 0.0)
-            if run.total_removals_co2e is not None else None),
-        "note": "Removals are reported SEPARATELY from gross emissions (never netted); "
-                "net is derived. Distinct from purchased offset credits.",
-    }))
+    return JSONResponse(with_guidance(_report("removals", db, org, run_id=run_id)))
 
 
 # --- GHG Protocol Ch.3: the organisational boundary ---------------------------
@@ -2996,8 +2988,7 @@ def get_scope3_inventory(run_id: Optional[int] = None,
                          org: Organisation = Depends(current_org),
                          db: Session = Depends(get_db)):
     """The 15-category Scope 3 inventory + completeness statement (ESRS AR 46(i))."""
-    from .reports.scope3 import scope3_inventory_report
-    return JSONResponse(scope3_inventory_report(db, org.id, run_id=run_id))
+    return JSONResponse(_report("scope3_inventory", db, org, run_id=run_id))
 
 
 @app.get("/reports/ecovadis")
@@ -3015,13 +3006,8 @@ def get_ecovadis_readiness(run_id: Optional[int] = None,
     NOT a score or medal (only EcoVadis issues those) and NOT the Labour/Ethics/
     Procurement themes. Policy/ISO-14001/report flags are self-attested.
     """
-    from .reports.ecovadis import ecovadis_readiness
-    if intensity_denominator is not None and (
-            not math.isfinite(intensity_denominator) or intensity_denominator <= 0):
-        raise HTTPException(status_code=400,
-                            detail="intensity_denominator must be finite > 0")
-    return JSONResponse(with_guidance(ecovadis_readiness(
-        db, org.id, run_id=run_id, baseline_run_id=baseline_run_id,
+    return JSONResponse(with_guidance(_report(
+        "ecovadis", db, org, run_id=run_id, baseline_run_id=baseline_run_id,
         intensity_denominator=intensity_denominator, denominator_unit=denominator_unit,
         has_environmental_policy=has_environmental_policy,
         iso_14001_certified=iso_14001_certified,
@@ -3041,15 +3027,10 @@ def get_sfdr_pai_report(portfolio_value_millions: Optional[float] = None,
     the rate year; the portfolio's latest as-of year is used otherwise). Without one the
     indicator is refused, never relabelled as EUR.
     """
-    from .reports.sfdr_pai import sfdr_pai_report
-    if portfolio_value_millions is not None and (
-            not math.isfinite(portfolio_value_millions) or portfolio_value_millions <= 0):
-        raise HTTPException(status_code=400, detail="portfolio_value_millions must be finite > 0")
-    return JSONResponse(with_guidance(sfdr_pai_report(db, org.id,
-                                                      portfolio_value_millions=portfolio_value_millions,
-                                                      include_scope3=include_scope3,
-                                                      portfolio_value_currency=portfolio_value_currency,
-                                                      fx_year=fx_year)))
+    return JSONResponse(with_guidance(_report(
+        "sfdr_pai", db, org, portfolio_value_millions=portfolio_value_millions,
+        include_scope3=include_scope3, portfolio_value_currency=portfolio_value_currency,
+        fx_year=fx_year)))
 
 
 # --- Nature (TNFD LEAP + SBTN) -----------------------------------------------
@@ -3144,14 +3125,12 @@ def create_nature_target(realm: str = Query(...), name: str = Query(...),
 
 @app.get("/reports/tnfd")
 def get_tnfd_report(org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    from .services.nature import leap_assessment
-    return JSONResponse(with_guidance(leap_assessment(db, org.id)))
+    return JSONResponse(with_guidance(_report("tnfd", db, org)))
 
 
 @app.get("/reports/sbtn")
 def get_sbtn_report(org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    from .services.nature import sbtn_report
-    return JSONResponse(with_guidance(sbtn_report(db, org.id)))
+    return JSONResponse(with_guidance(_report("sbtn", db, org)))
 
 
 @app.post("/assurance/engagements")
@@ -5543,17 +5522,9 @@ def get_uncertainty_report(run_id: Optional[int] = None,
 def get_assurance_readiness(run_id: Optional[int] = None,
                             org: Organisation = Depends(current_org),
                             db: Session = Depends(get_db)):
-    from .models import CalculationRun
-    from .services.assurance import readiness_assessment
-    if run_id is not None:
-        run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
-                                              CalculationRun.organisation_id == org.id).first()
-    else:
-        run = db.query(CalculationRun).filter(CalculationRun.organisation_id == org.id)\
-            .order_by(CalculationRun.id.desc()).first()
-    if run is None:
-        raise HTTPException(status_code=404, detail="run not found for this organisation")
-    return JSONResponse(readiness_assessment(db, run))
+    """Assurance readiness of a run, the latest by default. An organisation with no run
+    yet is told so in a 200, as by every run-scoped report; another tenant's run is 404."""
+    return JSONResponse(_report("assurance_readiness", db, org, run_id=run_id))
 
 
 @app.post("/targets")
@@ -5593,8 +5564,9 @@ def create_target(name: str = Query(...), target_type: str = Query(...),
 def get_sbti_report(target_id: int = Query(...), current_run_id: Optional[int] = None,
                     current_year: Optional[int] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    return JSONResponse(with_guidance(sbti_report(db, org.id, target_id, current_run_id=current_run_id,
-                                    current_year=current_year)))
+    return JSONResponse(with_guidance(_report("sbti", db, org, target_id=target_id,
+                                              current_run_id=current_run_id,
+                                              current_year=current_year)))
 
 
 @app.post("/credits")
@@ -5653,19 +5625,10 @@ def retire_credit(credit_id: int, run_id: int = Query(...),
 def get_neutrality_report(run_id: Optional[int] = None, basis: str = "location",
                           org: Organisation = Depends(current_org),
                           db: Session = Depends(get_db)):
-    from .models import CalculationRun
-    if basis not in ("location", "market"):
-        raise HTTPException(status_code=400, detail="basis must be location|market")
-    run = None
-    if run_id is not None:
-        run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
-                                              CalculationRun.organisation_id == org.id).first()
-    else:
-        run = db.query(CalculationRun).filter(CalculationRun.organisation_id == org.id)\
-            .order_by(CalculationRun.id.desc()).first()
-    if run is None:
-        raise HTTPException(status_code=404, detail="run not found for this organisation")
-    return JSONResponse(with_guidance(neutrality_assessment(db, org.id, run, basis=basis)))
+    """ISO 14068-1 neutrality of a run, the latest by default. An organisation with no run
+    yet is told so in a 200, as by every run-scoped report; another tenant's run is 404."""
+    return JSONResponse(with_guidance(_report("neutrality", db, org, run_id=run_id,
+                                              basis=basis)))
 
 
 @app.get("/reports/issb_s2")
@@ -5674,8 +5637,8 @@ def get_issb_s2_report(run_id: Optional[int] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """IFRS S2 payload; jurisdiction: ISSB | UK_SRS | JP_SSBJ | SG_SGX | HK_HKEX."""
-    return JSONResponse(with_guidance(issb_s2_report(db, org.id, run_id=run_id,
-                                       jurisdiction=jurisdiction)))
+    return JSONResponse(with_guidance(_report("issb_s2", db, org, run_id=run_id,
+                                              jurisdiction=jurisdiction)))
 
 
 @app.get("/reports/csddd")
@@ -5691,9 +5654,8 @@ def get_csddd_report(run_id: Optional[int] = None,
     the human-rights / non-climate impact work, or CSDDD compliance. See report_scope /
     not_produced.
     """
-    from .reports.csddd import csddd_report
-    return JSONResponse(with_guidance(csddd_report(
-        db, org.id, run_id=run_id, target_id=target_id, current_year=current_year)))
+    return JSONResponse(with_guidance(_report(
+        "csddd", db, org, run_id=run_id, target_id=target_id, current_year=current_year)))
 
 
 @app.get("/reports/tcfd")
@@ -5707,9 +5669,8 @@ def get_tcfd_report(run_id: Optional[int] = None,
     sourced from ISSB S2; the other ten recommended disclosures are narrative the preparer
     supplies. Not a complete TCFD report — see the payload's report_scope.
     """
-    from .reports.tcfd import tcfd_report
-    return JSONResponse(with_guidance(tcfd_report(
-        db, org.id, run_id=run_id, jurisdiction_reference=jurisdiction_reference)))
+    return JSONResponse(with_guidance(_report(
+        "tcfd", db, org, run_id=run_id, jurisdiction_reference=jurisdiction_reference)))
 
 
 @app.get("/reports/gri")
@@ -5726,31 +5687,11 @@ def get_gri_report(run_id: Optional[int] = None,
     divide a period-scoped total by it, so a denominator covering a different span yields
     a ratio wrong by that ratio of spans.
     """
-    if intensity_denominator is not None and (
-            not math.isfinite(intensity_denominator) or intensity_denominator <= 0):
-        raise HTTPException(status_code=400,
-                            detail="intensity_denominator must be a finite number > 0")
-    if intensity_denominator_period_days is not None and intensity_denominator_period_days <= 0:
-        raise HTTPException(
-            status_code=400,
-            detail="intensity_denominator_period_days must be a positive number of days")
-    return JSONResponse(with_guidance(gri_report(
-        db, org.id, run_id=run_id, base_run_id=base_run_id,
+    return JSONResponse(with_guidance(_report(
+        "gri", db, org, run_id=run_id, base_run_id=base_run_id,
         intensity_denominator=intensity_denominator,
         intensity_denominator_unit=intensity_denominator_unit,
         intensity_denominator_period_days=intensity_denominator_period_days)))
-
-
-def _iso_14064_2_payload(db, organisation_id: int, *, baseline_run_id, project_run_id,
-                         leakage_tco2e, baseline_justification, project_name) -> dict:
-    """One renderer behind both the GET and the POST form, so the two cannot drift."""
-    if leakage_tco2e is not None and not math.isfinite(leakage_tco2e):
-        raise HTTPException(status_code=400, detail="leakage_tco2e must be a finite number")
-    from .reports.iso_14064_2 import iso_14064_2_report
-    return with_guidance(iso_14064_2_report(
-        db, organisation_id, baseline_run_id=baseline_run_id,
-        project_run_id=project_run_id, leakage_tco2e=leakage_tco2e,
-        baseline_justification=baseline_justification, project_name=project_name))
 
 
 @app.get("/reports/iso_14064_2")
@@ -5773,9 +5714,10 @@ def get_iso_14064_2_report(request: Request, baseline_run_id: Optional[int] = No
     """
     _reject_narrative_query_params(request, *_narrative_keys("iso_14064_2"))
     _refuse_get_body(request, *_narrative_keys("iso_14064_2"))
-    return JSONResponse(_iso_14064_2_payload(
-        db, org.id, baseline_run_id=baseline_run_id, project_run_id=project_run_id,
-        leakage_tco2e=leakage_tco2e, baseline_justification=None, project_name=None))
+    return JSONResponse(with_guidance(_report(
+        "iso_14064_2", db, org, baseline_run_id=baseline_run_id,
+        project_run_id=project_run_id, leakage_tco2e=leakage_tco2e,
+        baseline_justification=None, project_name=None)))
 
 
 @app.post("/reports/iso_14064_2")
@@ -5797,11 +5739,11 @@ def post_iso_14064_2_report(request: Request, baseline_run_id: Optional[int] = N
     was filed with the justification absent and a 200 saying it went fine.
     """
     _reject_narrative_query_params(request, *_narrative_keys("iso_14064_2"))
-    return JSONResponse(_iso_14064_2_payload(
-        db, org.id, baseline_run_id=baseline_run_id, project_run_id=project_run_id,
-        leakage_tco2e=leakage_tco2e,
+    return JSONResponse(with_guidance(_report(
+        "iso_14064_2", db, org, baseline_run_id=baseline_run_id,
+        project_run_id=project_run_id, leakage_tco2e=leakage_tco2e,
         baseline_justification=(body.baseline_justification if body else None),
-        project_name=(body.project_name if body else None)))
+        project_name=(body.project_name if body else None))))
 
 
 @app.get("/reports/cdp")
@@ -5813,15 +5755,11 @@ def get_cdp_export(run_id: Optional[int] = None,
                    org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
     """CDP Climate questionnaire export (classic C-codes, labelled)."""
-    if intensity_denominator is not None and (
-            not math.isfinite(intensity_denominator) or intensity_denominator <= 0):
-        raise HTTPException(status_code=400,
-                            detail="intensity_denominator must be a finite number > 0")
-    return JSONResponse(with_guidance(cdp_export(db, org.id, run_id=run_id,
-                                   intensity_denominator=intensity_denominator,
-                                   intensity_denominator_unit=intensity_denominator_unit,
-                                   intensity_denominator_period_days=intensity_denominator_period_days,
-                                   verification_status=verification_status)))
+    return JSONResponse(with_guidance(_report(
+        "cdp", db, org, run_id=run_id, intensity_denominator=intensity_denominator,
+        intensity_denominator_unit=intensity_denominator_unit,
+        intensity_denominator_period_days=intensity_denominator_period_days,
+        verification_status=verification_status)))
 
 
 @app.get("/reports/esrs_e1")
@@ -5841,16 +5779,10 @@ def get_esrs_e1_report(run_id: Optional[int] = None,
     The payload's `e1_6_comparative` block is present either way and says which of the
     three reasons applies when a comparative cannot be computed.
     """
-    if net_revenue_millions is not None and (
-            not math.isfinite(net_revenue_millions) or net_revenue_millions <= 0):
-        raise HTTPException(status_code=400,
-                            detail="net_revenue_millions must be a finite number > 0")
-    return JSONResponse(with_guidance(esrs_e1_report(db, org.id, run_id=run_id,
-                                       net_revenue_millions=net_revenue_millions,
-                                       revenue_period_days=revenue_period_days,
-                                       revenue_currency=revenue_currency,
-                                       credits_as_of=credits_as_of,
-                                       comparative_run_id=comparative_run_id)))
+    return JSONResponse(with_guidance(_report(
+        "esrs_e1", db, org, run_id=run_id, net_revenue_millions=net_revenue_millions,
+        revenue_period_days=revenue_period_days, revenue_currency=revenue_currency,
+        credits_as_of=credits_as_of, comparative_run_id=comparative_run_id)))
 
 
 @app.get("/reports/sb253")
@@ -5865,9 +5797,9 @@ def get_sb253_report(request: Request, run_id: Optional[int] = None,
     """
     _reject_narrative_query_params(request, *_narrative_keys("sb253"))
     _refuse_get_body(request, *_narrative_keys("sb253"))
-    return JSONResponse(with_guidance(sb253_report(db, org.id, run_id=run_id,
-                                     assurance_level=assurance_level,
-                                     assurance_provider=None)))
+    return JSONResponse(with_guidance(_report("sb253", db, org, run_id=run_id,
+                                              assurance_level=assurance_level,
+                                              assurance_provider=None)))
 
 
 @app.post("/reports/sb253")
@@ -5884,8 +5816,8 @@ def post_sb253_report(request: Request, run_id: Optional[int] = None,
     and must never write.
     """
     _reject_narrative_query_params(request, *_narrative_keys("sb253"))
-    return JSONResponse(with_guidance(sb253_report(
-        db, org.id, run_id=run_id, assurance_level=assurance_level,
+    return JSONResponse(with_guidance(_report(
+        "sb253", db, org, run_id=run_id, assurance_level=assurance_level,
         assurance_provider=(body.assurance_provider if body else None))))
 
 
@@ -5908,10 +5840,8 @@ def _compliance_checklist(framework_key: str, request: Request, body, org, db):
         raise HTTPException(status_code=404, detail=f"unknown report {framework_key!r}")
     params = {k: v for k, v in request.query_params.items()}
     params.update(_report_narrative_body(framework_key, body))
-    try:
-        payload = build_report(db, org.id, framework_key, params)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    # The report's own inputs and refusals: a 422, 400 or 404 is the one its route gives.
+    payload = build_report(db, org.id, framework_key, params)
     return JSONResponse(evaluate(framework_key, payload))
 
 
@@ -5961,10 +5891,8 @@ def _export_document(framework_key: str, request: Request, format: str, body, or
                                    f"one of {sorted(BUILDERS)}")
     params = {k: v for k, v in request.query_params.items() if k != "format"}
     params.update(_report_narrative_body(framework_key, body))
-    try:
-        payload = build_with_compliance(db, org.id, framework_key, params)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    # The report's own inputs and refusals: a 422, 400 or 404 is the one its route gives.
+    payload = build_with_compliance(db, org.id, framework_key, params)
 
     label = str(payload.get("framework") or framework_key)
     stamp = _utcnow_iso()
@@ -6033,11 +5961,8 @@ def get_secr_report(run_id: Optional[int] = None,
     payload's `prior_year_comparative` block is present either way and names the reason
     when a comparative cannot be computed.
     """
-    if intensity_denominator is not None and (
-            not math.isfinite(intensity_denominator) or intensity_denominator <= 0):
-        raise HTTPException(status_code=400, detail="intensity_denominator must be a finite number > 0")
-    return JSONResponse(with_guidance(secr_report(
-        db, org.id, run_id=run_id,
+    return JSONResponse(with_guidance(_report(
+        "secr", db, org, run_id=run_id,
         intensity_denominator=intensity_denominator,
         intensity_denominator_unit=intensity_denominator_unit,
         intensity_denominator_period_days=intensity_denominator_period_days,
@@ -6068,26 +5993,22 @@ def add_taxonomy_activity(name: str = Query(...), reporting_year: int = Query(..
 @app.get("/reports/eu_taxonomy")
 def get_taxonomy_report(reporting_year: int = Query(...),
                         org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    from .reports.compliance_extra import taxonomy_report
-    return JSONResponse(with_guidance(taxonomy_report(db, org.id, reporting_year)))
+    return JSONResponse(with_guidance(_report("eu_taxonomy", db, org,
+                                              reporting_year=reporting_year)))
 
 
 @app.get("/reports/ets_mrv")
 def get_ets_mrv_report(scheme: str = "EU ETS", run_id: Optional[int] = None,
                        verified: bool = False,
                        org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    from .reports.compliance_extra import ets_mrv_report
-    if scheme not in ("EU ETS", "UK ETS"):
-        raise HTTPException(status_code=400, detail="scheme must be 'EU ETS' or 'UK ETS'")
-    return JSONResponse(with_guidance(ets_mrv_report(db, org.id, scheme, run_id=run_id,
-                                                     verified=verified)))
+    return JSONResponse(with_guidance(_report("ets_mrv", db, org, scheme=scheme,
+                                              run_id=run_id, verified=verified)))
 
 
 @app.get("/reports/esos")
 def get_esos_report(run_id: Optional[int] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    from .reports.compliance_extra import esos_report
-    return JSONResponse(with_guidance(esos_report(db, org.id, run_id=run_id)))
+    return JSONResponse(with_guidance(_report("esos", db, org, run_id=run_id)))
 
 
 @app.get("/frameworks")

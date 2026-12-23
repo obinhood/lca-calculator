@@ -3,7 +3,11 @@
 The report is ALWAYS regenerated server-side from the immutable run (never built from a
 payload the client posts back), so an exported document cannot contain figures the engine
 would not itself produce. `BUILDERS` maps a framework key to the renderer that produces it,
-mirroring the GET endpoints one-for-one.
+and it is the ONE renderer: `GET /reports/<key>` calls it with the inputs FastAPI parsed
+from its signature, and `/export/<key>` and `/compliance/<key>` call it with the same
+query string read by that same signature (`services.report_inputs`). A document can
+therefore not say something its report does not, which it did while each builder re-read
+the parameters through its own copy of the route's defaults.
 
 The PDF is a disclosure DOCUMENT — the framework's required fields laid out for a reader —
 not a certification. It carries the same fail-closed verdict as the JSON: a report that is
@@ -16,226 +20,181 @@ from typing import Any, Callable, Dict, Optional
 
 from sqlalchemy.orm import Session
 
-# ---------------------------------------------------------------------------------------
-# Param coercion — params arrive as strings: from the query string, except a report's
-# narrative inputs (`services.report_narrative`), which only the POST form's JSON body may
-# carry. The routes refuse them in a URL before a builder sees the params.
-
-def _int(v):    return int(v) if v not in (None, "") else None
-def _float(v):  return float(v) if v not in (None, "") else None
-def _str(v):    return str(v) if v not in (None, "") else None
-def _bool(v):   return str(v).strip().lower() in ("1", "true", "yes", "on")
-
-
-def _p(params: Dict[str, Any], name: str, cast: Callable, default=None):
-    raw = params.get(name)
-    if raw in (None, ""):
-        return default
-    try:
-        return cast(raw)
-    except (TypeError, ValueError):
-        raise ValueError(f"invalid value for {name!r}: {raw!r}")
-
+from ..services.report_inputs import (ReportInputError, ReportObjectNotFound, read_inputs,
+                                      require_finite_positive, require_one_of)
 
 # ---------------------------------------------------------------------------------------
-# Builders: framework key -> callable(db, organisation_id, params) -> report payload.
+# Builders: framework key -> callable(db, organisation_id, inputs) -> report payload, where
+# `inputs` is what the report's route parsed — its declared query (and path) parameters,
+# with the route's defaults, plus the narrative its POST form's body carried. A check the
+# route makes on an input lives here, so the export and the checklist make it too.
 
-def _b_secr(db, org, p):
+_NO_RUN = "no calculation run exists"
+_FINITE = "{} must be a finite number > 0"
+
+
+def _b_secr(db, org, a):
     from .secr import secr_report
-    return secr_report(db, org, run_id=_p(p, "run_id", _int),
-                       intensity_denominator=_p(p, "intensity_denominator", _float),
-                       intensity_denominator_unit=_p(p, "intensity_denominator_unit", _str))
+    require_finite_positive(a["intensity_denominator"], _FINITE.format("intensity_denominator"))
+    return secr_report(db, org, **a)
 
-def _b_sb253(db, org, p):
+def _b_sb253(db, org, a):
     from .sb253 import sb253_report
-    return sb253_report(db, org, run_id=_p(p, "run_id", _int),
-                        assurance_level=_p(p, "assurance_level", _str, "limited"),
-                        assurance_provider=_p(p, "assurance_provider", _str))
+    return sb253_report(db, org, **a)
 
-def _b_esrs(db, org, p):
+def _b_esrs(db, org, a):
     from .esrs_e1 import esrs_e1_report
-    return esrs_e1_report(db, org, run_id=_p(p, "run_id", _int),
-                          net_revenue_millions=_p(p, "net_revenue_millions", _float),
-                          revenue_currency=_p(p, "revenue_currency", _str, "EUR"),
-                          credits_as_of=_p(p, "credits_as_of", _str))
+    require_finite_positive(a["net_revenue_millions"], _FINITE.format("net_revenue_millions"))
+    return esrs_e1_report(db, org, **a)
 
-def _b_issb(db, org, p):
+def _b_issb(db, org, a):
     from .issb_s2 import issb_s2_report
-    return issb_s2_report(db, org, run_id=_p(p, "run_id", _int),
-                          jurisdiction=_p(p, "jurisdiction", _str, "ISSB"))
+    return issb_s2_report(db, org, **a)
 
-def _b_gri(db, org, p):
+def _b_gri(db, org, a):
     from .gri import gri_report
-    return gri_report(db, org, run_id=_p(p, "run_id", _int),
-                      base_run_id=_p(p, "base_run_id", _int),
-                      intensity_denominator=_p(p, "intensity_denominator", _float),
-                      intensity_denominator_unit=_p(p, "intensity_denominator_unit", _str),
-                      intensity_denominator_period_days=_p(
-                          p, "intensity_denominator_period_days", _int))
+    require_finite_positive(a["intensity_denominator"], _FINITE.format("intensity_denominator"))
+    days = a["intensity_denominator_period_days"]
+    if days is not None and days <= 0:
+        raise ReportInputError(
+            "intensity_denominator_period_days must be a positive number of days")
+    return gri_report(db, org, **a)
 
-def _b_cdp(db, org, p):
+def _b_cdp(db, org, a):
     from .cdp import cdp_export
-    return cdp_export(db, org, run_id=_p(p, "run_id", _int),
-                      intensity_denominator=_p(p, "intensity_denominator", _float),
-                      intensity_denominator_unit=_p(p, "intensity_denominator_unit", _str),
-                      verification_status=_p(p, "verification_status", _str,
-                                             "no_third_party_verification"))
+    require_finite_positive(a["intensity_denominator"], _FINITE.format("intensity_denominator"))
+    return cdp_export(db, org, **a)
 
-def _b_tcfd(db, org, p):
+def _b_tcfd(db, org, a):
     from .tcfd import tcfd_report
-    return tcfd_report(db, org, run_id=_p(p, "run_id", _int),
-                       jurisdiction_reference=_p(p, "jurisdiction_reference", _str))
+    return tcfd_report(db, org, **a)
 
-def _b_csddd(db, org, p):
+def _b_csddd(db, org, a):
     from .csddd import csddd_report
-    return csddd_report(db, org, run_id=_p(p, "run_id", _int),
-                        target_id=_p(p, "target_id", _int),
-                        current_year=_p(p, "current_year", _int))
+    return csddd_report(db, org, **a)
 
-def _b_scope3(db, org, p):
+def _b_scope3(db, org, a):
     from .scope3 import scope3_inventory_report
-    return scope3_inventory_report(db, org, run_id=_p(p, "run_id", _int))
+    return scope3_inventory_report(db, org, **a)
 
-def _b_esos(db, org, p):
+def _b_esos(db, org, a):
     from .compliance_extra import esos_report
-    return esos_report(db, org, run_id=_p(p, "run_id", _int))
+    return esos_report(db, org, **a)
 
-def _b_ets(db, org, p):
+def _b_ets(db, org, a):
     from .compliance_extra import ets_mrv_report
-    scheme = _p(p, "scheme", _str, "EU ETS")
-    if scheme not in ("EU ETS", "UK ETS"):
-        raise ValueError("scheme must be 'EU ETS' or 'UK ETS'")
-    return ets_mrv_report(db, org, scheme, run_id=_p(p, "run_id", _int),
-                          verified=_bool(p.get("verified")))
+    require_one_of(a["scheme"], ("EU ETS", "UK ETS"), "scheme must be 'EU ETS' or 'UK ETS'")
+    return ets_mrv_report(db, org, **a)
 
-def _b_taxonomy(db, org, p):
+def _b_taxonomy(db, org, a):
     from .compliance_extra import taxonomy_report
-    return taxonomy_report(db, org, _p(p, "reporting_year", _int, 2025))
+    return taxonomy_report(db, org, **a)
 
-def _b_cbam(db, org, p):
+def _b_cbam(db, org, a):
     from .cbam import cbam_declaration
-    from ..services.cbam import DEFINITIVE_PERIOD_START
-    # The ETS reference price must reach the declaration: without it the certificate
-    # count is suppressed, and a CSV/PDF export silently loses the headline figure.
-    # Default to the first definitive-period year, matching the UI. A 2025 default sent
-    # unparameterised exports into the transitional period, where certificates are zero.
-    return cbam_declaration(db, org, _p(p, "year", _int, DEFINITIVE_PERIOD_START),
-                            ets_price_eur_per_t=_p(p, "ets_price_eur_per_t", _float))
+    return cbam_declaration(db, org, **a)
 
-def _b_ecovadis(db, org, p):
+def _b_ecovadis(db, org, a):
     from .ecovadis import ecovadis_readiness
-    return ecovadis_readiness(
-        db, org, run_id=_p(p, "run_id", _int), baseline_run_id=_p(p, "baseline_run_id", _int),
-        intensity_denominator=_p(p, "intensity_denominator", _float),
-        denominator_unit=_p(p, "denominator_unit", _str),
-        has_environmental_policy=_bool(p.get("has_environmental_policy")),
-        iso_14001_certified=_bool(p.get("iso_14001_certified")),
-        published_sustainability_report=_bool(p.get("published_sustainability_report")))
+    require_finite_positive(a["intensity_denominator"], "intensity_denominator must be finite > 0")
+    return ecovadis_readiness(db, org, **a)
 
-def _b_pcaf(db, org, p):
+def _b_pcaf(db, org, a):
     from ..services.pcaf import portfolio_financed
-    inc = p.get("include_scope3")
-    return portfolio_financed(db, org, include_scope3=(True if inc in (None, "") else _bool(inc)),
-                              as_of=_p(p, "as_of", _str))
+    return portfolio_financed(db, org, **a)
 
-def _b_sfdr(db, org, p):
+def _b_sfdr(db, org, a):
     from .sfdr_pai import sfdr_pai_report
-    inc = p.get("include_scope3")
-    return sfdr_pai_report(db, org,
-                           portfolio_value_millions=_p(p, "portfolio_value_millions", _float),
-                           include_scope3=(True if inc in (None, "") else _bool(inc)),
-                           # PAI 2 is per EUR million: the denominator's currency travels
-                           # with an export, or the exported figure claims a unit it
-                           # cannot substantiate.
-                           portfolio_value_currency=_p(p, "portfolio_value_currency",
-                                                       _str, "EUR"),
-                           fx_year=_p(p, "fx_year", _int))
+    require_finite_positive(a["portfolio_value_millions"],
+                            "portfolio_value_millions must be finite > 0")
+    return sfdr_pai_report(db, org, **a)
 
-def _b_sbti(db, org, p):
+def _b_sbti(db, org, a):
     from .sbti import sbti_report
-    tid = _p(p, "target_id", _int)
-    if tid is None:
-        raise ValueError("target_id is required for an SBTi report")
-    return sbti_report(db, org, tid, current_run_id=_p(p, "current_run_id", _int),
-                       current_year=_p(p, "current_year", _int))
+    return sbti_report(db, org, **a)
 
-def _b_14064_2(db, org, p):
+def _b_14064_2(db, org, a):
+    import math
     from .iso_14064_2 import iso_14064_2_report
-    return iso_14064_2_report(db, org, baseline_run_id=_p(p, "baseline_run_id", _int),
-                              project_run_id=_p(p, "project_run_id", _int),
-                              leakage_tco2e=_p(p, "leakage_tco2e", _float),
-                              baseline_justification=_p(p, "baseline_justification", _str),
-                              project_name=_p(p, "project_name", _str))
+    if a["leakage_tco2e"] is not None and not math.isfinite(a["leakage_tco2e"]):
+        raise ReportInputError("leakage_tco2e must be a finite number")
+    return iso_14064_2_report(db, org, **a)
 
-def _b_neutrality(db, org, p):
+# The three below resolve the run themselves. With no run_id and no run yet, each says so
+# in a 200, as every other run-scoped report does; an explicit run_id that is not this
+# organisation's raises `RunNotFound` (404) in `_resolve_run`.
+
+def _b_neutrality(db, org, a):
     from .summary import _resolve_run
     from ..services.neutrality import neutrality_assessment
-    run = _resolve_run(db, org, _p(p, "run_id", _int))
+    require_one_of(a["basis"], ("location", "market"), "basis must be location|market")
+    run = _resolve_run(db, org, a["run_id"])
     if run is None:
-        return {"framework": "ISO 14068 carbon neutrality", "disclosure_ready": False,
-                "blockers": ["no calculation run exists"]}
-    basis = _p(p, "basis", _str, "location")
-    if basis not in ("location", "market"):
-        raise ValueError("basis must be location|market")
-    return neutrality_assessment(db, org, run, basis=basis)
+        return {"framework": "ISO 14068-1 carbon neutrality", "disclosure_ready": False,
+                "blockers": [_NO_RUN]}
+    return neutrality_assessment(db, org, run, basis=a["basis"])
 
-def _b_removals(db, org, p):
+def _b_removals(db, org, a):
     from .summary import _resolve_run
     from ..services.removals import removals_completeness
-    run = _resolve_run(db, org, _p(p, "run_id", _int))
+    framework = "GHG Protocol Land Sector & Removals"
+    run = _resolve_run(db, org, a["run_id"])
     if run is None:
-        return {"framework": "GHG Protocol Land Sector & Removals", "disclosure_ready": False,
-                "blockers": ["no calculation run exists"]}
+        return {"framework": framework, "disclosure_ready": False, "blockers": [_NO_RUN]}
     g = removals_completeness(db, run)
-    return {"framework": "GHG Protocol Land Sector & Removals",
-            "disclosure_ready": bool(g.get("assessable")) and not g.get("blockers"),
-            "blockers": g.get("blockers", []), "run": {"id": run.id}, **g}
+    return {
+        "framework": framework,
+        "disclosure_ready": bool(g.get("assessable")) and not g.get("blockers"),
+        "blockers": g.get("blockers", []), "warnings": g.get("warnings", []),
+        "gross_emissions_kg": run.total_co2e,
+        "inventory_removals_kg": run.total_removals_co2e,
+        "reversed_kg": run.removals_reversed_co2e,
+        "net_removals_kg": g.get("net_removals_kg"),
+        "net_emissions_after_removals_kg": (
+            (run.total_co2e or 0.0) - g.get("net_removals_kg", 0.0)
+            if run.total_removals_co2e is not None else None),
+        "note": "Removals are reported SEPARATELY from gross emissions (never netted); "
+                "net is derived. Distinct from purchased offset credits.",
+        "run": {"id": run.id},
+    }
 
-def _b_assurance(db, org, p):
+def _b_assurance(db, org, a):
     from .summary import _resolve_run
     from ..services.assurance import readiness_assessment
-    run = _resolve_run(db, org, _p(p, "run_id", _int))
+    run = _resolve_run(db, org, a["run_id"])
     if run is None:
         return {"framework": "Assurance readiness", "disclosure_ready": False,
-                "blockers": ["no calculation run exists"]}
+                "blockers": [_NO_RUN]}
     return readiness_assessment(db, run)
 
-def _b_tnfd(db, org, p):
+def _b_tnfd(db, org, a):
     from ..services.nature import leap_assessment
     return leap_assessment(db, org)
 
-def _b_sbtn(db, org, p):
+def _b_sbtn(db, org, a):
     from ..services.nature import sbtn_report
     return sbtn_report(db, org)
 
-def _assessment(db, org, p):
+def _b_lca(db, org, a):
     from ..models import LcaAssessment
-    aid = _p(p, "assessment_id", _int)
-    if aid is None:
-        raise ValueError("assessment_id is required for this report")
-    a = db.query(LcaAssessment).filter(LcaAssessment.id == aid,
-                                       LcaAssessment.organisation_id == org).first()
-    if a is None:
-        raise ValueError("assessment not found for this organisation")
-    return a
-
-def _b_lca(db, org, p):
     from ..services.lca import compute_assessment
-    return compute_assessment(db, _assessment(db, org, p))
+    found = db.query(LcaAssessment).filter(LcaAssessment.id == a["assessment_id"],
+                                           LcaAssessment.organisation_id == org).first()
+    if found is None:
+        raise ReportObjectNotFound("assessment not found for this organisation")
+    return compute_assessment(db, found)
 
-def _b_epd(db, org, p):
+def _b_epd(db, org, a):
     from .epd import epd_report
-    return epd_report(db, org, _p(p, "assessment_id", _int),
-                      pcr_reference=_p(p, "pcr_reference", _str),
-                      programme_operator=_p(p, "programme_operator", _str))
+    return epd_report(db, org, **a)
 
-def _b_rics(db, org, p):
+def _b_rics(db, org, a):
     from .rics import rics_report
-    return rics_report(db, org, _p(p, "assessment_id", _int), gia_unit=_p(p, "gia_unit", _str))
+    return rics_report(db, org, **a)
 
-def _b_pef(db, org, p):
+def _b_pef(db, org, a):
     from .pef import pef_report
-    return pef_report(db, org, _p(p, "assessment_id", _int))
+    return pef_report(db, org, **a)
 
 
 BUILDERS: Dict[str, Callable[[Session, int, dict], dict]] = {
@@ -251,10 +210,12 @@ BUILDERS: Dict[str, Callable[[Session, int, dict], dict]] = {
 
 
 def build_report(db: Session, organisation_id: int, key: str, params: dict) -> dict:
+    """The report for `params` as its route would read them (a query string, values as
+    strings or already typed), rendered by the route's own renderer."""
     builder = BUILDERS.get(key)
     if builder is None:
         raise KeyError(key)
-    return builder(db, organisation_id, params)
+    return builder(db, organisation_id, read_inputs(key, params))
 
 
 def build_with_compliance(db: Session, organisation_id: int, key: str, params: dict) -> dict:
