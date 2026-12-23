@@ -24,7 +24,6 @@ not with a first-pass run and some of its rows.
 """
 import logging
 from contextlib import contextmanager
-from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -125,32 +124,28 @@ def _step(name: str):
         raise _StepFailed(name) from exc
 
 
-def ensure_period(db: Session, organisation_id: int) -> ReportingPeriod:
-    """The reporting year the demo activities fall in."""
-    label = f"FY{DEMO_YEAR}"
+def _ensure_year(db: Session, organisation_id: int, year: int) -> ReportingPeriod:
+    """The calendar year `year` as a reporting period labelled FY<year>, made if absent."""
+    label = f"FY{year}"
     row = db.query(ReportingPeriod).filter(
         ReportingPeriod.organisation_id == organisation_id,
         ReportingPeriod.label == label).first()
     if row is None:
         row = ReportingPeriod(organisation_id=organisation_id, label=label,
-                              start_date=f"{DEMO_YEAR}-01-01",
-                              end_date=f"{DEMO_YEAR}-12-31", frozen=False)
+                              start_date=f"{year}-01-01", end_date=f"{year}-12-31",
+                              frozen=False)
         db.add(row); db.commit(); db.refresh(row)
     return row
+
+
+def ensure_period(db: Session, organisation_id: int) -> ReportingPeriod:
+    """The reporting year the demo activities fall in."""
+    return _ensure_year(db, organisation_id, DEMO_YEAR)
 
 
 def ensure_prior_period(db: Session, organisation_id: int) -> ReportingPeriod:
     """A prior year, so period-over-period screening has something to compare against."""
-    label = f"FY{DEMO_YEAR - 1}"
-    row = db.query(ReportingPeriod).filter(
-        ReportingPeriod.organisation_id == organisation_id,
-        ReportingPeriod.label == label).first()
-    if row is None:
-        row = ReportingPeriod(organisation_id=organisation_id, label=label,
-                              start_date=f"{DEMO_YEAR - 1}-01-01",
-                              end_date=f"{DEMO_YEAR - 1}-12-31", frozen=False)
-        db.add(row); db.commit(); db.refresh(row)
-    return row
+    return _ensure_year(db, organisation_id, DEMO_YEAR - 1)
 
 
 def _sample_certificates(organisation_id: int, period_id: int) -> dict:
@@ -477,18 +472,11 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
     # release, not the sample the run prices or the lock above.
     db.commit()
 
-    # Screen-then-compute, which is the realistic workflow: a first pass shows which
-    # Scope 3 categories actually carry lines, the screen is declared against that, and
-    # the final run freezes the screen. Guessing the set instead produced a category
-    # declared "included" with no lines — the demo shipping the defect the product
-    # exists to catch.
+    # Screen-then-compute (`seed_all`): a first pass shows which Scope 3 categories carry
+    # lines, the screen is declared against that, and the final run freezes the screen.
     with _step("the first-pass calculation"):
         first_pass = compute_current(db, organisation_id, gwp_set="AR6")
-    # Everything the demo used to omit: a reporting period, an hourly day with
-    # certificates, series keys, and a Scope 3 screen. Without them the demo showed a
-    # spend-and-energy calculator and none of the rest of the product — and since the
-    # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
-    # all refuse, which is a worse advert than no demo at all.
+    # Everything the demo used to omit, and why it needs it: the module docstring.
     extras = seed_all(db, organisation_id, run=first_pass)
     # Always (re)compute so a run exists for the reports to read — SCOPED to the demo
     # reporting period, which is what every intensity ratio needs.
