@@ -205,3 +205,71 @@ def test_endpoint_and_guidance(client):
     assert body["framework"].startswith("EU CSDDD")
     assert "article_22_carbon_inputs" in body
     assert body.get("guidance", {}).get("key") == "csddd"
+
+
+def _api_run(c, Session, name, lines):
+    """(headers, run_id) for a new org whose activities are `lines`, computed by the API
+    with no Scope 3 screen."""
+    r = c.post("/organisations", params={"name": name})
+    assert r.status_code == 200, r.text
+    hdr, org_id = {"X-API-Key": r.json()["api_key"]}, r.json()["id"]
+    db = Session()
+    for cat, unit, value, qty in lines:
+        _activity(db, org_id, _factor(db, cat, unit, value).id, cat, qty, unit)
+    db.close()
+    r = c.post("/calculate/run", headers=hdr)
+    assert r.status_code == 200, r.text
+    return hdr, r.json()["run"]["id"]
+
+
+def test_a_long_term_targets_alignment_reads_only_its_own_figures(client):
+    """Art 22 alignment of a long-term target is its own depth (90% absolute) and year
+    (no later than 2050). SBTi's meets_minimum also judges the base run's Scope 3 coverage
+    now, and is None where that cannot be read: CSDDD read the None as 'not aligned' and
+    a Scope 3 coverage failure as a 1.5°C failure. Gas 10,000 kWh x 0.184 = 1.84 t (S1);
+    waste 1,000 kg x 0.5 = 0.5 t (S3); neither run's Scope 3 is screened."""
+    c, _hdr, Session = client
+    gas, waste = ("gas", "kWh", 0.184, 10_000), ("waste", "kg", 0.5, 1_000)
+
+    def art22(hdr, run, year, pct):
+        r = c.post("/targets", headers=hdr, params={
+            "name": f"NZ {year} {pct}", "target_type": "net_zero", "base_run_id": run,
+            "base_year": 2025, "target_year": year, "target_reduction_pct": pct,
+            "scope_coverage": "1+2", "ambition": "1.5C"})
+        assert r.status_code == 200, r.text
+        r = c.get("/reports/csddd", headers=hdr,
+                  params={"run_id": run, "target_id": r.json()["id"]})
+        assert r.status_code == 200, r.text
+        return r.json()["article_22_carbon_inputs"]["science_based_targets"]
+
+    hdr, run = _api_run(c, Session, "NoScope3", [gas])
+    t = art22(hdr, run, 2050, 0.90)
+    assert t["ambition_assessment"]["meets_minimum"] is None        # C4 cannot be read
+    assert t["meets_1p5c_minimum"] is True and t["ready"] is True, t
+
+    hdr2, run2 = _api_run(c, Session, "WithScope3", [gas, waste])
+    t2 = art22(hdr2, run2, 2050, 0.90)
+    assert t2["ambition_assessment"]["criteria_failed"] == ["scope3_coverage"], t2
+    assert t2["meets_1p5c_minimum"] is True and t2["ready"] is True, t2
+
+    # Controls: each of the target's own figures still decides it.
+    for year, pct in ((2050, 0.85), (2060, 0.95)):
+        t3 = art22(hdr, run, year, pct)
+        assert t3["meets_1p5c_minimum"] is False and t3["ready"] is False, (year, pct, t3)
+
+
+def test_a_long_term_assessment_missing_a_criterion_is_not_alignment(db, monkeypatch):
+    """Fail closed: a long-term assessment that does not carry the target-year result
+    has not shown 1.5°C alignment. It is None (not shown), never True, and never ready."""
+    import app.reports.csddd as csddd
+    org = _org(db)
+    for crit, want in (([{"id": "ambition", "met": True}], None),
+                       ([{"id": "ambition", "met": True},
+                         {"id": "long_term_target_year", "met": True}], True)):
+        fake = {"target": {"id": 1}, "blockers": [], "ambition_assessment": {
+            "target_type": "net_zero", "criteria": crit}}
+        monkeypatch.setattr(csddd, "sbti_report", lambda *a, _f=fake, **k: _f)
+        t = csddd.csddd_report(db, org.id, target_id=1)[
+            "article_22_carbon_inputs"]["science_based_targets"]
+        assert t["meets_1p5c_minimum"] is want, (crit, t)
+        assert t["ready"] is (want is True), (crit, t)
