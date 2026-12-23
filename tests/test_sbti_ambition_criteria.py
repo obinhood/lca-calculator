@@ -371,3 +371,25 @@ def test_a_label_shortfall_is_its_own_result_not_c18(app_db):
     assert crit2["declared_ambition"]["met"] is True and aa2["meets_minimum"] is True, aa2
     assert aa2["minimum_annual_rate"] == pytest.approx(0.025), aa2
 
+
+def test_the_checklist_note_and_guidance_name_every_clause_judged():
+    """The checklist note and the SBTi guidance described only the 4.2%/yr floor and the 90%
+    depth. Every clause the engine cites for a near-term and a long-term target is named."""
+    import re
+    from app.reports.compliance import THRESHOLDS
+    from app.reports.framework_guidance import FRAMEWORKS
+    from app.services.sbti import assess_ambition
+    note = THRESHOLDS["sbti"][0]["note"]
+    guide = " ".join(FRAMEWORKS["sbti"]["key_points"])
+    cited = set()
+    for args, kw in (((0.21, 2025, 2030, "1.5C"), {"scope_coverage": "1+2"}),
+                     ((0.90, 2025, 2050, "1.5C"), {"target_type": "net_zero",
+                                                   "scope_coverage": "1+2+3"})):
+        for c in assess_ambition(*args, **kw)["criteria"]:
+            m = re.search(r"\bC\d+\b", c["clause"])
+            if m:
+                cited.add(m.group(0))
+    assert {"C4", "C13", "C14", "C15", "C16", "C17"} <= cited, cited
+    for clause in sorted(cited):
+        assert re.search(rf"\b{clause}\b", note), (clause, note)
+        assert re.search(rf"\b{clause}\b", guide), (clause, guide)
