@@ -39,7 +39,11 @@ reported, never deleted in silence:
     that copy is the same organisation's; another organisation's is named as such, not
     by id), retired_for_period_id kept if it was retired; and the log names every id
     moved and kept. Its organisation's hourly report no longer counts it: it was the
-    same certificate counted again.
+    same certificate counted again. A retirement is its organisation's claim: when the
+    row kept is unretired and a later copy of the SAME organisation is retired, the row
+    kept takes that retirement (the earliest such copy's period and time), and the log
+    and the copy's record say so. Another organisation's retirement is never carried,
+    its period being that organisation's; nor is a later one over the kept row's own.
   * a later grid intensity or deliverability link is deleted, and the log names each one
     (id, its spelling, its figures or basis) beside the row kept. For an intensity the
     rate in force for that region-hour reverts to the first publication of that source
@@ -106,6 +110,25 @@ def _delete(bind, table: str, ids: list) -> None:
         bind.execute(delete, {"ids": ids[i:i + 500]})
 
 
+def _claim(r, kept, held, carry) -> str:
+    """What became of later copy `r`'s retirement, for its withdrawal record: `held` is
+    the row whose retirement the kept row now carries, `carry` the copy it came from."""
+    p = r.retired_for_period_id
+    if p is None:
+        return ""
+    if r is carry:
+        return (f" Its retirement against period {p}, this organisation's claim, is "
+                f"carried to id {kept.id}.")
+    if r.organisation_id != kept.organisation_id:
+        return (f" Its retirement against period {p} is not kept: the certificate is "
+                f"another organisation's.")
+    if p == held.retired_for_period_id:
+        return f" Id {kept.id} is retired against period {p} too: that claim stands, once."
+    return (f" Its retirement against period {p} is not kept: id {kept.id} is retired "
+            f"against period {held.retired_for_period_id}, and one certificate is retired "
+            f"once.")
+
+
 def _create_withdrawals() -> None:
     op.create_table(
         WITHDRAWALS,
@@ -150,12 +173,21 @@ def _certificates(bind) -> None:
         "retired_at, reason, actor, actor_user_id, withdrawn_at) VALUES (:org, :id, "
         ":issuer, :ref, :start, :end, :kwh, :tech, :region, :device, :kg, :created, "
         ":period, :retired_at, :reason, 'engine', NULL, :now)")
-    copies = []
+    copies, carried, retirement = [], [], {}
     for kept, *later in groups.values():
+        carry = None if kept.retired_for_period_id is not None else next(
+            (r for r in later if r.organisation_id == kept.organisation_id
+             and r.retired_for_period_id is not None), None)
+        if carry is not None:
+            carried.append((carry, kept))
+        held = kept if carry is None else carry
+        retirement[kept.id] = (held.retired_for_period_id, held.retired_at)
         for r in later:
+            same = r.organisation_id == kept.organisation_id
             whose = (f"id {kept.id}, {kept.issuer!r}/{kept.certificate_ref!r}, registered "
-                     f"earlier by this organisation" if r.organisation_id == kept.organisation_id
+                     f"earlier by this organisation" if same
                      else "one registered earlier by another organisation")
+            claim = _claim(r, kept, held, carry)
             bind.execute(insert, {
                 "org": r.organisation_id, "id": r.id, "issuer": r.issuer,
                 "ref": r.certificate_ref, "start": r.production_start,
@@ -166,17 +198,19 @@ def _certificates(bind) -> None:
                 "reason": (f"Withdrawn by migration {revision}: the same certificate as "
                            f"{whose}, under another spelling of its issuer or reference "
                            f"({r.issuer!r}/{r.certificate_ref!r}). One certificate is "
-                           f"counted once, so the earliest registration is kept."),
+                           f"counted once, so the earliest registration is kept.{claim}"),
                 "now": now})
             copies.append((r, kept))
     _delete(bind, "granular_certificates", [r.id for r, _ in copies])
     update = sa.text("UPDATE granular_certificates SET issuer = :i, certificate_ref = :c, "
-                     "grid_region = :g WHERE id = :id")
+                     "grid_region = :g, retired_for_period_id = :p, retired_at = :at "
+                     "WHERE id = :id")
     for kept, *_ in groups.values():
         norm = (_identity(kept.issuer), _identity(kept.certificate_ref),
-                _region(kept.grid_region))
-        if norm != (kept.issuer, kept.certificate_ref, kept.grid_region):
-            bind.execute(update, {"i": norm[0], "c": norm[1], "g": norm[2], "id": kept.id})
+                _region(kept.grid_region), *retirement[kept.id])
+        if norm != (kept.issuer, kept.certificate_ref, kept.grid_region,
+                    kept.retired_for_period_id, kept.retired_at):
+            bind.execute(update, dict(zip(("i", "c", "g", "p", "at"), norm), id=kept.id))
     op.create_index(CERT_INDEX, 'granular_certificates',
                     [sa.text('lower(issuer)'), 'certificate_ref'], unique=True)
     if copies:
@@ -190,6 +224,12 @@ def _certificates(bind) -> None:
                    if r.retired_for_period_id is not None else "")
                 + f") duplicated id {k.id} (organisation {k.organisation_id})"
                 for r, k in copies))
+    if carried:
+        log.warning(
+            "granular_certificates: carried %d retirement(s) of a later copy to the "
+            "registration kept, in the same organisation: %s", len(carried), "; ".join(
+                f"id {r.id}'s against period {r.retired_for_period_id} to id {k.id}"
+                for r, k in carried))
     blank = [kept for kept, *_ in groups.values()
              if not _identity(kept.issuer) or not _identity(kept.certificate_ref)
              or not _region(kept.grid_region)

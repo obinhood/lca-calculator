@@ -6,6 +6,8 @@ on an empty PostgreSQL database of its own (tests/postgres_util.py): upgraded to
 revision before, seeded with SQL, then upgraded to this one. On main (a0c23bb) there is
 no such revision, and the upgrade to it fails.
 """
+import unicodedata
+
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -192,3 +194,101 @@ def test_the_index_the_upgrade_builds_is_the_models(tmp_path):
     model = next(i for i in GranularCertificate.__table__.indexes if i.name == INDEX)
     assert _index(url) == " ".join(
         str(CreateIndex(model).compile(create_engine("sqlite://"))).split())
+
+
+# id, organisation, issuer, reference, retired for period, retired at. Each group is one
+# certificate once stripped, composed (NFC) and the issuer's case ignored:
+#   1-2   the earliest unretired, a later copy of the same organisation's retired: that
+#         retirement is the organisation's claim, carried to 1;
+#   3-4   the earliest retired already: its own claim stands, 4's is not kept;
+#   5-6   the later copy another organisation's: its period is that organisation's, and
+#         is never carried;
+#   7-10  two retired copies: the earliest of them (9) is carried, 10's is not kept;
+#   11-12 'Électricité' composed, and decomposed by another organisation;
+#   13    a reference stored decomposed, with no copy;
+#   14-15 both retired against one period: one claim, kept on 14.
+_NFC, _REF = "\u00c9lectricit\u00e9", "G\u00c9-1"
+_RETIRED = [
+    (1, 1, "Reg", "R-9", None, None), (2, 1, "reg ", "R-9", 1, "2027-02-01T10:00:00"),
+    (3, 1, "Two", "T-1", 1, "2027-02-02T00:00:00"),
+    (4, 1, "two", "T-1", 3, "2027-02-03T00:00:00"),
+    (5, 1, "Cross", "C-1", None, None), (6, 2, "cross", "C-1", 2, "2027-02-04T00:00:00"),
+    (7, 1, "Many", "M-1", None, None), (8, 1, "many", "M-1", None, None),
+    (9, 1, "MANY", "M-1", 1, "2027-02-05T00:00:00"),
+    (10, 1, "Many ", "M-1", 3, "2027-02-06T00:00:00"),
+    (11, 1, _NFC, "U-1", None, None),
+    (12, 2, unicodedata.normalize("NFD", _NFC), "U-1", None, None),
+    (13, 1, "Reg", unicodedata.normalize("NFD", _REF), None, None),
+    (14, 1, "Both", "B-1", 1, "2027-02-07T00:00:00"),
+    (15, 1, "both", "B-1", 1, "2027-02-08T00:00:00"),
+]
+
+
+def test_a_later_copy_s_retirement_is_its_organisation_s_claim_and_is_kept(database_url):
+    _alembic(database_url, "upgrade", PREVIOUS)
+    engine = _make_engine(database_url)
+    try:
+        with engine.begin() as c:
+            c.execute(text("INSERT INTO organisations (id, name) VALUES (1, 'A'), (2, 'B')"))
+            # 3 is FY2027: the certificates' hour, 2027-01-01 00:00, is inside it.
+            c.execute(text(
+                "INSERT INTO reporting_periods (id, organisation_id, label, start_date, "
+                "end_date) VALUES (1, 1, 'D1', '2027-01-01', '2027-01-01'), (2, 2, 'D1', "
+                "'2027-01-01', '2027-01-01'), (3, 1, 'FY2027', '2027-01-01', '2027-12-31')"))
+            c.execute(text(
+                "INSERT INTO granular_certificates (id, organisation_id, issuer, "
+                "certificate_ref, production_start, production_end, kwh, grid_region, "
+                "kg_co2e_per_kwh, retired_for_period_id, retired_at, created_at) VALUES "
+                "(:id, :org, :issuer, :ref, :s, :e, 10.0, 'GB', 0.0, :period, :at, "
+                "'2026-06-01')"),
+                [dict(zip(("id", "org", "issuer", "ref", "period", "at"), r), s=H0, e=H1)
+                 for r in _RETIRED])
+    finally:
+        engine.dispose()
+    said = " ".join(_alembic(database_url, "upgrade", MIGRATION).split())
+
+    assert _read(database_url, "SELECT id, organisation_id, issuer, certificate_ref, "
+                               "retired_for_period_id, retired_at FROM "
+                               "granular_certificates ORDER BY id") == [
+        (1, 1, "Reg", "R-9", 1, "2027-02-01T10:00:00"),
+        (3, 1, "Two", "T-1", 1, "2027-02-02T00:00:00"),
+        (5, 1, "Cross", "C-1", None, None),
+        (7, 1, "Many", "M-1", 1, "2027-02-05T00:00:00"),
+        (11, 1, _NFC, "U-1", None, None),
+        (13, 1, "Reg", _REF, None, None),
+        (14, 1, "Both", "B-1", 1, "2027-02-07T00:00:00")]
+    withdrawn = _read(database_url, "SELECT certificate_id, retired_for_period_id, reason "
+                                    "FROM granular_certificate_withdrawals ORDER BY id")
+    assert [w[:2] for w in withdrawn] == [(2, 1), (4, 3), (6, 2), (8, None), (9, 1), (10, 3),
+                                          (12, None), (15, 1)]
+    reason = {w[0]: w[2] for w in withdrawn}
+    assert "Its retirement against period 1, this organisation's claim, is carried to id " \
+           "1." in reason[2], reason[2]
+    assert "is carried to id 7." in reason[9], reason[9]
+    for cid, kept in ((4, 3), (10, 7)):
+        assert f"Its retirement against period 3 is not kept: id {kept} is retired against " \
+               f"period 1, and one certificate is retired once." in reason[cid], reason[cid]
+    assert "Its retirement against period 2 is not kept: the certificate is another " \
+           "organisation's." in reason[6], reason[6]
+    assert "carried" not in reason[6] and "id 5" not in reason[6], reason[6]
+    assert "Id 14 is retired against period 1 too: that claim stands, once." in reason[15]
+    assert "Its retirement" not in reason[8] and "Its retirement" not in reason[12]
+    assert "carried 2 retirement(s) of a later copy to the registration kept, in the same " \
+           "organisation: id 2's against period 1 to id 1; id 9's against period 1 to id 7" \
+        in said, said
+
+    # The carried claim holds: id 1 is retired against period 1, so FY2027 may not take it.
+    # The control, id 5, holds no claim of its own, and FY2027 takes it.
+    from sqlalchemy.orm import Session
+    from app.services import hourly_certificate_register as register
+    engine = _make_engine(database_url)
+    try:
+        with Session(engine) as s:
+            with pytest.raises(register.Refused) as refused:
+                register.retire(s, 1, 1, 3, now="2027-03-01T00:00:00")
+            assert refused.value.status == 409
+            assert "already retired against period 1" in refused.value.detail
+            assert register.retire(s, 1, 5, 3, now="2027-03-01T00:00:00")[
+                "retired_for_period_id"] == 3
+    finally:
+        engine.dispose()
