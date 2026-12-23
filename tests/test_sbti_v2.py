@@ -216,6 +216,43 @@ def test_a_small_variation_does_not_trigger():
     assert r["recalculation_required"] is False
 
 
+def test_a_withheld_crossing_test_never_reads_as_no_recalculation():
+    """C8.3's triggers are independent. Where a significance set is not determinable the
+    crossing test alone is withheld: a per-scope trigger that fires still requires the
+    recalculation, and with nothing firing the answer is None, never False."""
+    refused = significance({1: 50.0}, inventoried={1})        # categories 2-14 unscreened
+    ok = significance({1: 100.0})
+    assert refused["determinable"] is False and refused["denominator_tco2e"] is None
+    for base, cur in ((refused, ok), (ok, refused)):
+        r = recalculation_triggers(base, cur)
+        assert r["recalculation_required"] is None, r
+        assert r.get("determinable") is False, r
+        assert r.get("significance_crossing", {}).get("tested") is False, r
+        assert r.get("blockers") and all("significance is not determinable" in b
+                                         for b in r["blockers"]), r
+        r = recalculation_triggers(base, cur, scope_variation={"1": 0.06})
+        assert r["recalculation_required"] is True and r.get("determinable") is True, r
+        assert [t["trigger"] for t in r["triggers"]] == ["scope_variation"]
+        assert r["significance_crossing"]["tested"] is False and r["blockers"] == []
+    r = recalculation_triggers(ok, ok, scope_variation={"1": 0.01})
+    assert r["recalculation_required"] is False and r.get("determinable") is True, r
+    assert r.get("significance_crossing") == {"tested": True, "blockers": []}, r
+
+
+def test_a_scope3_measured_at_zero_is_a_set_the_crossing_test_compares():
+    """A screen that decided every category and measured nothing is a fact, not an
+    unknown (denominator 0.0, never None): nothing is significant in it. Two such years
+    cross nothing; a category that appears from zero crosses the line."""
+    zero = significance({}, inventoried=set(range(1, 16)))
+    assert zero["determinable"] is False and zero["denominator_tco2e"] == 0.0
+    r = recalculation_triggers(zero, zero)
+    assert r["recalculation_required"] is False and r.get("determinable") is True, r
+    r = recalculation_triggers(zero, significance({1: 100.0}))
+    assert r["recalculation_required"] is True, r
+    assert [(t["trigger"], t["categories"]) for t in r["triggers"]] == [
+        ("category_crossed_above_threshold", [1])]
+
+
 # --- low-carbon electricity ---------------------------------------------------
 
 def test_the_lce_threshold_tightens_in_2035():

@@ -183,22 +183,17 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         # fire, which is two true facts about the same pair, not a duplicate.
         #
         # Asked at all because WITHOUT it this block fails open on the refusal above:
-        # `recalculation_triggers` runs its crossing test only when BOTH significance
-        # results are determinable, so a refused `sig` silently yields zero triggers and
-        # this block would then stamp `determinable: True, recalculation_required: False`
-        # over it — "no recalculation is due" manufactured out of a refusal.
+        # `recalculation_triggers` withholds its crossing test when a significance
+        # result is refused, and a guessed split must refuse every trigger here, not
+        # only that one. Every OTHER significance refusal (unassigned Scope 3 tonnes, a
+        # category never screened) withholds the crossing test alone, and
+        # `recalculation_triggers` answers it three-valued: another trigger that fires
+        # still decides, and with none firing the answer is None, not "no
+        # recalculation is due".
         for _label, _r in (("base", base_run), ("current", run)):
             blockers.extend(
                 f"{_label} run: {b}" for b in
                 scope_declaration_completeness(db, _r).get("blockers", []))
-        # The same fail-open for every OTHER refusal: unassigned Scope 3 tonnes, a
-        # category never screened, a zero denominator. Each leaves the crossing test
-        # unrun, and "nothing crossed" is not what an unrun test found. A refusal that
-        # is the scope gate's own is already named by the loop above.
-        for _label, _s in (("base", base_sig), ("current", sig)):
-            if not _s.get("determinable") and not _s.get("scope_declaration_blockers"):
-                blockers.append(f"{_label} run: Scope 3 significance is not determinable "
-                                f"— {_s.get('reason')}")
         if blockers:
             recalculation = {
                 "determinable": False,
@@ -210,9 +205,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             }
         else:
             recalculation = recalculation_triggers(base_sig, sig)
-            recalculation["determinable"] = True
             recalculation["base_run_id"] = base_run.id
-            recalculation["blockers"] = []
     # company_category consults the INVENTORY in exactly one place: the A.1 high-income
     # test "scope 1+2 >= 10,000 tCO2e", and only where no turnover/FTE threshold has
     # already settled Category A. `_scope12_tco2e` sums scope IN ("1","2"), which on a run

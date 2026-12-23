@@ -480,9 +480,23 @@ def recalculation_triggers(base_significance: dict, current_significance: dict,
     significance once at validation will miss: a category NEWLY crossing or
     falling below the 5% line is itself a trigger, separate from the per-scope
     variation test.
+
+    Three-valued, because the triggers are independent: one that fires requires a
+    recalculation whatever the others found, and the answer is False only when every
+    test RAN and none fired. The crossing test needs both significance sets. Where
+    either is not determinable that test alone is withheld (`significance_crossing`
+    says why), so a per-scope trigger still decides, and with nothing firing the answer
+    is None, never "no recalculation is due". A Scope 3 MEASURED at zero over a screen
+    that decided every category (`denominator_tco2e` 0.0, not None) has no significant
+    category, which is a set the test can compare.
     """
     triggers = []
-    if base_significance.get("determinable") and current_significance.get("determinable"):
+    untested = [f"{label} run: Scope 3 significance is not determinable — "
+                f"{s.get('reason')}"
+                for label, s in (("base", base_significance),
+                                 ("current", current_significance))
+                if not s.get("determinable") and s.get("denominator_tco2e") != 0.0]
+    if not untested:
         was, now = set(base_significance["significant"]), set(current_significance["significant"])
         crossed_up, crossed_down = sorted(now - was), sorted(was - now)
         if crossed_up:
@@ -511,9 +525,16 @@ def recalculation_triggers(base_significance: dict, current_significance: dict,
                              f">= {RECALCULATION_SCOPE_VARIATION:.0%} in the target "
                              f"base year"})
 
-    return {"recalculation_required": bool(triggers), "triggers": triggers,
-            "note": "The significance set is NOT frozen at validation. An engine that "
-                    "tests significance once will miss the crossing trigger entirely."}
+    required = True if triggers else (None if untested else False)
+    out = {"recalculation_required": required, "determinable": required is not None,
+           "triggers": triggers, "blockers": untested if required is None else [],
+           "significance_crossing": {"tested": not untested, "blockers": untested},
+           "note": "The significance set is NOT frozen at validation. An engine that "
+                   "tests significance once will miss the crossing trigger entirely."}
+    if required is None:
+        out["reason"] = ("no trigger fired, and the category-crossing test could not be "
+                         "run, so whether a recalculation is due is not determined")
+    return out
 
 
 def lce_threshold(year: int) -> float:

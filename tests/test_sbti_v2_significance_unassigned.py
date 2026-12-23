@@ -29,7 +29,7 @@ JUST = ("Screened against the 2025 procurement ledger and site register: the org
 METHOD = ("Activity data from the waste contractor's weighbridge tickets and the travel "
           "agent's booking export, priced with the period's factors.")
 LINES = {"waste": ("kg", 0.5, 10_000), "flight": ("km", 0.1, 10_000),
-         "car": ("km", 0.2, 100_000)}
+         "car": ("km", 0.2, 100_000), "gas": ("kWh", 0.184, 10_000)}     # gas: Scope 1
 
 
 @pytest.fixture
@@ -135,16 +135,30 @@ def test_the_same_tonnage_assigned_is_counted(app_db):
 
 def test_recalculation_is_not_answered_over_a_refused_significance(app_db):
     """C8.3's crossing test runs only when both significance results are determinable, so
-    a refusal yielded zero triggers and the block stamped 'no recalculation is due'."""
+    a refusal yielded zero triggers and the block stamped 'no recalculation is due'. The
+    refusal withholds that test alone (a per-scope trigger would still decide), so with
+    nothing firing the answer is None, and the reason is named."""
     hdr, run = _run(app_db, "CarUnassignedRecalc")
     rec = _report(app_db, hdr, run_id=run, base_run_id=run)["recalculation"]
     assert rec["determinable"] is False, f"C8.3 answered over a refused significance: {rec}"
-    assert "recalculation_required" not in rec
+    assert "recalculation_required" in rec and rec["recalculation_required"] is None, rec
+    assert rec.get("significance_crossing", {}).get("tested") is False, rec
     assert any("significance" in b for b in rec["blockers"]), rec["blockers"]
     # Control: the assigned run compares with itself and is answered.
     hdr2, run2 = _run(app_db, "CarAssignedRecalc", assign={"car": 7})
     rec2 = _report(app_db, hdr2, run_id=run2, base_run_id=run2)["recalculation"]
     assert rec2["determinable"] is True and rec2["recalculation_required"] is False, rec2
+
+
+def test_a_screened_inventory_with_no_scope3_crosses_nothing(app_db):
+    """Every category declared not applicable and nothing measured in them: no category
+    is significant in either year, a comparison C8.3 can make. It was refused as
+    'significance cannot be determined', so a company with no value chain could never be
+    told that no recalculation is due."""
+    hdr, run = _run(app_db, "NoValueChain", lines=("gas",), included=())
+    rec = _report(app_db, hdr, run_id=run, base_run_id=run)["recalculation"]
+    assert rec["determinable"] is True and rec["recalculation_required"] is False, rec
+    assert rec.get("significance_crossing") == {"tested": True, "blockers": []}, rec
 
 
 # --- the sibling: a category the screen never decided on is not measured at zero --------
