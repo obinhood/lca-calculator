@@ -11,6 +11,7 @@ from ..models import CalculationRun, RunScope3Declaration
 from ..services.frozen import parse_detail
 from ..services.comparability import cross_run_gates
 from ..services.calc import scope_declaration_completeness
+from ..services.ghgp import PASSING_STATUSES, UNASSIGNED_SOURCES
 from ..services.sbti_v2 import (
     SBTI_V2_VERSION, HIGH_INCOME_SCOPE12_TCO2E,
     company_category, significance, target_boundary,
@@ -19,19 +20,74 @@ from ..services.sbti_v2 import (
 )
 
 
-def _scope3_by_category(db: Session, run: CalculationRun) -> dict:
-    """tCO2e per GHGP Scope 3 category, from FROZEN line detail."""
+def _scope3_by_category(db: Session, run: CalculationRun) -> tuple:
+    """(tCO2e per GHGP Scope 3 category, the unassigned bucket), from FROZEN line detail.
+
+    A Scope 3 line with no category used to be dropped (`if isinstance(cat, int)`), so
+    its tonnes left the categories 1-14 denominator and every surviving share grew: a
+    20 t car-travel line the engine would not guess between Cat 6 and Cat 7 reported
+    the run's largest category at 0%, while /reports/scope3_inventory blocked disclosure
+    of the same run. The line now goes to an unassigned bucket `significance()` refuses
+    over.
+
+    The predicate is the inventory table's (app/reports/scope3.scope3_by_ghgp_category):
+    no frozen category, or a source in UNASSIGNED_SOURCES. A frozen category that is not
+    an integer from 1 to 15 is unassigned too, never discarded.
+    """
     from ..models import EmissionLineItem
     rows = db.query(EmissionLineItem.details, EmissionLineItem.co2e).filter(
         EmissionLineItem.run_id == run.id,
         EmissionLineItem.method == "location",
         EmissionLineItem.scope == "3").all()
     out = {}
+    unassigned = {"tco2e": 0.0, "line_count": 0, "lines_with_tonnage": 0,
+                  "by_activity_category": {}, "by_source": {}, "candidates": {}}
     for details, co2e in rows:
-        cat = parse_detail(details).get("ghgp_category")
-        if isinstance(cat, int):
-            out[cat] = out.get(cat, 0.0) + (co2e or 0.0) / 1000.0
-    return out
+        d = parse_detail(details)
+        cat = d.get("ghgp_category")
+        src = d.get("ghgp_category_source") or "unassigned"
+        t = (co2e or 0.0) / 1000.0
+        if (cat is None or src in UNASSIGNED_SOURCES or isinstance(cat, bool)
+                or not isinstance(cat, int) or not 1 <= cat <= 15):
+            unassigned["tco2e"] += t
+            unassigned["line_count"] += 1
+            unassigned["lines_with_tonnage"] += 1 if t else 0
+            ac = d.get("activity_category") or "?"
+            unassigned["by_activity_category"][ac] = \
+                unassigned["by_activity_category"].get(ac, 0) + 1
+            unassigned["by_source"][src] = unassigned["by_source"].get(src, 0) + 1
+            # None, not []: no candidates recorded means any category, not none.
+            cands = d.get("ghgp_category_candidates")
+            if cands:
+                unassigned["candidates"][ac] = sorted(cands)
+            else:
+                unassigned["candidates"].setdefault(ac, None)
+            continue
+        out[cat] = out.get(cat, 0.0) + t
+    return out, unassigned
+
+
+def _decided_categories(db: Session, run: CalculationRun) -> Optional[set]:
+    """The categories the run's frozen Scope 3 screen DECIDED on; None if it froze none.
+
+    compute_co2e freezes fifteen rows on every run, a category never screened as
+    'undeclared', so the rows alone say nothing: reading them as "inventoried" counted
+    every unscreened category as measured at zero. Only a status that can stand in a
+    disclosed inventory (ghgp.PASSING_STATUSES) is a decision; 'not_measured' is a
+    declared data gap and 'undeclared' is no statement at all.
+    """
+    rows = db.query(RunScope3Declaration.category, RunScope3Declaration.status).filter(
+        RunScope3Declaration.run_id == run.id).all()
+    if not rows:
+        return None
+    return {c for c, s in rows if isinstance(c, int) and s in PASSING_STATUSES}
+
+
+def _run_significance(db: Session, run: CalculationRun) -> tuple:
+    """(significance over the run's frozen lines and screen, the decided set or None)."""
+    by_cat, unassigned = _scope3_by_category(db, run)
+    decided = _decided_categories(db, run)
+    return significance(by_cat, inventoried=decided, unassigned=unassigned), decided
 
 
 def sbti_v2_report(db: Session, run: CalculationRun, *,
@@ -40,19 +96,17 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                    balance_sheet_eur: Optional[float] = None,
                    high_income_country: Optional[bool] = None,
                    base_run: Optional[CalculationRun] = None) -> dict:
-    by_cat = _scope3_by_category(db, run)
     # Which categories the run's FROZEN Scope 3 screen actually decided on. Without this,
     # a category with no lines is indistinguishable from one measured at zero: it left the
     # denominator, took a 0.0% share, and dropped out of the C14.1 required boundary — a
-    # positive finding manufactured from an absence.
+    # positive finding manufactured from an absence. (`_decided_categories` reads the
+    # STATUS: every run freezes fifteen rows, so reading their presence decided nothing.)
     #
     # ANTI-CLIFF: a run computed before declarations were frozen has no rows here. Passing
     # an empty set would declare all fourteen categories un-inventoried and retroactively
     # block every legacy run, so the stricter rule applies only where a screen was frozen.
     # A NULL sentinel is evidence about the run, not a missing value.
-    declared = {c for (c,) in db.query(RunScope3Declaration.category)
-                .filter(RunScope3Declaration.run_id == run.id).all()
-                if isinstance(c, int)}
+    computed_sig, declared = _run_significance(db, run)
     # THE SCOPE SPLIT IS NOT AN INPUT TO SIGNIFICANCE — IT DEFINES THE DENOMINATOR.
     # `_scope3_by_category` buckets every line the run froze as scope "3", and an activity
     # category outside SCOPE_RULES is defaulted to Scope 3 and frozen `assumed_scope3`. So
@@ -93,8 +147,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             "lines_unassessable": _scope_gate["lines_unassessable"],
         }
     else:
-        sig = (significance(by_cat, inventoried=declared) if declared
-               else significance(by_cat))
+        sig = computed_sig
 
     # C8.3 recalculation triggers. README listed these as shipped while the function had
     # ZERO callers — measurable, correct, and unreachable. Supplying a base run makes the
@@ -102,12 +155,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     # were not asked" is not "no recalculation is required".
     recalculation = None
     if base_run is not None:
-        base_cat = _scope3_by_category(db, base_run)
-        base_declared = {c for (c,) in db.query(RunScope3Declaration.category)
-                         .filter(RunScope3Declaration.run_id == base_run.id).all()
-                         if isinstance(c, int)}
-        base_sig = (significance(base_cat, inventoried=base_declared) if base_declared
-                    else significance(base_cat))
+        base_sig, _ = _run_significance(db, base_run)
         # The same question every other two-run comparison has to ask. C8.3 asks which
         # categories CROSSED the 5% line; across a boundary change or a GWP vintage the
         # shares moved for reasons that have nothing to do with the company's emissions,
@@ -137,6 +185,14 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             blockers.extend(
                 f"{_label} run: {b}" for b in
                 scope_declaration_completeness(db, _r).get("blockers", []))
+        # The same fail-open for every OTHER refusal: unassigned Scope 3 tonnes, a
+        # category never screened, a zero denominator. Each leaves the crossing test
+        # unrun, and "nothing crossed" is not what an unrun test found. A refusal that
+        # is the scope gate's own is already named by the loop above.
+        for _label, _s in (("base", base_sig), ("current", sig)):
+            if not _s.get("determinable") and not _s.get("scope_declaration_blockers"):
+                blockers.append(f"{_label} run: Scope 3 significance is not determinable "
+                                f"— {_s.get('reason')}")
         if blockers:
             recalculation = {
                 "determinable": False,
@@ -216,7 +272,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         "significance_basis": (
             "Categories the run's frozen Scope 3 screen decided on; one it never "
             "inventoried suspends the answer rather than counting as zero."
-            if declared else
+            if declared is not None else
             "This run predates frozen Scope 3 declarations, so an un-inventoried "
             "category cannot be told from one measured at zero. The shares below may be "
             "overstated by however much of categories 1-14 was never screened. Recompute "

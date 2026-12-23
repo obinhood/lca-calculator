@@ -421,7 +421,8 @@ def env():
     from fastapi.testclient import TestClient
     from app.database import Base
     from app import main as main_mod
-    from app.models import ActivityRecord, EmissionFactor, Organisation
+    from app.models import (ActivityRecord, EmissionFactor, Organisation,
+                            ReportingPeriod, Scope3CategoryDeclaration)
     from app.services.calc import compute_co2e
 
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
@@ -453,8 +454,22 @@ def env():
                                 description="d", quantity=qty, unit="kg", geo="GB",
                                 factor_id=f.id, scope="3", ghgp_category=cat,
                                 mapping_basis="exact", mapping_status="approved"))
+    # The screen the run freezes: every run freezes fifteen rows, and a category left
+    # undeclared is not inventoried, so significance is only answered over a screen.
+    period = ReportingPeriod(organisation_id=org.id, label="FY27", start_date="2027-01-01",
+                             end_date="2027-12-31", frozen=False)
+    seed.add(period); seed.commit(); seed.refresh(period)
+    for c in range(1, 16):
+        kw = (dict(status="included", method_description="Supplier invoices x factor.")
+              if c in (1, 4, 6) else
+              dict(status="not_applicable", justification="No such activity in the "
+                   "reporting entity's operations for the period."))
+        seed.add(Scope3CategoryDeclaration(organisation_id=org.id,
+                                           reporting_period_id=period.id, category=c,
+                                           screened_at="2027-06-30", updated_at="2027-06-30",
+                                           **kw))
     seed.commit()
-    compute_co2e(seed, org.id)
+    compute_co2e(seed, org.id, reporting_period_id=period.id)
     seed.close()
     yield client, hdr
     main_mod.app.dependency_overrides.clear()
@@ -504,7 +519,8 @@ def test_sbti_v2_refuses_a_significance_denominator_it_guessed(db):
 
     # The distortion being refused, stated first so the test fails loudly if the
     # fixture ever stops producing it: the entire inventory is in one Scope 3 category.
-    assert sum(_scope3_by_category(db, run).values()) > 0.0
+    by_cat, _unassigned = _scope3_by_category(db, run)
+    assert sum(by_cat.values()) > 0.0
 
     r = sbti_v2_report(db, run, turnover_eur=1e7, fte=50)
     sig = r["significance"]

@@ -205,10 +205,25 @@ def company_category(*, turnover_eur: Optional[float] = None,
     }
 
 
+def _unplaced_reason(unplaced: dict) -> str:
+    """The refusal for Scope 3 tonnes with no category: how much, and where it could go."""
+    where = "; ".join(
+        f"{ac}: one of categories {c}" if c else f"{ac}: no candidate category recorded"
+        for ac, c in sorted((unplaced.get("candidates") or {}).items()))
+    return (f"{float(unplaced.get('tco2e') or 0.0):,.6g} tCO2e of scope 3 on "
+            f"{unplaced.get('line_count')} line(s) carries no GHGP category "
+            f"({dict(unplaced.get('by_activity_category') or {})}), so it is in the "
+            f"inventory and in none of categories 1-14. Left out of the denominator it "
+            f"would inflate every share it was not counted in, and it may itself belong "
+            f"to a significant category ({where}). Assign the category (POST "
+            f"/activities/ghgp-categories) and recompute.")
+
+
 def significance(category_emissions_tco2e: dict, *,
                  outside_minimum_boundary_tco2e: Optional[dict] = None,
                  wtw_uplift_tco2e: Optional[dict] = None,
-                 inventoried: Optional[set] = None) -> dict:
+                 inventoried: Optional[set] = None,
+                 unassigned: Optional[dict] = None) -> dict:
     """Which Scope 3 categories are significant under C5.7 / C14.1.
 
     `category_emissions_tco2e` maps GHGP Scope 3 category number to tCO2e as
@@ -217,6 +232,13 @@ def significance(category_emissions_tco2e: dict, *,
     denominator. `wtw_uplift_tco2e` is the well-to-wheel/well-to-wake transport
     uplift, which C5.6.a makes mandatory and fn21 KEEPS in the denominator — the
     one asymmetry in the rule.
+
+    `unassigned` is the Scope 3 the inventory holds on lines with NO GHGP category
+    (`tco2e`, `line_count`, `lines_with_tonnage`, `by_activity_category`, `by_source`,
+    `candidates`). Those tonnes are in the inventory and in none of categories 1-14, so
+    while any carries a non-zero figure the denominator is short by an amount that may
+    belong to a significant category: the answer is undeterminable, and says how much
+    and where it could go. A line at zero cannot move any share and is not asked about.
     """
     outside = outside_minimum_boundary_tco2e or {}
     wtw = wtw_uplift_tco2e or {}
@@ -248,18 +270,34 @@ def significance(category_emissions_tco2e: dict, *,
         if above:
             excluded_above_boundary[cat] = above
 
-    if not_inventoried:
-        return {
+    unplaced = unassigned if (unassigned or {}).get("lines_with_tonnage") else None
+    if not_inventoried or unplaced:
+        reasons = []
+        if not_inventoried:
+            reasons.append(
+                f"scope 3 categories {not_inventoried} have not been inventoried, "
+                f"so the categories-1-14 denominator is incomplete. Every share "
+                f"computed against it would be overstated, and a category that was "
+                f"never measured cannot be shown to sit below 5%. Screen them "
+                f"(quantified, or declared not-applicable with a justification) "
+                f"and recompute.")
+        out = {
             "determinable": False,
-            "reason": f"scope 3 categories {not_inventoried} have not been inventoried, "
-                      f"so the categories-1-14 denominator is incomplete. Every share "
-                      f"computed against it would be overstated, and a category that was "
-                      f"never measured cannot be shown to sit below 5%. Screen them "
-                      f"(quantified, or declared not-applicable with a justification) "
-                      f"and recompute.",
             "categories_not_inventoried": not_inventoried,
             "denominator_tco2e": None, "significant": [], "shares": {},
         }
+        if unplaced:
+            reasons.append(_unplaced_reason(unplaced))
+            out.update({
+                "unassigned_scope3_tco2e": round(float(unplaced.get("tco2e") or 0.0), 6),
+                "unassigned_scope3_lines": unplaced.get("line_count"),
+                "unassigned_scope3_by_activity_category":
+                    dict(unplaced.get("by_activity_category") or {}),
+                "unassigned_scope3_by_source": dict(unplaced.get("by_source") or {}),
+                "unassigned_scope3_candidates": dict(unplaced.get("candidates") or {}),
+            })
+        out["reason"] = " ".join(reasons)
+        return out
 
     denominator = sum(in_denominator.values())
     if denominator <= 0:
