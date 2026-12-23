@@ -17,6 +17,8 @@ read as it took the next write to ask again, those resets read as facts:
   profile failed: every field "unanswered", with values stored behind them.
 * Get started passed over a step it had not read when it chose the step marked next.
 * The sector card called the stored industry missing from a list it had not read.
+* Footprint and Audit trail kept a failed read's reason on screen while the next read was
+  out, and Audit trail after it had answered.
 
 Each fact is now null until its own read answers, every page gives unknown wording of its
 own, a failed read is asked again when a page opens, and a run's period is named from what
@@ -221,6 +223,41 @@ def test_footprint_says_there_is_no_inventory_only_once_a_read_said_so():
     # A failed read clears the inventory shown before it: another run's, or a stale one.
     assert "setSummary(null); setSummaryError(e.message);" in effect[0], effect[0]
 
+
+def test_a_new_read_of_the_inventory_is_not_shown_the_last_ones_failure():
+    """After the latest run's summary failed (a 503), picking run #3 kept "Could not read
+    this workspace's inventory: service unavailable" on screen for as long as #3's read was
+    out (reproduced, held): that failure was the previous read's. A read that has not
+    answered has not failed, so each one starts without the last one's reason, and the page
+    says it is reading."""
+    effect = [flat(e) for e in calls(source("components/Dashboard.tsx"), "useEffect")
+              if "api.summary(" in e]
+    assert len(effect) == 1, effect
+    assert "setSummaryError(null); api.summary(settings, runId)" in effect[0], effect[0]
+
+
+def test_the_audit_trail_says_a_read_failed_only_of_the_read_that_did():
+    """Audit trail kept one error for both of its reads and never cleared it. After run
+    #4's lineage read failed (a 503), picking #3 showed "service unavailable" above #3's
+    lineage once that had been read, and picking #2 with its read failing left #3's lineage
+    under the #2 selector (reproduced). Each read has a failure of its own, cleared when it
+    answers or is asked again, and a failed lineage read drops the lineage shown before."""
+    src = source("components/Lineage.tsx")
+    effects = [flat(e) for e in calls(src, "useEffect")]
+    runs = [e for e in effects if "api.runs(" in e]
+    lineage = [e for e in effects if "api.lineage(" in e]
+    assert len(runs) == len(lineage) == 1, effects
+    assert "if (!live) return; setRunsError(null);" in calls(runs[0], ".then")[0], runs[0]
+    assert calls(runs[0], ".catch")[0] == "((e) => { if (live) setRunsError(e.message); })"
+    assert "setLineageError(null); api.lineage(settings, selected)" in lineage[0], lineage[0]
+    assert calls(lineage[0], ".catch")[0] == ("((e) => { if (live) { setData(null); "
+                                              "setLineageError(e.message); } })"), lineage[0]
+    page = flat(src)
+    assert "setError(" not in page and "{error &&" not in page
+    assert ("{runsError && <p className=\"bad\">Could not read this workspace's runs: "
+            "{runsError}</p>}") in page
+    assert ("{lineageError && <p className=\"bad\">Could not read the lineage of run "
+            "#{selected}: {lineageError}</p>}") in page
 
 
 # --- Get started: the step marked next --------------------------------------------------

@@ -83,6 +83,8 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
     let live = true;
     api.runs(settings).then((r) => { if (live) setRuns(r.runs); })
       .catch((e) => { if (live) setError(e.message); });
+    // A read that has not answered has not failed: the last read's failure is not its own.
+    setSummaryError(null);
     api.summary(settings, runId).then((s) => { if (live) { setSummary(s); setSummaryError(null); } })
       .catch((e) => {
         if (!live) return;
