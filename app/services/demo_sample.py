@@ -19,8 +19,15 @@ ITS SERIES ARE REAL SERIES. A series key says "these rows are one meter over tim
 each of the sample's energy rows carries its own here (SAMPLE_SERIES), one per site and
 fuel. The seed gave the Workshop's electricity HQ's key, and the screen reported two
 sites as one trend.
+
+NO OTHER TENANT CAN BLOCK IT. Its certificate references were DEMO-ORG<id>-GC-<hour>,
+which any tenant could register for an organisation id not yet used, and that
+organisation's sample was then refused. They are now drawn at random
+(`new_certificate_refs`), and a load finds the certificates it holds by what they are,
+never by recomputing a reference.
 """
 import re
+import secrets
 from typing import Optional
 
 from sqlalchemy import func, select
@@ -179,9 +186,9 @@ def sample_certificates(organisation_id: int, period_id: int) -> dict:
         for h, kwh in enumerate(CERT_KWH) if kwh > 0}
 
 
-# A reference the sample has given: the organisation's own (DEMO-ORG<id>-GC-<hour>), and
-# the one everyone was given before that.
-_REFERENCE = re.compile(r"DEMO-(?:ORG(\d+)-)?GC-(\d\d)")
+# A reference the sample has given: one drawn at random, the organisation's own before
+# that (DEMO-ORG<id>-GC-<hour>), and the one everyone was given before that.
+_REFERENCE = re.compile(r"DEMO-(?:ORG(\d+)-|[0-9a-f]{16}-)?GC-(\d\d)")
 
 
 def sample_certificate_hour(c: GranularCertificate, period_id) -> Optional[int]:
@@ -197,6 +204,22 @@ def sample_certificate_hour(c: GranularCertificate, period_id) -> Optional[int]:
     if want is None or any(getattr(c, k) != v for k, v in want.items()):
         return None
     return h
+
+
+def new_certificate_refs(db: Session, hours) -> dict:
+    """{hour: reference} for the sample's certificates, under a token no certificate
+    holds. Drawn at random so that no other tenant can know it, and so take it first:
+    (issuer, certificate_ref) is unique across the database, and a reference another
+    tenant had registered refused this organisation's sample."""
+    for _ in range(8):
+        token = secrets.token_hex(8)
+        refs = {h: f"DEMO-{token}-GC-{h:02d}" for h in hours}
+        if db.query(GranularCertificate.id).filter(
+                GranularCertificate.issuer == DEMO_ISSUER,
+                GranularCertificate.certificate_ref.in_(sorted(refs.values()))) \
+                .first() is None:
+            return refs
+    raise RuntimeError("no unused reference for the sample's certificates")
 
 
 def is_sample_load(r) -> bool:

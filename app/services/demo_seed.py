@@ -20,10 +20,11 @@ ONE DATABASE, MANY ORGANISATIONS. The hosted demo keeps every visitor's workspac
 database, so nothing the seed writes may assume it is the first to write there. The
 sample certificates' references were the same for everyone, and (issuer,
 certificate_ref) is unique across the database, so every organisation after the first was
-refused with a 500 and kept half a seed. They are now each organisation's own
-(`demo_certificate_ref`). And `load_sample_data`, which is all of POST /demo/seed, writes
-in ONE transaction: a step that fails leaves the organisation with nothing of the sample,
-not with a first-pass run and some of its rows.
+refused with a 500 and kept half a seed; then they were each organisation's own, and
+predictable, so any tenant could take one first. They are drawn at random now. And
+`load_sample_data`, which is all of POST /demo/seed, writes in ONE transaction: a step
+that fails leaves the organisation with nothing of the sample, not with a first-pass run
+and some of its rows.
 """
 import logging
 from contextlib import contextmanager
@@ -42,18 +43,6 @@ from .demo_sample import DEMO_ISSUER, DEMO_REGION, DEMO_YEAR  # noqa: F401  (re-
 log = logging.getLogger("app.demo_seed")
 
 
-def demo_certificate_ref(organisation_id: int, hour: int) -> str:
-    """The reference of the sample certificate for `hour`: this organisation's own.
-
-    (issuer, certificate_ref) is unique across the whole database, because a certificate
-    is a real-world instrument and two holders of one count it twice. Keyed by the
-    organisation, the sample's references differ between organisations and are the same
-    on every seeding of one, so that guard still refuses the day's certificates to an
-    organisation that already holds them.
-    """
-    return f"DEMO-ORG{organisation_id}-GC-{hour:02d}"
-
-
 class SampleDataNotLoaded(Exception):
     """POST /demo/seed's refusal: nothing of the sample was kept. `status` and `message`
     are the answer; `context` is what a client can act on."""
@@ -61,30 +50,6 @@ class SampleDataNotLoaded(Exception):
     def __init__(self, status: int, message: str, **context):
         super().__init__(message)
         self.status, self.message, self.context = status, message, context
-
-
-class CertificateReferenceTaken(Exception):
-    """A reference the sample gives this organisation names a certificate that is not
-    the sample's: one another organisation holds (`elsewhere`), or one of this
-    organisation's own that differs from the sample's (`not_the_sample`)."""
-
-    def __init__(self, elsewhere: list, not_the_sample: list):
-        self.elsewhere, self.not_the_sample = elsewhere, not_the_sample
-        self.refs = sorted(elsewhere + not_the_sample)
-        super().__init__(", ".join(self.refs))
-
-    def message(self) -> str:
-        said = []
-        if self.elsewhere:
-            said.append(f"Another organisation holds a certificate under a reference the "
-                        f"sample data gives this one ({', '.join(self.elsewhere)}).")
-        if self.not_the_sample:
-            said.append(f"This organisation holds a certificate of its own under a "
-                        f"reference the sample data gives it "
-                        f"({', '.join(self.not_the_sample)}), and it is not the sample's: "
-                        f"its window, energy, technology, region or retirement differ.")
-        return " ".join(said) + (" A reference names one certificate, and a certificate "
-                                 "has one holder, so nothing was loaded.")
 
 
 class _StepFailed(Exception):
@@ -130,55 +95,37 @@ def ensure_prior_period(db: Session, organisation_id: int) -> ReportingPeriod:
     return _ensure_year(db, organisation_id, DEMO_YEAR - 1)
 
 
-def _sample_certificates(organisation_id: int, period_id: int) -> dict:
-    """{reference: the sample's certificate, column by column}. What the seed writes,
-    and what a certificate this organisation holds under that reference must be to be
-    taken for the sample's."""
-    return {demo_certificate_ref(organisation_id, h): dict(
-        certificate_ref=demo_certificate_ref(organisation_id, h), **columns)
-        for h, columns in sample.sample_certificates(organisation_id, period_id).items()}
-
-
 def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
     """One metered day with certificates and grid intensity, for hourly Scope 2.
 
     An organisation with no hourly load may still hold the day's certificates: deleting
     the sample meter's load (DELETE /hourly/loads) leaves the certificates it was matched
-    against. Those it already holds are not written again. A reference that names any
-    other certificate is refused by name (CertificateReferenceTaken), never worked
-    around, because the reference is what stops a certificate being counted twice: one
-    held by ANOTHER organisation, or one this organisation registered itself that is not
-    the sample's. Taking the latter for the sample's left the day without the sample's
-    energy in that hour while the answer reported the whole day's.
+    against. They are found by what they are (demo_sample.sample_certificate_hour), never
+    by a reference worked out again, and are not written twice. The others are written
+    under references drawn at random (demo_sample.new_certificate_refs): no other tenant
+    can know them, so none can hold them first, and (issuer, certificate_ref) stays the
+    guard against one certificate counted twice.
     """
     if db.query(HourlyLoad).filter(
             HourlyLoad.organisation_id == organisation_id).first() is not None:
         return {"seeded": False, "reason": "hourly data already present"}
 
-    wanted = _sample_certificates(organisation_id, period_id)
-    holding = db.query(GranularCertificate).filter(
-        GranularCertificate.issuer == DEMO_ISSUER,
-        GranularCertificate.certificate_ref.in_(sorted(wanted))).all()
-    elsewhere = sorted(f"{DEMO_ISSUER}/{c.certificate_ref}" for c in holding
-                       if c.organisation_id != organisation_id)
-    not_the_sample = sorted(
-        f"{DEMO_ISSUER}/{c.certificate_ref}" for c in holding
-        if c.organisation_id == organisation_id
-        and {k: getattr(c, k) for k in wanted[c.certificate_ref]} != wanted[c.certificate_ref])
-    if elsewhere or not_the_sample:
-        raise CertificateReferenceTaken(elsewhere, not_the_sample)
-    # Every one of these is now this organisation's, and the sample's own.
-    held = {c.certificate_ref for c in holding}
-
+    held = {sample.sample_certificate_hour(c, period_id)
+            for c in db.query(GranularCertificate).filter(
+                GranularCertificate.organisation_id == organisation_id,
+                GranularCertificate.issuer == DEMO_ISSUER)}
+    missing = {h: columns for h, columns in
+               sample.sample_certificates(organisation_id, period_id).items()
+               if h not in held}
     _seed_grid_hours(db)
     for h, kwh in enumerate(sample.LOAD_KWH):
         db.add(HourlyLoad(organisation_id=organisation_id,
                           metering_point=sample.SAMPLE_METER, hour_start=sample.hour(h),
                           kwh=float(kwh), grid_region=DEMO_REGION,
                           source_file=sample.SAMPLE_SOURCE_FILE))
-    for ref, columns in wanted.items():
-        if ref not in held:
-            db.add(GranularCertificate(**columns))
+    refs = sample.new_certificate_refs(db, sorted(missing)) if missing else {}
+    for h, columns in missing.items():
+        db.add(GranularCertificate(certificate_ref=refs[h], **columns))
     db.commit()
     return {"seeded": True, "hours": 24,
             "certificate_kwh": float(sum(sample.CERT_KWH)),
@@ -388,9 +335,6 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
             # 503 as POST /calculate/run, naming the figures, with nothing loaded.
             raise SampleDataNotLoaded(503, str(cause), failed_step=failed.step,
                                       withdrawn=cause.withdrawn) from cause
-        if isinstance(cause, CertificateReferenceTaken):
-            raise SampleDataNotLoaded(409, cause.message(), failed_step=failed.step,
-                                      certificates=cause.refs) from cause
         log.error("sample data not loaded", exc_info=failed, extra={"fields": {
             "organisation_id": organisation_id, "failed_step": failed.step}})
         raise SampleDataNotLoaded(

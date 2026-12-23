@@ -5,14 +5,18 @@ Its Scope 3 screen is declared over a whole reporting period, and a period cover
 activity the organisation dated inside it, so no screen of the sample's can be kept off
 the organisation's own figures: the sample loads only into a workspace that holds
 nothing of its own, and refuses any other with a 409 that names what it holds, writing
-nothing. Its series are real series, one per site and fuel.
+nothing. Its series are real series, one per site and fuel. And no other tenant can
+block it: its certificate references cannot be predicted.
 """
+import shutil
+import sqlite3
 from collections import defaultdict
+from contextlib import closing
 
 import pytest
 
 from tests.test_demo_seed import (  # noqa: F401  (migrated_db, shared: fixtures)
-    _everything, _org, _rows_of, _sql, migrated_db, shared,
+    _api_over, _everything, _org, _rows_of, _sql, migrated_db, shared,
 )
 
 _DAY = [f"2025-06-15T{h:02d}:00:00" for h in range(24)]
@@ -193,3 +197,113 @@ def test_each_site_and_fuel_is_its_own_series_and_the_screen_says_so(shared):
                    ("demo:electricity:Workshop", "kWh", 28300.0),
                    ("demo:gas:HQ", "kWh", 40350.0)]
     assert {k: q for k, _u, q in new} == dict(totals)       # what it screens, reproduced
+
+
+# --- no other tenant can block it ------------------------------------------------------------
+
+def _refs(path, org_id):
+    return sorted(r for (r,) in _sql(
+        path, "SELECT issuer || '/' || certificate_ref FROM granular_certificates "
+              "WHERE organisation_id = ?", org_id))
+
+
+def test_no_other_tenant_can_predict_or_take_the_samples_references(shared, tmp_path):
+    """Any tenant could register 'EnergyTag (demo)/DEMO-ORG<n>-GC-hh' for an organisation
+    id not yet used, and that organisation's sample was then refused with a 409."""
+    client, path = shared
+    _bravo_id, bravo = _org(client, "Bravo")
+    org_id, hdr = _org(client, "Alpha")
+    # What the sample gives Alpha, measured in a scratch copy where Alpha has its id.
+    scratch = tmp_path / "scratch.db"
+    shutil.copy(path, scratch)
+    with _api_over(scratch) as dry:
+        assert dry.post("/demo/seed", headers=hdr).status_code == 200
+    predicted = _refs(scratch, org_id)
+    assert len(predicted) == 11
+    # Bravo takes every reference it could predict: the measured ones, and the scheme's
+    # for Alpha's id and the next ones.
+    legacy = [f"EnergyTag (demo)/DEMO-ORG{n}-GC-{h:02d}"
+              for n in range(org_id, org_id + 3) for h in range(7, 18)]
+    for ref in sorted(set(predicted + legacy)):
+        issuer, cert = ref.split("/", 1)
+        taken = client.post("/hourly/certificates", headers=bravo, params={
+            "issuer": issuer, "certificate_ref": cert,
+            "production_start": "2025-06-15T12:00:00",
+            "production_end": "2025-06-15T13:00:00", "kwh": 1.0, "grid_region": "GB"})
+        assert taken.status_code == 200, taken.text
+    r = client.post("/demo/seed", headers=hdr)
+    assert r.status_code == 200, r.text[:400]
+    mine = _refs(path, org_id)
+    assert len(mine) == 11 and not set(mine) & set(predicted + legacy), mine
+    held = _sql(path, "SELECT COUNT(*), SUM(kwh) FROM granular_certificates "
+                      "WHERE organisation_id = ?", org_id)[0]
+    assert held == (11, 624.0)
+
+
+def test_the_samples_references_stay_its_own_when_it_is_loaded_again(shared):
+    """Stable for the same organisation: its load deleted and the sample loaded again,
+    it keeps the certificates it holds, under the same references, and adds none."""
+    client, path = shared
+    org_id, hdr = _org(client, "Alpha")
+    first = client.post("/demo/seed", headers=hdr)
+    assert first.status_code == 200, first.text[:400]
+    before = _sql(path, "SELECT id, certificate_ref FROM granular_certificates "
+                        "WHERE organisation_id = ? ORDER BY id", org_id)
+    assert client.delete("/hourly/loads", headers=hdr,
+                         params={"metering_point": "HQ"}).status_code == 200
+    again = client.post("/demo/seed", headers=hdr)
+    assert again.status_code == 200, again.text[:400]
+    assert _sql(path, "SELECT id, certificate_ref FROM granular_certificates "
+                      "WHERE organisation_id = ? ORDER BY id", org_id) == before
+
+
+def test_a_workspace_seeded_before_this_still_takes_a_second_click(shared):
+    """Workspaces seeded earlier hold the sample as it was written then: certificates
+    under the references of the time (DEMO-GC-<hour> for everyone, then
+    DEMO-ORG<id>-GC-<hour>) and a screen with no actor stamped. They hold nothing of
+    their own, so loading again is a 200 that adds nothing but its two runs: no
+    certificate twice, though their references are not ones the seed draws now."""
+    client, path = shared
+    org_id, hdr = _org(client, "Alpha")
+    assert client.post("/demo/seed", headers=hdr).status_code == 200
+    with closing(sqlite3.connect(path)) as c:
+        c.execute("UPDATE granular_certificates SET certificate_ref = CASE WHEN "
+                  "production_start < '2025-06-15T12' THEN 'DEMO-GC-' ELSE 'DEMO-ORG' || "
+                  "organisation_id || '-GC-' END || substr(production_start, 12, 2) "
+                  "WHERE organisation_id = ?", (org_id,))
+        c.execute("UPDATE scope3_category_declarations SET declared_actor = NULL "
+                  "WHERE organisation_id = ?", (org_id,))
+        c.commit()
+    assert client.delete("/hourly/loads", headers=hdr,
+                         params={"metering_point": "HQ"}).status_code == 200
+    before = _rows_of(path, org_id)
+    again = client.post("/demo/seed", headers=hdr)
+    assert again.status_code == 200, again.text[:400]
+    after = _rows_of(path, org_id)
+    assert {k: after[k] - before[k] for k in after if k != "emission_line_items"} == {
+        "activities": 0, "calculation_runs": 2, "reporting_periods": 0, "hourly_loads": 24,
+        "granular_certificates": 0, "scope3_category_declarations": 0,
+        "mapping_audit_events": 0}
+    assert len({r for (r,) in _sql(path, "SELECT certificate_ref FROM granular_certificates "
+                                         "WHERE organisation_id = ?", org_id)}) == 11
+    answered = again.json()["also_seeded"]["hourly_scope2"]["certificate_kwh"]
+    assert _sql(path, "SELECT SUM(kwh) FROM granular_certificates WHERE organisation_id = ?",
+                org_id)[0][0] == answered == 624.0
+
+
+def test_the_answer_reconciles_with_what_was_stored(shared):
+    """The answer's hourly figures are the rows the sample holds, and the report's."""
+    client, path = shared
+    org_id, hdr = _org(client, "Alpha")
+    body = client.post("/demo/seed", headers=hdr).json()
+    fy = body["also_seeded"]["reporting_period"]["id"]
+    hourly = body["also_seeded"]["hourly_scope2"]
+    certs = _sql(path, "SELECT SUM(kwh) FROM granular_certificates WHERE "
+                       "organisation_id = ? AND retired_for_period_id = ?", org_id, fy)[0][0]
+    hours, load = _sql(path, "SELECT COUNT(*), SUM(kwh) FROM hourly_loads WHERE "
+                             "organisation_id = ?", org_id)[0]
+    assert (hourly["hours"], hourly["load_kwh"], hourly["certificate_kwh"]) == (
+        hours, load, certs)
+    report = client.get("/reports/hourly_scope2", headers=hdr,
+                        params={"reporting_period_id": fy}).json()
+    assert report["cfe"]["total_load_kwh"] == load
