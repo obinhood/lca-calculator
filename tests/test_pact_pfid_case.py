@@ -31,6 +31,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -197,8 +198,9 @@ def test_a_footprint_whose_factor_is_held_under_another_case_is_not_materialised
                           method_type="supplier_specific")
     db.add(twin)
     db.commit()
-    m = env["client"].post(f"/pact/footprints/{r.json()['id']}/materialise",
-                           headers=env["hdr"])
+    # As a client sees it: a 500 is an answer here, not an exception raised into the test.
+    m = TestClient(main_mod.app, raise_server_exceptions=False).post(
+        f"/pact/footprints/{r.json()['id']}/materialise", headers=env["hdr"])
     assert m.status_code == 200, m.text
     assert (m.json()["materialised"], m.json().get("idempotent")) == (False, True), m.json()
     assert m.json()["factor_id"] == twin.id
@@ -264,8 +266,9 @@ def test_a_published_id_held_in_upper_case_is_one_footprint_on_every_path(env):
 # --- the migration -----------------------------------------------------------------------------
 
 def _model_ddl(model, name):
-    index = next(i for i in model.__table__.indexes if i.name == name)
-    return " ".join(str(CreateIndex(index).compile(create_engine("sqlite://"))).split())
+    index = next((i for i in model.__table__.indexes if i.name == name), None)
+    return index is not None and " ".join(
+        str(CreateIndex(index).compile(create_engine("sqlite://"))).split())
 
 
 def test_the_upgrade_builds_both_keys_on_the_lower_case_id_as_the_models_declare(tmp_path):
