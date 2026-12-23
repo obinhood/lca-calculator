@@ -53,12 +53,13 @@ _METHOD_RELIABILITY = {
     "average_data": 3,
     "spend_based": 5,
 }
-# Resolver mapping basis -> technological representativeness. A supplier footprint is
-# the supplier's own product.
+# Resolver mapping basis -> technological representativeness. A year fallback is the
+# same identity in another vintage, so it scores as its identity does: the year gap is
+# the TEMPORAL indicator's to score. A supplier footprint is the supplier's own product.
 _BASIS_TECH = {
     "exact": 1, "exact_global": 2, "fuzzy_subcategory": 3,
     "category_geo": 4, "category_only": 5,
-    "supplier_footprint": 1,
+    "year_fallback": 1, "global_year_fallback": 2, "supplier_footprint": 1,
 }
 
 _MISSING = 5  # conservative default for any indicator we cannot actually score

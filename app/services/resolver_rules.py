@@ -6,15 +6,19 @@ each one a way an upload used to bind the wrong factor:
 * a supersession is an owner's statement about its own rows (JT-3);
 * a tenant's PACT footprint prices what its buyer binds, never what a match finds
   (pact-numbers-02);
-* Scope 2 energy is priced from the grid, never from a contractual factor (CC-06).
+* Scope 2 energy is priced from the grid, never from a contractual factor (CC-06);
+* the activity's own year picks the vintage (CC-04);
+* a spend factor serves spend in any currency the engine can convert (CC-09).
 """
+from datetime import date
 from typing import Optional
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import aliased
 
 from ..models import EmissionFactor, ProductFootprint
 from .pact_factor import PACT_FACTOR_SOURCE
+from .units import _CURRENCIES
 
 # Methods that state one supplier's or one contract's rate rather than the grid's.
 CONTRACTUAL_METHODS = ("supplier_specific", "hybrid")
@@ -71,6 +75,11 @@ def not_contractual():
                EmissionFactor.method_type.notin_(CONTRACTUAL_METHODS))
 
 
+def year_first(activity_year: Optional[int]):
+    """ORDER BY term: the vintage of the activity's own year before any other."""
+    return case((EmissionFactor.year == activity_year, 0), else_=1)
+
+
 def supplier_footprints(q, org_id: int, category: str, subcategory: str):
     """The caller's own footprints whose key names the supplier the activity names.
 
@@ -93,3 +102,25 @@ def supplier_footprints(q, org_id: int, category: str, subcategory: str):
                     func.lower(func.trim(EmissionFactor.subcategory))
                     == func.lower(func.trim(subcategory)),
                     names_supplier)
+
+
+def activity_year(activity) -> Optional[int]:
+    """The year the activity's consumption falls in, or None when nothing dates it.
+
+    A declared consumption window decides it: the calendar year holding most of the
+    window's days (a tie goes to the earlier year), so a January bill for December's heat
+    is a December activity. Otherwise the year of its date.
+    """
+    from .calc import _parse_iso_date
+    start = _parse_iso_date(getattr(activity, "coverage_start", None))
+    end = _parse_iso_date(getattr(activity, "coverage_end", None))
+    if start is not None and end is not None and end >= start:
+        days = {y: (min(end, date(y, 12, 31)) - max(start, date(y, 1, 1))).days + 1
+                for y in range(start.year, end.year + 1)}
+        return max(sorted(days), key=lambda y: days[y])
+    when = _parse_iso_date(getattr(activity, "date", None))
+    return when.year if when else None
+
+
+def is_currency(unit: Optional[str]) -> bool:
+    return (unit or "").strip().upper() in _CURRENCIES

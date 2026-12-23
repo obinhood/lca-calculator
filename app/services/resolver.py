@@ -9,17 +9,19 @@ silently bound is an audit finding waiting to happen.
 Selection is deterministic and vintage-aware: factors that have been superseded
 (their id appears in the ``supersedes_id`` of another row of the same owner) are never
 proposed, nor is a PACT factor whose supplier has superseded its footprint
-(``pact_factor.usable_factor_clause``), and ties are broken by newest year then newest
-id — never by insertion order. A tenant's PACT footprint is never bound automatically, and
-Scope 2 energy is never priced from a contractual factor (``resolver_rules``).
+(``pact_factor.usable_factor_clause``). The vintage of the activity's own year comes
+first, then the newest year, then the newest id — never insertion order. Categories match
+without regard to case. A tenant's PACT footprint is never bound automatically, and Scope 2
+energy is never priced from a contractual factor (``resolver_rules``).
 """
-from sqlalchemy import case, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 from rapidfuzz import process, fuzz
 from typing import Optional, Tuple
 from ..models import EmissionFactor, ActivityRecord, FactorGasMass, factor_visible_to
 from .pact_factor import usable_factor_clause
-from .resolver_rules import not_contractual, not_superseded, pact_only, supplier_footprints
+from .resolver_rules import (activity_year as _activity_year, is_currency, not_contractual,
+                             not_superseded, pact_only, supplier_footprints, year_first)
 from .units import are_compatible
 
 # GHG Protocol Scope 3 calculation-method hierarchy (lower = preferred).
@@ -40,10 +42,14 @@ GEO_SENSITIVE_CATEGORIES = {
 
 CONFIDENCE = {
     "exact": 1.0,
+    # An exact identity in another vintage: the activity's own year is not live in the
+    # catalogue, so the newest binds, as documented, and the mapping says so (CC-04).
+    "year_fallback": 0.95,
     # Same category+subcategory, but the factor is published with Global
     # geography (e.g. DEFRA flight factors): geography-agnostic by design,
     # so it binds automatically — unlike true geography fallbacks below.
     "exact_global": 0.95,
+    "global_year_fallback": 0.95,
     # The tenant's own supplier footprint, on a row naming that supplier: offered for
     # review, never bound by a match (pact-numbers-02).
     "supplier_footprint": 0.9,
@@ -87,8 +93,8 @@ def scope2_energy(category: Optional[str], declared_scope: Optional[str] = None)
 
 
 def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
-                org_id: Optional[int] = None, *, contractual: bool = True,
-                footprints: bool = False):
+                org_id: Optional[int] = None, *, activity_year: Optional[int] = None,
+                contractual: bool = True, footprints: bool = False):
     """Candidate factors: never superseded, visible to this tenant, deterministically ordered.
 
     `org_id` is the tenant the proposal is for. It gates visibility through
@@ -98,8 +104,10 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     None sees platform reference data only.
 
     Order: preferred calculation method first (GHG Protocol Scope 3 hierarchy —
-    supplier-specific beats average-data beats spend-based), then newest year,
-    then newest id. Never insertion order.
+    supplier-specific beats average-data beats spend-based), then the vintage of
+    `activity_year` (the year the activity was consumed in, when known), then newest
+    year, then newest id. Never insertion order. `year` is a filter; `activity_year`
+    only a preference, so a missing vintage falls back to the newest (CC-04 part B).
 
     `contractual=False` leaves out supplier-specific and hybrid factors: Scope 2 energy
     is priced location-based from the grid (resolver_rules.not_contractual).
@@ -117,7 +125,8 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
         .filter(usable_factor_clause())\
         .filter(factor_visible_to(org_id))\
         .filter(pact_only(footprints))\
-        .order_by(method_rank.asc(), EmissionFactor.year.desc(), EmissionFactor.id.desc())
+        .order_by(method_rank.asc(), year_first(activity_year),
+                  EmissionFactor.year.desc(), EmissionFactor.id.desc())
     if not contractual:
         q = q.filter(not_contractual())
     if gwp_set:
@@ -163,7 +172,7 @@ def suggest_subcategory(db: Session, category: str, text: str,
     base = (candidates.order_by(None) if candidates is not None
             else db.query(EmissionFactor).filter(factor_visible_to(org_id)))
     subs = [r[0] for r in base.with_entities(EmissionFactor.subcategory)
-            .filter(EmissionFactor.category == category)
+            .filter(func.lower(EmissionFactor.category) == func.lower(category))
             .distinct().all()]
     subs = [s for s in subs if s]
     if not subs:
@@ -201,12 +210,23 @@ def _first_usable(q, unit: Optional[str]):
     — the behaviour `propose_mapping` had for every caller before. An activity
     with no unit passes "" instead, which is compatible with nothing, so it
     cannot auto-bind: an unknown unit is not a licence to guess.
+
+    Spend in one currency against a spend-based factor quoted in another is usable
+    too, when nothing in the activity's own currency is (CC-09). The engine prices it
+    through the spend's CPI and the factor's base-year FX rate (spend.normalize_spend),
+    and refuses the line with its reason when either is missing. Everywhere else a
+    currency still converts only to itself.
     """
     if unit is None:
         return q.first()
-    for ef in q.limit(_UNIT_SCAN_LIMIT).all():
+    rows = q.limit(_UNIT_SCAN_LIMIT).all()
+    for ef in rows:
         if are_compatible(unit, ef.unit or ""):
             return ef
+    if is_currency(unit):
+        for ef in rows:
+            if (ef.method_type or "") == "spend_based" and is_currency(ef.unit):
+                return ef
     return None
 
 
@@ -214,10 +234,17 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
              description: Optional[str], geo: str, gwp_set: Optional[str],
              year: Optional[int],
              org_id: Optional[int] = None,
-             unit: Optional[str] = None, *,
+             unit: Optional[str] = None, *, activity_year: Optional[int] = None,
              scope2: bool = False) -> Optional[Tuple[EmissionFactor, str, float]]:
-    q = _base_query(db, gwp_set, year, org_id, contractual=not scope2)
-    same_category = EmissionFactor.category == category
+    q = _base_query(db, gwp_set, year, org_id, activity_year=activity_year,
+                    contractual=not scope2)
+    # The upload lowercases a category and a catalogue keeps its publisher's spelling
+    # ('Fuels', 'UK electricity'), so categories compare without regard to case (CC-08).
+    same_category = func.lower(EmissionFactor.category) == func.lower(category or "")
+
+    def other_year(ef):
+        # Known activity year, and the factor is not of it: the newest bound instead.
+        return activity_year is not None and ef.year != activity_year
 
     # 1. Exact: category + subcategory-as-given (possibly empty) + geo.
     ef = _first_usable(q.filter(
@@ -225,6 +252,8 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
         EmissionFactor.subcategory == (subcategory or ""),
         EmissionFactor.geography == (geo or "Global")), unit)
     if ef:
+        if other_year(ef):
+            return ef, "year_fallback", CONFIDENCE["year_fallback"]
         return ef, "exact", CONFIDENCE["exact"]
 
     # 1b. Exact category+subcategory against a Global-geography factor.
@@ -240,6 +269,8 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
             # Scope 2 ~25x): route to review with category_geo-level confidence.
             if scope2:
                 return ef, "global_geo_sensitive", CONFIDENCE["category_geo"]
+            if other_year(ef):
+                return ef, "global_year_fallback", CONFIDENCE["global_year_fallback"]
             return ef, "exact_global", CONFIDENCE["exact_global"]
 
     # 1c. The tenant's own supplier footprint, on a row that names its supplier: a
@@ -249,8 +280,8 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
     #     Scope 2 energy, which a contractual factor never prices.
     if org_id is not None and (subcategory or "").strip() and not scope2:
         fq = supplier_footprints(
-            _base_query(db, gwp_set, year, org_id, footprints=True),
-            org_id, category or "", subcategory)
+            _base_query(db, gwp_set, year, org_id, activity_year=activity_year,
+                        footprints=True), org_id, category or "", subcategory)
         for geog in ((geo or "Global"), None):
             ef = _first_usable(fq if geog is None
                                else fq.filter(EmissionFactor.geography == geog), unit)
@@ -291,18 +322,18 @@ def propose_mapping(db: Session, category: str, subcategory: Optional[str],
                     description: Optional[str], geo: str, gwp_set: str = "AR6",
                     year: Optional[int] = None,
                     org_id: Optional[int] = None,
-                    unit: Optional[str] = None, *,
+                    unit: Optional[str] = None, *, activity_year: Optional[int] = None,
                     scope2: Optional[bool] = None) -> Optional[Tuple[EmissionFactor, str, float]]:
     """Best factor proposal as (factor, basis, confidence); None if nothing fits.
 
     `org_id` scopes the candidate set to what this tenant may see (models.
     factor_visible_to). Omitting it proposes from platform reference data only.
-    `scope2` says the activity is Scope 2 energy (`scope2_energy`), and defaults to what
-    its category alone says.
+    `activity_year` prefers that vintage; `scope2` says the activity is Scope 2 energy
+    (`scope2_energy`), and defaults to what its category alone says.
     """
     if scope2 is None:
         scope2 = scope2_energy(category)
-    kw = {"scope2": scope2}
+    kw = {"activity_year": activity_year, "scope2": scope2}
     hit = _propose(db, category, subcategory, description, geo, gwp_set, year, org_id, unit,
                    **kw)
     if hit:
@@ -344,11 +375,13 @@ def proposed_state(db: Session, activity: ActivityRecord,
     # without the caller having to remember. "" rather than None when the activity
     # has no unit: nothing is compatible with an unknown unit, so it routes to a
     # human instead of binding on publication order.
-    # Its own scope decides whether a contractual factor may price it.
+    # Its own year picks the vintage, and its own scope decides whether a contractual
+    # factor may price it.
     hit = propose_mapping(db, activity.category, activity.subcategory,
                           activity.description, activity.geo, gwp_set=gwp_set,
                           org_id=activity.organisation_id,
                           unit=(activity.unit or ""),
+                          activity_year=_activity_year(activity),
                           scope2=scope2_energy(activity.category, activity.scope))
     if hit is not None and hit[2] >= AUTO_BIND_THRESHOLD:
         factor, basis, confidence = hit

@@ -77,7 +77,9 @@ def test_a_kwh_activity_does_not_bind_the_cubic_metre_factor(db):
     status = auto_map_activity(db, act)
     assert act.factor_id == kwh.id, "bound a factor whose unit the activity cannot convert into"
     assert act.factor_id != m3.id
-    assert status == "auto" and act.mapping_confidence == 1.0
+    # Bound automatically on its identity: the 2024 factor for a 2025 activity, which the
+    # mapping discloses as a year fallback.
+    assert (status, act.mapping_basis) == ("auto", "year_fallback")
 
 
 def test_the_wrongly_bound_line_used_to_vanish_from_the_inventory(db):
@@ -128,13 +130,19 @@ def test_a_spend_factor_in_the_same_currency_still_binds(db):
     assert act.factor_id == f.id
 
 
-def test_a_spend_factor_in_another_currency_does_not_bind(db):
-    """Cross-currency needs an audited FX rate; binding it would invent one."""
+def test_a_spend_factor_in_another_currency_binds_and_never_invents_a_rate(db):
+    """Cross-currency needs an audited FX rate, and binding does not supply one: the
+    engine converts through the spend's CPI and the factor's base-year FX rate
+    (spend.normalize_spend), so the resolver offers the spend factor (CC-09) and the run,
+    with neither on file, refuses the line with its reason rather than guess a rate."""
     org = _org(db)
-    _factor(db, unit="EUR", value=0.31, category="consultancy", method="spend_based")
+    f = _factor(db, unit="EUR", value=0.31, category="consultancy", method="spend_based")
     act = _activity(db, org, unit="GBP", qty=50000.0, category="consultancy")
     status = auto_map_activity(db, act)
-    assert act.factor_id is None and status == "unmapped"
+    assert act.factor_id == f.id and status == "auto"
+    db.commit()
+    run = compute_co2e(db, org.id)
+    assert (run.mapped, run.data_errors, run.total_co2e) == (0, 1, 0.0)
 
 
 def test_a_currency_activity_does_not_bind_a_physical_factor(db):

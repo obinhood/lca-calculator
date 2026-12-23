@@ -309,8 +309,8 @@ def test_the_pass_writes_its_rows_with_a_statement_or_two_whatever_they_propose(
                 ActivityRecord, ActivityRecord.id == MappingAuditEvent.activity_id).order_by(
                 MappingAuditEvent.id):
             last[d] = (action, frm, frm_f, to)
-    for d, (factor, read_as) in expected.items():
-        assert rows[d] == (factor, "auto", "exact"), (d, rows[d])
+    for d, (factor, read_as) in expected.items():     # 2025 rows on 2024 factors (CC-04)
+        assert rows[d] == (factor, "auto", "year_fallback"), (d, rows[d])
         assert last[d] == ("auto_mapped", read_as, None, factor), (d, last[d])
 
 
@@ -364,8 +364,8 @@ def test_a_row_redacted_mid_pass_is_mapped_all_the_same(live, monkeypatch, racin
     with live["Session"]() as db:
         row = db.get(ActivityRecord, sid)
         assert "Jane Doe" not in row.description and row.redacted_at is not None
-        assert (row.factor_id, row.mapping_status, row.mapping_basis) == (steel, "auto",
-                                                                          "exact")
+        assert (row.factor_id, row.mapping_status, row.mapping_basis) == (
+            steel, "auto", "year_fallback")             # a 2025 row on the 2024 factor
     assert _events(live, sid) == [("auto_mapped", None, "unmapped", steel, "auto")]
     assert body["mapping"] == {"auto": 2, "needs_review": 0, "unmapped": 0}, body
     assert _skip_notes(body) == []
