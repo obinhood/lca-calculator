@@ -13,7 +13,9 @@ takes them in a JSON body validated against the framework's own model. A framewo
 listed takes no narrative, and a body key it does not take is refused rather than
 dropped, because dropping it would file the report without it under a 200.
 """
-from typing import Any, Dict, Tuple, Type
+from typing import Annotated, Any, Dict, Optional, Tuple, Type
+
+from pydantic import WithJsonSchema
 
 from ..schemas import Iso140642Body, NarrativeBody, Sb253Body
 
@@ -44,3 +46,33 @@ def narrative_params(framework_key: str, body: Any) -> Dict[str, str]:
     model = REPORT_NARRATIVE_BODIES.get(framework_key, NoReportNarrativeBody)
     parsed = model.model_validate({} if body is None else body)
     return {k: v for k, v in parsed.model_dump().items() if v is not None}
+
+
+def _documented_body() -> Dict[str, Any]:
+    """The OpenAPI schema of a body that only the path decides.
+
+    POST /export/{framework_key} and POST /compliance/{framework_key} take any JSON
+    object and check it in the handler against the model the path names, because no
+    parameter type can depend on a path parameter. Typed as that object, the document
+    said "any object", so a generated client could not learn which keys a report takes,
+    though every other key is a 422. It states each report's model instead, inline,
+    since a reference would point at a component only another route happens to emit.
+    """
+    variants = [{**model.model_json_schema(), "x-framework-key": key,
+                 "description": f"framework_key {key}: " + ", ".join(model.model_fields)}
+                for key, model in REPORT_NARRATIVE_BODIES.items()]
+    variants.append({**NoReportNarrativeBody.model_json_schema(),
+                     "description": "any other framework_key: no narrative input, so no "
+                                    "key (send {}, or no body)"})
+    return {"anyOf": [*variants, {"type": "null"}],
+            "description": "The report's narrative inputs, which never travel in the URL. "
+                           "Which keys depends on framework_key: "
+                           + "; ".join(f"{k}: {', '.join(m.model_fields)}"
+                                       for k, m in REPORT_NARRATIVE_BODIES.items())
+                           + "; any other report: none."}
+
+
+#: The `body` parameter of those two routes: validated as any object (the handler checks
+#: it against the report's own model), documented as `_documented_body`.
+ReportNarrativeJSON = Annotated[Optional[Dict[str, Any]],
+                                WithJsonSchema(_documented_body())]

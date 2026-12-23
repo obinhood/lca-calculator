@@ -11,8 +11,9 @@ after the text had reached the log, and the export then carried it out through t
 The rule now has one source, a per-framework map of narrative keys, read by every route
 that renders a report. The GET forms refuse those keys, naming the POST that takes them,
 and refuse a body they would ignore; POST forms of /export and /compliance take them in
-a JSON body. The SPA marks the same keys narrative in frameworks.ts and sends them in
-that body, which the last test holds to the API's own answers.
+a JSON body, which the OpenAPI document states per report. The SPA marks the same keys
+narrative in frameworks.ts and sends them in that body, which the last test holds to the
+API's own answers.
 """
 import csv
 import io
@@ -233,6 +234,58 @@ def test_a_get_with_a_body_is_refused_not_ignored(env, path, key, extra, body, f
     assert empty.status_code == 200, "an empty body is no body"
     # A credential failure is still a 401 first, whatever the body.
     assert client.request("GET", path, params=q, content=content()).status_code == 401
+
+
+def test_the_openapi_document_states_the_body_each_report_takes(env):
+    """The POST forms validate the body against the report's own model, chosen by the
+    path, and the document called that body "any object": a client generated from it
+    could not learn which keys a report takes, though every other key is a 422. Held
+    here to what the routes DO, not to the map the document is drawn from: the keys
+    documented for a report are the keys its GET refuses in the URL and its POST prints,
+    and every report documented with none refuses no URL key and takes no body key."""
+    from app.reports.export import BUILDERS
+    client, ids = env
+    spec = client.get("/openapi.json").json()
+    documented = None
+    for route in ("/export/{framework_key}", "/compliance/{framework_key}"):
+        post = spec["paths"].get(route, {}).get("post") or {}
+        schema = (post.get("requestBody") or {}).get("content", {}) \
+            .get("application/json", {}).get("schema")
+        assert schema, f"POST {route} documents no JSON body"
+        assert "$ref" not in json.dumps(schema), "a reference the document may not carry"
+        objects = [v for v in schema.get("anyOf", []) if v.get("type") == "object"]
+        assert {"type": "null"} in schema["anyOf"], "no body at all is accepted"
+        assert objects and all(v.get("additionalProperties") is False for v in objects)
+        named = {v["x-framework-key"]: set(v["properties"]) for v in objects
+                 if "x-framework-key" in v}
+        rest = [v for v in objects if "x-framework-key" not in v]
+        assert len(rest) == 1 and rest[0]["properties"] == {}, rest
+        assert documented in (None, named), "the two routes document different bodies"
+        documented = named
+    assert documented and all(documented.values()), documented
+    assert set(documented) <= set(BUILDERS), "a body documented for no report"
+    # Probed with every key the routes could refuse, not only the documented ones: a
+    # report left out of the document would otherwise never be asked about its own.
+    from app.services.report_narrative import REPORT_NARRATIVE_BODIES
+    every_key = set().union(*documented.values(),
+                            *(m.model_fields for m in REPORT_NARRATIVE_BODIES.values()))
+    for key in sorted(BUILDERS):
+        r = client.get(f"/compliance/{key}", headers=HDR,
+                       params={**ids.get(key, {}), **{k: "x" for k in every_key}})
+        moved = (r.json().get("error") or {}).get("context") or {}
+        assert set(moved.get("moved_parameters", [])) == documented.get(key, set()), key
+    for key, props in documented.items():
+        values = {p: f"<{key}.{p}>" for p in sorted(props)}
+        r = client.post(f"/export/{key}", headers=HDR,
+                        params={**ids[key], "format": "csv"}, json=values)
+        assert r.status_code == 200, r.text[:200]
+        assert all(v in r.text for v in values.values()), f"{key}: not all printed"
+        stray = client.post(f"/export/{key}", headers=HDR,
+                            params={**ids[key], "format": "csv"}, json={"stray": "x"})
+        assert stray.status_code == 422
+    for body, status in (({}, 200), ({"assurance_provider": "x"}, 422)):
+        r = client.post("/compliance/secr", headers=HDR, params=ids["secr"], json=body)
+        assert r.status_code == status, (body, r.text[:200])
 
 
 # --- the SPA sends in the body exactly what the API refuses in the URL ----------------

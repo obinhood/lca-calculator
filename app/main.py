@@ -2,7 +2,7 @@ import hashlib
 import json as _json
 import math
 import secrets
-from typing import Any, Dict, Optional
+from typing import Annotated, Optional
 
 import pandas as pd
 from fastapi import (FastAPI, UploadFile, File, Depends, Query, Header, HTTPException,
@@ -27,7 +27,8 @@ from .schemas import (
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
 )
 from .services import applicability
-from .services.report_narrative import narrative_keys as _narrative_keys
+from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJSON,
+                                        narrative_keys as _narrative_keys)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
@@ -5637,7 +5638,7 @@ def get_compliance(framework_key: str, request: Request,
 
 @app.post("/compliance/{framework_key}")
 def post_compliance(framework_key: str, request: Request,
-                    body: Optional[Dict[str, Any]] = Body(None),
+                    body: Annotated[_ReportNarrativeJSON, Body()] = None,
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     """The same checklist as GET /compliance/{framework_key}, with the report's narrative
     inputs in the JSON body and every other input in the query string, as for the GET.
@@ -5707,7 +5708,7 @@ def export_report(framework_key: str, request: Request, format: str = "csv",
 
 @app.post("/export/{framework_key}")
 def post_export_report(framework_key: str, request: Request, format: str = "csv",
-                       body: Optional[Dict[str, Any]] = Body(None),
+                       body: Annotated[_ReportNarrativeJSON, Body()] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """The same document as GET /export/{framework_key}, with the report's narrative inputs
