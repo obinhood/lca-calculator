@@ -7,6 +7,9 @@ A review found, and a second reviewer reproduced by execution:
   * Rows were added, with a 200, to a table retired while they were being added.
   * POST /crosswalks/own read `source` (who prepared the mapping), `licence` and `url`
     from the URL, which the access log keeps verbatim.
+  * A batch giving one pair two different qualifiers kept whichever came first, and the
+    response called the repeat "already present".
+  * A whitespace-only note counted as a text qualifier.
 
 Each test drives the real app over HTTP and FAILS on a tree without its fix by assertion:
 new keys are read with `.get()`, and nothing new is imported at the top. A table that is
@@ -298,3 +301,61 @@ def test_source_licence_and_url_are_read_from_the_json_body(env):
         assert named in r.json()["detail"], (kwargs, r.text[:300])
     listed = env.c.get("/crosswalks/own", headers=env.hdr_a).json()["items"]
     assert [t["table_version"] for t in listed] == ["fy27"]
+
+
+# --- rows: one pair is one row, and a blank note is no qualifier --------------------------
+
+@pytest.mark.parametrize("first,second", [
+    ({}, {"partial": True, "note": "except kale, mangold wurzel and pepper farming"}),
+    ({"partial": True, "note": "except kale"}, {}),
+    ({"note": "except kale"}, {"note": "except pepper"}),
+    ({"partial": True}, {"partial": False}),
+])
+def test_a_pair_given_twice_with_different_qualifiers_is_refused_whole(env, first, second):
+    """Only one row per pair is kept, so row order decided which qualifier survived."""
+    xw = _register(env, env.preparer)["id"]
+    pair = {"from_code": "6100", "to_code": "U1"}
+    r = env.c.post(f"/crosswalks/own/{xw}/mappings", headers=env.preparer, json=[
+        {**pair, **first}, {"from_code": "6200", "to_code": "U2"}, {**pair, **second}])
+    assert r.status_code == 400, r.text[:300]
+    assert [b["index"] for b in _ctx(r).get("bad_rows", [])] == [0, 2]
+    assert env.c.get(f"/crosswalks/own/{xw}", headers=env.hdr_a).json()["total_matched"] == 0
+    # The platform's row endpoint shares the rule.
+    pid = _platform(env)
+    r = env.c.post(f"/crosswalks/{pid}/mappings", headers=env.admin,
+                   json=[{**pair, **first}, {**pair, **second}])
+    assert r.status_code == 400 and [b["index"] for b in _ctx(r).get("bad_rows", [])] == \
+        [0, 1], r.text[:300]
+
+
+def test_identical_repeats_are_added_once_and_never_called_already_present(env):
+    xw = _register(env, env.preparer)["id"]
+    out = _add(env, env.preparer, xw, [
+        {"from_code": "6100", "to_code": "U1", "note": "except kale"},
+        {"from_code": " 6100 ", "to_code": "u1", "note": " except kale "}])  # the same
+    assert (out.get("added"), out.get("repeated_in_batch")) == \
+        (1, [{"from_code": "6100", "to_code": "U1"}])
+    assert out.get("already_present") == [] and out.get("note") is None, out
+    # The control: a row that IS already present still gets the note.
+    again = _add(env, env.preparer, xw, [{"from_code": "6100", "to_code": "U1"}])
+    assert again.get("already_present") == [{"from_code": "6100", "to_code": "U1"}]
+    assert "already present" in (again.get("note") or "")
+
+
+def test_a_blank_note_is_no_qualifier(env):
+    xw = _register(env, env.preparer)["id"]
+    _add(env, env.preparer, xw, [{"from_code": "6100", "to_code": "U1", "note": "   "},
+                                 {"from_code": "6300", "to_code": "U1", "note": "except kale"}])
+    rows = env.c.get(f"/crosswalks/own/{xw}", headers=env.hdr_a).json()["mappings"]
+    assert [m["note"] for m in rows if m["from_code"] == "6100"] == [None]
+    r = _resolve(env, env.hdr_a, code="6100")
+    assert (r.get("partial_rows"), r.get("partial_note")) == (0, None)
+    # A row stored with a blank note before this (rows are never edited) is no qualifier.
+    s = env.Session()
+    s.add(CrosswalkMapping(crosswalk_id=xw, from_code="6200", to_code="U1", partial=False,
+                           note="  "))
+    s.commit()
+    s.close()
+    assert _resolve(env, env.hdr_a, code="6200").get("partial_rows") == 0
+    # The control: a written note is a qualifier.
+    assert _resolve(env, env.hdr_a, code="6300").get("partial_rows") == 1

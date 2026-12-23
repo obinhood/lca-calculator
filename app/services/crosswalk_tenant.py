@@ -130,12 +130,43 @@ def _code_problem(key: str, value) -> Optional[str]:
     return None
 
 
+def _note(note) -> tuple:
+    """(the note as stored, its problem). A blank note is no note: stored as NULL, it is
+    not counted as a text qualifier."""
+    if note is None:
+        return None, None
+    if not isinstance(note, str) or len(note.strip()) > MAX_NOTE_LENGTH:
+        return None, f"note must be a string of at most {MAX_NOTE_LENGTH} characters"
+    return note.strip() or None, None
+
+
+def _contradictory_repeats(valid: list) -> list:
+    """A bad-row entry for every index of a pair the batch gives twice with different
+    `partial` or `note`. Rows are keyed by (from_code, to_code) and only one is kept, so
+    which qualifier survived was decided by row order: a clean row ahead of a partial one
+    stored the pair as a clean correspondence. Identical repeats are not refused."""
+    groups = {}
+    for i, r in valid:
+        groups.setdefault((r["from_code"], r["to_code"]), []).append((i, r))
+    bad = []
+    for (f, t), group in groups.items():
+        if len({(r["partial"], r["note"]) for _, r in group}) > 1:
+            idx = [i for i, _ in group]
+            at = ", ".join(map(str, idx[:10])) + (", ..." if len(idx) > 10 else "")
+            bad += [{"index": i, "problems": [
+                f"the pair {f} -> {t} is given at indexes {at} with different partial or "
+                f"note values; one pair is one row, so state its qualifier once"]}
+                for i in idx]
+    return bad
+
+
 def validate_rows(rows) -> list:
     """The batch, normalised, or CrosswalkRefused(400) naming EVERY bad row.
 
     Refused whole: skipping a bad row (as the platform endpoint once did) adds a table
     the preparer believes complete with a hole in it. An unknown key is refused too, so
-    a misspelt `partial` cannot turn a qualified row into a clean correspondence.
+    a misspelt `partial` cannot turn a qualified row into a clean correspondence, and so
+    is a pair given twice with different `partial` or `note`, for the same reason.
     """
     shape = "a JSON array of {from_code, to_code, partial?, note?} objects"
     if not isinstance(rows, list) or not rows:
@@ -144,7 +175,7 @@ def validate_rows(rows) -> list:
         raise CrosswalkRefused(400, f"at most {MAX_ROWS_PER_BATCH} rows per request; "
                                     f"this one has {len(rows)} — send them in batches",
                                max_rows=MAX_ROWS_PER_BATCH, rows=len(rows))
-    bad, out = [], []
+    bad, valid = [], []
     for i, m in enumerate(rows):
         if not isinstance(m, dict):
             bad.append({"index": i, "problems": ["row must be a JSON object"]})
@@ -154,9 +185,9 @@ def validate_rows(rows) -> list:
         partial = m.get("partial")
         if partial is not None and not isinstance(partial, bool):
             problems.append("partial must be true or false")
-        note = m.get("note")
-        if note is not None and (not isinstance(note, str) or len(note) > MAX_NOTE_LENGTH):
-            problems.append(f"note must be a string of at most {MAX_NOTE_LENGTH} characters")
+        note, note_problem = _note(m.get("note"))
+        if note_problem:
+            problems.append(note_problem)
         unknown = sorted(str(k) for k in set(m) - ROW_KEYS)
         if unknown:
             problems.append(f"unknown keys {unknown}; a row carries only "
@@ -164,14 +195,15 @@ def validate_rows(rows) -> list:
         if problems:
             bad.append({"index": i, "problems": problems})
             continue
-        out.append({"from_code": _norm(m["from_code"]), "to_code": _norm(m["to_code"]),
-                    "partial": bool(partial), "note": note})
+        valid.append((i, {"from_code": _norm(m["from_code"]), "to_code": _norm(m["to_code"]),
+                          "partial": bool(partial), "note": note}))
+    bad = sorted(bad + _contradictory_repeats(valid), key=lambda b: b["index"])
     if bad:
         raise CrosswalkRefused(
             400, f"{len(bad)} of {len(rows)} rows are malformed (first at index "
                  f"{bad[0]['index']}: {'; '.join(bad[0]['problems'])}); nothing was added",
             bad_rows=bad[:100], bad_row_count=len(bad))
-    return out
+    return [r for _, r in valid]
 
 
 def insert_rows(db: Session, xw: Crosswalk, rows: list, *, now: str,
@@ -212,9 +244,11 @@ def insert_rows(db: Session, xw: Crosswalk, rows: list, *, now: str,
     return {
         "crosswalk_id": xw.id, "table_version": xw.table_version,
         "added": added, "already_present": present, "repeated_in_batch": repeated,
+        # Only about rows already present: a pair repeated within the batch was refused
+        # unless its repeats were identical, and is reported in `repeated_in_batch`.
         "note": ("Rows are add-only: one already present was left exactly as stored. To "
                  "change a mapping, register a new table version.")
-        if present or repeated else None,
+        if present else None,
     }
 
 

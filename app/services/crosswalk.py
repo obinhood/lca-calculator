@@ -219,7 +219,9 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
                           f"{xw.table_version} ({owner} table {xw.id})",
                 "candidates": [], "cardinality": 0}
 
-    partial = [r for r in rows if r.partial or r.note]
+    # A blank note is no qualifier. Rows are now stored with blank notes as NULL, but a
+    # row stored before that keeps its whitespace, and rows are never edited.
+    partial = [r for r in rows if r.partial or (r.note or "").strip()]
     authors = {}
     if row_authors and owner == OWNER_ORGANISATION:
         from .attribution_crosswalk import answering_rows
