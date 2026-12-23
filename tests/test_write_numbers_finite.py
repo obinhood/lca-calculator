@@ -142,3 +142,56 @@ def test_a_negative_lca_quantity_is_still_a_module_d_recovery(fenv):
     assert _item(fenv, aid, fid, -30, stage="D").status_code == 200
     assert sorted(stored(fenv, "select stage, quantity from lca_items")) == [
         ("A1-A3", 2.0), ("D", -30.0)]
+
+
+# --- POST /bills/validate: a number JSON cannot carry is refused, never reconciled ------
+
+BILL = {"registers": [{"register_id": "R1", "consumption": 6000.0, "unit": "kWh",
+                       "read_quality": 0},
+                      {"register_id": "R2", "consumption": 4000.0, "unit": "kWh",
+                       "read_quality": 8}],
+        "total_consumption": 10000.0, "unit_rate": 0.25, "standing_charge": 0.5,
+        "days": 31, "subtotal": 2515.5, "vat": 100.0, "total": 2615.5,
+        "period_start": "2027-01-01", "period_end": "2027-01-31"}
+
+
+def _bill(e, field=None, token=None):
+    """BILL as JSON, with `field` (or the first register's consumption, "R1") written as
+    the raw token: json.dumps cannot write NaN or 1e400 the way a client can."""
+    import json
+    b = json.loads(json.dumps(BILL))
+    if field == "R1":
+        b["registers"][0]["consumption"] = "__X__"
+    elif field:
+        b[field] = "__X__"
+    raw = json.dumps(b).replace('"__X__"', token or "0").encode()
+    return e.c.post("/bills/validate", headers={**e.hdr, "Content-Type": "application/json"},
+                    content=raw)
+
+
+@pytest.mark.parametrize("field,token", [
+    ("R1", "Infinity"), ("R1", "NaN"), ("total_consumption", "NaN"),
+    ("subtotal", "NaN"), ("vat", "-Infinity"), ("days", "NaN"), ("total", "1e400")])
+def test_a_bill_holding_a_number_json_cannot_carry_is_refused_not_reconciled(fenv, field,
+                                                                             token):
+    """Infinity in a register reconciled true over a figure shown as null; NaN in a total
+    reconciled true too, its checks not_assessable and nothing failed. RFC 8259 numbers
+    are finite, so the body is refused whole, as it names."""
+    r = _bill(fenv, field, token)
+    assert r.status_code == 400, r.text
+    assert detail(r).startswith("body must be a JSON object of finite numbers: "), r.text
+    assert token.lstrip("-") in detail(r), r.text
+
+
+def test_a_bill_with_finite_numbers_reconciles_as_before(fenv):
+    """The control: 6000 + 4000 = 10000 kWh; 10000 x 0.25 + 0.5 x 31 = 2515.5;
+    2515.5 + 100 = 2615.5; 1..31 January is 31 days. Every check passes."""
+    r = _bill(fenv)
+    assert r.status_code == 200, r.text
+    rec = r.json()["reconciliation"]
+    assert (rec["reconciles"], rec["trustworthy"], rec["failed"]) == (True, True, 0)
+    assert {c["check"]: c["result"] for c in rec["checks"]} == {
+        "registers_sum_to_total": "pass", "line_items_sum_to_subtotal": "pass",
+        "subtotal_plus_vat_equals_total": "pass", "period_length_matches_day_count": "pass"}
+
+

@@ -4553,10 +4553,11 @@ def validate_utility_bill(provenance_tier: str = "text_layer",
     if provenance_tier not in PROVENANCE_TIERS:
         raise HTTPException(status_code=400,
                             detail=f"provenance_tier must be one of {list(PROVENANCE_TIERS)}")
-    try:
-        bill = _json.loads(raw or b"{}")
-    except ValueError:
-        raise HTTPException(status_code=400, detail="body must be a JSON object")
+    try:      # NaN, Infinity and 1e400 too: a check over one reconciled as not failed
+        bill = _finite.loads(raw or b"{}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400,
+                            detail=f"body must be a JSON object of finite numbers: {exc}")
     if not isinstance(bill, dict):
         raise HTTPException(status_code=400, detail="body must be a JSON object")
 
