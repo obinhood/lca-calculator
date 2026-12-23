@@ -130,9 +130,11 @@ def _b_neutrality(db, org, a):
     from ..services.neutrality import neutrality_assessment
     require_one_of(a["basis"], ("location", "market"), "basis must be location|market")
     run = _resolve_run(db, org, a["run_id"])
-    if run is None:
-        return {"framework": "ISO 14068-1 carbon neutrality", "disclosure_ready": False,
-                "blockers": [_NO_RUN]}
+    if run is None:     # its verdicts as over a run: no claim, and neutrality undetermined
+        return {"framework": "ISO 14068-1 carbon neutrality", "basis": a["basis"],
+                "disclosure_ready": False, "neutral": None,
+                "neutral_within_tolerance_only": None, "claim_supportable": False,
+                "iso14068_conformant_claim": False, "blockers": [_NO_RUN]}
     return neutrality_assessment(db, org, run, basis=a["basis"])
 
 def _b_removals(db, org, a):
@@ -162,11 +164,12 @@ def _b_removals(db, org, a):
 def _b_assurance(db, org, a):
     from .summary import _resolve_run
     from ..services.assurance import readiness_assessment
+    from ..services.assurance_standards import applicable_standards
     run = _resolve_run(db, org, a["run_id"])
-    if run is None:
-        return {"framework": "Assurance readiness", "disclosure_ready": False,
-                "blockers": [_NO_RUN]}
-    return readiness_assessment(db, run)
+    if run is None:     # its verdict is `ready`; no check ran, and the period is unknown
+        return {"framework": "Assurance readiness", "ready": False, "checks": None,
+                "assurance_standard": applicable_standards(None), "blockers": [_NO_RUN]}
+    return {"framework": "Assurance readiness", **readiness_assessment(db, run)}
 
 def _b_tnfd(db, org, a):
     from ..services.nature import leap_assessment

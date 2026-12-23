@@ -7,6 +7,8 @@ holds what that answer must be. Measured on the tree this was fixed on:
     location  /export/lca and /compliance/lca without an assessment answered 422 with
               the input located in the "path". Those URLs have no path slot for it: the
               remedy the refusal printed was one the URL could not take.
+    no run    assurance readiness and neutrality, asked with no run yet, answered a
+              200 with none of the verdict keys they answer over a run.
 """
 from tests.test_exports_agree_with_reports import H, _declared, w  # noqa: F401
 from app.reports.export import BUILDERS
@@ -39,4 +41,29 @@ def test_a_missing_input_is_asked_for_where_the_url_takes_it(w):  # noqa: F811
                     failures.append(f"{doc} with {name} where the 422 said: "
                                     f"{remedied.status_code} {remedied.text[:200]}")
     assert asked >= 14, asked          # the guard: years, a target and four assessments
+    assert failures == [], "\n".join(failures)
+
+
+def test_a_report_with_no_run_yet_still_gives_its_verdict(w):  # noqa: F811
+    """With no run yet a report says so in a 200, and gives as a no every verdict it
+    reaches over a run: each is a key a reader, a script or the PDF's banner looks for.
+    Assurance readiness answered {framework, disclosure_ready, blockers} where it says
+    `ready` over a run, and neutrality left out `neutral`, `claim_supportable` and its
+    conformance claim: `payload["ready"]` was a KeyError, and `.get("neutral")` said
+    nothing at all where the answer is no."""
+    from tests.test_exports_agree_with_reports import HF, _ask
+    failures, compared = [], 0
+    for key in sorted(k for k in BUILDERS if "run_id" in _declared(k)):
+        over_run = _ask(w, key, {n: w.values[n] for n in _declared(key)}, None, hdr=H)[0]
+        no_run = _ask(w, key, {}, None, hdr=HF)[0]
+        assert over_run.status_code == no_run.status_code == 200, (key, no_run.text[:200])
+        ran, bare = over_run.json(), no_run.json()
+        verdicts = {k for k, v in ran.items() if isinstance(v, bool)} - set(_declared(key))
+        compared += len(verdicts)
+        for k in sorted(verdicts | ({"framework"} & set(ran))):
+            if k not in bare:
+                failures.append(f"{key}: no {k!r} with no run (over a run: {ran[k]!r})")
+            elif bare[k] is True:
+                failures.append(f"{key}: {k} is True with no run")
+    assert compared >= 15, compared
     assert failures == [], "\n".join(failures)
