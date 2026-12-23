@@ -15,6 +15,12 @@ export type Param = {
   kind?: "run";
   help?: string;                // shown under the field
   width?: number;
+  // Narrative text, or the name of a person or firm. It travels in the JSON body of a
+  // POST, never in the URL: the API refuses it there, because the production access log
+  // keeps every URL verbatim. A report with one uses the POST form of its endpoint, of
+  // /compliance and of /export. tests/test_report_narrative_bodies.py holds these flags
+  // to the parameters the API actually refuses.
+  narrative?: boolean;
 };
 
 export type Framework = {
@@ -28,7 +34,8 @@ export type Framework = {
   category: (typeof CATEGORIES)[number];
   blurb: string;                // one line, plain English: what this report is for
   needs: "run" | "assessment" | "portfolio" | "target" | "nature" | "year";
-  path: string;                 // GET endpoint (assessment-scoped: /{id} appended)
+  path: string;                 // endpoint (assessment-scoped: /{id} appended); GET, or
+                                // POST when a param is narrative
   runScoped?: boolean;          // send run_id (default true; ignored when assessmentScoped)
   assessmentScoped?: boolean;
   params: Param[];
@@ -129,7 +136,8 @@ export const FRAMEWORKS: Framework[] = [
     path: "/reports/sb253", params: [
       { name: "assurance_level", label: "Assurance level", def: "limited",
         options: ["none", "limited", "reasonable"] },
-      { name: "assurance_provider", label: "Assurance provider", def: "", width: 180 } ] },
+      { name: "assurance_provider", label: "Assurance provider", def: "", width: 180,
+        narrative: true } ] },
   { key: "tcfd", label: "TCFD", full: "Task Force on Climate-related Financial Disclosures",
     category: "Corporate reporting", needs: "run",
     blurb: "Maps your figures onto the four TCFD pillars (legacy framework, now via ISSB S2).",
@@ -217,8 +225,8 @@ export const FRAMEWORKS: Framework[] = [
       { name: "project_run_id", label: "Project run ID", def: "", width: 130 },
       { name: "leakage_tco2e", label: "Leakage (tCO₂e)", def: "0", width: 120 },
       { name: "baseline_justification", label: "Baseline justification", def: "", width: 320,
-        help: "why this is what would have happened without the project" },
-      { name: "project_name", label: "Project name", def: "", width: 160 } ],
+        help: "why this is what would have happened without the project", narrative: true },
+      { name: "project_name", label: "Project name", def: "", width: 160, narrative: true } ],
     note: "A separate account from your corporate inventory — never add the two together." },
 
   // --- Products & buildings ---
@@ -337,3 +345,35 @@ export const FRAMEWORKS: Framework[] = [
 
 export const byCategory = (cat: string) => FRAMEWORKS.filter((f) => f.category === cat);
 export const findFramework = (key: string) => FRAMEWORKS.find((f) => f.key === key);
+
+export type Query = Record<string, string | number | undefined>;
+
+/** What the report runner sends for one report, from its form's values: the query string
+ *  of the report's own endpoint (`path`), of /compliance/<key> and of /export/<key>
+ *  (`format` aside), and `json`, the report's NARRATIVE inputs, which go in none of them.
+ *  With a narrative input (even an empty one, as `{}`) the three are POSTed with `json`
+ *  as the body; for every other report `json` is undefined and they stay GETs.
+ *  tests/test_spa_report_requests.py runs this and api.ts under node and judges what
+ *  they send against the API. */
+export function reportRequests(fw: Framework, vals: Record<string, string>,
+                               runId: number | undefined, assessmentId: string) {
+  const query: Query = {};
+  const body: Record<string, string> = {};
+  for (const p of fw.params) {
+    const v = vals[p.name];
+    if (v !== undefined && v !== "") {
+      if (p.narrative) body[p.name] = v;
+      else query[p.name] = v;
+    }
+  }
+  const id = assessmentId.trim();
+  const scope: Query = fw.assessmentScoped ? { assessment_id: id }
+    : fw.runScoped !== false ? { run_id: runId } : {};
+  return {
+    path: fw.assessmentScoped ? `${fw.path}/${id}` : fw.path,
+    report: fw.assessmentScoped ? { ...query } : { ...scope, ...query },
+    compliance: { ...scope, ...query },
+    export: { ...scope, ...query },
+    json: fw.params.some((p) => p.narrative) ? body : undefined,
+  };
+}

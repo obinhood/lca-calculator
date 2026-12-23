@@ -216,13 +216,17 @@ export const api = {
                          { params: { limit, offset } }),
   // Generic disclosure-report fetch: the report registry in Reports.tsx supplies the
   // endpoint path and its query params, so a new framework is one registry entry, not a
-  // new client method. Every report endpoint is GET and org-scoped by the API key.
+  // new client method. Every report endpoint is org-scoped by the API key. `json` carries
+  // a report's NARRATIVE inputs (frameworks.ts `narrative`, `reportRequests`), which the
+  // API refuses in the URL; given, the same path is POSTed with them in the body. Passed
+  // undefined, a GET. Required, so a caller cannot drop the narrative by leaving it off.
   report: (s: Settings, path: string,
-           params: Record<string, string | number | undefined>) =>
-    request(s, "GET", path, { params }),
+           params: Record<string, string | number | undefined>, json: object | undefined) =>
+    request(s, json ? "POST" : "GET", path, { params, json }),
   compliance: (s: Settings, key: string,
-               params: Record<string, string | number | undefined>) =>
-    request(s, "GET", `/compliance/${key}`, { params }),
+               params: Record<string, string | number | undefined>,
+               json: object | undefined) =>
+    request(s, json ? "POST" : "GET", `/compliance/${key}`, { params, json }),
   // This organisation's OWN chart-of-accounts crosswalks: EVERY version, following
   // next_offset through the generic `items` envelope (newest first by id, at most 500 a
   // page, no row counts). Which version answers an unpinned hop is decided over the whole
@@ -264,14 +268,18 @@ export const api = {
   // Who this credential is and whether it may write: a READ, callable by any credential.
   me: (s: Settings): Promise<Me> => request<Me>(s, "GET", "/me"),
   // Server-rendered CSV/PDF download. Returns a Blob (not JSON), so it bypasses `request`.
+  // `json`, as for `report`: a report's narrative inputs, POSTed in the body.
   exportReport: async (s: Settings, key: string,
-                       params: Record<string, string | number | undefined>): Promise<Blob> => {
+                       params: Record<string, string | number | undefined>,
+                       json: object | undefined): Promise<Blob> => {
     const url = new URL(`${s.baseUrl}/export/${key}`);
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
     }
-    const res = await fetch(url.toString(),
-      { headers: s.apiKey ? { "X-API-Key": s.apiKey } : {} });
+    const headers: Record<string, string> = s.apiKey ? { "X-API-Key": s.apiKey } : {};
+    if (json) headers["Content-Type"] = "application/json";
+    const res = await fetch(url.toString(), json
+      ? { method: "POST", headers, body: JSON.stringify(json) } : { headers });
     if (!res.ok) {
       let msg = `${res.status}`;
       try { const j = JSON.parse(await res.text()); msg = j?.detail || msg; } catch { /* binary */ }
