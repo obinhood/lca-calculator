@@ -25,7 +25,8 @@ from .schemas import (
     CrosswalkRegistrationBody,
     Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
-    PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody, TokenBody,
+    PactRecipientBody, RegisterVoidBody, ResolveFindingBody, Sb253Body,
+    Scope3DeclarationBody, TokenBody,
 )
 from .services import applicability
 from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJSON,
@@ -37,6 +38,7 @@ from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
+from .services.carbon_register import RegisterRefused as _RegisterRefused
 from .services.register_numbers import NumberRefused as _NumberRefused
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.pact_validity import LIST_FOOTPRINTS_CONTRACT
@@ -726,6 +728,12 @@ def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
 @app.exception_handler(NotFoundForThisOrganisation)    # services.tenant_ids, before a write
 async def _on_not_found_for_this_organisation(request: Request, exc: LookupError):
     return await _on_http_exception(request, StarletteHTTPException(404, detail=str(exc)))
+
+
+@app.exception_handler(_RegisterRefused)                # services.carbon_register
+async def _on_register_refused(request: Request, exc: _RegisterRefused):
+    detail = {"message": exc.detail, **exc.context} if exc.context else exc.detail
+    return await _on_http_exception(request, StarletteHTTPException(exc.status, detail=detail))
 
 
 @app.exception_handler(_NumberRefused)                  # services.register_numbers
@@ -2362,14 +2370,17 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
     The org's OWN within-boundary sequestration — NOT a purchased offset credit. It is
     reported separately from gross emissions and never netted into the total. Permanence
     metadata is disclosed as recorded; a land-based removal without monitoring and
-    reversal accounting blocks the disclosure (it is not reportable).
+    reversal accounting blocks the disclosure (it is not reportable). A removal recorded
+    with a `credit_serial_if_sold` was sold, whatever `attribute_retained` says, and
+    blocks the statement as a double claim (services/removals.py R4).
 
     `uncertainty_pct` and `buffer_pct` are 0 to 100; `expected_durability_years` and
     `monitoring_period_years` 0 or more; `vintage_year` 1990 to this year; `as_of_date`
-    one day, YYYY-MM-DD.
+    one day, YYYY-MM-DD. The same removal sent again is 409, naming the record already
+    there; one entered by mistake is voided (POST /removals/{id}/void).
     """
     from .models import RemovalRecord, ReportingEntity
-    from .services import register_numbers
+    from .services import carbon_register, register_numbers
     from .services.calc import _utcnow_iso
     if removal_category not in ("technological", "land_based"):
         raise HTTPException(status_code=400, detail="removal_category must be technological|land_based")
@@ -2390,19 +2401,17 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         this_year=int(now[:4]))
     _own_records(db, org.id, (ReportingPeriod, reporting_period_id), (ReportingEntity, entity_id),
                  (RemovalRecord, reverses_record_id))     # each one this org's own, or 404
-    r = RemovalRecord(organisation_id=org.id, entity_id=entity_id,
-                      reporting_period_id=reporting_period_id, record_kind=record_kind,
-                      reverses_record_id=reverses_record_id, removal_category=removal_category,
-                      method=method, scope=scope, quantity_tco2e=quantity_tco2e,
-                      quantification_method=quantification_method, storage_medium=storage_medium,
-                      expected_durability_years=expected_durability_years,
-                      monitoring_method=monitoring_method,
-                      monitoring_period_years=monitoring_period_years,
-                      reversal_accounting=reversal_accounting, attribute_retained=attribute_retained,
-                      credit_registry=credit_registry, credit_serial_if_sold=credit_serial_if_sold,
-                      uncertainty_pct=uncertainty_pct, buffer_pct=buffer_pct,
-                      vintage_year=vintage_year, as_of_date=as_of_date, created_at=now)
-    db.add(r); db.commit(); db.refresh(r)
+    r = carbon_register.add_removal(db, org.id, dict(
+        entity_id=entity_id, reporting_period_id=reporting_period_id, record_kind=record_kind,
+        reverses_record_id=reverses_record_id, removal_category=removal_category,
+        method=method, scope=scope, quantity_tco2e=quantity_tco2e,
+        quantification_method=quantification_method, storage_medium=storage_medium,
+        expected_durability_years=expected_durability_years,
+        monitoring_method=monitoring_method, monitoring_period_years=monitoring_period_years,
+        reversal_accounting=reversal_accounting, attribute_retained=attribute_retained,
+        credit_registry=credit_registry, credit_serial_if_sold=credit_serial_if_sold,
+        uncertainty_pct=uncertainty_pct, buffer_pct=buffer_pct, vintage_year=vintage_year,
+        as_of_date=as_of_date), now)
     return {"id": r.id, "removal_category": r.removal_category, "record_kind": r.record_kind,
             "quantity_tco2e": r.quantity_tco2e,
             "note": "Recompute the run to freeze it into the inventory."}
@@ -5578,9 +5587,12 @@ def add_credit(registry: str = Query(...), quantity_tco2e: float = Query(...),
                serial_number: Optional[str] = None, vintage_year: Optional[int] = None,
                ccp_approved: bool = False, vcmi_claim: Optional[str] = None,
                org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    """Register a carbon credit held by the organisation. `vintage_year` is 1990 to this
-    year."""
-    from .models import CarbonCredit
+    """Register a carbon credit held by the organisation. A registry serial is one credit
+    however it is typed (case and surrounding whitespace aside), held once across every
+    organisation: a second registration is 409. A credit with no serial is identified by
+    the fields it is sent with, so the same one sent twice is 409. `vintage_year` is 1990
+    to this year. One entered by mistake is voided (POST /credits/{id}/void)."""
+    from .services import carbon_register
     from .services.calc import _utcnow_iso
     from .services.register_numbers import quantity, vintage
     if credit_type not in ("removal", "reduction", "avoidance"):
@@ -5588,44 +5600,68 @@ def add_credit(registry: str = Query(...), quantity_tco2e: float = Query(...),
     quantity("quantity_tco2e", quantity_tco2e)
     now = _utcnow_iso()
     vintage("vintage_year", vintage_year, int(now[:4]))
-    from sqlalchemy.exc import IntegrityError
-    c = CarbonCredit(organisation_id=org.id, registry=registry, project_id=project_id,
-                     serial_number=serial_number, vintage_year=vintage_year,
-                     quantity_tco2e=quantity_tco2e, credit_type=credit_type,
-                     ccp_approved=ccp_approved, vcmi_claim=vcmi_claim,
-                     created_at=now)
-    db.add(c)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=409,
-                            detail=f"a credit with registry {registry!r} serial "
-                                   f"{serial_number!r} is already registered")
-    db.refresh(c)
+    c = carbon_register.add_credit(
+        db, org.id, registry=registry, project_id=project_id, serial_number=serial_number,
+        vintage_year=vintage_year, quantity_tco2e=quantity_tco2e, credit_type=credit_type,
+        ccp_approved=ccp_approved, vcmi_claim=vcmi_claim, now=now)
     return {"id": c.id, "registry": c.registry, "quantity_tco2e": c.quantity_tco2e}
 
 
 @app.post("/credits/{credit_id}/retire")
 def retire_credit(credit_id: int, run_id: int = Query(...),
                   org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
-    from .models import CarbonCredit, CalculationRun
+    """Retire a credit against a run, which neutrality then counts. A voided credit is
+    never retired (409)."""
+    from .services import carbon_register
     from .services.calc import _utcnow_iso
-    c = db.query(CarbonCredit).filter(CarbonCredit.id == credit_id,
-                                      CarbonCredit.organisation_id == org.id).first()
-    if c is None:
-        raise HTTPException(status_code=404, detail="credit not found for this organisation")
-    run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
-                                          CalculationRun.organisation_id == org.id).first()
-    if run is None:
-        raise HTTPException(status_code=404, detail="run_id not found for this organisation")
-    if c.retired:
-        raise HTTPException(status_code=409, detail="credit already retired")
-    c.retired = True
-    c.retirement_date = _utcnow_iso()
-    c.applied_to_run_id = run_id
-    db.commit()
-    return {"id": c.id, "retired": True, "applied_to_run_id": run_id}
+    return carbon_register.retire_credit(db, org.id, credit_id, run_id, _utcnow_iso())
+
+
+@app.post("/credits/{credit_id}/void", openapi_extra=_documented_body(RegisterVoidBody))
+def void_credit(credit_id: int, request: Request,
+                principal: "Principal" = Depends(current_principal),
+                db: Session = Depends(get_db), raw: bytes = Depends(_request_body)):
+    """Void a credit entered by mistake (a typed serial that is not the organisation's, a
+    duplicate). JSON body: a REQUIRED non-blank `reason`, kept with who voided it and when.
+
+    The entry stays listed, voided, and the void is final. It counts toward no claim and
+    holds no serial, so the credit's true holder can register it. A void does not
+    un-retire: a retired credit stays retired, and the run it was applied to moves from
+    `applied_to_run_id` to `voided_applied_to_run_id`, so that run's neutrality no longer
+    counts it. A voided credit is never retired. Same write gate as every POST, checked
+    before the body is read."""
+    from .services import carbon_register
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    _reject_narrative_query_params(request, "reason")
+    body = _narrative_body(request, raw, RegisterVoidBody)
+    actor, actor_user_id = actor_fields(principal)
+    return carbon_register.void_credit(
+        db, principal.org.id, credit_id, reason=body.reason if body is not None else None,
+        actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
+
+
+@app.post("/removals/{removal_id}/void", openapi_extra=_documented_body(RegisterVoidBody))
+def void_removal(removal_id: int, request: Request,
+                 principal: "Principal" = Depends(current_principal),
+                 db: Session = Depends(get_db), raw: bytes = Depends(_request_body)):
+    """Void a removal record entered by mistake. JSON body: a REQUIRED non-blank `reason`,
+    kept with who voided it and when.
+
+    The record stays listed, voided, and the void is final; no run counts it from then
+    on. Each run that froze it no longer matches the ledger, so its removals statement is
+    blocked until it is recomputed: the response names those runs. A removal that a live
+    reversal names is 409 until the reversal is voided. Same write gate as every POST,
+    checked before the body is read."""
+    from .services import carbon_register
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    _reject_narrative_query_params(request, "reason")
+    body = _narrative_body(request, raw, RegisterVoidBody)
+    actor, actor_user_id = actor_fields(principal)
+    return carbon_register.void_removal(
+        db, principal.org.id, removal_id, reason=body.reason if body is not None else None,
+        actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
 
 
 @app.get("/reports/neutrality")

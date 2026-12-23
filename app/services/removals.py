@@ -29,12 +29,16 @@ def removals_completeness(db: Session, run) -> dict:
     """Blockers + warnings for one run's inventory removals, from FROZEN state."""
     from ..models import RemovalRecord, RunRemovalLine, CarbonCredit
     from ..services.calc import _removals_fingerprint
+    from .credit_identity import held_credit, recorded_as_sold, removal_hash_of
 
     # Scope to the run's period EXACTLY as compute_co2e's auto-detect does (calc.py),
     # so "does this run have removals it should have evaluated?" matches reality. Org-
     # wide here would false-flag a modern FY25 run as "legacy" merely because an FY24
     # removal exists in another period — and recompute could never clear it.
-    rq = db.query(RemovalRecord).filter(RemovalRecord.organisation_id == run.organisation_id)
+    # A VOIDED record is in no run (calc.py leaves it out the same way), so a run that
+    # froze one no longer matches the ledger below (R5).
+    rq = db.query(RemovalRecord).filter(RemovalRecord.organisation_id == run.organisation_id,
+                                        RemovalRecord.voided_at.is_(None))
     if run.reporting_period_id is not None:
         rq = rq.filter(RemovalRecord.reporting_period_id == run.reporting_period_id)
     org_records = rq.all()
@@ -59,10 +63,14 @@ def removals_completeness(db: Session, run) -> dict:
         return {"assessable": True, "blockers": blockers, "warnings": warnings}
 
     lines = db.query(RunRemovalLine).filter(RunRemovalLine.run_id == run.id).all()
-    org_credit_serials = {(c.registry, c.serial_number) for c in
-                          db.query(CarbonCredit.registry, CarbonCredit.serial_number)
-                          .filter(CarbonCredit.organisation_id == run.organisation_id).all()
-                          if c.serial_number}
+    # The org's live credits by serial IDENTITY (credit_identity): 'PURO' and ' puro' are
+    # one registry, as the register itself compares them.
+    held = {}
+    for c in (db.query(CarbonCredit.id, CarbonCredit.registry_key, CarbonCredit.serial_key)
+              .filter(CarbonCredit.organisation_id == run.organisation_id,
+                      CarbonCredit.voided_at.is_(None), CarbonCredit.serial_key.isnot(None))
+              .order_by(CarbonCredit.id)):
+        held.setdefault((c.registry_key, c.serial_key), c.id)
 
     for ln in lines:
         d = parse_detail(ln.details)
@@ -75,16 +83,24 @@ def removals_completeness(db: Session, run) -> dict:
                 blockers.append(f"land-based removal (record {ln.removal_record_id}) is missing "
                                 f"{missing} — a land-based removal without monitoring and reversal "
                                 f"accounting is not reportable (GHGP LSRG Ch.7)")
-        # R4 — double count: the removed carbon must not ALSO be sold as a credit.
-        if d.get("attribute_retained") is False:
-            blockers.append(f"removal record {ln.removal_record_id} has attribute_retained=false — "
-                            f"the removed carbon was transferred/sold as a credit and cannot also "
-                            f"be counted in the inventory (double claim)")
-        reg, ser = d.get("credit_registry"), d.get("credit_serial_if_sold")
-        if ser and (reg, ser) in org_credit_serials:
-            blockers.append(f"removal record {ln.removal_record_id} carries a credit serial "
-                            f"({reg} {ser}) that matches a carbon credit held by this org — the "
-                            f"same tonne is claimed as both an inventory removal and a credit")
+        # R4 — double count: the removed carbon must not ALSO be sold as a credit. A serial
+        # it was sold under says it was sold, whatever the attribute_retained default says.
+        rid, reg, ser = (ln.removal_record_id, d.get("credit_registry"),
+                         d.get("credit_serial_if_sold"))
+        if recorded_as_sold(d.get("attribute_retained"), ser):
+            said = ("has attribute_retained=false" if d.get("attribute_retained") is False
+                    else f"records the credit serial it was sold under ({reg} {ser}), "
+                         f"whatever attribute_retained says")
+            blockers.append(f"removal record {rid} {said} — the removed carbon was "
+                            f"transferred/sold as a credit and cannot also be counted in the "
+                            f"inventory (double claim). If it was not sold, void it (POST "
+                            f"/removals/{rid}/void) and record it again")
+        match = held_credit(held, reg, ser)
+        if match is not None:
+            blockers.append(f"removal record {rid} carries a credit serial ({reg} {ser}) that "
+                            f"matches a carbon credit held by this org (credit id {match}) — "
+                            f"the same tonne is claimed as both an inventory removal and a "
+                            f"credit")
 
     # R5 — forgery: the live removals ledger was edited since the run froze it. The
     # fingerprint hashes attribute_retained + credit_serial too, so a POST-FILING SALE
@@ -116,6 +132,17 @@ def removals_completeness(db: Session, run) -> dict:
         if d.get("expected_durability_years") is None:
             warnings.append(f"removal record {ln.removal_record_id} has no expected_durability_years "
                             f"— durability tier is unstated")
+    # Records counted here that repeat one submission field for field: stored before a
+    # replayed POST /removals was refused, so the migration could not tell a copy from a
+    # second real removal and left both counted (6a0c3e1d9b42).
+    counted, repeats = {ln.removal_record_id for ln in lines}, {}
+    for r in org_records:
+        if r.id in counted:
+            repeats.setdefault(removal_hash_of(r), []).append(r.id)
+    for ids in (sorted(v) for v in repeats.values() if len(v) > 1):
+        warnings.append(f"removal records {', '.join(map(str, ids))} repeat one submission "
+                        f"field for field and each is counted: if a copy was entered by "
+                        f"mistake, void it (POST /removals/{ids[-1]}/void) and recompute")
 
     return {"assessable": True, "blockers": blockers, "warnings": sorted(set(warnings)),
             "has_removals": True,

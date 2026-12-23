@@ -129,6 +129,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         "blockers": blockers,
         "credits": [{
             "id": c.id, "registry": c.registry, "project_id": c.project_id,
+            "serial_number": c.serial_number,
             "vintage_year": c.vintage_year, "quantity_tco2e": c.quantity_tco2e,
             "credit_type": c.credit_type, "ccp_approved": c.ccp_approved,
             "vcmi_claim": c.vcmi_claim, "retirement_date": c.retirement_date,

@@ -1375,8 +1375,10 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         # occur WITHIN the boundary, so each is weighted by the SAME entity share the
         # emissions use (else net = consolidated emissions - gross removals mixes bases).
         from ..models import RemovalRecord, RunRemovalLine
+        # A VOIDED record was entered by mistake (POST /removals/{id}/void): in no run.
         rq = db.query(RemovalRecord).filter(
-            RemovalRecord.organisation_id == organisation_id)
+            RemovalRecord.organisation_id == organisation_id,
+            RemovalRecord.voided_at.is_(None))
         if reporting_period_id is not None:
             rq = rq.filter(RemovalRecord.reporting_period_id == reporting_period_id)
         rem = rq.order_by(RemovalRecord.id).all()

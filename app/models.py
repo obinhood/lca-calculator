@@ -1,7 +1,7 @@
 from typing import Optional
 
 from sqlalchemy import Column, Integer, String, Float, Date, ForeignKey, Boolean, Text, UniqueConstraint, CheckConstraint, Index, or_, text
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import relationship, validates
 from .database import Base
 
 class Organisation(Base):
@@ -745,10 +745,18 @@ class CarbonCredit(Base):
     __tablename__ = "carbon_credits"
     __table_args__ = (
         CheckConstraint("quantity_tco2e > 0", name="ck_credit_qty_pos"),
-        # A real registry serial is globally unique — the standard defence
-        # against a credit being double-held/double-retired (NULL serials, i.e.
-        # unserialised demo entries, are allowed to repeat under SQLite).
-        UniqueConstraint("registry", "serial_number", name="uq_credit_registry_serial"),
+        # A registry serial is globally unique — the standard defence against a credit
+        # being double-held/double-retired — compared as IDENTITY (registry_key,
+        # serial_key: services/credit_identity.py), so 'Puro' and 'puro ' are one
+        # registry, and only over the entries not voided: a voided entry holds no serial,
+        # so the credit's true holder can register it. NULL serials repeat freely here;
+        # a credit with no serial is identified by its submission hash instead.
+        Index("uq_credit_live_serial_key", "registry_key", "serial_key", unique=True,
+              sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
+        Index("uq_credit_live_submission", "organisation_id", "submission_hash",
+              unique=True, sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -764,6 +772,26 @@ class CarbonCredit(Base):
     retirement_date = Column(String, nullable=True)
     applied_to_run_id = Column(Integer, ForeignKey("calculation_runs.id"), nullable=True)
     created_at = Column(String)
+    # The registry and serial as identity compares them, kept by `_keep_identity`
+    # whenever either is set, whatever writes the row.
+    registry_key = Column(String, nullable=True)
+    serial_key = Column(String, nullable=True)
+    submission_hash = Column(String, nullable=True)   # a credit with no serial: its fields
+    # A void (POST /credits/{id}/void): the entry was a mistake. It counts toward no claim
+    # and holds no serial; a retirement stays recorded (`retired`), and the run it had
+    # been applied to is kept here, off `applied_to_run_id`.
+    voided_at = Column(String, nullable=True)
+    void_reason = Column(Text, nullable=True)
+    voided_actor = Column(String, nullable=True)
+    voided_actor_user_id = Column(Integer, nullable=True)
+    voided_applied_to_run_id = Column(Integer, nullable=True)
+
+    @validates("registry", "serial_number")
+    def _keep_identity(self, name, value):
+        from .services.credit_identity import identity_key
+        setattr(self, "registry_key" if name == "registry" else "serial_key",
+                identity_key(value))
+        return value
 
 
 class TaxonomyActivity(Base):
@@ -1187,6 +1215,11 @@ class RemovalRecord(Base):
                         name="ck_removal_category"),
         CheckConstraint("record_kind IN ('removal','reversal')", name="ck_removal_record_kind"),
         CheckConstraint("scope IN ('1','3')", name="ck_removal_scope"),
+        # One submission is one record (services/credit_identity.py), over the records
+        # not voided: a replayed POST is refused, and a voided record can be sent again.
+        Index("uq_removal_live_submission", "organisation_id", "submission_hash",
+              unique=True, sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -1215,6 +1248,13 @@ class RemovalRecord(Base):
     vintage_year = Column(Integer, nullable=True)
     as_of_date = Column(String, nullable=True)
     created_at = Column(String, nullable=True)
+    submission_hash = Column(String, nullable=True)
+    # A void (POST /removals/{id}/void): entered by mistake. The row stays, and no run
+    # counts it from then on; a run that froze it no longer matches the ledger (R5).
+    voided_at = Column(String, nullable=True)
+    void_reason = Column(Text, nullable=True)
+    voided_actor = Column(String, nullable=True)
+    voided_actor_user_id = Column(Integer, nullable=True)
 
 
 class RunRemovalLine(Base):
