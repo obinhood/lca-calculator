@@ -1062,7 +1062,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                 "judgement re-made since this run was computed.",
     }
 
-    return {
+    pack = {
         "pack": {
             "pack_version": PACK_VERSION,
             "run_id": run.id,
@@ -1107,3 +1107,14 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                 "works from; it is not an assurance opinion, and evidence_gaps names "
                 "what this platform cannot currently supply.",
     }
+    # A figure that is not finite (a run stored before services/finite.guard_run) is
+    # served as null, so it is stamped as null: an assuror re-derives each stamp from the
+    # body served. A pack with none is returned as built, its stamps exactly as before.
+    from .finite import sanitise
+    clean = sanitise(pack)
+    if clean is not pack:
+        clean["pack"]["content_hash"] = _content_hash(
+            clean["sections"], clean["evidence_gaps"], run.id)
+        clean["pack"]["current_state_hash"] = _current_state_hash(
+            clean["sections"], run.id, clean["current_state"])
+    return clean

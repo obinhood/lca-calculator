@@ -290,3 +290,36 @@ def test_a_finite_run_reads_as_before(fenv, monkeypatch):
     neutral = body(fenv.c.get("/reports/neutrality", headers=fenv.hdr))
     assert (neutral["residual_tco2e"], neutral["neutral"]) == (0.0125, False)
     assert not any("not a finite number" in b for b in neutral["blockers"])
+
+
+def _sha(pack, run_id, kind, extra_key):
+    """A stamp as the pack's hash_note says it is taken: SHA-256 over the pack version,
+    the run, the hashed sections and the block beside them, as served."""
+    import hashlib
+    keys = pack["pack"]["hashed_sections"][kind]
+    payload = {"v": pack["pack"]["pack_version"], "run": run_id,
+               "sections": {k: pack["sections"][k] for k in keys if k in pack["sections"]}}
+    if pack[extra_key] is not None:
+        payload[extra_key] = pack[extra_key]
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("litres", [5.0, 1e308])
+def test_the_evidence_pack_stamps_cover_the_body_they_are_served_in(fenv, monkeypatch,
+                                                                    litres):
+    """Over the 1e308 L run the stamps were taken over the inf figures, and the body was
+    served with them null: no assuror could re-derive content_hash from what they hold.
+    Each stamp now covers the body as served, over 5 L exactly as before."""
+    rid = _diesel_run(fenv, monkeypatch, litres)
+    got = fenv.c.get("/assurance/evidence_pack", headers=fenv.hdr, params={"run_id": rid})
+    assert got.status_code == 200, got.text[:300]
+    pack = got.json()
+    assert pack["pack"]["content_hash"] == _sha(pack, rid, "content_hash", "evidence_gaps")
+    assert pack["pack"]["current_state_hash"] == _sha(pack, rid, "current_state_hash",
+                                                      "current_state")
+    lost = pack.get("non_finite_figures")
+    if litres == 5.0:
+        assert lost is None
+    else:
+        assert lost["count"] >= 1 and _inf_tokens(got.text) == []
