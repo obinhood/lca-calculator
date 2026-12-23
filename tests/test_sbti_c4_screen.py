@@ -20,6 +20,7 @@ Figures from the factors below: gas 10,000 kWh x 0.184 = 1,840 kg (S1); waste
 car 100 km x 0.2 = 20 kg (S3, no category: the engine will not pick Cat 6 or Cat 7).
 """
 import json
+import re
 
 import pytest
 
@@ -139,3 +140,50 @@ def test_evidence_without_a_screen_result_is_not_a_clean_screen():
     assert "was not checked" in assess_ambition(
         0.21, 2025, 2030, "1.5C", scope_coverage="1+2",
         scope3_evidence=ev)["criteria"][-1]["reason"]
+
+
+def _late_waste(app_db, run, kg):
+    """A waste bill for the base period that arrives after the base run froze."""
+    from app.models import ActivityRecord, CalculationRun, EmissionFactor
+    s = app_db[1]()
+    org_id = s.get(CalculationRun, run).organisation_id
+    f = EmissionFactor(source="T", version="1", geography="GB", year=2024, category="waste",
+                       subcategory="", unit="kg", gwp_set="AR6", value=0.5)
+    s.add(f); s.commit(); s.refresh(f)
+    s.add(ActivityRecord(organisation_id=org_id, date="2025-09-01", category="waste",
+                         subcategory="", description="late bill", quantity=kg, unit="kg",
+                         geo="GB", factor_id=f.id))
+    s.commit(); s.close()
+
+
+def test_a_base_run_its_data_has_moved_on_from_leaves_c4_open(app_db):
+    """A late FY25 waste bill (10,000 kg x 0.5 = 5 t) arrives after the base run. The run
+    still reads 500 / 2,340 = 21.37% and C4 was met, while the base year's data now says
+    5,500 / 7,340 = 74.93%. Over a STALE base run C4 is undetermined and names the call
+    that settles it; the recomputed base run is the control."""
+    from tests.test_sbti_ambition_criteria import LIGHT
+    hdr, run = _org(app_db, "StaleC4", LIGHT)
+    tid = _target(app_db, hdr, run, target_year=2030, pct=0.21)
+    _late_waste(app_db, run, 10_000)
+    aa, crit = _assess(app_db, hdr, tid)
+    c4 = crit["scope3_coverage"]
+    assert c4["met"] is None, f"C4 judged on a share the base year's data contradicts: {c4}"
+    assert aa["meets_minimum"] is None, aa
+    assert c4["scope3_share_pct"] is None, c4
+    assert f"#{run}" in c4["reason"] and "STALE" in c4["reason"], c4["reason"]
+    row = next(t for t in app_db[0].get("/compliance/sbti", headers=hdr, params={
+        "target_id": tid}).json()["thresholds"] if t["metric"].startswith("Target ambition"))
+    assert row["status"] == "not_assessable", row
+    # Follow the remedy as printed: recompute the period, set the target on the new run.
+    m = re.search(r"POST /calculate/run with reporting_period_id=(\d+) and gwp_set=(AR\d)",
+                  c4["reason"])
+    assert m, c4["reason"]
+    r = app_db[0].post("/calculate/run", headers=hdr, params={
+        "reporting_period_id": int(m.group(1)), "gwp_set": m.group(2)})
+    assert r.status_code == 200, r.text
+    aa2, crit2 = _assess(app_db, hdr, _target(app_db, hdr, r.json()["run"]["id"],
+                                              target_year=2030, pct=0.21))
+    c4b = crit2["scope3_coverage"]
+    assert c4b["met"] is False, c4b
+    assert c4b["scope3_share_pct"] == pytest.approx(100 * 5_500 / 7_340, abs=HALF_4DP)
+    assert aa2["meets_minimum"] is False

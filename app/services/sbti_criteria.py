@@ -30,6 +30,8 @@ Criteria V5.3.1, "NT", and SBTi Corporate Net-Zero Standard Criteria V1.3.1, "NZ
                          same horizon that covers Scope 3 discharges it. Under 40% (or no
                          Scope 3 at all, long-term) is met only over a base-run Scope 3
                          screen the product's own gate (ghgp.scope3_completeness) passes.
+                         The share is read only from a base run that still matches its
+                         period's data: over a STALE one it is undetermined.
 
 The criteria print no annual rate. The 4.2%/yr (1.5°C) and 2.5%/yr (well-below 2°C)
 linear floors, and the 90% depth for a long-term target (the NZ fn 26 worked example),
@@ -257,7 +259,7 @@ def _scope3_coverage(scopes: Optional[set], ev: Optional[dict], long_term: bool)
     screen = (ev or {}).get("screen_blockers")
     extra = {"covered_by_targets": others, "scope3_share_pct": None,
              "scope3_screen_blockers": screen}
-    if ev is not None and not ev.get("scope_split_blockers"):
+    if ev is not None and not ev.get("scope_split_blockers") and not ev.get("base_run_currency"):
         s12, s3 = float(ev.get("scope12_kg") or 0.0), float(ev.get("scope3_kg") or 0.0)
         if s12 + s3 > 0:
             extra["scope3_share_pct"] = round(100.0 * s3 / (s12 + s3), 4)
@@ -276,6 +278,8 @@ def _scope3_coverage(scopes: Optional[set], ev: Optional[dict], long_term: bool)
                   "the base run's scope split is not a declaration ("
                   + "; ".join(ev["scope_split_blockers"]) + "), so its Scope 3 figure "
                   "cannot be read", **extra)
+    if ev.get("base_run_currency"):
+        return _c(cid, name, clause, None, ev["base_run_currency"], **extra)
     s12, s3 = float(ev.get("scope12_kg") or 0.0), float(ev.get("scope3_kg") or 0.0)
     open_bits = []
     if screen is None:
@@ -410,6 +414,27 @@ def _screen_blockers(db: Session, run) -> tuple:
     return kept, unattributed
 
 
+def _base_run_currency(db: Session, run) -> Optional[str]:
+    """None while the base run still matches its period's activity data, else why its
+    Scope 3 share cannot stand for the base year. A late bill for the base period moved
+    the share from 21.37% to 74.93% and C4 stayed met on the frozen figure. Read through
+    the staleness rule every renderer uses (reports.summary.coverage)."""
+    from ..reports.summary import coverage
+    cov = coverage(db, run)
+    if cov["staleness_assessable"] and not cov["stale"]:
+        return None
+    why = ("is STALE: activity data of its period changed after it was computed"
+           if cov["staleness_assessable"] else
+           "predates the current activity fingerprint, so whether its period's data "
+           "changed since it was computed cannot be checked")
+    period = (f"reporting_period_id={run.reporting_period_id} and "
+              if run.reporting_period_id else "")
+    return (f"the base run #{run.id} {why}, so its Scope 3 share is not shown to be the "
+            f"base year's. Recompute the base period (POST /calculate/run with {period}"
+            f"gwp_set={run.gwp_set or 'AR6'}) and set the target on the new run "
+            f"(POST /targets with base_run_id)")
+
+
 def scope3_evidence(db: Session, organisation_id: int, target, base_run) -> dict:
     """What the scope3_coverage criterion reads from the base run and the other targets."""
     from ..models import EmissionsTarget
@@ -421,6 +446,7 @@ def scope3_evidence(db: Session, organisation_id: int, target, base_run) -> dict
         EmissionsTarget.target_type.in_(horizon)).order_by(EmissionsTarget.id).all()
     screen, unattributed = _screen_blockers(db, base_run)
     return {
+        "base_run_currency": _base_run_currency(db, base_run),
         "scope12_kg": run_scoped_emissions_kg(db, base_run.id, "1+2"),
         "scope3_kg": run_scoped_emissions_kg(db, base_run.id, "3"),
         "screen_blockers": screen,
