@@ -228,13 +228,18 @@ def test_no_renderer_shows_the_band_without_the_disclosure(db):
     """Measured, not named: build EVERY exportable report for a chained run and find the
     band by its figure. Each payload that prints it must say what it leaves out. The
     builders that refuse here (no assessment or target id) are pinned, so a new one
-    that refuses is seen rather than silently skipped."""
+    that refuses is seen rather than silently skipped.
+
+    The years are the ones CBAM's and the EU Taxonomy's routes require: a builder reads
+    its inputs with its route's declaration, so it no longer invents them (it used to
+    default to these same two years)."""
     run = _run(db, chained=5, plain=3)
     band = str(_dq(db, run)["approx_ci95_high"])
     showing, refused = [], set()
     for key in sorted(BUILDERS):
         try:
-            r = build_report(db, run.organisation_id, key, {"run_id": str(run.id)})
+            r = build_report(db, run.organisation_id, key,
+                             {"run_id": str(run.id), "year": "2026", "reporting_year": "2025"})
         except (ValueError, KeyError):
             refused.add(key)
             continue
@@ -242,7 +247,7 @@ def test_no_renderer_shows_the_band_without_the_disclosure(db):
             showing.append(key)
             assert r["data_quality"]["crosswalk"]["status"] == "quantified", key
             assert _url(run) in _methodology(r), key
-    assert refused == {"lca", "sbti"}
+    assert refused == {"lca", "sbti", "epd", "rics", "pef"}
     assert sorted(showing) == sorted(COPIES_BLOCK)
 
 
