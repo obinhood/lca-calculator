@@ -2,8 +2,8 @@
 
 POST /demo/seed (services/demo_seed.py) loads a year of a fictional company's activity,
 one metered day with its certificates, and a Scope 3 screen. This module says what
-those rows ARE, so that the seed and the check in front of it read one definition of
-them.
+those rows ARE, so that the seed, the check in front of it and the hourly matcher read
+one definition of them.
 
 THE SAMPLE NEVER WRITES ONTO AN ORGANISATION'S OWN DATA. It used to load into any
 workspace: an organisation's own electricity and gas were enrolled under the sample's
@@ -24,7 +24,9 @@ NO OTHER TENANT CAN BLOCK IT. Its certificate references were DEMO-ORG<id>-GC-<h
 which any tenant could register for an organisation id not yet used, and that
 organisation's sample was then refused. They are now drawn at random
 (`new_certificate_refs`), and a load finds the certificates it holds by what they are,
-never by recomputing a reference.
+never by recomputing a reference. Its grid intensities are reference rows every
+tenant's matcher reads, so they price only the sample's own load
+(`sample_load_buckets`).
 """
 import re
 import secrets
@@ -233,6 +235,14 @@ def is_sample_load(r) -> bool:
             and r.source_ref is None and r.estimated_kwh is None)
 
 
+def is_sample_grid_row(r) -> bool:
+    """One of the sample day's grid intensities, exactly as the seed writes them."""
+    return (r.source == GRID_SOURCE and r.version == GRID_VERSION
+            and r.grid_region == DEMO_REGION and r.hour_start in _HOUR_OF
+            and r.kg_co2e_per_kwh_average == AVERAGE
+            and r.kg_co2e_per_kwh_residual == RESIDUAL)
+
+
 def is_sample_declaration(d: Scope3CategoryDeclaration, period_id) -> bool:
     """One of the sample's Scope 3 screen: the engine's, in the sample's year, or one
     the seed wrote before it stamped an actor (NULL, which no declaration written
@@ -241,6 +251,34 @@ def is_sample_declaration(d: Scope3CategoryDeclaration, period_id) -> bool:
             and d.declared_actor in ("engine", None)
             and d.declared_by == SAMPLE_DECLARED_BY
             and d.screened_at == SAMPLE_SCREENED_AT)
+
+
+def sample_load_buckets(db: Session, organisation_id: int, start, end) -> set:
+    """{(hour, region)} in [start, end) where this organisation has load and every row
+    of it is the sample's: the only buckets the sample's grid intensities may price.
+
+    hourly_grid_intensities has no tenant column, so the sample's rates were read for
+    every tenant: another organisation's own GB load on the sample's day was priced at
+    them and its total published. Bucketed as the matcher buckets load
+    (hourly_inputs._load_by_hour). An organisation that holds none of the sample's rows
+    answers from one query.
+    """
+    from .hourly_inputs import _region
+    from .hourly_time import _hour_key, _parse_hour
+    if not any(is_sample_load(r) for r in db.query(HourlyLoad).filter(
+            HourlyLoad.organisation_id == organisation_id,
+            HourlyLoad.metering_point == SAMPLE_METER,
+            HourlyLoad.source_file == SAMPLE_SOURCE_FILE,
+            HourlyLoad.source_format.is_(None)).all()):
+        return set()
+    only = {}
+    for r in db.query(HourlyLoad).filter(HourlyLoad.organisation_id == organisation_id):
+        dt = _parse_hour(r.hour_start)
+        if dt is None or not (start <= dt < end):
+            continue
+        bucket = (_hour_key(dt), _region(r.grid_region))
+        only[bucket] = only.get(bucket, True) and is_sample_load(r)
+    return {b for b, sample in only.items() if sample}
 
 
 # --- what a workspace holds of its own ------------------------------------------------------

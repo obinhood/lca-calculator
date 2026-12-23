@@ -6,7 +6,8 @@ activity the organisation dated inside it, so no screen of the sample's can be k
 the organisation's own figures: the sample loads only into a workspace that holds
 nothing of its own, and refuses any other with a 409 that names what it holds, writing
 nothing. Its series are real series, one per site and fuel. And no other tenant can
-block it: its certificate references cannot be predicted.
+block it: its certificate references cannot be predicted, and its grid intensities
+price only its own load.
 """
 import shutil
 import sqlite3
@@ -425,3 +426,71 @@ def test_the_answer_reconciles_with_what_was_stored(shared):
     report = client.get("/reports/hourly_scope2", headers=hdr,
                         params={"reporting_period_id": fy}).json()
     assert report["cfe"]["total_load_kwh"] == load
+
+
+# --- the sample's grid intensities price only the sample ----------------------------------
+
+def _june_15(client, hdr):
+    p = client.post("/reporting_periods", headers=hdr, params={
+        "label": "15 June", "start_date": "2025-06-15", "end_date": "2025-06-15"})
+    assert p.status_code == 200, p.text
+    return p.json()["id"]
+
+
+def _report(client, hdr, period_id):
+    return client.get("/reports/hourly_scope2", headers=hdr, params={
+        "reporting_period_id": period_id}).json()
+
+
+def test_another_organisations_load_is_not_priced_by_the_samples_grid(shared):
+    """The sample's grid intensities (source DEMO, GB, 15 June 2025) are reference rows
+    every tenant's report reads: Bravo's own GB load on that day was priced at the
+    sample's residual rate, and its report published a total, 74.4 kg."""
+    client, path = shared
+    _alpha_id, alpha = _org(client, "Alpha")
+    seeded = client.post("/demo/seed", headers=alpha)
+    assert seeded.status_code == 200, seeded.text[:400]
+    _bravo_id, bravo = _org(client, "Bravo")
+    assert _own_load(client, bravo).status_code == 200
+    em = _report(client, bravo, _june_15(client, bravo))["emissions"]
+    assert em["hourly_market_based_kg_co2e"] is None
+    assert (em["unpriced_kwh"], em["unpriced_hours"]) == (240.0, 24)
+    assert em["hours_with_load_data"]["unmatched_at_residual_kg_co2e"] == 0.0
+    assert any(g.startswith("GB (") and "sample" in g for g in em["residual_gaps"]), \
+        em["residual_gaps"]
+    # The sample's own day is still priced by them.
+    fy = seeded.json()["also_seeded"]["reporting_period"]["id"]
+    alpha_report = _report(client, alpha, fy)["emissions"]
+    assert alpha_report["unpriced_kwh"] == 0.0
+    assert alpha_report["hours_with_load_data"]["unmatched_at_residual_kg_co2e"] > 0
+
+
+def test_a_grid_rate_that_is_not_the_samples_prices_that_load(shared, monkeypatch):
+    """The control varies the cause, the rate's source: an operator's GB rates for the
+    day price Bravo's load, where the sample's did not."""
+    import os
+    client, path = shared
+    assert client.post("/demo/seed", headers=_org(client, "Alpha")[1]).status_code == 200
+    _bravo_id, bravo = _org(client, "Bravo")
+    assert _own_load(client, bravo).status_code == 200
+    monkeypatch.setitem(os.environ, "ADMIN_API_KEY", "operator-test-key")
+    for hour in _DAY:
+        made = client.post("/reference/hourly_grid_intensity", headers={
+            "X-Admin-Key": "operator-test-key"}, params={
+            "grid_region": "GB", "hour_start": hour, "kg_co2e_per_kwh_average": 0.2,
+            "kg_co2e_per_kwh_residual": 0.4, "source": "OPERATOR", "version": "1"})
+        assert made.status_code == 200, made.text
+    em = _report(client, bravo, _june_15(client, bravo))["emissions"]
+    assert em["unpriced_kwh"] == 0.0
+    assert em["hours_with_load_data"]["unmatched_at_residual_kg_co2e"] == pytest.approx(96.0)
+
+
+def test_the_samples_grid_never_prices_load_of_the_organisations_own(shared):
+    """Inside a workspace that holds the sample too: an hour in which its own meter has
+    load beside the sample's is not priced by the sample's rates."""
+    client, path = shared
+    _org_id, hdr = _org(client, "Alpha")
+    assert client.post("/demo/seed", headers=hdr).status_code == 200
+    assert _own_load(client, hdr, point="Plant").status_code == 200
+    em = _report(client, hdr, _june_15(client, hdr))["emissions"]
+    assert em["unpriced_hours"] == 24 and em["hourly_market_based_kg_co2e"] is None, em

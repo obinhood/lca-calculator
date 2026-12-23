@@ -145,11 +145,13 @@ def _seed_grid_hours(db: Session) -> None:
     """The demo day's grid intensity, where none is stored.
 
     Reference data every organisation shares, unique per (region, hour, source,
-    version). Two organisations seeding a fresh database at once can both read an hour as
-    missing (on Postgres, under READ COMMITTED; SQLite has one writer at a time), and the
-    second's insert collides with the first's. Under a savepoint that collision undoes
-    only these rows, and the hours are read again: what the other seed stored is the same
-    demo figure. An hour still missing after that is not that race, and the error stands.
+    version), and read by every tenant's matcher: it prices only the sample's own load
+    (demo_sample.sample_load_buckets). Two organisations seeding a fresh database at
+    once can both read an hour as missing (on Postgres, under READ COMMITTED; SQLite has
+    one writer at a time), and the second's insert collides with the first's. Under a
+    savepoint that collision undoes only these rows, and the hours are read again: what
+    the other seed stored is the same demo figure. An hour still missing after that is
+    not that race, and the error stands.
     """
     missing = _grid_hours_missing(db, range(24))
     if not missing:

@@ -151,7 +151,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
 
     certs, cert_exclusions, unplaced = _certificates_by_hour(
         db, organisation_id, period_id, start, end)
-    intensity, intensity_unusable = _intensities(db, start, end)
+    intensity, intensity_unusable = _intensities(db, start, end, organisation_id)
     links = deliverable_regions(db, organisation_id)
     load_regions = {r for (_, r) in loads}
 
@@ -267,6 +267,9 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                             {"hour": hour, "grid_region": r, "stored_as": pieces})
                     residual_missing_regions.add(
                         f"{r} (intensity stored for parts of an hour)" if pieces
+                        else f"{r} (only the sample data's rate, which prices only the "
+                             f"sample's own load)"
+                        if (hour, r) in intensity_unusable["sample_only"]
                         else f"{r} (no intensity row)" if info is None
                         else f"{r} (no residual rate)")
                 else:
