@@ -186,6 +186,29 @@ def test_the_control_with_nothing_racing_releases_once(live):
     assert [e[0] for e in _journal(live, aid)] == ["unmapped"]
 
 
+def test_a_release_journals_the_status_a_line_had_when_it_was_released(live):
+    """A write that changes only the line's status between the release's read and its own
+    write (a direct write: every API path that binds now refuses a withdrawn factor). The
+    release does not take the line on a status it did not read: the run's last look finds
+    the line priced, the next attempt releases it, and the journal's from_status is the
+    status the line then had, not the one first read."""
+    a, fa = _materialised(live)
+    _import(live, _correction(a))
+    aid, _ = _purchase(live)
+    _left_bound(live, aid, fa)                      # (fa, "overridden")
+
+    def approved_meanwhile():
+        with live["Session"]() as db:
+            db.get(ActivityRecord, aid).mapping_status = "approved"
+            db.commit()
+
+    with before_first(live["engine"], "UPDATE ACTIVITIES", approved_meanwhile) as fired:
+        run = _post(live, "/calculate/run")
+    assert fired, "the release never wrote"
+    assert run.status_code == 200 and _priced_by_supplier(run.json()) is None, run.text
+    assert _journal(live, aid) == [("unmapped", fa, None, "approved", "engine")]
+
+
 # --- a person's binding that loses the race to the correction ------------------------------
 
 def _upload(live, line):
