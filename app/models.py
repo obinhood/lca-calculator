@@ -132,8 +132,9 @@ class User(Base):
                              index=True)
     email = Column(String, nullable=False)
     name = Column(String, nullable=True)
-    # owner  — may manage users and tokens, and delete the tenant
-    # admin  — may manage users and tokens
+    # owner  — may manage users and tokens, delete the tenant, take or kill its key, and
+    #          act on owners and their tokens (`main.Principal.may_act_as_owner`)
+    # admin  — may manage users and tokens, other than owners and owners' tokens
     # member — may read and write inventory data
     # auditor— may READ only; never writes, whatever the token says
     role = Column(String, nullable=False, default="member")

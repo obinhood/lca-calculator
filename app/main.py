@@ -227,10 +227,36 @@ class Principal:
 
     @property
     def may_administer(self) -> bool:
-        """Manage users and tokens. Needs BOTH an admin scope and an owner/admin role."""
+        """Manage users and tokens (`require_tenant_admin`). Needs an admin scope, and,
+        when the credential belongs to a named user, an owner or admin role.
+
+        A credential with NO user has no role to consult, so its scope alone decides: the
+        organisation key, and a user-less admin-scope token issued to a firm or a machine
+        integration (a CI job, a consultancy), both administer the tenant. That is
+        deliberate, so no existing integration loses a capability. Such a token is still
+        never the tenant's OWNER: see `may_act_as_owner`.
+        """
         if self.user is not None and self.user.role not in ("owner", "admin"):
             return False
         return self.scopes == "admin"
+
+    @property
+    def may_act_as_owner(self) -> bool:
+        """Act as the tenant's owner (`require_tenant_owner`): delete the tenant, rotate
+        or revoke its key, and create, change, lock out or impersonate an owner.
+
+        Two credentials, and nothing else. A user whose ROLE is owner, holding an
+        ADMIN-scope token. And the organisation key: the tenant's root credential, which
+        creates the first owner and which the engagement reader has always called
+        "X-API-Key (owner)". Not an admin: `models.User` reserves deleting the tenant to
+        the owner, and an admin who could create an owner, mint its token, or suspend the
+        real one could take the tenant. Not a user-less token, whatever its scope: it has
+        no role to be an owner by.
+        """
+        if self.source == "org_key":
+            return True
+        return (self.user is not None and self.user.role == "owner"
+                and self.scopes == "admin")
 
     @property
     def actor(self) -> str:
@@ -352,10 +378,11 @@ def current_org(request: Request,
 def require_tenant_admin(principal: Principal = Depends(current_principal)) -> Principal:
     """For tenant administration: an owner or admin, not merely a write credential.
 
-    It guards users and tokens, the organisation key, assurance access grants, PACT
-    partners with their delivery endpoints and outbox, retention and deletion. Its 403
-    says so in short; it used to say "managing users and tokens", which was wrong on
-    every other route it guards.
+    It guards users and tokens, assurance access grants, PACT partners with their
+    delivery endpoints and outbox, and retention. Its 403 says so in short; it used to
+    say "managing users and tokens", which was wrong on every other route it guards. What
+    only the OWNER may do (the organisation key, deletion, and any act on an owner or an
+    owner's token) is `require_tenant_owner`'s.
 
     Distinct from `require_admin`, which is the PLATFORM operator's credential for global
     reference data. This one is about authority inside one tenant.
@@ -371,8 +398,35 @@ def require_tenant_admin(principal: Principal = Depends(current_principal)) -> P
     if not principal.may_administer:
         raise HTTPException(
             status_code=403,
-            detail="tenant administration (users, tokens, keys, access grants, PACT "
-                   "partners, retention, deletion) requires an owner or admin credential")
+            detail="tenant administration (users, tokens, access grants, PACT partners, "
+                   "retention) requires an owner or admin credential")
+    return principal
+
+
+def _refuse_unless_owner(principal: Principal, action: str) -> None:
+    """403 unless `principal.may_act_as_owner`, naming the action refused."""
+    if not principal.may_act_as_owner:
+        raise HTTPException(
+            status_code=403,
+            detail=(f"{action} is reserved to the tenant's owner: an owner's admin-scope "
+                    "token, or the organisation key. An admin, or a token with no user, "
+                    "may manage every other user and token."))
+
+
+def require_tenant_owner(principal: Principal = Depends(current_principal)) -> Principal:
+    """For what only the tenant's OWNER may do (`Principal.may_act_as_owner`).
+
+    `models.User` reserves deleting the tenant to the owner, and the route said so, while
+    `require_tenant_admin` admitted an admin too: an admin deleted the tenant, and could
+    take it instead by creating an owner, minting that owner a token, suspending the real
+    owner and rotating the organisation key. So this guards the routes that act on the
+    tenant as a whole (deletion, and rotating or revoking the organisation key, which
+    hands over or kills the tenant's root credential). The routes that act on one user
+    or token stay `require_tenant_admin` and refuse in the handler only when the user,
+    or the token's holder, is an owner (`_refuse_unless_owner`).
+    """
+    _refuse_unless_owner(principal, "deleting the organisation, or rotating or revoking "
+                                    "its key,")
     return principal
 
 
@@ -727,18 +781,21 @@ def register_organisation(name: str = Query(...), sector: Optional[str] = None,
 
 
 @app.post("/organisations/rotate_key")
-def rotate_api_key(principal: "Principal" = Depends(require_tenant_admin),
+def rotate_api_key(principal: "Principal" = Depends(require_tenant_owner),
                    db: Session = Depends(get_db)):
     """Rotate the calling org's API key. The old key stops working immediately;
     the new key is returned ONCE.
 
-    TENANT ADMIN, NOT MERELY WRITE. This endpoint RETURNS the organisation key, and
+    THE OWNER, NOT MERELY AN ADMIN. This endpoint RETURNS the organisation key, and
     `_resolve_principal` resolves that key to `Principal(org, None, "admin", "org_key")`
-    — scopes 'admin', `may_administer` True. Gated on `current_org` it was a complete
+    — scopes 'admin', `may_act_as_owner` True. Gated on `current_org` it was a complete
     privilege escalation: a member-role write token was refused POST /users with 403,
     called this, was handed the org key, and created users with it. Reproduced before
     this fix, and pinned by `test_identity.py::
-    test_a_write_token_cannot_obtain_the_organisation_key`.
+    test_a_write_token_cannot_obtain_the_organisation_key`. Gated on
+    `require_tenant_admin` it was the same escalation one rung up: an admin was handed
+    the owner's credential, and cut off an owner who held the old key
+    (`test_owner_only_actions.py`).
 
     ROTATION REPLACES THE ORG KEY AND NOTHING ELSE. Scoped API tokens, the assuror's
     engagement token and PACT partner credentials all keep working across a rotation.
@@ -761,11 +818,15 @@ def rotate_api_key(principal: "Principal" = Depends(require_tenant_admin),
 
 @app.post("/organisations/revoke_key")
 def revoke_api_key(confirm_org_name: str = Query(...),
-                   principal: "Principal" = Depends(require_tenant_admin),
+                   principal: "Principal" = Depends(require_tenant_owner),
                    db: Session = Depends(get_db)):
     """Revoke the calling org's API key (self-service kill switch). Requires the
     org name as confirmation; the org's data is retained but its key is disabled
-    until an admin re-issues one via rotate on a restored key.
+    until an operator restores it and the owner re-issues one via rotate.
+
+    THE OWNER, NOT MERELY AN ADMIN. This locks out every credential of the tenant, the
+    owner's included, and the tenant cannot undo it. An admin may not suspend an owner,
+    so an admin may not suspend everyone at once either.
 
     EVERY CREDENTIAL THE TENANT ISSUED STOPS, not only the org key: every scoped API
     token, the assuror's engagement token, and every PACT partner's client credentials
@@ -776,7 +837,7 @@ def revoke_api_key(confirm_org_name: str = Query(...),
     It is a SUSPENSION: nothing is deleted, and each credential checks the flag when it
     is used. An operator who clears the flag brings back every credential that is still
     otherwise valid. The tenant cannot clear it itself, because `rotate_key` needs a
-    live admin credential.
+    live owner credential.
     """
     org = principal.org
     if confirm_org_name != org.name:
@@ -817,6 +878,9 @@ def create_user(body: UserBody,
     never be used again. The org key is deliberately not disabled by doing so — a machine
     integration that predates tokens keeps working, and a tenant that locks itself out of
     its own key has no recovery path.
+
+    Only the owner creates an OWNER (`Principal.may_act_as_owner`). An admin who could,
+    could mint that owner a token and then hold everything the owner holds.
     """
     from .models import User as _User
     from .services.calc import _utcnow_iso
@@ -826,6 +890,8 @@ def create_user(body: UserBody,
     if role not in _ROLES:
         raise HTTPException(status_code=400,
                             detail=f"role must be one of {', '.join(_ROLES)}")
+    if role == "owner":
+        _refuse_unless_owner(principal, "creating an owner")
     email = email.strip().lower()
     if "@" not in email or email.startswith("@") or email.endswith("@"):
         raise HTTPException(status_code=400, detail="email is not an address")
@@ -860,6 +926,10 @@ def set_user_status(user_id: int, status: str = Query(...),
     refuses a token whose user is not active. That is the window revocation exists to
     close, and `services/pact_host.py` records the same lesson — a bearer token already
     issued would otherwise stay valid until it expired.
+
+    Only the owner changes an OWNER's status, either way. An admin who could suspend the
+    owner could lock the tenant's owner out of it; the last-owner guard below did not
+    stop that, because an admin could first create a second owner of its own.
     """
     from .models import User as _User
     from .services.calc import _utcnow_iso
@@ -871,6 +941,8 @@ def set_user_status(user_id: int, status: str = Query(...),
     # an existence oracle over the table — same shape as the factor override route.
     if u is None:
         raise HTTPException(status_code=404, detail="no such user")
+    if u.role == "owner":
+        _refuse_unless_owner(principal, "changing an owner's status")
     if u.role == "owner" and status == "suspended":
         others = db.query(_User).filter(
             _User.organisation_id == principal.org.id, _User.role == "owner",
@@ -914,6 +986,9 @@ def issue_token(label: str = Query(..., max_length=200),
 
     `expires_in_days` has no "never" value on purpose. The schema column is NOT NULL and
     carries no sentinel, so an unexpiring credential cannot be expressed at all.
+
+    Only the owner issues a token to an OWNER: whoever mints it holds its secret, and can
+    act as the owner with it.
     """
     from .models import ApiToken, User as _User
     from .services.calc import _utcnow_iso
@@ -927,6 +1002,8 @@ def issue_token(label: str = Query(..., max_length=200),
                                       _User.organisation_id == principal.org.id).first()
         if user is None:
             raise HTTPException(status_code=404, detail="no such user")
+        if user.role == "owner":
+            _refuse_unless_owner(principal, "issuing a token to an owner")
         if user.status != "active":
             raise HTTPException(status_code=409,
                                 detail="cannot issue a token to a suspended user")
@@ -973,14 +1050,19 @@ def revoke_token(token_id: int,
     Recorded rather than deleted, so the audit trail can still say which credential acted
     before it was revoked. `_resolve_principal` checks `revoked_at` before anything else,
     so the kill is immediate and does not wait for the expiry window.
+
+    Only the owner revokes an OWNER's token, which would otherwise lock the owner out.
     """
-    from .models import ApiToken
+    from .models import ApiToken, User as _User
     from .services.calc import _utcnow_iso
     tok = db.query(ApiToken).filter(
         ApiToken.id == token_id,
         ApiToken.organisation_id == principal.org.id).first()
     if tok is None:
         raise HTTPException(status_code=404, detail="no such token")
+    holder = db.get(_User, tok.user_id) if tok.user_id is not None else None
+    if holder is not None and holder.role == "owner":
+        _refuse_unless_owner(principal, "revoking an owner's token")
     already = tok.revoked_at is not None
     if not already:
         tok.revoked_at = _utcnow_iso()
@@ -996,10 +1078,11 @@ def who_am_i(principal: "Principal" = Depends(current_principal)):
 
     A READ, so any valid credential may ask, read-only included. Before this a client
     could learn whether it may write only by writing and reading the refusal. Every
-    answer is the `Principal`'s own: `may_write`, `may_administer` and `actor` are the
-    properties the write gate (`current_principal`), the admin gate
-    (`require_tenant_admin`) and attribution (`attribution.actor_fields`) read, so this
-    cannot disagree with what the next request is allowed to do.
+    answer is the `Principal`'s own: `may_write`, `may_administer`, `may_act_as_owner`
+    and `actor` are the properties the write gate (`current_principal`), the admin gate
+    (`require_tenant_admin`), the owner gate (`require_tenant_owner`) and attribution
+    (`attribution.actor_fields`) read, so this cannot disagree with what the next request
+    is allowed to do.
 
     Names no other credential and returns no secret: the token's id, not its value.
     """
@@ -1012,6 +1095,7 @@ def who_am_i(principal: "Principal" = Depends(current_principal)):
         "scopes": principal.scopes,
         "may_write": principal.may_write,
         "may_administer": principal.may_administer,
+        "may_act_as_owner": principal.may_act_as_owner,
         "actor": principal.actor,
     }
 
@@ -6163,7 +6247,7 @@ def export_own_data(principal: "Principal" = Depends(current_principal),
 @app.delete("/organisations/self")
 def delete_own_organisation(confirm_org_name: str = Query(...),
                             confirm_irreversible: bool = Query(False),
-                            principal: "Principal" = Depends(require_tenant_admin),
+                            principal: "Principal" = Depends(require_tenant_owner),
                             db: Session = Depends(get_db)):
     """Delete this organisation and EVERYTHING belonging to it. IRREVERSIBLE.
 
@@ -6181,11 +6265,13 @@ def delete_own_organisation(confirm_org_name: str = Query(...),
     re-counted afterwards and `verified_no_orphans` reports the result, so a caller is
     never told "deleted" over rows that survived.
 
-    TENANT ADMIN, NOT MERELY WRITE. Gated on `current_org` this was reachable by any
-    write-scope token, including a `member` one — while the role contract in
+    THE OWNER, NOT MERELY WRITE OR ADMIN. Gated on `current_org` this was reachable by
+    any write-scope token, including a `member` one — while the role contract in
     `models.User` reserves tenant deletion to an owner and promises a member only "read
     and write inventory data". A member could not add a user and could delete the
-    organisation.
+    organisation. Moved to `require_tenant_admin`, it was still reachable by an admin and
+    by a user-less admin-scope token; `require_tenant_owner` admits the owner's
+    admin-scope token and the organisation key only.
     """
     org = principal.org
     if confirm_org_name != org.name:
