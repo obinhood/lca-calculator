@@ -22,6 +22,7 @@ from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
     CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
+    CrosswalkRegistrationBody,
     Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
@@ -30,12 +31,12 @@ from .services import applicability
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
-from .services.calc import compute_co2e, ReportingPeriodError, _parse_iso_date
+from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
 )
-from .reports.summary import summary
+from .reports.summary import RunNotFound, summary
 from .reports.secr import secr_report
 from .reports.sb253 import sb253_report
 from .reports.esrs_e1 import esrs_e1_report
@@ -123,6 +124,27 @@ def get_db():
         db.close()
 
 
+# Every handler is a plain `def`, which Starlette runs in a worker thread. An `async def`
+# handler runs ON the event loop, so its Session queries, pandas and JSON parsing held up
+# every other request on the worker: a 40,000-row upload stalled an unrelated GET for 27 s.
+# A handler that needs the raw body takes it from one of these instead, which only AWAIT
+# the request (tests/test_handlers_off_event_loop.py pins both rules).
+async def _request_body(request: Request) -> bytes:
+    """The raw request body, read on the loop so the handler can be a plain `def`.
+
+    Listed AFTER the credential in a handler's signature, it is read only once the
+    credential has been checked (`_narrative_body`)."""
+    return await request.body()
+
+
+async def _request_form(request: Request) -> dict:
+    """The submitted form fields, or {} when the body is not a readable form."""
+    try:
+        return dict(await request.form())
+    except Exception:
+        return {}
+
+
 def _hash_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -139,6 +161,44 @@ def _require_body(body, *fields: str):
             status_code=422,
             detail="a JSON request body is required, carrying: " + ", ".join(fields))
     return body
+
+
+def _narrative_body(request: Request, raw: bytes, model):
+    """`raw` (from `_request_body`) validated as `model`, or None when no body was sent.
+
+    A body FastAPI parses itself is decoded before any dependency runs, so a malformed
+    one was a 422 to a caller with no credential, or one that may not write, instead of
+    401 or 403. A handler that takes its body this way checks the credential first.
+    Refusals keep FastAPI's: 422 naming the body, and the same content types."""
+    from pydantic import ValidationError
+    if not raw:
+        return None
+    ctype = (request.headers.get("content-type") or "application/json").split(";")[0]
+    ctype, problem = ctype.strip().lower(), None
+    if ctype != "application/json" and not (ctype.startswith("application/")
+                                            and ctype.endswith("+json")):
+        problem = "the body must be JSON, sent as Content-Type: application/json"
+    else:
+        try:
+            data = _json.loads(raw)
+        except ValueError as exc:
+            problem = f"JSON decode error: {exc}"
+    if problem:
+        raise RequestValidationError([{"type": "json_invalid", "loc": ("body",),
+                                       "msg": problem}])
+    if data is None:
+        return None
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])}
+                                      for e in exc.errors(include_url=False)])
+
+
+def _documented_body(model) -> dict:
+    """`openapi_extra` for a route that reads `model` through `_narrative_body`."""
+    return {"requestBody": {"content": {"application/json": {
+        "schema": model.model_json_schema()}}}}
 
 
 def _reject_narrative_query_params(request: Request, *names: str) -> None:
@@ -483,6 +543,16 @@ async def _on_http_exception(request: Request, exc: StarletteHTTPException):
     return JSONResponse(_error_body(exc.status_code, message, context=context),
                         status_code=exc.status_code,
                         headers=getattr(exc, "headers", None))
+
+
+@app.exception_handler(RunNotFound)
+async def _on_run_not_found(request: Request, exc: RunNotFound):
+    # Raised by the shared run resolver behind every report that takes a `run_id`, so
+    # each of them answers another tenant's run — and one that exists nowhere — with the
+    # one 404 `/runs/{id}/lineage` gives, instead of a 200 saying no run exists.
+    return await _on_http_exception(
+        request, StarletteHTTPException(status_code=404,
+                                        detail="run not found for this organisation"))
 
 
 @app.get("/healthz")
@@ -1017,9 +1087,9 @@ def who_am_i(principal: "Principal" = Depends(current_principal)):
 
 
 @app.post("/activities/upload_csv")
-async def upload_activities(file: UploadFile = File(...),
-                            principal: "Principal" = Depends(current_principal),
-                            db: Session = Depends(get_db)):
+def upload_activities(file: UploadFile = File(...),
+                      principal: "Principal" = Depends(current_principal),
+                      db: Session = Depends(get_db)):
     """Upload activity data. CSV: date,category,subcategory,description,quantity,unit,geo
     [,coverage_start,coverage_end].
 
@@ -1038,7 +1108,8 @@ async def upload_activities(file: UploadFile = File(...),
     breaks them is never stored without its window: the file is refused (400), nothing
     in it is stored, and `error.context.refusals` names each such row and why.
 
-    The same file uploaded twice is refused (409). Rows uploaded before windows were
+    The same file uploaded twice is refused (409), also when the two are in flight at
+    once: one stores the file and the other is refused. Rows uploaded before windows were
     read were stored without theirs; declare one with POST /activities/coverage_window,
     which takes `activity_ids` to give each row its own.
 
@@ -1046,10 +1117,11 @@ async def upload_activities(file: UploadFile = File(...),
     the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
     exactly as POST /activities/coverage_window would.
     """
+    from .database import lock_organisation
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
-    content = await file.read()
+    content = file.file.read()
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
@@ -1065,11 +1137,16 @@ async def upload_activities(file: UploadFile = File(...),
     # Idempotency: an identical file already ingested for this org would silently
     # double-count every activity in it on a retry/double-click.
     upload_hash = hashlib.sha256(content).hexdigest()
-    if db.query(ActivityRecord).filter(
-            ActivityRecord.organisation_id == org.id,
-            ActivityRecord.upload_hash == upload_hash).first():
-        raise HTTPException(status_code=409,
-                            detail="this exact file was already uploaded for this organisation")
+
+    def _refuse_if_already_uploaded():
+        if db.query(ActivityRecord).filter(
+                ActivityRecord.organisation_id == org.id,
+                ActivityRecord.upload_hash == upload_hash).first():
+            db.rollback()
+            raise HTTPException(status_code=409,
+                                detail="this exact file was already uploaded for this organisation")
+
+    _refuse_if_already_uploaded()      # a plain retry is refused before any row is built
 
     recs = []
     who, now = actor_fields(principal), _utcnow_iso()
@@ -1094,6 +1171,13 @@ async def upload_activities(file: UploadFile = File(...),
         ))
         if recs[-1].coverage_start and recs[-1].coverage_end:
             stamp_declaration(recs[-1], "coverage_window", who, now)
+    # The check and the insert are one step only under the organisation's lock. A
+    # double-click or a client retry has two identical uploads in flight at once, and
+    # each passed the check before either committed: the file was stored twice, on two
+    # workers and, once this handler left the event loop, on one. The second to take the
+    # lock waits for the first to commit, then finds its rows.
+    lock_organisation(db, org.id)
+    _refuse_if_already_uploaded()
     db.add_all(recs); db.commit()
 
     # Mapping policy (Gap 6): exact matches bind automatically; coarser matches
@@ -1101,11 +1185,13 @@ async def upload_activities(file: UploadFile = File(...),
     # needs_review rows are RE-proposed so a later, better catalog entry (e.g. a
     # new exact factor) upgrades or refreshes stale suggestions.
     statuses = {"auto": 0, "needs_review": 0, "unmapped": 0}
+    from .services.pact_withdrawal import reproposable
     try:
         for a in db.query(ActivityRecord).filter(
                 ActivityRecord.organisation_id == org.id,
                 ActivityRecord.factor_id.is_(None),
-                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None])).all():
+                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None]),
+                reproposable()).all():
             statuses[auto_map_activity(db, a)] += 1
         db.commit()
     except Exception:
@@ -1182,56 +1268,16 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
 
     Relies on the demo emission-factor catalog (seeded at startup by scripts.init_db); the
     auto-mapper binds each activity to a factor exactly as an upload would.
+
+    All or nothing, in one transaction (services/demo_seed.load_sample_data): a step that
+    fails leaves the organisation with none of the sample and no run from it, and the
+    answer names the step (500), or the certificate another organisation holds (409).
     """
-    existing = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == org.id).count()
-    seeded = 0
-    if existing == 0:
-        recs = [ActivityRecord(
-            organisation_id=org.id, date=d, category=cat, subcategory=sub, description=desc,
-            quantity=float(qty), unit=unit, geo=geo, source_file="demo",
-            upload_hash="demo_seed", provenance="process")
-            for (d, cat, sub, desc, qty, unit, geo) in _DEMO_ACTIVITIES]
-        db.add_all(recs); db.commit()
-        seeded = len(recs)
-        try:
-            for a in db.query(ActivityRecord).filter(
-                    ActivityRecord.organisation_id == org.id,
-                    ActivityRecord.factor_id.is_(None),
-                    ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None])).all():
-                auto_map_activity(db, a)
-            db.commit()
-        except Exception:
-            db.rollback()
-
-    # Everything the demo used to omit: a reporting period, an hourly day with
-    # certificates, series keys, and a Scope 3 screen. Without them the demo showed a
-    # spend-and-energy calculator and none of the rest of the product — and since the
-    # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
-    # all refuse, which is a worse advert than no demo at all.
-    from .services.demo_seed import seed_all
-    # Screen-then-compute, which is the realistic workflow: a first pass shows which
-    # Scope 3 categories actually carry lines, the screen is declared against that, and
-    # the final run freezes the screen. Guessing the set instead produced a category
-    # declared "included" with no lines — the demo shipping the defect the product
-    # exists to catch.
-    first_pass = compute_co2e(db, org.id, gwp_set="AR6")
-    extras = seed_all(db, org.id, run=first_pass)
-
-    # Always (re)compute so a run exists for the reports to read — now SCOPED to the
-    # demo reporting period, which is what every intensity ratio needs.
-    run = compute_co2e(db, org.id, gwp_set="AR6",
-                       reporting_period_id=extras["reporting_period"]["id"])
-    return JSONResponse({
-        "seeded_activities": seeded,
-        "already_had_activities": existing > 0,
-        "run_id": run.id,
-        "total_co2e_kg": run.total_co2e,
-        "also_seeded": extras,
-        "next": "Open the Dashboard to see the run, then the Reports tab to generate "
-                "disclosures. Hourly Scope 2, period-over-period screening and the "
-                "Scope 3 screen now have data too.",
-    })
+    from .services.demo_seed import SampleDataNotLoaded, load_sample_data
+    try:
+        return JSONResponse(load_sample_data(db, org.id, _DEMO_ACTIVITIES))
+    except SampleDataNotLoaded as exc:
+        _refuse(exc.status, exc.message, **exc.context)
 
 
 @app.get("/mappings/review")
@@ -1293,6 +1339,24 @@ def _visible_factor(db: Session, org: Organisation, factor_id: int) -> EmissionF
     return f
 
 
+def _refuse_a_withdrawn_footprint(db: Session, factor: Optional[EmissionFactor]) -> None:
+    """409 when `factor` carries a PACT figure its supplier has since withdrawn
+    (services/pact_factor.withdrawn_footprint), naming what replaced it.
+
+    Call it with the binding SET and not yet committed: it flushes, then looks, so the look
+    is taken under this transaction's write (`withdrawn_footprint(lock=True)`). A correction
+    committing meanwhile is then either seen here, or waits for this commit and has its own
+    release see the binding. On refusal the binding is rolled back. (add_lca_item looks
+    before it writes: an assessment re-checks every item each time it is computed.)
+    """
+    from .services.pact_factor import withdrawn_footprint
+    db.flush()
+    w = withdrawn_footprint(db, factor, lock=True)
+    if w is not None:
+        db.rollback()
+        _refuse(409, w["reason"], **{k: v for k, v in w.items() if k != "reason"})
+
+
 @app.post("/mappings/{activity_id}/approve")
 def approve_mapping(activity_id: int,
                     principal: "Principal" = Depends(current_principal),
@@ -1306,12 +1370,19 @@ def approve_mapping(activity_id: int,
     """
     org = principal.org
     a = _get_own_activity(db, org, activity_id)
-    if a.mapping_status != "needs_review" or a.suggested_factor_id is None:
+    if a.mapping_status != "needs_review":
         raise HTTPException(status_code=400, detail="activity is not awaiting review")
+    if a.suggested_factor_id is None:        # in the queue, with nothing to approve
+        from .services.pact_withdrawal import nothing_to_approve
+        _refuse(400, nothing_to_approve(a), activity_id=a.id, mapping_status=a.mapping_status,
+                mapping_basis=a.mapping_basis, suggested_factor_id=None)
+    suggested = a.suggested_factor
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = a.suggested_factor_id
     a.mapping_status = "approved"
+    # Suggested while its footprint was Active; approving it now would bind a withdrawn figure.
+    _refuse_a_withdrawn_footprint(db, suggested)
     _audit(db, a, "approved", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)
@@ -1328,10 +1399,14 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     a = _get_own_activity(db, org, activity_id)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
+    from .services.pact_withdrawal import WITHDRAWN_BASIS
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
+    if a.mapping_basis == WITHDRAWN_BASIS:  # why it was queued, not how this factor matched
+        a.mapping_basis = None
+    _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)
@@ -1477,12 +1552,21 @@ def run_calculation(gwp_set: str = Query("AR6"),
                             detail=f"gwp_set must be one of {list(SUPPORTED_GWP_SETS)}")
     if financed_as_of is not None and _parse_iso_date(financed_as_of) is None:
         raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
+    # A line still resting on a PACT figure its supplier has withdrawn goes to review
+    # before the run counts it, and the run looks again as it commits: one that priced a
+    # figure withdrawn meanwhile is computed again (services/pact_withdrawal).
+    from .services.pact_withdrawal import WithdrawnMeanwhile, compute_current
     try:
-        run = compute_co2e(db, org.id, gwp_set=gwp_set, reporting_period_id=reporting_period_id,
-                           include_financed=include_financed, financed_as_of=financed_as_of,
-                           financed_include_scope3=financed_include_scope3)
+        run = compute_current(db, org.id, gwp_set=gwp_set,
+                              reporting_period_id=reporting_period_id,
+                              include_financed=include_financed, financed_as_of=financed_as_of,
+                              financed_include_scope3=financed_include_scope3)
     except ReportingPeriodError as exc:
+        db.rollback()                   # the release goes with the refused run
         raise HTTPException(status_code=400, detail=str(exc))
+    except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
+        db.rollback()
+        _refuse(503, str(exc), withdrawn=exc.withdrawn)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 
@@ -1972,6 +2056,7 @@ def add_lca_item(assessment_id: int, request: Request, stage: str = Query(...),
     if not (0.0 <= allocation_factor <= 1.0):
         raise HTTPException(status_code=400, detail="allocation_factor must be in [0, 1]")
     factor = _visible_factor(db, org, factor_id)
+    _refuse_a_withdrawn_footprint(db, factor)
     it = LcaItem(assessment_id=a.id, stage=stage, description=description, quantity=quantity,
                  unit=unit, factor_id=factor_id, allocation_factor=allocation_factor)
     db.add(it); db.commit(); db.refresh(it)
@@ -3352,6 +3437,10 @@ def get_mapping_audit(request: Request, activity_id: Optional[int] = None,
     from .services.mapping_audit import history_page, summary
     from .services.pagination import next_link_headers, page_block
     limit, offset = _page_args(limit, offset)
+    if activity_id is not None:
+        # Another tenant's activity is a 404, as on /mappings/audit/as_at — not an empty
+        # journal, which reads as "this activity was never mapped".
+        _get_own_activity(db, org, activity_id)
     page = history_page(db, org.id, activity_id, limit=limit, offset=offset)
     return JSONResponse({"summary": summary(db, org.id),
                          "page": page_block(page, limit, offset),
@@ -3408,9 +3497,10 @@ def register_crosswalk(from_scheme: str = Query(...), to_scheme: str = Query(...
 
 
 @app.post("/crosswalks/{crosswalk_id}/mappings")
-async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
-                                 _: None = Depends(require_admin),
-                                 db: Session = Depends(get_db)):
+def add_crosswalk_mappings(crosswalk_id: int,
+                           _: None = Depends(require_admin),
+                           db: Session = Depends(get_db),
+                           raw: bytes = Depends(_request_body)):
     """Add concordance rows. Body is a JSON array of
     {from_code, to_code, partial?, note?}.
 
@@ -3426,7 +3516,7 @@ async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
     from .services.crosswalk import add_mappings
     from .services.crosswalk_tenant import CrosswalkRefused
     try:
-        out = add_mappings(db, crosswalk_id, await _json_body(request))
+        out = add_mappings(db, crosswalk_id, _json_body(raw))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
     if out.get("reason"):
@@ -3434,22 +3524,22 @@ async def add_crosswalk_mappings(crosswalk_id: int, request: Request,
     return JSONResponse(out)
 
 
-async def _json_body(request: Request):
+def _json_body(raw: bytes):
     """The parsed JSON body, or a 400."""
     try:
-        return _json.loads(await request.body())
+        return _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array")
 
 
-@app.post("/crosswalks/own")
-def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
+@app.post("/crosswalks/own", openapi_extra=_documented_body(CrosswalkRegistrationBody))
+def register_own_crosswalk(request: Request,
+                           from_scheme: Optional[str] = Query(None),
                            to_scheme: Optional[str] = Query(None),
-                           source: Optional[str] = Query(None),
                            table_version: Optional[str] = Query(None),
-                           licence: Optional[str] = None, url: Optional[str] = None,
                            principal: "Principal" = Depends(current_principal),
-                           db: Session = Depends(get_db)):
+                           db: Session = Depends(get_db),
+                           raw: bytes = Depends(_request_body)):
     """Register a version of this organisation's OWN chart of accounts mapped to another
     scheme (GL 6100 -> UNSPSC 44121600): the first hop of a spend line's chain.
 
@@ -3460,24 +3550,33 @@ def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
     against its own tables only, and a pinned version it lacks is unresolved rather than
     answered by a platform table. Re-registering a version it has is idempotent.
     Same write gate as every POST: a read-only token or an auditor is 403.
+
+    The schemes and `table_version` are codes and stay in the query. `source` (who
+    prepared the mapping, REQUIRED), `licence` and `url` travel in the JSON body: the
+    access log keeps URLs verbatim, so any of them in the query string is refused. The
+    body is read after the credential is checked (`_narrative_body`).
     """
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, register_own
+    _reject_narrative_query_params(request, "source", "licence", "url")
+    body = _require_body(_narrative_body(request, raw, CrosswalkRegistrationBody),
+                         "source", "licence (optional)", "url (optional)")
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(register_own(
             db, principal.org.id, from_scheme=from_scheme, to_scheme=to_scheme,
-            source=source, table_version=table_version, licence=licence, url=url,
-            actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso()))
+            source=body.source, table_version=table_version, licence=body.licence,
+            url=body.url, actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso()))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
 
 
 @app.post("/crosswalks/own/{crosswalk_id}/mappings")
-async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
-                                     principal: "Principal" = Depends(current_principal),
-                                     db: Session = Depends(get_db)):
+def add_own_crosswalk_mappings(crosswalk_id: int,
+                               principal: "Principal" = Depends(current_principal),
+                               db: Session = Depends(get_db),
+                               raw: bytes = Depends(_request_body)):
     """Add rows to one of this organisation's own tables. Body is a JSON array of
     {from_code, to_code, partial?, note?}, at most 5,000 rows.
 
@@ -3493,17 +3592,18 @@ async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(add_own_mappings(
-            db, principal.org.id, crosswalk_id, await _json_body(request), actor=actor,
+            db, principal.org.id, crosswalk_id, _json_body(raw), actor=actor,
             actor_user_id=actor_user_id, now=_utcnow_iso()))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
 
 
-@app.post("/crosswalks/own/{crosswalk_id}/retire")
+@app.post("/crosswalks/own/{crosswalk_id}/retire",
+          openapi_extra=_documented_body(CrosswalkRetirementBody))
 def retire_own_crosswalk(crosswalk_id: int, request: Request,
-                         body: Optional[CrosswalkRetirementBody] = None,
                          principal: "Principal" = Depends(current_principal),
-                         db: Session = Depends(get_db)):
+                         db: Session = Depends(get_db),
+                         raw: bytes = Depends(_request_body)):
     """Withdraw one of this organisation's own tables from resolution. JSON body: a
     REQUIRED non-blank `reason`, recorded with who retired it and when. It is narrative,
     so a `reason` in the query string is refused rather than read (the access log keeps
@@ -3516,12 +3616,13 @@ def retire_own_crosswalk(crosswalk_id: int, request: Request,
     rows, because frozen lines name it, so no frozen run changes; it takes no more rows
     and is not reinstated (register a new version). Retiring it again changes nothing.
     Another organisation's table, or a platform table, is 404. Same write gate as every
-    POST.
+    POST, checked before the body is read (`_narrative_body`).
     """
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, retire_own
     _reject_narrative_query_params(request, "reason")
+    body = _narrative_body(request, raw, CrosswalkRetirementBody)
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(retire_own(db, principal.org.id, crosswalk_id,
@@ -3549,12 +3650,12 @@ def read_own_crosswalk(crosswalk_id: int, limit: Optional[int] = None,
 
 
 @app.post("/activities/crosswalk_chain")
-async def declare_crosswalk_chain(request: Request,
-                                  activity_ids: Optional[str] = None,
-                                  category: Optional[str] = None,
-                                  source_file: Optional[str] = None,
-                                  principal: "Principal" = Depends(current_principal),
-                                  db: Session = Depends(get_db)):
+def declare_crosswalk_chain(activity_ids: Optional[str] = None,
+                            category: Optional[str] = None,
+                            source_file: Optional[str] = None,
+                            principal: "Principal" = Depends(current_principal),
+                            db: Session = Depends(get_db),
+                            raw: bytes = Depends(_request_body)):
     """Declare the classification chain a set of activities was mapped through.
 
     Body is a JSON array of hops: {from_scheme, from_code, to_scheme,
@@ -3571,19 +3672,29 @@ async def declare_crosswalk_chain(request: Request,
     is asked to include it.
 
     Explicit `activity_ids` are ALL OR NOTHING (`_named_activity_ids`): one that is not
-    this organisation's activity is 404, and nothing is updated.
+    this organisation's activity is 404, and nothing is updated. So is the chain: a hop
+    whose from_scheme, from_code or to_scheme is not a non-empty string, or whose
+    table_version or factor_source is not a string, is 400 naming the hop's index and
+    the key (`error.context.bad_hops`), and nothing is declared. So is a table_version
+    that is blank (leave it out, or null, for an unpinned hop), and hop text holding a
+    character the database cannot store (NUL, or half of a surrogate pair).
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     from .services.crosswalk import chain_uncertainty
+    from .services.crosswalk_chain import MalformedChain, check_chain
     org = principal.org
     try:
-        hops = _json.loads(await request.body())
+        hops = _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array of hops")
     if not isinstance(hops, list) or not hops:
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
+    try:
+        hops = check_chain(hops)
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was declared")
     if not (activity_ids or category or source_file):
         raise HTTPException(
             status_code=400,
@@ -3601,13 +3712,14 @@ async def declare_crosswalk_chain(request: Request,
 
     rows = q.all()
     _refuse_ids_excluded(ids, rows)
+    # Show the caller what they are committing to, resolved now: built BEFORE the commit,
+    # so a preview that cannot be built leaves nothing declared.
+    preview = chain_uncertainty(db, hops, org.id)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.crosswalk_chain = _json.dumps(hops)
         stamp_declaration(a, "crosswalk_chain", who, now)
     db.commit()
-    # Show the caller what they just committed to, resolved now.
-    preview = chain_uncertainty(db, hops, org.id)
     return JSONResponse({
         "activities_updated": len(rows),
         "activity_ids": [a.id for a in rows],
@@ -3632,29 +3744,48 @@ def resolve_crosswalk(from_scheme: str, from_code: str, to_scheme: str,
     A CHART_OF_ACCOUNTS hop resolves against this organisation's own table when it has
     one for the pair (POST /crosswalks/own), and then only against its own; every other
     hop against platform tables. `table_owner`, `table_id` and `table_version` say which
-    table answered.
+    table answered. The hop is checked as a declared chain's are: a blank pin, or
+    text the database cannot store, is 400 naming the key.
     """
     from .services.crosswalk import hop_uncertainty
+    from .services.crosswalk_chain import MalformedChain, check_chain
+    hop = {"from_scheme": from_scheme, "from_code": from_code, "to_scheme": to_scheme,
+           "table_version": table_version}
+    try:
+        (hop,) = check_chain([hop])
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was resolved")
     return JSONResponse(hop_uncertainty(
         db, from_scheme=from_scheme, from_code=from_code, to_scheme=to_scheme,
-        table_version=table_version, org_id=org.id))
+        table_version=hop["table_version"], org_id=org.id))
 
 
 @app.post("/crosswalks/chain")
-async def resolve_crosswalk_chain(request: Request,
-                                  org: Organisation = Depends(current_org),
-                                  db: Session = Depends(get_db)):
+def resolve_crosswalk_chain(org: Organisation = Depends(current_org),
+                            db: Session = Depends(get_db),
+                            raw: bytes = Depends(_request_body)):
     """Combine a chain of hops. Body is a JSON array of
-    {from_scheme, from_code, to_scheme, table_version?}."""
+    {from_scheme, from_code, to_scheme, table_version?}. A malformed hop is 400 naming
+    its index and key, as at declaration."""
     from .services.crosswalk import chain_uncertainty
+    from .services.crosswalk_chain import MalformedChain
     try:
-        hops = _json.loads(await request.body())
+        hops = _json.loads(raw)
     except ValueError:
         raise HTTPException(status_code=400, detail="body must be a JSON array")
     if not isinstance(hops, list) or not hops:
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
-    return JSONResponse(chain_uncertainty(db, hops, org.id))
+    try:
+        return JSONResponse(chain_uncertainty(db, hops, org.id))
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was resolved")
+
+
+def _refuse_malformed_chain(exc, outcome: str):
+    """400 for a chain with a hop the resolver cannot read, naming every problem."""
+    _refuse(400, f"{exc}; {outcome}", bad_hops=exc.problems[:100],
+            bad_hop_count=len(exc.problems))
 
 
 # --- PACT v3 HOST side: serving the network ----------------------------------
@@ -3705,7 +3836,8 @@ def revoke_pact_client(client_id: str,
 
 
 @app.post("/auth/token")
-async def pact_token(request: Request, db: Session = Depends(get_db)):
+def pact_token(request: Request, db: Session = Depends(get_db),
+               form: dict = Depends(_request_form)):
     """OAuth2 client-credentials grant (PACT v3 section 5.5.1).
 
     Credentials arrive as HTTP Basic. The prose implies form fields named
@@ -3714,11 +3846,6 @@ async def pact_token(request: Request, db: Session = Depends(get_db)):
     a host reading the body alone fails immediately. Both are accepted.
     """
     from .services.pact_host import issue_token, parse_basic_auth
-    form = {}
-    try:
-        form = dict(await request.form())
-    except Exception:
-        pass
     if (form.get("grant_type") or "").strip() not in ("client_credentials", ""):
         return JSONResponse({"error": "unsupported_grant_type",
                              "error_description": "only client_credentials is supported"},
@@ -3760,7 +3887,8 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
 
     Filtering is OR within a criterion and AND between criteria, with values
     compared case-insensitively. Deprecated footprints are included unless
-    status=Active is explicitly requested.
+    status=Active is explicitly requested. A repeated `status` matches ANY of its
+    values, each of which must be Active or Deprecated.
     """
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token, served_document,
@@ -3776,8 +3904,10 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                             status_code=400)
 
     q = request.query_params
-    status = q.get("status")
-    if status and status.strip().lower() not in ("active", "deprecated"):
+    # Every `status` given, each checked: q.get kept only the LAST of a repeated key and
+    # dropped the rest unchecked, the narrowing RequestCreatedEvent's status list had.
+    statuses = [s for s in q.getlist("status") if s]
+    if any(s.strip().lower() not in ("active", "deprecated") for s in statuses):
         return JSONResponse(error("BadRequest",
                                   "status must be Active or Deprecated"),
                             status_code=400)
@@ -3793,7 +3923,7 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
         product_ids=q.getlist("productId"), company_ids=q.getlist("companyId"),
         geographies=q.getlist("geography"),
         classifications=q.getlist("classification"),
-        status=status, valid_on=q.get("validOn"),
+        status=statuses or None, valid_on=q.get("validOn"),
         valid_after=q.get("validAfter"), valid_before=q.get("validBefore"))
 
     headers = {}
@@ -3859,7 +3989,8 @@ def pact_get_footprint(footprint_id: str, request: Request,
 
 
 @app.post("/3/events")
-async def pact_events(request: Request, db: Session = Depends(get_db)):
+def pact_events(request: Request, db: Session = Depends(get_db),
+                raw: bytes = Depends(_request_body)):
     """Events endpoint, CloudEvents structured content mode (PACT v3 section 5.8).
 
     WHAT A PARTNER CAN RELY ON — this description is what a partner integrates against.
@@ -3867,6 +3998,13 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
     * Authentication is the PACT bearer token from `/auth/token`. Anything invalid —
       credentials, media type, JSON, envelope, event data — is a 4xx with the spec's
       Error object `{code, message}`.
+    * A `RequestCreatedEvent`'s filters are checked as section 5.8.1 types them before
+      anything is queued: `productId`, `companyId`, `geography` and `classification` are
+      arrays of strings; `validOn`, `validAfter` and `validBefore` date-times in ISO 8601
+      extended format to the second (`2027-01-01T00:00:00Z`); `status` the string
+      `Active` or `Deprecated`, in any case — a non-empty array of those is accepted too,
+      and matches either. A filter that is absent or null filters nothing. Any other value
+      is answered `400` `BadRequest` naming the field, and nothing is queued.
     * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
       body is returned at all; a client that read the former `callback` description will
       find nothing, and must wait for the event instead.
@@ -3879,7 +4017,11 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       was already delivered. Resending the same request (same `id`, same client) is
       acknowledged again with 200 and is NOT answered a second time — except that if
       delivery of its answer had been given up on, the resend re-arms delivery of that
-      same answer (same CloudEvents `id`, same bytes).
+      same answer (same CloudEvents `id`, same bytes). A resend is checked first, like
+      any event: one that fails a check is answered `400` and re-arms nothing, even when
+      the request it repeats was accepted before that check existed (a validity bound
+      given as a date with no time, say). Resent under the same `id` with the field
+      corrected, it re-arms that same answer.
     * The answer is POSTed ASYNCHRONOUSLY, by a separate delivery worker, to the events
       URL the data owner configured for YOUR client (`PUT /pact/clients/{id}/recipient`)
       — never to the event's `source` or any other address taken from the event. The
@@ -3894,11 +4036,17 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       (1 min, 5 min, 30 min, 2 h, 6 h, 12 h, 24 h — eight attempts, the last about 44.6
       hours after the first) when your endpoint answers 408, 429 or 5xx or cannot be
       reached; a 401 is answered with one resend under a freshly issued token; any other
-      4xx ends delivery. A redirect (3xx) is NOT followed: it is filed as a configuration
-      for the data owner to correct — the data owner sees only the scheme and host of
-      your `Location`, never its path or query — and delivery resumes once the data owner
-      has configured your new URL. An answer not delivered within 72 hours of acceptance
-      is abandoned (section 5.8), not sent late.
+      4xx from your events endpoint ends delivery. Your TOKEN endpoint refusing the token
+      request (any 4xx but 408 and 429) does not: the token is not per event — it is
+      asked for before the event is sent, or anew after a 401 — so it is filed as a
+      configuration for the data owner to correct. A
+      redirect (3xx) is NOT followed: it too is filed as a configuration for the data
+      owner to correct — the data owner sees only the scheme and host of your
+      `Location`, never its path or query. Once the data owner has re-saved your
+      endpoint, an answer held this way is sent when the data owner requeues it or you
+      resend the request, and a notice when you are next handed a footprint it concerns.
+      An answer not delivered within 72 hours of acceptance is abandoned (section 5.8),
+      not sent late.
     * If the data owner revokes its own access (`POST /organisations/revoke_key`), answers
       already queued for you are HELD, not sent, until that is lifted — and abandoned if
       it is not lifted within the same 72 hours.
@@ -3926,10 +4074,11 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
       owner's outbox as `undeliverable` until one is configured and it is requeued. A
       notice abandoned after its retries is revived — queued again — the next time you
       are handed a footprint it concerns; one that was `undeliverable` — no endpoint,
-      rejected credentials, a redirect, or a token endpoint that issued no usable bearer
-      token — is revived that way only once your endpoint has been configured since. A
-      notice your endpoint refused — delivery ended by a 4xx, as above — is NOT sent
-      again because you read the footprint again: the same event would be refused again.
+      rejected credentials, a token endpoint that refused the token request or issued no
+      usable bearer token, a redirect — is revived that way only once the data owner has
+      re-saved your endpoint since the attempt that failed. A notice your events endpoint
+      refused — delivery ended by a 4xx, as above — is NOT sent again because you read
+      the footprint again: the same event would be refused again.
       It stays in the data owner's outbox until the data owner requeues it. A newer
       footprint is a notice of its own. Nothing is queued for a footprint you were never
       handed, nor once your credentials are revoked.
@@ -3955,7 +4104,7 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
                   "media type application/cloudevents+json"),
             status_code=400)
     try:
-        body = _json.loads(await request.body())
+        body = _json.loads(raw)
     except ValueError:
         return JSONResponse(error("BadRequest", "event body is not valid JSON"),
                             status_code=400)
@@ -3995,7 +4144,10 @@ def put_pact_recipient(client_id: str, body: PactRecipientBody,
     `token_url` its OAuth2 token endpoint (PACT puts it at `{auth-base}/auth/token`);
     `recipient_client_id` and `recipient_client_secret` are the credentials THE PARTNER
     issued to this tenant. Both URLs must be https with no credentials, query or
-    fragment; they are resolved and vetted again at every delivery.
+    fragment, and a host that is an IP literal or a valid DNS name (labels of 1-63
+    letters, digits, hyphens or underscores, 253 characters at most; an internationalised
+    name in its xn-- form): one no resolver could ever be asked for is refused with 400
+    here, not retried for two days. They are resolved and vetted again at every delivery.
 
     The secret is stored ENCRYPTED with the key in `PACT_OUTBOUND_SECRET_KEY`. Without a
     usable key this answers 503 and stores nothing. The secret is never returned — not
@@ -4031,27 +4183,37 @@ def list_pact_outbox(status: Optional[str] = None,
                      db: Session = Depends(get_db)):
     """The outbound PACT events and every attempt to deliver each, newest first.
 
-    `status=dead_letter` returns the dead-letter queue: `failed` (the recipient refused
-    permanently, or its credentials were revoked), `dead` (retries exhausted, or —
-    `abandoned: true` — not delivered within 72 hours of acceptance) and `undeliverable`
-    (blocked on configuration — no endpoint, no usable key, a secret that will not
-    decrypt, a refused destination, credentials the recipient rejects, a redirect, which
-    is never followed: `last_error` names the scheme and host it pointed to, never its
-    path or query; a token endpoint that answers 2xx without a usable bearer token:
-    `last_error` gives its status, media type, length and what was missing, never its
-    body — almost always a `token_url` that names a web page, or a token no
-    Authorization header can carry, which the partner must stop issuing; re-save the
-    endpoint once it has). A row a redirect closed
+    `status=dead_letter` returns the dead-letter queue: `failed` (the recipient's events
+    endpoint refused the event, or its credentials were revoked), `dead` (retries
+    exhausted, or — `abandoned: true` — not delivered within 72 hours of acceptance) and
+    `undeliverable` (blocked on configuration — no endpoint, no usable key, a secret that
+    will not decrypt, a refused destination, credentials the recipient rejects
+    (`credentials_rejected`: its token endpoint answered 400 or 401), a token endpoint
+    that refuses the token request with any other 4xx but 408 and 429
+    (`token_endpoint_refused`: almost always a `token_url` that names nothing; a 403, a
+    partner that does not allow this client or where it calls from), a
+    redirect, which is never followed: `last_error` names the scheme and host it pointed
+    to, never its path or query; a token endpoint that answers 2xx without a usable
+    bearer token: `last_error` gives its status, media type, length and what was
+    missing, never its body — almost always a `token_url` that names a web page, or a
+    token no Authorization header can carry, which the partner must stop issuing; once
+    it has, re-save the endpoint and requeue the row (`POST /pact/outbox/{id}/requeue`);
+    a notice is also revived by the partner's next read after the re-save). Each row's
+    `endpoint_version` is the recipient endpoint's `config_version` (bumped by every PUT)
+    that its last attempt used, 0 if none was configured: an undeliverable notice is
+    revived by a read only once they differ. A row a redirect closed
     while a 3xx was still classed a refusal stays `failed`, with `last_error_class`
     `redirect_not_followed`, as does one closed by such a token answer while that was
-    (`token_response_invalid`): fix the endpoint and requeue it. A `pending` event with
+    (`token_response_invalid`), and one a token endpoint's 4xx other than 400 and 401
+    closed while that was (`http_status`, its last attempt at stage `token`): fix the
+    endpoint and requeue it. A `pending` event with
     `held: true` is not being sent because this organisation's access was revoked;
     `last_error` says so, and it goes once the revocation is lifted (or is abandoned at
     72 hours). `counts` and `dead_letter_count` cover the whole outbox whatever the
     filter, so a dead letter is visible from any page. Nothing in a dead-letter state is
     deleted; requeue one with `POST /pact/outbox/{id}/requeue`. Admin only.
     """
-    from .services.pact_outbound import outbox_page
+    from .services.pact_outbox import outbox_page
     limit, offset = _page_args(limit, offset)
     try:
         return JSONResponse(outbox_page(db, principal.org.id, status=status,
@@ -4193,9 +4355,9 @@ def declare_series_key(series_key: str = Query(...),
 
 
 @app.post("/bills/validate")
-async def validate_utility_bill(request: Request,
-                                provenance_tier: str = "text_layer",
-                                org: Organisation = Depends(current_org)):
+def validate_utility_bill(provenance_tier: str = "text_layer",
+                          org: Organisation = Depends(current_org),
+                          raw: bytes = Depends(_request_body)):
     """Validate a PARSED utility bill and return candidate activity rows.
 
     This is the validation half of bill extraction, and the half that is actually built:
@@ -4218,7 +4380,6 @@ async def validate_utility_bill(request: Request,
     if provenance_tier not in PROVENANCE_TIERS:
         raise HTTPException(status_code=400,
                             detail=f"provenance_tier must be one of {list(PROVENANCE_TIERS)}")
-    raw = await request.body()
     try:
         bill = _json.loads(raw or b"{}")
     except ValueError:
@@ -4267,7 +4428,12 @@ def get_series_screen_history(period_ids: str = Query(...),
                    "only one comparison")
     payloads = []
     for baseline, current in zip(ids, ids[1:]):
-        payloads.append(compare(db, org.id, current, baseline))
+        result = compare(db, org.id, current, baseline)
+        if result.get("status") == "period_not_found":
+            # As /reports/series_screen: a period that is not this tenant's is a 404, not
+            # a comparison filed as unavailable inside a 200.
+            raise HTTPException(status_code=404, detail=result["reason"])
+        payloads.append(result)
     out = classify_level_shifts(payloads)
     return {"period_ids": ids,
             "comparisons": payloads,
@@ -4423,11 +4589,12 @@ def get_screening_report(run_id: Optional[int] = None,
 # factor with primary data.
 
 @app.post("/pact/footprints/import")
-async def import_product_footprint(request: Request,
-                                   direction: str = "received",
-                                   source_url: Optional[str] = None,
-                                   org: Organisation = Depends(current_org),
-                                   db: Session = Depends(get_db)):
+def import_product_footprint(request: Request,
+                             direction: str = "received",
+                             source_url: Optional[str] = None,
+                             org: Organisation = Depends(current_org),
+                             db: Session = Depends(get_db),
+                             body: bytes = Depends(_request_body)):
     """Import a PACT v3 ProductFootprint document (JSON body).
 
     A non-conforming document is REFUSED with its errors, never stored and flagged:
@@ -4439,7 +4606,6 @@ async def import_product_footprint(request: Request,
     did not complete. Re-importing the identical document retries it.
     """
     from .services.pact_store import import_footprint
-    body = await request.body()
     result = import_footprint(db, org.id, body, direction=direction,
                               source_url=source_url,
                               event_source=f"//{request.url.netloc}/3/events")
@@ -4563,6 +4729,9 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
                              actor_user_id=_p.user.id if _p.user else None)
     if result.get("reason") and result["bound"] == 0 and "not a materialised" in result["reason"]:
         raise HTTPException(status_code=404, detail=result["reason"])
+    if result.get("withdrawn"):
+        _refuse(409, result["reason"],
+                **{k: v for k, v in result["withdrawn"].items() if k != "reason"})
     if result["skipped"]:
         _refuse(400, result["reason"], skipped=result["skipped"][:50],
                 not_bound=len(result["skipped"]))
@@ -4570,15 +4739,15 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
 
 
 @app.post("/pact/validate")
-async def validate_product_footprint(request: Request,
-                                     org: Organisation = Depends(current_org)):
+def validate_product_footprint(org: Organisation = Depends(current_org),
+                               raw: bytes = Depends(_request_body)):
     """Validate a document against the v3 spec WITHOUT storing it.
 
     Errors block an import; warnings do not. Useful before publishing one of your
     own footprints to a customer.
     """
     from .services.pact import parse_document, validate
-    doc, err = parse_document(await request.body())
+    doc, err = parse_document(raw)
     if err:
         raise HTTPException(status_code=400, detail=err)
     return JSONResponse(validate(doc))
@@ -4696,7 +4865,10 @@ def upload_hourly_load(file: UploadFile = File(...),
     `metering_point` and `grid_region` are stored as the text in the file: "007" is
     meter "007", "NA" is meter "NA" (and region "NA" Namibia), and a meter column with a
     blank cell does not turn "1001" into "1001.0". Only a blank metering_point cell
-    means the default meter; a placeholder grid_region ("N/A", "null") is missing.
+    means the default meter; a placeholder grid_region ("N/A", "null") is missing. A row
+    whose metering_point the meter register would refuse (over 1,024 characters, or a
+    control character) is rejected: load under it could never be checked against the
+    register.
     """
     from .services.csv_identifiers import read_csv_keeping_text, region_cell, text_cell
     from .services.hourly_load_store import store_csv_rows
@@ -4961,15 +5133,17 @@ def retire_hourly_meter(meter_id: int, active_to: Optional[str] = Query(None),
     the meter was active in still expects it, and a later one does not. Calling it again
     moves the day and returns the one it replaced (`previous_active_to`). Each call is a
     `retired` revision naming who made it. To un-retire, correct `active_to` to null
-    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409."""
+    (POST /hourly/meters/{id}/correct). A withdrawn meter is 409, and so is one another
+    request changed after this one read it: nothing is changed."""
+    from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     actor, actor_user_id = actor_fields(principal)
     try:
-        return register.retire(db, principal.org.id, meter_id, active_to=active_to,
-                               actor=actor, actor_user_id=actor_user_id,
-                               now=_utcnow_iso())
+        return corrections.retire(db, principal.org.id, meter_id, active_to=active_to,
+                                  actor=actor, actor_user_id=actor_user_id,
+                                  now=_utcnow_iso())
     except register.RegisterRefused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
 
@@ -5003,7 +5177,7 @@ def correct_hourly_meter(meter_id: int, request: Request,
     Refused, changing nothing: nothing would change (400); the window inverts (400); the
     corrected point and entity are another live registration (409); the entity is not
     this organisation's (404); the meter is not this organisation's (404); the meter was
-    withdrawn (409).
+    withdrawn (409); another request changed the meter after this one read it (409).
 
     The hourly report is computed live, so a correction changes the report for every
     period the meter's days touch, past ones included. Each correction is a revision
@@ -5040,10 +5214,10 @@ def withdraw_hourly_meter(meter_id: int, request: Request,
     A withdrawn meter is in no period's register: no period expects it, and load under
     its point is judged as if it had never been registered. Its row stays, listed by GET
     /hourly/meters with `withdrawn_at` and `withdrawal_reason`, and so does its history.
-    Withdrawal is final (a second one, a correction or a retirement is 409), and the
-    meter holds no point: the same point and entity can be registered again. A meter
-    that existed and stopped is retired, not withdrawn. Same write gate as the other
-    hourly configuration writes.
+    Withdrawal is final (a second one, a correction or a retirement is 409, also when it
+    read the meter before the withdrawal), and the meter holds no point: the same point
+    and entity can be registered again. A meter that existed and stopped is retired, not
+    withdrawn. Same write gate as the other hourly configuration writes.
     """
     from .services import hourly_meter_corrections as corrections
     from .services import hourly_meter_register as register
@@ -5065,7 +5239,10 @@ def hourly_meter_history(meter_id: int, org: Organisation = Depends(current_org)
                          db: Session = Depends(get_db)):
     """Every recorded change to one meter registration, oldest first: registered,
     retired, corrected, withdrawn, each with who made it (`actor`, `actor_user_id`),
-    when, why, and each changed field before and after.
+    when (`at`) and each changed field before and after (`changes`). A correction or a
+    withdrawal also says why (`reason`), as it must. A registration or a retirement asks
+    for no reason: its `reason` is null, except a registration made by a Green Button
+    import, which names the import.
 
     A meter registered before the register kept a history has no `registered` revision:
     `history_complete` is false and `history_incomplete_reason` says what is missing,
@@ -5091,7 +5268,9 @@ def get_hourly_scope2(reporting_period_id: int, include_hours: bool = False,
     per meter, and every reason a certificate did not count. A PARALLEL method: the
     annual location and market figures on the run are untouched. A report with no load
     to score still checks the meter register for the period and names each registered
-    meter it expected; a period that cannot be scoped says `meter_set: null`.
+    meter it expected; one in which no registered meter was active and no meter has
+    load says `meter_set: "no_registered_meter_in_period"` (nothing was checked, so it
+    is never read as verified); a period that cannot be scoped says `meter_set: null`.
     """
     from .services.hourly_scope2 import match
     result = match(db, org.id, reporting_period_id)

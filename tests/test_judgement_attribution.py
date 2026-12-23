@@ -425,8 +425,8 @@ def _crosswalk_row(e, who):
     row), so the organisation key does it; the chain is declared by `who` as well, so an
     org meant to hold only `who`'s judgements still does (as `_attribute_entity` does)."""
     xw = e.c.post("/crosswalks/own", headers=e.admin, params={
-        "from_scheme": "CHART_OF_ACCOUNTS", "to_scheme": "UNSPSC", "source": "our ledger",
-        "table_version": "fy25"}).json()["id"]
+        "from_scheme": "CHART_OF_ACCOUNTS", "to_scheme": "UNSPSC", "table_version": "fy25"},
+        json={"source": "our ledger"}).json()["id"]
     r = e.c.post(f"/crosswalks/own/{xw}/mappings", headers=who,
                  json=[{"from_code": "6100", "to_code": "44121600"}])
     e.c.post("/activities/crosswalk_chain", headers=who, params={"activity_ids": str(e.act)},

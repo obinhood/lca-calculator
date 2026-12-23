@@ -7,7 +7,7 @@ every notice filed as a refusal, and once the admin fixed the URL none came back
 waited in the dead-letter queue for a hand requeue.
 
 Now a 3xx is CONFIGURATION: `undeliverable`, `redirect_not_followed`, revived like any
-`undeliverable` row once the endpoint has been configured since it closed. It is still
+`undeliverable` row once the endpoint has been re-saved since its attempt. It is still
 never followed — that would carry the client secret or the bearer token to an address the
 SSRF guard never vetted — and what the admin needs is recorded: the scheme and host of the
 `Location`, never its path or query. Here the worker really runs, against a fake partner.

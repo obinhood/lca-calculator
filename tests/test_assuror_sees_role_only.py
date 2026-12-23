@@ -90,8 +90,8 @@ def filed(env):
     # A chain pinned to a version of the tenant's own crosswalk that a PERSON retired: #150
     # froze who retired it inside the hop's reason, which the reducer did not read.
     xw = e.c.post("/crosswalks/own", headers=e.member, params={
-        "from_scheme": COA, "to_scheme": "UNSPSC", "source": "our ledger",
-        "table_version": "fy25"}).json()["id"]
+        "from_scheme": COA, "to_scheme": "UNSPSC", "table_version": "fy25"},
+        json={"source": "our ledger"}).json()["id"]
     for path, body in ((f"/crosswalks/own/{xw}/mappings",
                         [{"from_code": "6100", "to_code": "43211500"}]),
                        (f"/crosswalks/own/{xw}/retire", {"reason": RETIRED_WHY}),
@@ -370,7 +370,7 @@ def test_the_actor_a_frozen_hop_reason_names_is_reduced_exactly_and_nothing_else
     after the actor and the tenant's version and reason, which may hold "user:" text of
     their own, are kept exactly. The version is as #150 wrote it, its repr(): quoted for a
     string, bare for the number or boolean a chain's JSON pinned, which it took as it came.
-    Under any other key, or in an xw-v4 sentence whose reason opens with "by ...", the same
+    Under any other key, or in an xw-v5 sentence whose reason opens with "by ...", the same
     text is the tenant's."""
     org = Organisation(name="T", api_key_hash="x")
     db.add(org); db.commit()

@@ -190,7 +190,7 @@ _PERSON_ACTOR = re.compile(r"user:\S+@\S+")
 _TOKEN_ACTOR = re.compile(r"token:[0-9]+")
 # The one ENGINE sentence that ever embedded an actor. #150 wrote a hop pinned to a retired
 # crosswalk version as "version <repr> of this organisation's own <A> -> <B> table was
-# retired at <when> by <actor>: <why>. ...", and lines frozen before crosswalk xw-v4 keep
+# retired at <when> by <actor>: <why>. ...", and lines frozen before crosswalk xw-v5 keep
 # those bytes as the hop's `unresolved_reason`. Only that actor is shown as its role: the
 # version and the reason around it are the tenant's text. Matched from the start, the
 # version as the repr() it was written with, so nothing the tenant typed is taken for the
@@ -198,7 +198,7 @@ _TOKEN_ACTOR = re.compile(r"token:[0-9]+")
 # which #150 took as it came (on SQLite 2025 matched version '2025', True version '1';
 # 2026.5, 1e+20, -5 and inf were written too). A string's repr opens with a quote, which
 # the bare form never holds, so the two cannot be confused. `<when>` is an ISO instant
-# ending in a digit, so an xw-v4 sentence ("retired at <when>: <why>") never matches, even
+# ending in a digit, so an xw-v5 sentence ("retired at <when>: <why>") never matches, even
 # when the tenant's reason opens with "by ".
 _ENGINE_PROSE_KEYS = frozenset(("unresolved_reason",))
 _RETIRED_BY = re.compile(r"version (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^\s'\"]+) "

@@ -145,6 +145,24 @@ def test_standing_is_judged_against_the_hours_the_import_stored(env):
     assert _block(body)["points_not_registered_for_every_hour_stored"] == 4
 
 
+def test_each_point_registered_for_other_dates_is_given_the_remedy_for_its_hours(env):
+    """On main every such point was told to correct its last active day with /retire,
+    while the report for the day said /correct: for hours before a meter's first active
+    day, retiring it moves the wrong end. Each point now names its own registration and
+    the call for the side its hours fall on."""
+    late = register(env, POINT + "LATE", active_from="2027-01-02")["id"]
+    old = register(env, POINT + "OLD", active_to="2026-12-31")["id"]
+    w = _block(_import(env, feed(_day("LATE"), _day("OLD"))))["warning"]
+    early, after = w[w.index(f"'{POINT}LATE'"):w.index(f"'{POINT}OLD'")], \
+        w[w.index(f"'{POINT}OLD'"):]
+    assert f"correct its first active day (POST /hourly/meters/{late}/correct, " \
+           f"active_from)" in early
+    assert "/retire" not in early and "active_to" not in early
+    assert f"move its last active day (POST /hourly/meters/{old}/retire)" in after
+    assert f"clear it (POST /hourly/meters/{old}/correct, active_to: null)" in after
+    assert "active_from)" not in after and "{id}" not in w
+
+
 # --- register_meters=true ------------------------------------------------------------------
 
 def test_register_meters_registers_exactly_the_points_stored_never_a_refused_source(env):
