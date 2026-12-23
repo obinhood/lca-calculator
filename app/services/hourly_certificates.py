@@ -38,6 +38,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import GranularCertificate
+from .hourly_finite import fsum
 from .hourly_inputs import _certificates_by_hour
 
 # What the two blocks below cover, in the `covers` field the CFE and emissions blocks use.
@@ -62,7 +63,7 @@ def held(db: Session, organisation_id: int) -> tuple:
     """(count, kWh) of every certificate the organisation holds, from the stored rows."""
     rows = db.query(GranularCertificate.kwh).filter(
         GranularCertificate.organisation_id == organisation_id).all()
-    return len(rows), math.fsum(k or 0.0 for (k,) in rows)
+    return len(rows), fsum(k or 0.0 for (k,) in rows)
 
 
 def in_unscored_hours(certs: dict, scored_hours: set, ambiguous: dict) -> dict:
@@ -87,13 +88,13 @@ def in_unscored_hours(certs: dict, scored_hours: set, ambiguous: dict) -> dict:
     withheld = sum(1 for h in order if h in ambiguous)
     return {
         "covers": NO_SCORED_LOAD,
-        "kwh": _kwh(math.fsum(p for h in hours.values() for p in h["parts"])),
+        "kwh": _kwh(fsum(p for h in hours.values() for p in h["parts"])),
         "certificates": len(ids),
         "hours": len(order),
         "hours_without_load_data": len(order) - withheld,
         "hours_withheld_as_ambiguous": withheld,
         "hours_listed": [{
-            "hour": h, "kwh": _kwh(math.fsum(hours[h]["parts"])),
+            "hour": h, "kwh": _kwh(fsum(hours[h]["parts"])),
             "certificates": len(hours[h]["ids"]),
             "grid_regions": sorted(hours[h]["regions"]),
             "why": _AMBIGUOUS if h in ambiguous else _NO_DATA,
@@ -181,7 +182,10 @@ def reconcile(payload: dict, held_count: int, held_kwh: float, unplaced: dict,
              "certificates": unplaced["straddling"]},
         ]
     total = _kwh(held_kwh)
-    summed = math.fsum(t["kwh"] for t in terms)
+    summed = fsum(t["kwh"] for t in terms)
+    # A holding or a term too large for a double cannot be checked: its ulp, and so the
+    # tolerance, is inf, and |finite - inf| <= inf would pass over the missing figure.
+    checkable = math.isfinite(held_kwh) and all(math.isfinite(t["kwh"]) for t in terms)
     difference = total - summed
     # Each published figure is rounded to PUBLISHED_DP decimals, so n rounded terms can
     # sum to at most (n + 1) half-units away from the rounded total. The ulp term is the
@@ -190,12 +194,22 @@ def reconcile(payload: dict, held_count: int, held_kwh: float, unplaced: dict,
     tolerance = (len(terms) + 1) * (_HALF_UNIT + math.ulp(held_kwh))
     counted = (excluded["retired_for_another_period"] + excluded["unparseable_window"]
                + excluded[where] + unplaced["placed"])
-    kwh_ok = abs(difference) <= tolerance
+    kwh_ok = checkable and abs(difference) <= tolerance
     count_ok = counted == held_count
     head = {"covers": EVERY_CERTIFICATE, "unit": "kWh",
             "certificates_held": held_count, "certificates_held_kwh": total,
             "read_from": "every certificate row stored for the organisation, counted and "
                          "summed directly, not through the matcher"}
+    if not checkable:
+        return {**head, "reconciles": False, "terms": None, "unaccounted_kwh": None,
+                "unaccounted_certificates": held_count - counted,
+                "withheld_reason": "The certificate breakdown is not shown because it "
+                                   "cannot be checked: the certificates held, or a figure "
+                                   "they are checked against, is too large to represent "
+                                   "(see figures_not_finite), and a sum that cannot be "
+                                   f"computed cannot be shown to add up. So {relied_on} "
+                                   "should not be relied on until it is resolved: report "
+                                   "it."}
     if not (kwh_ok and count_ok):
         why = []
         if not kwh_ok:
@@ -283,9 +297,12 @@ def unavailable(db: Session, organisation_id: int, period_id: int,
     no window, `unscoped` says why ("not_found" or "no_dates") and the certificates not
     retired elsewhere and with a readable window are `period_cannot_be_scoped`.
     """
+    # Imported here: hourly_apportionment publishes kWh with this module's _kwh.
+    from .hourly_apportionment import block as apportioned_block
     certs, excluded, unplaced = _certificates_by_hour(
         db, organisation_id, period_id, start, end)
-    block = {"excluded": excluded}
+    # Placed by spreading a multi-hour window, not excluded; nothing is matched here.
+    block = {"excluded": excluded, "apportioned": apportioned_block(unplaced["apportioned"])}
     windowed = start is not None
     if windowed:
         block["in_hours_with_no_scored_load"] = in_unscored_hours(
