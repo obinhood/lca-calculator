@@ -60,9 +60,18 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     The credits ledger is live, so an ``as_of`` cutoff (retirement_date <= as_of)
     makes a filed disclosure reproducible — re-pulling the same run + as_of
     returns the same figures even after later retirements. Stamped in output.
+
+    Both are compared as UTC instants (services/dates.py), never as text. A date alone
+    is midnight UTC at its start, so a credit retired later that day is not counted. A
+    credit whose retirement time cannot be read cannot be placed against the cutoff: it
+    is not counted, and it is named.
     """
+    from ..services.dates import require_instant
     from ..services.neutrality import claim_credits
-    applied = claim_credits(db, run.organisation_id, run, as_of=as_of)
+    if as_of is not None:
+        as_of = require_instant(as_of, "credits_as_of").isoformat()
+    unplaced = []
+    applied = claim_credits(db, run.organisation_id, run, as_of=as_of, unplaced=unplaced)
     removals = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
     credits = sum(c.quantity_tco2e for c in applied)
 
@@ -98,6 +107,7 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
             "credits_retired_total_tco2e": round(credits, 6),
             "credit_count": len(applied),
             "as_of": as_of,
+            "retirement_date_unreadable_credit_ids": unplaced,
             "note": "PURCHASED credits retired for this run's claim period (ISO 14068): "
                     "against any run of the same reporting period, or this run if it is "
                     "unscoped. A removal-type credit is a market instrument, distinct from "

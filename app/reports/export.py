@@ -45,7 +45,11 @@ def _b_sb253(db, org, a):
 
 def _b_esrs(db, org, a):
     from .esrs_e1 import esrs_e1_report
+    from ..services.dates import require_instant
     require_finite_positive(a["net_revenue_millions"], _FINITE.format("net_revenue_millions"))
+    if a["credits_as_of"] is not None:          # compared as an instant, stated in UTC
+        a = {**a, "credits_as_of":
+             require_instant(a["credits_as_of"], "credits_as_of").isoformat()}
     return esrs_e1_report(db, org, **a)
 
 def _b_issb(db, org, a):
@@ -102,7 +106,8 @@ def _b_ecovadis(db, org, a):
 
 def _b_pcaf(db, org, a):
     from ..services.pcaf import portfolio_financed
-    return portfolio_financed(db, org, **a)
+    from ..services.dates import canonical_day
+    return portfolio_financed(db, org, **{**a, "as_of": canonical_day(a["as_of"], "as_of")})
 
 def _b_sfdr(db, org, a):
     from .sfdr_pai import sfdr_pai_report

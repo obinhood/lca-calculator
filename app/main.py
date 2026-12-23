@@ -40,6 +40,7 @@ from .services.request_boundary import (Answered as _Answered, body_framed as _b
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
+from .services.dates import canonical_day, reporting_period_bounds
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.pact_validity import LIST_FOOTPRINTS_CONTRACT
@@ -1682,13 +1683,9 @@ def create_reporting_period(label: str = Query(...),
                             org: Organisation = Depends(current_org),
                             db: Session = Depends(get_db)):
     # Validate dates at the boundary: a malformed start/end silently mis-scopes or
-    # zeroes a period-scoped run's footprint (the run still reports "complete").
-    for nm, val in (("start_date", start_date), ("end_date", end_date)):
-        if val is not None and _parse_iso_date(val) is None:
-            raise HTTPException(status_code=400,
-                                detail=f"{nm} must be an ISO date (YYYY-MM-DD)")
-    if start_date and end_date and _parse_iso_date(start_date) > _parse_iso_date(end_date):
-        raise HTTPException(status_code=400, detail="start_date must be on or before end_date")
+    # zeroes a period-scoped run's footprint (the run still reports "complete"). Stored
+    # as the dates read, YYYY-MM-DD, at most two years apart (services/dates.py).
+    start_date, end_date = reporting_period_bounds(start_date, end_date)
     # Where label and dates agree, the id tells periods apart: the sample data's year is
     # the first (demo_sample.sample_period). Drawn after the wait, a period made while
     # the sample loads comes after it.
@@ -1817,8 +1814,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
     if gwp_set not in SUPPORTED_GWP_SETS:
         raise HTTPException(status_code=400,
                             detail=f"gwp_set must be one of {list(SUPPORTED_GWP_SETS)}")
-    if financed_as_of is not None and _parse_iso_date(financed_as_of) is None:
-        raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
+    financed_as_of = canonical_day(financed_as_of, "financed_as_of")
     _own_records(db, org.id, (ReportingPeriod, reporting_period_id))   # 404 before any write
     # A line still resting on a PACT figure its supplier has withdrawn goes to review
     # before the run counts it, and the run looks again as it commits: one that priced a
@@ -2408,6 +2404,7 @@ def add_financed_position(investee_name: str = Query(...), asset_class: str = Qu
             raise HTTPException(status_code=400, detail=f"{name} must be a finite number >= 0")
     if attribution_denominator <= 0:
         raise HTTPException(status_code=400, detail="attribution_denominator must be > 0")
+    as_of_date = canonical_day(as_of_date, "as_of_date")   # the date a cutoff compares
     p = FinancedPosition(organisation_id=org.id, investee_name=investee_name,
                          asset_class=asset_class, currency=currency.upper(),
                          outstanding_amount=outstanding_amount,
@@ -2889,6 +2886,7 @@ def upsert_scope3_declaration(
     period = db.get(ReportingPeriod, reporting_period_id)
     if period is None or period.organisation_id != org.id:
         raise HTTPException(status_code=404, detail="reporting period not found for this organisation")
+    screened_at = canonical_day(screened_at or None, "screened_at")    # none: today, below
 
     if status in ("not_applicable", "not_material", "not_measured") and is_boilerplate(justification):
         raise HTTPException(
@@ -5883,13 +5881,20 @@ def get_esrs_e1_report(run_id: Optional[DbInt] = None,
                        net_revenue_millions: Optional[float] = None,
                        revenue_period_days: Optional[DbInt] = None,
                        revenue_currency: str = "EUR",
-                       credits_as_of: Optional[str] = None,
+                       credits_as_of: Optional[str] = Query(None, description=(
+                           "ISO 8601 date or date-time: only credits retired at or before "
+                           "this instant are counted in E1-7. No offset means UTC; a date "
+                           "alone is midnight UTC at its start, so 2026-12-23 means "
+                           "2026-12-23T00:00:00Z and a credit retired later that day is "
+                           "not counted. Echoed normalised to UTC. Anything else is a 400.")),
                        comparative_run_id: Optional[DbInt] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """CSRD ESRS E1 quantitative disclosure payload with pre-submission gates.
 
-    credits_as_of (ISO timestamp) freezes the E1-7 credits section for a filing.
+    credits_as_of (an ISO 8601 instant) freezes the E1-7 credits section for a filing;
+    a date alone means midnight UTC at its start, so retirements later that day are
+    excluded.
 
     comparative_run_id names the run holding the PRIOR period's figures (ESRS 1 ¶78).
     The payload's `e1_6_comparative` block is present either way and says which of the

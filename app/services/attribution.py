@@ -381,10 +381,9 @@ def _run_declaration_rows(db: Session, run) -> dict:
     lines rest on, from what the lines FROZE — so re-declaring or clearing after the run
     cannot change the run's verdict.
 
-    FAILS CLOSED. A line whose own lineage shows it used a declaration (scope_source,
-    ghgp_category_source, consolidation.entity_id, temporal_proration, crosswalk) counts
-    it even when no decider was frozen with it, and then as NO_ACTOR — a line that lost
-    its `declared_by` must not close the gap over the declaration it used.
+    FAILS CLOSED. A line whose lineage shows a declaration (scope_source, ghgp_category_source,
+    consolidation.entity_id, a window's proration or pricing_date, crosswalk) counts it even
+    with no frozen decider, as NO_ACTOR: a line that lost `declared_by` must not close its gap.
     """
     from ..models import EmissionLineItem
     from .frozen import parse_detail
@@ -400,7 +399,8 @@ def _run_declaration_rows(db: Session, run) -> dict:
             "scope": d.get("scope_source") == "explicit",
             "ghgp_category": d.get("ghgp_category_source") in _DECLARED_GHGP_SOURCES,
             "entity": (d.get("consolidation") or {}).get("entity_id") is not None,
-            "coverage_window": d.get("temporal_proration") is not None,
+            "coverage_window": (d.get("temporal_proration") is not None or str(
+                (d.get("pricing_date") or {}).get("basis")).startswith("consumption_window")),
             "crosswalk_chain": d.get("crosswalk") is not None,
         }
         for decl in used:

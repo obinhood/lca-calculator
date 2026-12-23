@@ -141,10 +141,11 @@ def _series_quantities(db: Session, organisation_id: int,
     (inclusive calendar days). Read by `date` alone, an annual bill dated 15 January for
     the year before was counted in the wrong year and the series read as absent, and a
     year of bills each dated the 5th of the next month was shifted a month, so a 4.25x
-    December the run counts was never compared (audit UNC-10). A row whose date cannot
-    be read is a data_error in a period-scoped run, so it is left out here as well.
+    December the run counts was never compared (audit UNC-10). A row with neither a
+    readable date nor a window is a data_error in a period-scoped run, so it is left out
+    here as well; a window places a row that has no date, as it does in the run.
     """
-    from .calc import _parse_iso_date, activities_in_scope, coverage_overlap
+    from .calc import _parse_iso_date, activities_in_scope, coverage_overlap, window_declared
     p_start = _parse_iso_date(period.start_date)
     p_end = _parse_iso_date(period.end_date)
     out = defaultdict(float)
@@ -155,7 +156,7 @@ def _series_quantities(db: Session, organisation_id: int,
             continue
         if not math.isfinite(a.quantity) or a.quantity <= 0:
             continue
-        if _parse_iso_date(a.date) is None:
+        if _parse_iso_date(a.date) is None and not window_declared(a):
             continue
         share, _ = coverage_overlap(a, p_start, p_end)
         out[(a.series_key, (a.unit or "").strip())] += float(a.quantity) * share
@@ -207,10 +208,12 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
     if cur.id == base.id:
         return {"available": False, "status": "same_period",
                 "reason": "a period cannot be screened against itself"}
-    if not (cur.start_date and cur.end_date and base.start_date and base.end_date):
+    from .calc import _parse_iso_date
+    if None in [_parse_iso_date(d) for d in (cur.start_date, cur.end_date,
+                                             base.start_date, base.end_date)]:
         return {"available": False, "status": "period_not_dated",
-                "reason": "both periods need a start and end date; a comparison "
-                          "cannot be scoped without one"}
+                "reason": "both periods need a start and end date that can be read as "
+                          "dates; a comparison cannot be scoped without one"}
 
     # Period LENGTH comparability is a prior question, and the platform already has
     # exactly one detector for it. Do not write a second — services/comparability.py
@@ -323,12 +326,11 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
 
 
 def _days(start: Optional[str], end: Optional[str]) -> Optional[int]:
-    """Inclusive day count between two ISO dates, or None."""
-    from datetime import datetime
-    try:
-        a = datetime.strptime((start or "")[:10], "%Y-%m-%d")
-        b = datetime.strptime((end or "")[:10], "%Y-%m-%d")
-    except ValueError:
+    """Inclusive day count between two ISO dates, or None: read by the rule every other
+    reader of a period uses (calc._parse_iso_date)."""
+    from .calc import _parse_iso_date
+    a, b = _parse_iso_date(start), _parse_iso_date(end)
+    if a is None or b is None:
         return None
     return (b - a).days + 1 if b >= a else None
 

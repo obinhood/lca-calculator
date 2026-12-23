@@ -46,9 +46,16 @@ def check_records(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
                       f"(kept; excluded from totals as data errors)")
 
     missing_date = df["date"].isna() | (df["date"].astype(str).str.strip() == "")
-    if missing_date.any():
-        issues.append(f"Missing/unparseable dates in rows: {_rows(missing_date)} "
+    # A consumption window (parse_csv stores both dates or neither) places and prices a
+    # row that has no date, so only a row with neither is excluded.
+    windowed = (df["coverage_start"].astype(str).str.strip() != "") \
+        if "coverage_start" in df else pd.Series(False, index=df.index)
+    if (missing_date & ~windowed).any():
+        issues.append(f"Missing/unparseable dates in rows: {_rows(missing_date & ~windowed)} "
                       f"(kept; excluded from period-scoped runs as data errors)")
+    if (missing_date & windowed).any():
+        issues.append(f"Missing/unparseable dates in rows: {_rows(missing_date & windowed)} "
+                      f"(kept; placed and priced by their consumption window)")
 
     missing_unit = df["unit"].isna() | (df["unit"].astype(str).str.strip() == "")
     if missing_unit.any():

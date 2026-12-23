@@ -220,8 +220,8 @@ export const FRAMEWORKS: Framework[] = [
     blurb: "Attributes investee emissions to your loans and investments, with data-quality scores.",
     path: "/reports/pcaf", runScoped: false, params: [
       { name: "include_scope3", label: "Include Scope 3", def: "true", options: ["true", "false"] },
-      { name: "as_of", label: "As of (ISO timestamp)", def: "", width: 200,
-        help: "optional — freeze the portfolio at a point in time" } ] },
+      { name: "as_of", label: "As of (YYYY-MM-DD)", def: "", width: 200,
+        help: "optional — count only positions dated on or before this day" } ] },
   { key: "sfdr_pai", label: "SFDR PAI", full: "Principal Adverse Impact indicators",
     category: "Finance", needs: "portfolio",
     blurb: "EU fund disclosure: financed emissions, carbon footprint and intensity.",

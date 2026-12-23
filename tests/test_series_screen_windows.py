@@ -109,12 +109,13 @@ def test_a_window_across_the_year_end_is_shared_as_the_run_shares_it(client, mig
     assert body["version"] == "ser-v2"
 
 
-def test_a_row_whose_date_cannot_be_read_is_left_out_as_the_run_leaves_it(client, migrated):
-    """A meter's annual bills, 4000 kWh in 2024 and 12000 in 2025, and two more 2025 rows
-    of it whose date cannot be read ('notadate', and none), each with a window inside 2025.
-    The window puts them in the period's set and the run makes each a data error: it counts
-    12000 kWh in CY2025 (2400 kg). So does the screen, 12000 / 4000 = 3.0; counting them
-    too gave (12000 + 30000 + 5000) / 4000 = 11.75."""
+def test_a_row_whose_date_cannot_be_read_counts_where_the_run_counts_it(client, migrated):
+    """A meter's annual bills, 4000 kWh in 2024 and 12000 in 2025, two more 2025 rows of it
+    whose date cannot be read ('notadate', and none) each with a window inside 2025, and a
+    third such row with no window. A window places and prices a row with no date, so the
+    run counts 12000 + 30000 + 5000 = 47000 kWh in CY2025. The row with neither a date nor
+    a window cannot be placed: the run makes it a data error, and the screen leaves it out
+    too, 47000 / 4000 = 11.75; counting it gave (47000 + 7000) / 4000 = 13.5."""
     hdr, _ = org(client, "U10 undatable rows")
     cy24, cy25 = _periods(client, hdr, 2024, 2025)
     upload(client, hdr, [("2024-06-30", "electricity", "Meter", 4000,
@@ -124,12 +125,13 @@ def test_a_row_whose_date_cannot_be_read_is_left_out_as_the_run_leaves_it(client
                          ("notadate", "electricity", "Meter", 30000,
                           ("2025-07-01", "2025-07-31")),
                          ("", "electricity", "Meter", 5000,
-                          ("2025-08-01", "2025-08-31"))], fname="meter.csv")
+                          ("2025-08-01", "2025-08-31")),
+                         ("notadate", "electricity", "Meter", 7000)], fname="meter.csv")
     _enrol(client, hdr, "meter", "meter.csv")
     res = run(client, hdr, reporting_period_id=cy25)
-    assert res["total_co2e"] == pytest.approx(12000 * ELEC)
-    assert res["coverage"]["data_errors"] == 2
+    assert res["total_co2e"] == pytest.approx(47000 * ELEC)
+    assert res["coverage"]["data_errors"] == 1
     assert run(client, hdr, reporting_period_id=cy24)["total_co2e"] == \
         pytest.approx(4000 * ELEC)
     body = _screen(client, hdr, cy25, cy24)
-    assert _found(body) == [("meter", 4000.0, 12000.0, 3.0, "backstop")]
+    assert _found(body) == [("meter", 4000.0, 47000.0, 11.75, "backstop")]

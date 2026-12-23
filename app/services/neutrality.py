@@ -120,11 +120,16 @@ def _vintage_findings(credits, period: Optional[dict]) -> tuple:
 
 
 def claim_credits(db: Session, organisation_id: int, run: CalculationRun, *,
-                  as_of: Optional[str] = None) -> list:
+                  as_of: Optional[str] = None, unplaced: Optional[list] = None) -> list:
     """The retired credits this run's claim counts: those retired against ANY run of the
     same organisation and reporting period, or against this run alone if it is unscoped.
     With `as_of`, only those retired on or before it (a filed disclosure's cutoff).
     ESRS E1-7 states the same set, so the two never disagree over one ledger.
+
+    The cutoff and each retirement date are compared as UTC instants (services/dates.py),
+    never as text: a date alone is midnight UTC at its start, so a credit retired later
+    that day is not counted. A credit whose retirement time cannot be read cannot be
+    placed against the cutoff: it is not counted, and its id is added to `unplaced`.
 
     A retirement is made for a claim period, and the run it names is that period's
     footprint as computed at the time. Counted by run id, the credits were stranded the
@@ -141,9 +146,15 @@ def claim_credits(db: Session, organisation_id: int, run: CalculationRun, *,
         q = q.filter(CarbonCredit.applied_to_run_id.in_(same_period))
     else:
         q = q.filter(CarbonCredit.applied_to_run_id == run.id)
-    if as_of is not None:
-        q = q.filter(CarbonCredit.retirement_date <= as_of)
-    return q.order_by(CarbonCredit.id).all()
+    credits = q.order_by(CarbonCredit.id).all()
+    if as_of is None:
+        return credits
+    from .dates import instant_utc, require_instant
+    cutoff = require_instant(as_of, "credits_as_of")
+    when = {c.id: instant_utc(c.retirement_date) for c in credits}
+    if unplaced is not None:
+        unplaced.extend(c.id for c in credits if when[c.id] is None)
+    return [c for c in credits if when[c.id] is not None and when[c.id] <= cutoff]
 
 
 def _and3(values) -> Optional[bool]:
