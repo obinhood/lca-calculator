@@ -381,8 +381,11 @@ class EmissionFactor(Base):
     kg_co2 = Column(Float, nullable=True)
     kg_ch4 = Column(Float, nullable=True)
     kg_n2o = Column(Float, nullable=True)
-    # CH4 origin routes the correct GWP variant: "fossil" (combustion sources) or
-    # "biogenic" (landfill/organic). NULL falls back to the blended CH4 GWP.
+    # CH4 origin routes the GWP variant (services/gwp.gas_masses_for_factor). Per the
+    # GHG Protocol's methane instruction: "fossil" ONLY for fossil fugitive sources and
+    # industrial processes; "biogenic" selects the NON-FOSSIL value, which every other
+    # source takes — combustion of fossil fuels included — as do landfill and organic
+    # sources. NULL falls back to the platform-default bare CH4 key (not an IPCC value).
     ch4_origin = Column(String, nullable=True)
     # Biogenic CO2 (kg per unit) — ISO 14067: reported SEPARATELY, never netted
     # into the fossil total. Kept outside total_co2e and surfaced on its own.

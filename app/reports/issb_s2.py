@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e, disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
@@ -181,6 +182,7 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         f"{s['method_split']['primary_data_share_pct']}%."
     ) + methodology_sentence(dq)
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "ISSB IFRS S2",
         "jurisdiction_profile": {"key": jurisdiction, **profile},
@@ -222,7 +224,8 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
                 disclosed["total_location_based_excl_financed"],
             "total_market_based_excl_financed":
                 disclosed["total_market_based_excl_financed"],
-            "biogenic_co2_separate": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "biogenic_co2_separate": _biogenic.tco2,
+            **_biogenic.reason_entry("biogenic_co2_separate_reason"),
             # GHG Protocol Land Sector & Removals: own within-boundary removals, reported
             # SEPARATELY. total_location_based (gross, ¶29(a)) above is UNCHANGED.
             "ghg_removals_tco2e": ({

@@ -34,6 +34,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from .biogenic import run_pool as biogenic_pool
 from .frozen import corrupt_details, parse_detail, parse_list
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
@@ -83,7 +84,12 @@ _detail = parse_detail
 
 
 def _s1_inventory_statement(db: Session, run: CalculationRun) -> dict:
-    """The figures being assured, on the bases the run actually computed."""
+    """The figures being assured, on the bases the run actually computed.
+
+    A biogenic pool the run froze as NOT DETERMINED carries its reason. The key is added
+    only for such a run, so the content_hash of every run frozen before is unchanged.
+    """
+    _biogenic = biogenic_pool(db, run)
     return {
         "run_id": run.id,
         "status": run.status,
@@ -92,6 +98,8 @@ def _s1_inventory_statement(db: Session, run: CalculationRun) -> dict:
         "total_co2e_kg_location_based": run.total_co2e,
         "total_co2e_kg_market_based": run.total_co2e_market,
         "biogenic_co2e_kg_reported_separately": run.total_biogenic_co2e,
+        **(_biogenic.reason_entry("biogenic_co2e_reason")
+           if _biogenic.undetermined_lines else {}),
         "total_co2e_kg_non_consolidated": run.total_co2e_non_consolidated,
         "note": "Biogenic CO2 is a separate pool under ISO 14067 and is never netted "
                 "into the totals above.",
