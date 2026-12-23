@@ -246,9 +246,10 @@ def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
                 f"no more.")
         if (rec.get("by_an_impersonal_credential") or rec.get("by_the_engine")
                 or (rec.get("no_actor_recorded") or 0) > missing):
-            # Every step, since each one left out was a way to follow this and stay OPEN:
-            # a chain pinned to the old version keeps its rows, and an unpinned hop takes
-            # the newest version, so a row left out of it leaves that chain unresolved.
+            # Every step, since leaving any one out was a way to follow this and not close
+            # the gap: a chain pinned to the old version keeps resting on its rows, and an
+            # unpinned hop takes the newest version, so a row left out of that leaves its
+            # chain unresolved.
             out["remedy"].append(
                 "Register a new version of the table and add to it, under a person's own "
                 "credential, every row the chains need, not only those naming no person: "
