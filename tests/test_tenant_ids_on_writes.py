@@ -7,12 +7,15 @@ another tenant's `reporting_period_id` or `reverses_record_id` was a 200 that wr
 naming it, while an id that exists nowhere was a 500 from the foreign key, so the answer
 told the caller which ids exist for someone else; and any `entity_id` at all was stored.
 
-The routes are WALKED from the application's own OpenAPI document: every POST, PUT, PATCH
-and DELETE input named `*_id` or `*_ids`, in the path, the query string or the body,
-has a case in `ROUTES` or a reason in `NOT_RECORD_IDS`. A write added tomorrow that takes
-an id fails `test_every_id_a_write_takes_is_walked` until it is given one. The POSTs that
-only read (`main._READ_ONLY_POST_ROUTES`, which tests/test_read_only_posts.py checks at the
-database) are reads, and their run ids are tests/test_tenant_id_reads_404.py's.
+The routes are WALKED from the application itself (tests/write_inputs_util.py): every
+POST, PUT, PATCH and DELETE input named as an id, in the path, the query string or the
+body at any depth, has a case in `ROUTES` or a reason in `NOT_RECORD_IDS`, and every write
+whose body the OpenAPI document does not describe has a reason in `RAW_BODIES`. A write
+added tomorrow that takes an id fails `test_every_id_a_write_takes_is_walked` until it is
+given one; `test_the_walk_sees_an_id_however_a_write_takes_it` adds such writes to the app
+to show it. The POSTs that only read (`main._READ_ONLY_POST_ROUTES`, which
+tests/test_read_only_posts.py checks at the database) are reads, and their run ids are
+tests/test_tenant_id_reads_404.py's.
 
 Every case is asked three ways, on a database the migration chain built, behind the
 engine the app builds:
@@ -34,10 +37,13 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Dict, List
 
 import pytest
 from cryptography.fernet import Fernet
+from fastapi import Depends
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
@@ -45,6 +51,8 @@ from app.database import _make_engine
 from app.models import ActivityRecord, EmissionFactor, PactClient, PactOutboundEvent
 from app.services.secret_box import KEY_ENV_VAR
 from tests.test_pact_host import _doc
+from tests.write_inputs_util import (body_names, documented_inputs, get, is_id, put,
+                                     temporary_write, unseen_bodies)
 
 ROOT = Path(__file__).resolve().parents[1]
 MISSING_INT, MISSING_STR = 10 ** 9, "pact-client-that-exists-nowhere"
@@ -165,45 +173,36 @@ NOT_RECORD_IDS = {
 }
 
 
-def _id_inputs():
-    """{(METHOD, path, name)} of every id-named input of every write, from the OpenAPI
-    document: path and query parameters, and the fields of any request body."""
-    spec = main_mod.app.openapi()
-    schemas = spec.get("components", {}).get("schemas", {})
-
-    def props(s):
-        if "$ref" in s:
-            return props(schemas[s["$ref"].rsplit("/", 1)[-1]])
-        names = set(s.get("properties", {}))
-        for sub in (s.get("anyOf", []) + s.get("allOf", []) + s.get("oneOf", [])
-                    + ([s["items"]] if isinstance(s.get("items"), dict) else [])):
-            names |= props(sub)
-        return names
-
-    out = set()
-    for path, ops in spec["paths"].items():
-        for method, op in ops.items():
-            method = method.upper()
-            if method not in ("POST", "PUT", "PATCH", "DELETE") or (
-                    method == "POST" and path in main_mod._READ_ONLY_POST_ROUTES):
-                continue
-            names = {p["name"] for p in op.get("parameters", [])}
-            for content in op.get("requestBody", {}).get("content", {}).values():
-                names |= props(content.get("schema", {}))
-            out |= {(method, path, n) for n in names
-                    if n.endswith("_id") or n.endswith("_ids")}
-    return out
+# Writes that read a body the OpenAPI document does not describe, so no walk can see into
+# it: what each body carries, read from its handler, and why it names no record here.
+RAW_BODIES = {
+    ("POST", "/crosswalks/{crosswalk_id}/mappings"):
+        "the platform operator's concordance rows (X-Admin-Key): codes, not records",
+    ("POST", "/crosswalks/own/{crosswalk_id}/mappings"):
+        "rows of from_code, to_code, partial and note (crosswalk_tenant.ROW_KEYS, any other "
+        "key refused): codes, not records; the table is the path's crosswalk_id",
+    ("POST", "/activities/crosswalk_chain"):
+        "hops of scheme, code, table_version and factor_source (crosswalk_chain.HOP_*_KEYS, "
+        "nothing else kept): codes, not records; the activities are the query's activity_ids",
+    ("POST", "/pact/footprints/import"):
+        "a supplier's PACT ProductFootprint: its id, precedingPfIds, companyIds and "
+        "productIds are PACT identifiers, and the footprints it supersedes are looked for "
+        "among this organisation's own only (pact_store)",
+    ("POST", "/3/events"):
+        "a PACT partner's CloudEvent, under the partner's bearer token and no X-API-Key: its "
+        "ids are PACT identifiers, answered from that token's own tenant's footprints",
+    ("POST", "/auth/token"):
+        "the OAuth2 client-credentials form: its client_id is the credential presented",
+}
 
 
 def _cases():
-    """(METHOD, path, name) for every id input a ROUTES request carries."""
+    """(METHOD, path, name) for every id input a ROUTES request carries, at any depth."""
     out = []
     for (method, path), build in ROUTES.items():
         inputs, body = build(_Probe())
-        names = list(inputs) + (list(body) if isinstance(body, dict) else [])
-        out += [(method, path, n) for n in names
-                if (n.endswith("_id") or n.endswith("_ids"))
-                and (method, path, n) not in NOT_RECORD_IDS]
+        out += [(method, path, n) for n in list(inputs) + body_names(body)
+                if is_id(n) and (method, path, n) not in NOT_RECORD_IDS]
     return out
 
 
@@ -343,11 +342,10 @@ def env(seeded, tmp_path, monkeypatch):
 def _ask(c, method, path, param, value, t):
     """Tenant t's own request to (method, path), with `param` set to `value`."""
     inputs, body = ROUTES[(method, path)](t)
-    if param is not None:
-        if isinstance(body, dict) and param in body:
-            body = {**body, param: value}
-        else:
-            inputs = {**inputs, param: value}
+    if param in inputs:
+        inputs = {**inputs, param: value}
+    elif param is not None:
+        body = put(body, param, value)
     names = set(re.findall(r"{(\w+)}", path))
     url = path.format(**{n: inputs[n] for n in names})
     query = {k: v for k, v in inputs.items() if k not in names}
@@ -356,7 +354,7 @@ def _ask(c, method, path, param, value, t):
 
 def _value(method, path, param, t):
     inputs, body = ROUTES[(method, path)](t)
-    return body[param] if isinstance(body, dict) and param in body else inputs[param]
+    return inputs[param] if param in inputs else get(body, param)
 
 
 def _same(foreign, missing, fv, mv):
@@ -374,10 +372,14 @@ def test_every_id_a_write_takes_is_walked():
     cases = _cases()
     assert len(cases) == len(set(cases)), "a case is listed twice"
     assert not set(cases) & set(NOT_RECORD_IDS), "a case is also listed as an exception"
-    found = _id_inputs()
+    found = {i for i in documented_inputs() if is_id(i[2])}
     assert set(cases) | set(NOT_RECORD_IDS) == found, (
         "not walked: " + repr(sorted(found - set(cases) - set(NOT_RECORD_IDS)))
         + " | stale: " + repr(sorted((set(cases) | set(NOT_RECORD_IDS)) - found)))
+    unseen = unseen_bodies()
+    assert unseen == set(RAW_BODIES), (
+        "a body no walk can see: " + repr(sorted(unseen - set(RAW_BODIES)))
+        + " | stale: " + repr(sorted(set(RAW_BODIES) - unseen)))
     # The guard on the guard: an enumeration that found nothing would pass the rest unasked.
     for must in (("POST", "/calculate/run", "reporting_period_id"),
                  ("POST", "/removals", "entity_id"),
@@ -385,6 +387,62 @@ def test_every_id_a_write_takes_is_walked():
                  ("DELETE", "/activities/{activity_id}", "activity_id")):
         assert must in found, must
     assert len(found) >= 45, sorted(found)
+
+
+class _Line(BaseModel):
+    activity_id: int
+
+
+class _Lines(BaseModel):
+    lines: List[_Line]
+    by_key: Dict[str, _Line] = {}
+
+
+class _Amounts(BaseModel):                       # the same shape, holding no id
+    lines: List[Dict[str, float]]
+
+
+def _parses(model):
+    def parsed(body: model):                     # pragma: no cover - never called
+        return {}
+    return parsed
+
+
+def _unparsed(raw: bytes = Depends(main_mod._request_body)):    # pragma: no cover
+    return {}
+
+
+def test_the_walk_sees_an_id_however_a_write_takes_it():
+    """The guard on the guard, by the cause itself: a write added to the app with an id one
+    level down its body, in a map's values, in a body documented inline, or in a body the
+    document does not describe at all, fails the walk and is named. Writes holding no id,
+    or describing their body, leave it passing: the walk refuses ids, not new routes."""
+    def said(path, endpoint, **extra):
+        with temporary_write(path, endpoint, **extra):
+            try:
+                test_every_id_a_write_takes_is_walked()
+            except AssertionError as exc:
+                return str(exc)
+        return "the walk passed"
+    inline = {"openapi_extra": main_mod._documented_body(_Lines)}
+    for path, endpoint, extra, named in (
+            ("/_test/nested", _parses(_Lines), {}, "lines[].activity_id"),
+            ("/_test/mapped", _parses(_Lines), {}, "by_key{}.activity_id"),
+            ("/_test/inline", _unparsed, inline, "lines[].activity_id"),
+            ("/_test/inline_map", _unparsed, inline, "by_key{}.activity_id")):
+        assert repr(("POST", path, named)) in said(path, endpoint, **extra), path
+    assert repr(("POST", "/_test/raw")) in said("/_test/raw", _unparsed), "/_test/raw"
+    assert said("/_test/no_id", _parses(_Amounts)) == "the walk passed"
+    assert said("/_test/described", _unparsed, openapi_extra=main_mod._documented_body(
+        _Amounts)) == "the walk passed"
+    # And a case for such an id can be asked: the harness names, reads and sets it.
+    sent = {"lines": [{"activity_id": 1}, {"activity_id": 2}], "note": "n"}
+    assert body_names(sent) == ["lines", "lines[].activity_id", "note"]
+    assert get(sent, "lines[].activity_id") == 1 and get([sent], "[].note") == "n"
+    assert put(sent, "lines[].activity_id", 9)["lines"] == [{"activity_id": 9}] * 2
+    assert put([sent], "[].note", "m") == [{**sent, "note": "m"}]
+    assert [is_id(n) for n in ("lines[].activity_id", "pfIds", "id", "valid", "uuid")] == [
+        True, True, True, False, False]
 
 
 def test_another_tenants_id_is_404_like_a_missing_one_and_nothing_is_written(env):
