@@ -1418,59 +1418,9 @@ def upload_activities(file: UploadFile = File(...),
                          "mapping": done["mapping"], "issues": issues})
 
 
-# A realistic FULL-YEAR demo dataset for a mid-sized UK company across two sites — inlined so
-# /demo/seed works in the container without shipping a sample file. Every row uses a category
-# /subcategory/unit combination present in the demo factor catalogue so it AUTO-MAPS (nothing
-# lands in the review queue), and monthly energy carries real seasonality so the dashboard and
-# reports look like an actual inventory rather than a toy.
-def _demo_activities():
-    rows = []
-    # Monthly electricity (kWh) — HQ + workshop; summer dip, winter peak.
-    hq_elec =  [4200, 3900, 3600, 3200, 2900, 2700, 2650, 2700, 3000, 3400, 3900, 4300]
-    ws_elec =  [2600, 2500, 2400, 2300, 2200, 2150, 2100, 2150, 2250, 2400, 2550, 2700]
-    # Monthly gas (kWh) — heating-driven, near zero in summer.
-    hq_gas =   [6800, 6200, 4900, 3100, 1500,  600,  400,  450, 1300, 3300, 5200, 6600]
-    for m in range(12):
-        d = f"2025-{m + 1:02d}-15"
-        rows.append((d, "electricity", "", f"HQ office electricity — {d[:7]}", hq_elec[m], "kWh", "GB"))
-        rows.append((d, "electricity", "", f"Workshop electricity — {d[:7]}", ws_elec[m], "kWh", "GB"))
-        rows.append((d, "gas", "", f"HQ gas heating — {d[:7]}", hq_gas[m], "kWh", "GB"))
-    # Quarterly standby-generator diesel (L) — Scope 1 fuel.
-    for q, (d, litres) in enumerate([("2025-02-10", 180), ("2025-05-12", 120),
-                                     ("2025-08-11", 95), ("2025-11-09", 210)]):
-        rows.append((d, "diesel", "", f"Standby generator refuel Q{q + 1}", litres, "L", "GB"))
-    # Business travel (Scope 3) — flights, rail, road.
-    rows += [
-        ("2025-02-18", "flight", "short_haul_economy", "London–Paris return, 2 pax", 1720, "pkm", "GB"),
-        ("2025-04-22", "flight", "short_haul_economy", "London–Munich return, 3 pax", 5100, "pkm", "GB"),
-        ("2025-06-09", "flight", "long_haul_economy", "London–New York return, 2 pax", 22200, "pkm", "GB"),
-        ("2025-09-30", "flight", "long_haul_economy", "London–Singapore return, 1 pax", 21500, "pkm", "GB"),
-        ("2025-03-01", "train", "average", "Commuter and intercity rail Q1", 8400, "pkm", "GB"),
-        ("2025-06-02", "train", "average", "Commuter and intercity rail Q2", 7900, "pkm", "GB"),
-        ("2025-09-01", "train", "average", "Commuter and intercity rail Q3", 6800, "pkm", "GB"),
-        ("2025-12-01", "train", "average", "Commuter and intercity rail Q4", 8100, "pkm", "GB"),
-        ("2025-03-12", "car", "average", "Pool car mileage Q1", 4200, "km", "GB"),
-        ("2025-06-13", "car", "average", "Pool car mileage Q2", 3900, "km", "GB"),
-        ("2025-09-15", "car", "average", "Pool car mileage Q3", 3600, "km", "GB"),
-        ("2025-12-11", "car", "average", "Pool car mileage Q4", 4400, "km", "GB"),
-    ]
-    # Waste to landfill (kg), quarterly.
-    for q, (d, kg) in enumerate([("2025-03-25", 1450), ("2025-06-24", 1310),
-                                 ("2025-09-23", 1180), ("2025-12-19", 1520)]):
-        rows.append((d, "waste", "landfill_msw", f"General waste to landfill Q{q + 1}", kg, "kg", "GB"))
-    # Purchased goods & services (Scope 3, spend-based GBP) — shows the spend method and a
-    # lower data-quality tier alongside the activity-based rows.
-    rows += [
-        ("2025-02-28", "spend", "professional_services", "Legal and audit fees", 48000, "GBP", "GB"),
-        ("2025-07-31", "spend", "professional_services", "Consultancy retainer", 32000, "GBP", "GB"),
-        ("2025-04-15", "spend", "it_equipment", "Laptop and server refresh", 26500, "GBP", "GB"),
-        ("2025-10-20", "spend", "it_equipment", "Networking hardware", 9800, "GBP", "GB"),
-        ("2025-05-30", "spend", "construction", "Workshop mezzanine fit-out", 74000, "GBP", "GB"),
-    ]
-    return rows
-
-
-_DEMO_ACTIVITIES = _demo_activities()
+# The sample POST /demo/seed loads: a year of a mid-sized UK company across two sites,
+# with the series key each energy row declares (services/demo_sample.py).
+from .services.demo_sample import SAMPLE_ACTIVITIES as _DEMO_ACTIVITIES  # noqa: E402
 
 
 @app.post("/demo/seed")
@@ -1483,7 +1433,9 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
 
     All or nothing, in one transaction (services/demo_seed.load_sample_data): a step that
     fails leaves the organisation with none of the sample and no run from it, and the
-    answer names the step (500), or the certificate another organisation holds (409).
+    answer names the step (500). The sample loads only into a workspace that holds no
+    data of its own: any other, or one whose sample year is frozen, is a 409 that says
+    what it holds, and a database too busy to take the write in time is a 503.
     """
     from .services.demo_seed import SampleDataNotLoaded, load_sample_data
     try:
@@ -1643,6 +1595,11 @@ def create_reporting_period(label: str = Query(...),
                                 detail=f"{nm} must be an ISO date (YYYY-MM-DD)")
     if start_date and end_date and _parse_iso_date(start_date) > _parse_iso_date(end_date):
         raise HTTPException(status_code=400, detail="start_date must be on or before end_date")
+    # Where label and dates agree, the id tells periods apart: the sample data's year is
+    # the first (demo_sample.sample_period). Drawn after the wait, a period made while
+    # the sample loads comes after it.
+    from .services.demo_sample import wait_for_a_load
+    wait_for_a_load(db, org.id)
     period = ReportingPeriod(organisation_id=org.id, label=label,
                              start_date=start_date, end_date=end_date, frozen=False)
     db.add(period); db.commit(); db.refresh(period)
@@ -5086,6 +5043,11 @@ def upload_hourly_load(file: UploadFile = File(...),
                 region_cell(row.get("grid_region")),
                 text_cell(row.get("metering_point")) or "default")
                for i, row in df.iterrows()]
+    # The store replaces an hour it finds and inserts one it does not: looked for after
+    # the wait (on PostgreSQL), an hour of an unfinished load of the sample data is
+    # replaced, not stored a second time beside it.
+    from .services.demo_sample import wait_for_a_load
+    wait_for_a_load(db, org.id)
     result = store_csv_rows(db, org.id, records, file.filename)
     db.commit()
     return {"accepted": result["accepted"], "replaced": result["replaced"],
@@ -5162,6 +5124,11 @@ def upload_green_button_load(file: UploadFile = File(...),
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_BYTES} bytes; "
                             "download a shorter date range from the utility")
     actor, actor_user_id = actor_fields(principal)
+    # It decides each source and hour by what the meters already hold, as the CSV upload
+    # does: looked at after the wait (on PostgreSQL), so an unfinished load of the sample
+    # data is seen.
+    from .services.demo_sample import wait_for_a_load
+    wait_for_a_load(db, principal.org.id)
     try:
         report = import_green_button(
             db, principal.org.id, raw, filename=file.filename, grid_region=region,

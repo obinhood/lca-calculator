@@ -10,22 +10,27 @@ ratio divides a period-scoped total by a per-period quantity, so an unscoped dem
 would make SECR, CDP, ESRS E1 and EcoVadis all refuse. A demo whose reports all block is
 a worse advert than no demo.
 
-Everything here is idempotent and additive: it never touches a run, and re-seeding an org
-that already has this data does nothing.
+What the sample IS, and how its rows are told from an organisation's own, is
+services/demo_sample.py. It loads ONLY INTO A WORKSPACE THAT HOLDS NOTHING OF ITS OWN: a
+workspace that holds any data is refused (409) with what it holds, before anything is
+written, and so is one whose sample year is frozen. Loading it again into a workspace
+that holds only the sample adds nothing but the two runs every load computes.
 
 ONE DATABASE, MANY ORGANISATIONS. The hosted demo keeps every visitor's workspace in one
 database, so nothing the seed writes may assume it is the first to write there. The
 sample certificates' references were the same for everyone, and (issuer,
 certificate_ref) is unique across the database, so every organisation after the first was
-refused with a 500 and kept half a seed. They are now each organisation's own
-(`demo_certificate_ref`). And `load_sample_data`, which is all of POST /demo/seed, writes
-in ONE transaction: a step that fails leaves the organisation with nothing of the sample,
-not with a first-pass run and some of its rows.
+refused with a 500 and kept half a seed; then they were each organisation's own, and
+predictable, so any tenant could take one first. They are drawn at random now. And
+`load_sample_data`, which is all of POST /demo/seed, writes in ONE transaction: a step
+that fails leaves the organisation with nothing of the sample, not with a first-pass run
+and some of its rows.
 """
 import logging
+import sqlite3
 from contextlib import contextmanager
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 from ..database import one_transaction, savepoint
@@ -33,78 +38,19 @@ from ..models import (
     ReportingPeriod, HourlyLoad, GranularCertificate, HourlyGridIntensity,
     ActivityRecord, Scope3CategoryDeclaration, Organisation,
 )
+from . import demo_sample as sample
+from .demo_sample import DEMO_ISSUER, DEMO_REGION, DEMO_YEAR  # noqa: F401  (re-exported)
 
 log = logging.getLogger("app.demo_seed")
-
-DEMO_YEAR = 2025
-DEMO_REGION = "GB"
-DEMO_ISSUER = "EnergyTag (demo)"
-
-# A representative winter day. 24 hours of load with a solar-shaped certificate supply,
-# which is the shape that makes the point: annual matching would call this 100% clean,
-# and hourly matching does not, because the certificates arrive in daylight and the load
-# does not stop at night.
-_LOAD_KWH = [
-    40, 38, 36, 35, 35, 38, 52, 68, 82, 90, 94, 96,
-    96, 94, 92, 90, 88, 86, 80, 72, 64, 56, 48, 44,
-]
-_CERT_KWH = [
-    0, 0, 0, 0, 0, 0, 0, 6, 24, 52, 78, 96,
-    104, 98, 80, 54, 26, 6, 0, 0, 0, 0, 0, 0,
-]
-# Residual mix is always >= the average: uncovered load is priced at the residual, never
-# at the grid average, so the two are seeded separately.
-_AVG = 0.19
-_RESIDUAL = 0.31
-
-
-def _hour(h: int) -> str:
-    return f"{DEMO_YEAR}-06-15T{h:02d}:00:00"
-
-
-def demo_certificate_ref(organisation_id: int, hour: int) -> str:
-    """The reference of the sample certificate for `hour`: this organisation's own.
-
-    (issuer, certificate_ref) is unique across the whole database, because a certificate
-    is a real-world instrument and two holders of one count it twice. Keyed by the
-    organisation, the sample's references differ between organisations and are the same
-    on every seeding of one, so that guard still refuses the day's certificates to an
-    organisation that already holds them.
-    """
-    return f"DEMO-ORG{organisation_id}-GC-{hour:02d}"
 
 
 class SampleDataNotLoaded(Exception):
     """POST /demo/seed's refusal: nothing of the sample was kept. `status` and `message`
-    are the answer; `context` (always `failed_step`) is what a client can act on."""
+    are the answer; `context` is what a client can act on."""
 
     def __init__(self, status: int, message: str, **context):
         super().__init__(message)
         self.status, self.message, self.context = status, message, context
-
-
-class CertificateReferenceTaken(Exception):
-    """A reference the sample gives this organisation names a certificate that is not
-    the sample's: one another organisation holds (`elsewhere`), or one of this
-    organisation's own that differs from the sample's (`not_the_sample`)."""
-
-    def __init__(self, elsewhere: list, not_the_sample: list):
-        self.elsewhere, self.not_the_sample = elsewhere, not_the_sample
-        self.refs = sorted(elsewhere + not_the_sample)
-        super().__init__(", ".join(self.refs))
-
-    def message(self) -> str:
-        said = []
-        if self.elsewhere:
-            said.append(f"Another organisation holds a certificate under a reference the "
-                        f"sample data gives this one ({', '.join(self.elsewhere)}).")
-        if self.not_the_sample:
-            said.append(f"This organisation holds a certificate of its own under a "
-                        f"reference the sample data gives it "
-                        f"({', '.join(self.not_the_sample)}), and it is not the sample's: "
-                        f"its window, energy, technology, region or retirement differ.")
-        return " ".join(said) + (" A reference names one certificate, and a certificate "
-                                 "has one holder, so nothing was loaded.")
 
 
 class _StepFailed(Exception):
@@ -115,25 +61,27 @@ class _StepFailed(Exception):
 
 @contextmanager
 def _step(name: str):
-    """Names the step a failure came from; the innermost name wins."""
+    """Names the step a failure came from; the innermost name wins. A refusal is an
+    answer, not a failure, and passes through."""
     try:
         yield
-    except _StepFailed:
+    except (_StepFailed, SampleDataNotLoaded):
         raise
     except Exception as exc:
         raise _StepFailed(name) from exc
 
 
 def _ensure_year(db: Session, organisation_id: int, year: int) -> ReportingPeriod:
-    """The calendar year `year` as a reporting period labelled FY<year>, made if absent."""
-    label = f"FY{year}"
-    row = db.query(ReportingPeriod).filter(
-        ReportingPeriod.organisation_id == organisation_id,
-        ReportingPeriod.label == label).first()
+    """The calendar year `year` as a reporting period labelled FY<year>, made if absent.
+
+    Found by its label AND its dates (demo_sample.sample_period). By the label alone, an
+    organisation's own fiscal FY2025 (July to June) was taken for it, and the sample's
+    day and its retired certificates fell outside the period the answer named."""
+    row = sample.sample_period(db, organisation_id, year)
     if row is None:
+        label, start, end = sample.period_identity(year)
         row = ReportingPeriod(organisation_id=organisation_id, label=label,
-                              start_date=f"{year}-01-01", end_date=f"{year}-12-31",
-                              frozen=False)
+                              start_date=start, end_date=end, frozen=False)
         db.add(row); db.commit(); db.refresh(row)
     return row
 
@@ -148,63 +96,41 @@ def ensure_prior_period(db: Session, organisation_id: int) -> ReportingPeriod:
     return _ensure_year(db, organisation_id, DEMO_YEAR - 1)
 
 
-def _sample_certificates(organisation_id: int, period_id: int) -> dict:
-    """{reference: the sample's certificate, column by column}. What the seed writes,
-    and what a certificate this organisation holds under that reference must be to be
-    taken for the sample's."""
-    return {demo_certificate_ref(organisation_id, h): dict(
-        organisation_id=organisation_id, issuer=DEMO_ISSUER,
-        certificate_ref=demo_certificate_ref(organisation_id, h),
-        production_start=_hour(h),
-        production_end=_hour(h + 1) if h < 23 else f"{DEMO_YEAR}-06-16T00:00:00",
-        kwh=float(kwh), technology="solar", grid_region=DEMO_REGION,
-        production_device_id=None, kg_co2e_per_kwh=0.0,
-        retired_at=f"{DEMO_YEAR + 1}-01-15T00:00:00", retired_for_period_id=period_id)
-        for h, kwh in enumerate(_CERT_KWH) if kwh > 0}
-
-
 def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
     """One metered day with certificates and grid intensity, for hourly Scope 2.
 
     An organisation with no hourly load may still hold the day's certificates: deleting
     the sample meter's load (DELETE /hourly/loads) leaves the certificates it was matched
-    against. Those it already holds are not written again. A reference that names any
-    other certificate is refused by name (CertificateReferenceTaken), never worked
-    around, because the reference is what stops a certificate being counted twice: one
-    held by ANOTHER organisation, or one this organisation registered itself that is not
-    the sample's. Taking the latter for the sample's left the day without the sample's
-    energy in that hour while the answer reported the whole day's.
+    against. They are found by what they are (demo_sample.sample_certificate_hour), never
+    by a reference worked out again, and are not written twice. The others are written
+    under references drawn at random (demo_sample.new_certificate_refs): no other tenant
+    can know them, so none can hold them first, and (issuer, certificate_ref) stays the
+    guard against one certificate counted twice.
     """
     if db.query(HourlyLoad).filter(
             HourlyLoad.organisation_id == organisation_id).first() is not None:
         return {"seeded": False, "reason": "hourly data already present"}
 
-    sample = _sample_certificates(organisation_id, period_id)
-    holding = db.query(GranularCertificate).filter(
-        GranularCertificate.issuer == DEMO_ISSUER,
-        GranularCertificate.certificate_ref.in_(sorted(sample))).all()
-    elsewhere = sorted(f"{DEMO_ISSUER}/{c.certificate_ref}" for c in holding
-                       if c.organisation_id != organisation_id)
-    not_the_sample = sorted(
-        f"{DEMO_ISSUER}/{c.certificate_ref}" for c in holding
-        if c.organisation_id == organisation_id
-        and {k: getattr(c, k) for k in sample[c.certificate_ref]} != sample[c.certificate_ref])
-    if elsewhere or not_the_sample:
-        raise CertificateReferenceTaken(elsewhere, not_the_sample)
-    # Every one of these is now this organisation's, and the sample's own.
-    held = {c.certificate_ref for c in holding}
-
+    held = {sample.sample_certificate_hour(c, period_id)
+            for c in db.query(GranularCertificate).filter(
+                GranularCertificate.organisation_id == organisation_id,
+                GranularCertificate.issuer == DEMO_ISSUER)}
+    missing = {h: columns for h, columns in
+               sample.sample_certificates(organisation_id, period_id).items()
+               if h not in held}
     _seed_grid_hours(db)
-    for h, kwh in enumerate(_LOAD_KWH):
-        db.add(HourlyLoad(organisation_id=organisation_id, metering_point="HQ",
-                          hour_start=_hour(h), kwh=float(kwh), grid_region=DEMO_REGION,
-                          source_file="demo"))
-    for ref, columns in sample.items():
-        if ref not in held:
-            db.add(GranularCertificate(**columns))
+    for h, kwh in enumerate(sample.LOAD_KWH):
+        db.add(HourlyLoad(organisation_id=organisation_id,
+                          metering_point=sample.SAMPLE_METER, hour_start=sample.hour(h),
+                          kwh=float(kwh), grid_region=DEMO_REGION,
+                          source_file=sample.SAMPLE_SOURCE_FILE))
+    refs = sample.new_certificate_refs(db, sorted(missing)) if missing else {}
+    for h, columns in missing.items():
+        db.add(GranularCertificate(certificate_ref=refs[h], **columns))
     db.commit()
     return {"seeded": True, "hours": 24,
-            "certificate_kwh": float(sum(_CERT_KWH)), "load_kwh": float(sum(_LOAD_KWH))}
+            "certificate_kwh": float(sum(sample.CERT_KWH)),
+            "load_kwh": float(sum(sample.LOAD_KWH))}
 
 
 def _grid_hours_missing(db: Session, hours) -> list:
@@ -212,18 +138,20 @@ def _grid_hours_missing(db: Session, hours) -> list:
     any source: a stored figure is never replaced or duplicated by the demo's."""
     return [h for h in hours if db.query(HourlyGridIntensity.id).filter(
         HourlyGridIntensity.grid_region == DEMO_REGION,
-        HourlyGridIntensity.hour_start == _hour(h)).first() is None]
+        HourlyGridIntensity.hour_start == sample.hour(h)).first() is None]
 
 
 def _seed_grid_hours(db: Session) -> None:
     """The demo day's grid intensity, where none is stored.
 
     Reference data every organisation shares, unique per (region, hour, source,
-    version). Two organisations seeding a fresh database at once can both read an hour as
-    missing (on Postgres, under READ COMMITTED; SQLite has one writer at a time), and the
-    second's insert collides with the first's. Under a savepoint that collision undoes
-    only these rows, and the hours are read again: what the other seed stored is the same
-    demo figure. An hour still missing after that is not that race, and the error stands.
+    version), and read by every tenant's matcher: it prices only the sample's own load
+    (demo_sample.sample_load_buckets). Two organisations seeding a fresh database at
+    once can both read an hour as missing (on Postgres, under READ COMMITTED; SQLite has
+    one writer at a time), and the second's insert collides with the first's. Under a
+    savepoint that collision undoes only these rows, and the hours are read again: what
+    the other seed stored is the same demo figure. An hour still missing after that is
+    not that race, and the error stands.
     """
     missing = _grid_hours_missing(db, range(24))
     if not missing:
@@ -232,9 +160,10 @@ def _seed_grid_hours(db: Session) -> None:
         with savepoint(db):
             for h in missing:
                 db.add(HourlyGridIntensity(
-                    grid_region=DEMO_REGION, hour_start=_hour(h),
-                    kg_co2e_per_kwh_average=_AVG, kg_co2e_per_kwh_residual=_RESIDUAL,
-                    source="DEMO", version="v1"))
+                    grid_region=DEMO_REGION, hour_start=sample.hour(h),
+                    kg_co2e_per_kwh_average=sample.AVERAGE,
+                    kg_co2e_per_kwh_residual=sample.RESIDUAL,
+                    source=sample.GRID_SOURCE, version=sample.GRID_VERSION))
             db.flush()
     except IntegrityError:
         if _grid_hours_missing(db, missing):
@@ -242,12 +171,15 @@ def _seed_grid_hours(db: Session) -> None:
 
 
 def seed_series_keys(db: Session, organisation_id: int) -> dict:
-    """Enrol the energy activities in period-over-period screening.
+    """Enrol the sample's energy activities in period-over-period screening.
 
     Declared, never inferred: the key is the thing that says "these rows are the same
     meter over time", and guessing it would make the screen compare unrelated series.
-    A machine declares these, and the rows say so: 'engine', as the seeded Scope 3
-    screens do — never the caller of /demo/seed, and never NULL.
+    Each of the sample's rows carries its own (demo_sample.SAMPLE_SERIES): one series
+    per site and fuel. Every electricity row used to get HQ's key, the Workshop's
+    included, and so did any row of the organisation's own. A machine declares these,
+    and the rows say so: 'engine', as the seeded Scope 3 screens do — never the caller
+    of /demo/seed, and never NULL.
     """
     from .attribution import ENGINE_ACTOR, stamp_declaration
     from .calc import _utcnow_iso
@@ -255,9 +187,11 @@ def seed_series_keys(db: Session, organisation_id: int) -> dict:
     now = _utcnow_iso()
     for a in db.query(ActivityRecord).filter(
             ActivityRecord.organisation_id == organisation_id,
+            ActivityRecord.upload_hash == sample.SAMPLE_UPLOAD_HASH,
             ActivityRecord.series_key.is_(None)).all():
-        if a.category in ("electricity", "gas"):
-            a.series_key = f"demo:{a.category}:HQ"
+        key = sample.series_key_of(a)
+        if key is not None:
+            a.series_key = key
             stamp_declaration(a, "series_key", ENGINE_ACTOR, now)
             updated += 1
     db.commit()
@@ -311,7 +245,7 @@ def seed_scope3_declarations(db: Session, organisation_id: int, period_id: int,
         db.add(Scope3CategoryDeclaration(
             organisation_id=organisation_id, reporting_period_id=period_id,
             category=cat, standard_version="2004-revised",
-            screened_at=f"{DEMO_YEAR + 1}-01-15T00:00:00", declared_by="demo seed",
+            screened_at=sample.SAMPLE_SCREENED_AT, declared_by=sample.SAMPLE_DECLARED_BY,
             # A machine wrote these, and the record says so: 'engine', never the caller
             # of /demo/seed (who decided nothing) and never NULL (which would read as
             # "made before attribution existed"). See services/attribution.py.
@@ -352,7 +286,8 @@ def seed_all(db: Session, organisation_id: int, *, run=None) -> dict:
     declare a category included until you have looked at what is in it.
 
     Each step commits what it writes, so this holds together only inside
-    `one_transaction`, as `load_sample_data` runs it.
+    `one_transaction`, as `load_sample_data` runs it, and only over a workspace that
+    holds nothing but the sample, which `load_sample_data` checks first.
     """
     with _step("the reporting periods"):
         period = ensure_period(db, organisation_id)
@@ -376,6 +311,34 @@ def seed_all(db: Session, organisation_id: int, *, run=None) -> dict:
     }
 
 
+# A lock the database refused: PostgreSQL's serialization failure, deadlock and lock not
+# available. SQLite's is "database is locked", past the busy timeout.
+_BUSY_SQLSTATES = {"40001", "40P01", "55P03"}
+
+
+def _busy(exc) -> bool:
+    """Whether `exc` comes of another write holding what this one needed: a 503 to try
+    again, not a fault."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, PoolTimeout) or (isinstance(exc, sqlite3.OperationalError)
+                                            and "locked" in str(exc)):
+            return True
+        if (getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)) \
+                in _BUSY_SQLSTATES:
+            return True
+        exc = getattr(exc, "orig", None) or exc.__cause__ or exc.__context__
+    return False
+
+
+def _busy_refusal(step: str) -> SampleDataNotLoaded:
+    return SampleDataNotLoaded(
+        503, "The database was busy with another write and could not take the sample "
+             "data in time, so nothing was loaded: everything this attempt wrote was "
+             "undone. Try again in a moment.", failed_step=step)
+
+
 def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
     """POST /demo/seed: the sample activities (if the organisation has none), a
     calculation, everything `seed_all` adds, and the run the reports read.
@@ -386,10 +349,16 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
     an activity, a period, an hourly row, a certificate, a screen or a run of the
     sample, and the refusal (SampleDataNotLoaded) names the step. Before this a failure
     kept whatever the steps before it had committed, a first-pass run among them.
+
+    A workspace with data of its own, or a frozen sample year, is a 409 that says so; a
+    database too busy to take the write in time is a 503 that says to try again (it was
+    a 500, 'Saving the sample data failed'); anything else is a 500 naming the step.
     """
     try:
         with one_transaction(db) as s:
             return _load(s, organisation_id, activities)
+    except SampleDataNotLoaded:
+        raise
     except _StepFailed as failed:
         cause = failed.__cause__
         from .pact_withdrawal import WithdrawnMeanwhile
@@ -398,9 +367,8 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
             # 503 as POST /calculate/run, naming the figures, with nothing loaded.
             raise SampleDataNotLoaded(503, str(cause), failed_step=failed.step,
                                       withdrawn=cause.withdrawn) from cause
-        if isinstance(cause, CertificateReferenceTaken):
-            raise SampleDataNotLoaded(409, cause.message(), failed_step=failed.step,
-                                      certificates=cause.refs) from cause
+        if _busy(cause):
+            raise _busy_refusal(failed.step) from cause
         log.error("sample data not loaded", exc_info=failed, extra={"fields": {
             "organisation_id": organisation_id, "failed_step": failed.step}})
         raise SampleDataNotLoaded(
@@ -409,6 +377,8 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
                  f"runs included.", failed_step=failed.step) from cause
     except Exception as exc:
         step = "saving the sample data"
+        if _busy(exc):
+            raise _busy_refusal(step) from exc
         log.error("sample data not loaded", exc_info=exc, extra={"fields": {
             "organisation_id": organisation_id, "failed_step": step}})
         raise SampleDataNotLoaded(
@@ -418,7 +388,8 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
 
 
 def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
-    """Waits until no other load of the sample into this organisation is unfinished.
+    """Waits until no other load of the sample into this organisation is unfinished,
+    and holds off every write of the organisation's own until this one ends.
 
     Two clicks of 'Load sample data' overlap (two tabs, a page changed mid-load, a
     retrying client). On PostgreSQL under READ COMMITTED, its default (the engine sets
@@ -426,22 +397,42 @@ def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
     it wrote the sample again, then found the hourly day the first had committed by
     then, so nothing collided: the sample twice, under two 200s. This row lock, taken
     before anything is read, makes the second wait for the first to commit or roll
-    back, and every later statement reads what it committed. FOR NO KEY UPDATE, not FOR
-    UPDATE: each row inserted for the organisation takes FOR KEY SHARE on it, left free.
-    SQLite renders no clause and needs none: `one_transaction`'s BEGIN IMMEDIATE already
-    makes a second writer wait for the first.
+    back, and every later statement reads what it committed.
+
+    FOR UPDATE, which conflicts with the FOR KEY SHARE that every insert of a row
+    referencing the organisation takes through its foreign key (every table own_data
+    counts has one), and with `database.lock_organisation`. FOR NO KEY UPDATE left those
+    inserts free: a certificate, period, hourly load or nature site of the organisation's
+    own, written after the look and before the commit, went in beside the sample under a
+    200, and an hourly load made the seed skip the sample's day. Such an insert now
+    waits. One decided by what was read before it would wait with a stale look, so the
+    writes that read to decide wait before they read (demo_sample.wait_for_a_load): an
+    hourly upload, a CSV or a Green Button file, replaces the hours it finds, and had
+    stored the sample's day a second time beside it; a reporting period's id orders it
+    after the sample's year, and it had taken the id before; a calculation prices the
+    inventory it reads, and had priced none of the sample as the newest run. A new write
+    that reads to decide must wait too. Each lands after the sample, as the same write a
+    moment later does. SQLite renders no clause: `one_transaction`'s BEGIN IMMEDIATE makes
+    every other writer wait at its first write, so there those three still read first.
     """
     db.query(Organisation.id).filter(Organisation.id == organisation_id) \
-        .with_for_update(key_share=True).one()
+        .with_for_update().one()
 
 
 def _load(db: Session, organisation_id: int, activities) -> dict:
     # As POST /calculate/run: each run releases lines resting on a withdrawn PACT figure
     # first, and looks again as it commits.
+    from .calc import ReportingPeriodError
     from .mapping_pass import map_pending
     from .pact_withdrawal import compute_current
     with _step("the sample activities"):
         _one_load_at_a_time(db, organisation_id)
+        # Before anything is written, and after the lock: what is read is what the
+        # load before this one committed. A workspace with data of its own, or with its
+        # sample year frozen, is refused (services/demo_sample.py).
+        refused = sample.refusal(db, organisation_id)
+        if refused is not None:
+            raise SampleDataNotLoaded(refused[0], refused[1], **refused[2])
         existing = db.query(ActivityRecord).filter(
             ActivityRecord.organisation_id == organisation_id).count()
         seeded = 0
@@ -449,7 +440,8 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
             db.add_all([ActivityRecord(
                 organisation_id=organisation_id, date=d, category=cat, subcategory=sub,
                 description=desc, quantity=float(qty), unit=unit, geo=geo,
-                source_file="demo", upload_hash="demo_seed", provenance="process")
+                source_file=sample.SAMPLE_SOURCE_FILE,
+                upload_hash=sample.SAMPLE_UPLOAD_HASH, provenance="process")
                 for (d, cat, sub, desc, qty, unit, geo) in activities])
             db.flush()
             seeded = len(activities)
@@ -474,9 +466,17 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
     extras = seed_all(db, organisation_id, run=first_pass)
     # Always (re)compute so a run exists for the reports to read — SCOPED to the demo
     # reporting period, which is what every intensity ratio needs.
+    period_id = extras["reporting_period"]["id"]
     with _step("the final calculation"):
-        run = compute_current(db, organisation_id, gwp_set="AR6",
-                              reporting_period_id=extras["reporting_period"]["id"])
+        try:
+            run = compute_current(db, organisation_id, gwp_set="AR6",
+                                  reporting_period_id=period_id)
+        except ReportingPeriodError as exc:
+            # Frozen since the look above, by a write the lock does not hold off.
+            if "frozen" not in str(exc):
+                raise
+            status, message, context = sample.frozen(db.get(ReportingPeriod, period_id))
+            raise SampleDataNotLoaded(status, message, **context) from exc
         return {
             "seeded_activities": seeded,
             "already_had_activities": existing > 0,

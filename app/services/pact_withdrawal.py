@@ -228,6 +228,11 @@ def _last_look(db: Session, organisation_id: int):
 def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationRun:
     """`calc.compute_co2e`, so that no line of the run rests on a withdrawn PACT figure.
 
+    Each attempt first waits for an unfinished load of the sample data (on PostgreSQL:
+    demo_sample.wait_for_a_load), so that it reads what the load committed: a run that
+    read before the sample was there priced none of it, and was committed after it as
+    the newest run. A rollback releases what the wait holds, so each attempt waits again.
+
     The release runs first, uncommitted: it commits with the run, or not at all. The run
     is computed under the last look; a run that priced a figure withdrawn meanwhile is
     discarded whole by compute_co2e's rollback, release included, and both are done again.
@@ -236,7 +241,9 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
     with the release uncommitted for the caller to roll back.
     """
     from .calc import compute_co2e
+    from .demo_sample import wait_for_a_load
     for _ in range(ATTEMPTS):
+        wait_for_a_load(db, organisation_id)
         release_withdrawn_bindings(db, organisation_id)
         try:
             with _last_look(db, organisation_id):
