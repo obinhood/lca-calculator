@@ -375,7 +375,11 @@ def test_multi_hour_certificate_is_apportioned_and_disclosed(db):
     r = match(db, org.id, p.id)
     # 100 kWh in each of four hours, not 400 in the first.
     assert r["cfe"]["matched_kwh"] == pytest.approx(400.0)
-    assert r["certificates"]["excluded"]["apportioned_multi_hour"] == 1
+    # Disclosed as placed by spreading, with what it buys: all 400 kWh of the match.
+    a = r["certificates"]["apportioned"]
+    assert (a["certificates"], a["kwh_in_period"], a["matched_kwh"]) == (1, 400.0, 400.0)
+    assert "apportioned_multi_hour" not in r["certificates"]["excluded"]
+    assert a["without_apportioned_matching"]["matched_kwh"] == 0.0
 
 
 def test_a_lumped_certificate_cannot_cover_a_later_hour(db):

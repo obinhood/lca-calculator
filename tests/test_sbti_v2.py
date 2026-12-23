@@ -29,7 +29,8 @@ def test_there_is_no_dual_scope_2_target_requirement():
     """THE most-repeated error. C12.2 offers 'either of the following options' —
     one target suffices. The location-based + market-based pair was in the drafts
     and was dropped; requiring it would reject conformant companies."""
-    r = scope2_target_conformance(["LCE_ALIGNMENT"], coverage_pct=100.0)
+    # Category B, so C12.4 (which can require an absolute target of Category A) is out.
+    r = scope2_target_conformance(["LCE_ALIGNMENT"], company_cat="B", coverage_pct=100.0)
     assert r["conformant"] is True
     assert r["dual_target_required"] is False
     assert "dropped" in r["dual_target_note"]
@@ -215,6 +216,43 @@ def test_a_small_variation_does_not_trigger():
     assert r["recalculation_required"] is False
 
 
+def test_a_withheld_crossing_test_never_reads_as_no_recalculation():
+    """C8.3's triggers are independent. Where a significance set is not determinable the
+    crossing test alone is withheld: a per-scope trigger that fires still requires the
+    recalculation, and with nothing firing the answer is None, never False."""
+    refused = significance({1: 50.0}, inventoried={1})        # categories 2-14 unscreened
+    ok = significance({1: 100.0})
+    assert refused["determinable"] is False and refused["denominator_tco2e"] is None
+    for base, cur in ((refused, ok), (ok, refused)):
+        r = recalculation_triggers(base, cur)
+        assert r["recalculation_required"] is None, r
+        assert r.get("determinable") is False, r
+        assert r.get("significance_crossing", {}).get("tested") is False, r
+        assert r.get("blockers") and all("significance is not determinable" in b
+                                         for b in r["blockers"]), r
+        r = recalculation_triggers(base, cur, scope_variation={"1": 0.06})
+        assert r["recalculation_required"] is True and r.get("determinable") is True, r
+        assert [t["trigger"] for t in r["triggers"]] == ["scope_variation"]
+        assert r["significance_crossing"]["tested"] is False and r["blockers"] == []
+    r = recalculation_triggers(ok, ok, scope_variation={"1": 0.01})
+    assert r["recalculation_required"] is False and r.get("determinable") is True, r
+    assert r.get("significance_crossing") == {"tested": True, "blockers": []}, r
+
+
+def test_a_scope3_measured_at_zero_is_a_set_the_crossing_test_compares():
+    """A screen that decided every category and measured nothing is a fact, not an
+    unknown (denominator 0.0, never None): nothing is significant in it. Two such years
+    cross nothing; a category that appears from zero crosses the line."""
+    zero = significance({}, inventoried=set(range(1, 16)))
+    assert zero["determinable"] is False and zero["denominator_tco2e"] == 0.0
+    r = recalculation_triggers(zero, zero)
+    assert r["recalculation_required"] is False and r.get("determinable") is True, r
+    r = recalculation_triggers(zero, significance({1: 100.0}))
+    assert r["recalculation_required"] is True, r
+    assert [(t["trigger"], t["categories"]) for t in r["triggers"]] == [
+        ("category_crossed_above_threshold", [1])]
+
+
 # --- low-carbon electricity ---------------------------------------------------
 
 def test_the_lce_threshold_tightens_in_2035():
@@ -242,7 +280,8 @@ def test_low_carbon_cannot_be_assumed_from_a_technology_label():
 
 @pytest.mark.parametrize("t", SCOPE2_TARGET_TYPES)
 def test_each_permitted_scope2_target_type_is_conformant(t):
-    assert scope2_target_conformance([t], coverage_pct=100.0)["conformant"] is True
+    assert scope2_target_conformance([t], company_cat="B",
+                                     coverage_pct=100.0)["conformant"] is True
 
 
 def test_an_unknown_scope2_target_type_is_refused():
@@ -419,7 +458,8 @@ def env():
     from fastapi.testclient import TestClient
     from app.database import Base
     from app import main as main_mod
-    from app.models import ActivityRecord, EmissionFactor, Organisation
+    from app.models import (ActivityRecord, EmissionFactor, Organisation,
+                            ReportingPeriod, Scope3CategoryDeclaration)
     from app.services.calc import compute_co2e
 
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
@@ -451,8 +491,22 @@ def env():
                                 description="d", quantity=qty, unit="kg", geo="GB",
                                 factor_id=f.id, scope="3", ghgp_category=cat,
                                 mapping_basis="exact", mapping_status="approved"))
+    # The screen the run freezes: every run freezes fifteen rows, and a category left
+    # undeclared is not inventoried, so significance is only answered over a screen.
+    period = ReportingPeriod(organisation_id=org.id, label="FY27", start_date="2027-01-01",
+                             end_date="2027-12-31", frozen=False)
+    seed.add(period); seed.commit(); seed.refresh(period)
+    for c in range(1, 16):
+        kw = (dict(status="included", method_description="Supplier invoices x factor.")
+              if c in (1, 4, 6) else
+              dict(status="not_applicable", justification="No such activity in the "
+                   "reporting entity's operations for the period."))
+        seed.add(Scope3CategoryDeclaration(organisation_id=org.id,
+                                           reporting_period_id=period.id, category=c,
+                                           screened_at="2027-06-30", updated_at="2027-06-30",
+                                           **kw))
     seed.commit()
-    compute_co2e(seed, org.id)
+    compute_co2e(seed, org.id, reporting_period_id=period.id)
     seed.close()
     yield client, hdr
     main_mod.app.dependency_overrides.clear()
@@ -470,10 +524,44 @@ def test_report_endpoint_computes_significance(env):
     assert sig["no_aggregate_floor"] is True
 
 
+@pytest.mark.parametrize("params,bad", [
+    ({"turnover_eur": "nan"}, "turnover_eur"),
+    ({"turnover_eur": "nan", "fte": 300}, "turnover_eur"),
+    ({"turnover_eur": "-inf"}, "turnover_eur"),
+    ({"turnover_eur": "inf"}, "turnover_eur"),
+    ({"balance_sheet_eur": "nan", "turnover_eur": 100_000_000, "fte": 300},
+     "balance_sheet_eur"),
+    ({"turnover_eur": -5}, "turnover_eur"),
+    ({"balance_sheet_eur": -1}, "balance_sheet_eur"),
+    ({"fte": -3}, "fte"),
+])
+def test_company_figures_that_are_not_figures_are_refused(env, params, bad):
+    """Every A.1 test is `value >= threshold` and NaN >= anything is False, so a NaN
+    turnover read as a small company: determinable Category B on a number that says
+    nothing. With 300 FTE beside it, the high-income route lost the size test the NaN
+    stood in for. A negative turnover, balance sheet or headcount is no size either."""
+    client, hdr = env
+    r = client.get("/reports/sbti_v2", headers=hdr, params=params)
+    assert r.status_code == 400, (params, r.status_code, r.text[:300])
+    assert bad in r.json()["detail"]
+
+
+def test_company_figures_at_zero_are_answered(env):
+    """Control: zero is a measured size, under every threshold, and the scope 1+2 route
+    cannot fire on a run with no Scope 1 or 2 lines, so the country cannot decide it."""
+    client, hdr = env
+    r = client.get("/reports/sbti_v2", headers=hdr,
+                   params={"turnover_eur": 0, "fte": 0, "balance_sheet_eur": 0})
+    assert r.status_code == 200, r.text
+    cat = r.json()["company_category"]
+    assert cat["determinable"] is True and cat["category"] == "B", cat
+
+
 def test_scope2_conformance_endpoint(env):
     client, hdr = env
     r = client.post("/sbti_v2/scope2_conformance", headers=hdr,
-                    params={"target_types": "LCE_ALIGNMENT"})
+                    params={"target_types": "LCE_ALIGNMENT", "coverage_pct": 100,
+                            "company_category": "B"})
     assert r.status_code == 200
     assert r.json()["conformant"] is True
     assert r.json()["dual_target_required"] is False
@@ -501,7 +589,8 @@ def test_sbti_v2_refuses_a_significance_denominator_it_guessed(db):
 
     # The distortion being refused, stated first so the test fails loudly if the
     # fixture ever stops producing it: the entire inventory is in one Scope 3 category.
-    assert sum(_scope3_by_category(db, run).values()) > 0.0
+    by_cat, _unassigned = _scope3_by_category(db, run)
+    assert sum(by_cat.values()) > 0.0
 
     r = sbti_v2_report(db, run, turnover_eur=1e7, fte=50)
     sig = r["significance"]
@@ -541,9 +630,15 @@ def test_sbti_v2_still_determines_significance_when_every_scope_is_known(db):
     assert sig["significant"], "a real Scope 3 category vanished from the screen"
     assert "scope_declaration_blockers" not in sig
     assert r["scope_declaration"]["blockers"] == []
-    # The derived verdict is produced too, not merely left non-refused.
-    assert r["target_boundary"]["determinable"] is True
-    assert r["target_boundary"]["significant_categories"] == sig["significant"]
+    # The derived verdict is produced too, not merely left non-refused, over a stated
+    # boundary. With none supplied it is undeterminable, never "covers nothing".
+    assert r["target_boundary"]["determinable"] is False
+    assert r["target_boundary"]["covered_categories"] is None
+    tb = sbti_v2_report(db, run, turnover_eur=1e7, fte=50,
+                        covered_categories=[])["target_boundary"]
+    assert tb["determinable"] is True
+    assert tb["significant_categories"] == sig["significant"]
+    assert tb["missing_categories"] == sig["significant"]
 
 
 def test_sbti_v2_keeps_unknown_distinct_from_measured_at_zero(db):

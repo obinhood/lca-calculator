@@ -47,6 +47,7 @@ footprint was Active is released for review (`pact_withdrawal`) rather than left
 price every later run with the withdrawn figure as best-pedigree primary data.
 """
 import json
+import math
 from typing import Optional
 
 from sqlalchemy import func, literal, or_, select
@@ -149,6 +150,12 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
     value = row.kg_co2e_per_unit_excl_biogenic
     if value is None:
         problems.append("no per-unit figure could be derived from the footprint")
+    elif not math.isfinite(value):
+        # Held from before validate() refused the documents that make one: a factor at
+        # infinity answers 500 on every list of the tenant's factors, and poisons a run.
+        problems.append(
+            f"the per-unit figure ({value}) is not a finite number: the footprint was "
+            f"imported before a figure beyond what a double holds was refused")
     elif value < 0:
         problems.append(
             "the per-unit figure is negative; a negative factor would net a removal "
@@ -233,7 +240,7 @@ def materialise(db: Session, row: ProductFootprint, *,
         method_type="supplier_specific", lca_boundary=PACT_LCA_BOUNDARY)
     db.add(factor)
     try:
-        db.commit()
+        db.flush()
     except IntegrityError:
         # Another call inserted this footprint's factor after our look. Only that makes
         # this a lost race; any other refusal is raised as it is.
@@ -242,9 +249,10 @@ def materialise(db: Session, row: ProductFootprint, *,
         if existing is None:
             raise
         return _already(existing, pf_id)
-    db.refresh(factor)
 
-    return {
+    # The answer is read from the flushed row BEFORE the commit: nothing after the commit
+    # can fail and leave a factor stored behind a 500.
+    answer = {
         "materialised": True, "factor_id": factor.id, "pf_id": row.pf_id,
         "factor": {
             "id": factor.id, "source": factor.source, "version": factor.version,
@@ -270,6 +278,8 @@ def materialise(db: Session, row: ProductFootprint, *,
             f"match it; no conversion is possible to or from any other unit."
         ) if p["dimensionless"] else None,
     }
+    db.commit()
+    return answer
 
 
 def _refused_as_withdrawn(withdrawn: dict) -> dict:

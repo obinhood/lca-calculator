@@ -101,6 +101,16 @@ def completeness_score(has_gas_breakdown: bool, has_date: bool,
 
 
 def technological_score(mapping_basis: Optional[str], mapping_status: Optional[str]) -> int:
+    # The resolver appends '+vintage_fallback' to the basis of a match it found under
+    # another GWP vintage. That names the vintage searched, not how well the factor's
+    # technology fits the activity, so the match scores as the basis it is. Unknown to
+    # the table, it fell to the human default (2), better than the same match found
+    # within the vintage. No further penalty: GWP vintage is not one of the five
+    # pedigree indicators (ecoinvent v3 data quality guideline, Weidema et al. 2013),
+    # the engine prices an aggregate factor only under its own vintage (calc.py's
+    # gwp_mismatch exclusion), and the factor's age is already scored as temporal.
+    if mapping_basis:
+        mapping_basis = mapping_basis.split("+", 1)[0]
     if mapping_basis in _BASIS_TECH:
         return _BASIS_TECH[mapping_basis]
     if mapping_status in ("approved", "overridden"):

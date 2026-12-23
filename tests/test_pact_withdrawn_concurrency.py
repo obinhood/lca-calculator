@@ -159,7 +159,9 @@ def test_a_release_leaves_a_decision_committed_after_it_looked(live, trigger):
                                        json=b_doc)
     assert fired and fired[0].status_code == 200, "the override never ran"
     assert done.status_code == 200, done.text
-    assert _row(live, aid) == (industry, "overridden", "category_only")
+    # The person's override stands. It keeps no basis written for a factor the line had
+    # left (dq scores a human override as one), so the release's own basis is not here.
+    assert _row(live, aid) == (industry, "overridden", None)
     assert [e[0] for e in _journal(live, aid)] == ["overridden"], _journal(live, aid)
     if trigger == "run":
         assert done.json()["total_co2e"] == pytest.approx(150.0)

@@ -59,7 +59,17 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityFinding, ActivityRecord, EmissionFactor
 
-SCREENING_VERSION = "scr-v1"
+# The version of the screening STATEMENT a run freezes, and of the ledger it carries. scr-v2
+# (December 2026): duplicate groups cost every copy but one, one set of rows is accumulated
+# once, a re-detected correction re-opens and an unmade one is counted, and a run freezes
+# the screening pass its ledger was judged against (services/screening_rules.py,
+# screening_pass.py). A run frozen at scr-v1 keeps its statement, and completeness() reads
+# it exactly as before.
+SCREENING_VERSION = "scr-v2"
+# What a finding's KEY is hashed with. Deliberately not bumped with the statement: every
+# key would change, every finding would be superseded and created again, and each
+# disposition would be orphaned on the old row.
+FINDING_KEY_VERSION = "scr-v1"
 
 # ISAE 3410 A112 / ISSA 5000 A470: "clearly trivial" is NOT another expression for
 # "not material" — trivial items are of a wholly different, smaller order of
@@ -87,7 +97,7 @@ DEFAULT_TRIVIAL_FLOOR_PCT = 0.25
 #                                finding says so rather than asserting a diagnosis.
 UNIT_SIGNATURES = {
     1000.0: "kWh<->MWh, g<->kg, kg<->tonne, L<->m3 (x1000)",
-    3600.0: "kWh<->GJ",
+    3600.0: "kWh<->kJ, MWh<->MJ, GWh<->GJ",
     293.1: "kWh<->MMBtu",
     35.3147: "m3<->ft3",
     29.3: "kWh<->therm",
@@ -167,7 +177,7 @@ def finding_key(check_code: str, activity_ids, detail: str = "") -> str:
     disposition made last month still attaches to it.
     """
     ids = ",".join(str(i) for i in sorted(activity_ids))
-    blob = f"{SCREENING_VERSION}|{check_code}|{ids}|{detail}"
+    blob = f"{FINDING_KEY_VERSION}|{check_code}|{ids}|{detail}"
     return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
 
@@ -281,57 +291,18 @@ def _check_duplicates(acts: list) -> list:
     return out
 
 
-def _check_unit_signature(acts: list) -> list:
-    """Two otherwise-identical rows whose quantities differ by a conversion constant.
+def _check_unit_signature(acts: list, held=frozenset()) -> list:
+    """Rows whose quantities differ from a sibling's by a conversion constant.
 
     The highest-precision check in the set. A generic "this is 40x the others"
     flag is weak evidence; "these two rows are identical except one is exactly
     1000x the other, which is the kWh<->MWh constant" is a near-certain diagnosis
-    that names its own remedy and can be re-performed by an assuror by hand.
+    that names its own remedy and can be re-performed by an assuror by hand. Every
+    row of a group is tested, not only its extremes: services/screening_rules.py.
+    `held` is the keys of the live findings, kept where another pair would also fit.
     """
-    out = []
-    groups = defaultdict(list)
-    for a in acts:
-        if a.quantity is None or not isinstance(a.quantity, (int, float)):
-            continue
-        if not math.isfinite(a.quantity) or a.quantity <= 0:
-            continue
-        # Deliberately excludes `date` from the signature: a unit error usually
-        # shows up as one month recorded in the wrong unit alongside its siblings.
-        groups[(a.entity_id, _norm(a.category), _norm(a.subcategory),
-                _norm(a.geo), _norm(a.unit))].append(a)
-
-    for _, rows in groups.items():
-        if len(rows) < 2:
-            continue
-        qs = sorted(rows, key=lambda r: r.quantity)
-        lo, hi = qs[0], qs[-1]
-        if lo.quantity <= 0:
-            continue
-        ratio = hi.quantity / lo.quantity
-        if ratio < MIN_DIAGNOSTIC_RATIO:
-            # Ordinary operational variation. No constant this small is diagnostic.
-            continue
-        for const, label in UNIT_SIGNATURES.items():
-            if abs(ratio - const) <= const * UNIT_SIGNATURE_TOLERANCE:
-                confident = ratio >= HIGH_CONFIDENCE_RATIO
-                out.append(_mk(
-                    "unit_signature", "high" if confident else "medium", [lo.id, hi.id],
-                    f"rows sharing category, subcategory, unit and geography differ "
-                    f"by an operational amount, not by a unit-conversion constant",
-                    f"ratio >= {MIN_DIAGNOSTIC_RATIO} and "
-                    f"|ratio - {const}| <= {UNIT_SIGNATURE_TOLERANCE:.0%} of {const}",
-                    (f"ratio={ratio:.4f} is within tolerance of {const} ({label}) — "
-                     f"activity {hi.id} is probably recorded in the wrong unit rather "
-                     f"than genuinely {ratio:.0f}x activity {lo.id}")
-                    if confident else
-                    (f"ratio={ratio:.4f} is within tolerance of {const} ({label}), which "
-                     f"MAY mean activity {hi.id} is recorded in the wrong unit — but a "
-                     f"{ratio:.1f}x seasonal or operational swing explains it equally "
-                     f"well. Check the unit label; this is a prompt, not a diagnosis"),
-                    detail_key=f"{const}"))
-                break
-    return out
+    from .screening_rules import check_unit_signature
+    return check_unit_signature(acts, held)
 
 
 def _overlaps(a: ActivityRecord, b: ActivityRecord) -> bool:
@@ -379,16 +350,29 @@ def screen(db: Session, organisation_id: int, *,
     gone away is marked superseded rather than deleted. ISAE 3410 para 69 forbids
     discarding engagement documentation, and a register that silently drops
     cleared items cannot answer "what did you know on the day you signed".
+
+    Every call records a screening pass (services/screening_pass.py): when it ran, the
+    thresholds it applied, and a fingerprint of the data it read. A clean screen is
+    thereby a fact, and the ledger is read at this materiality until the next screen. The
+    data is read once: the rows the checks read are the rows the pass hashes.
     """
+    from ..database import lock_organisation
     from .calc import _utcnow_iso
+    from . import screening_pass
+    from .screening_rules import finding_effect, reopen
     now = now or _utcnow_iso()
 
-    acts = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id).order_by(
-        ActivityRecord.id).all()
+    # The organisation's write lock before the read, as an upload and an erasure take it.
+    # An activity erased between this read and the findings written on it failed the screen
+    # with a 500: a new finding's foreign key, or a re-opened one deleted with its row.
+    lock_organisation(db, organisation_id)
+    acts = screening_pass.screened_rows(db, organisation_id)
+    existing = {f.finding_key: f for f in db.query(ActivityFinding).filter(
+        ActivityFinding.organisation_id == organisation_id).all()}
+    held = frozenset(k for k, f in existing.items() if f.status != "superseded")
 
     raw = (_check_row_level(acts) + _check_duplicates(acts)
-           + _check_unit_signature(acts) + _check_coverage_overlap(acts))
+           + _check_unit_signature(acts, held) + _check_coverage_overlap(acts))
 
     by_id = {a.id: a for a in acts}
     inventory_kg = 0.0
@@ -399,18 +383,15 @@ def screen(db: Session, organisation_id: int, *,
     trivial_floor_kg = inventory_kg * trivial_floor_pct / 100.0
     materiality_kg = inventory_kg * materiality_pct / 100.0
 
-    existing = {f.finding_key: f for f in db.query(ActivityFinding).filter(
-        ActivityFinding.organisation_id == organisation_id).all()}
     seen = set()
     created = reopened = 0
 
     for f in raw:
-        # The effect at risk is the largest of the activities the finding names —
-        # a duplicated pair puts one copy's worth of emissions at risk.
-        effects = [_effect_kg(db, by_id[i]) for i in f["activity_ids"] if i in by_id]
-        known = [e for e in effects if e is not None]
-        effect = max(known) if known else None
-        unquantifiable = len(known) < len(effects)
+        # The effect at risk: the largest of the activities the finding names, or for a
+        # duplicate group every copy but the smallest (services/screening_rules.py).
+        effect, unquantifiable = finding_effect(
+            f["check_code"],
+            [_effect_kg(db, by_id[i]) for i in f["activity_ids"] if i in by_id])
 
         # ISAE 3410 A112: below the clearly-trivial floor a finding need not be
         # accumulated. An UNQUANTIFIABLE effect is never trivial — that is exactly
@@ -435,24 +416,20 @@ def screen(db: Session, organisation_id: int, *,
                 observed=f["observed"],
                 estimated_effect_kg=effect,
                 effect_quantifiable=not unquantifiable,
+                disposition_history="[]",
                 screening_version=SCREENING_VERSION,
                 detected_at=now, created_at=now))
             created += 1
         else:
-            # The defect is still present. Refresh the observation and the effect,
-            # keep the disposition, and RE-OPEN anything previously superseded.
+            # The defect is still present. Refresh the observation and the effect, keep an
+            # acceptance, and RE-OPEN anything superseded or marked corrected: a defect
+            # the screen finds again was not corrected. Its disposition goes to history.
             row.observed = f["observed"]
             row.estimated_effect_kg = effect
             row.effect_quantifiable = not unquantifiable
-            if row.status == "superseded":
-                row.status = "open"
-                row.disposition_reason_code = None
-                row.disposition_note = None
-                row.dispositioned_at = None
-                # WHO disposed it goes with the disposition. Left behind, a re-opened
-                # finding would name a decider for a judgement it no longer carries.
-                row.disposition_actor = None
-                row.disposition_actor_user_id = None
+            row.screening_version = SCREENING_VERSION
+            if row.status in ("superseded", "corrected"):
+                reopen(row, now)
                 reopened += 1
 
     superseded = 0
@@ -462,10 +439,14 @@ def screen(db: Session, organisation_id: int, *,
             row.status = "superseded"
             superseded += 1
 
+    p = screening_pass.record(db, organisation_id, rows=acts, now=now,
+                              materiality_pct=materiality_pct,
+                              trivial_floor_pct=trivial_floor_pct)
     db.commit()
     return summary(db, organisation_id,
                    materiality_pct=materiality_pct,
-                   trivial_floor_pct=trivial_floor_pct) | {
+                   trivial_floor_pct=trivial_floor_pct,
+                   data_digest=p.activities_fingerprint, judged_against=p) | {
         "screened_at": now,
         "activities_screened": len(acts),
         "findings_created": created,
@@ -474,16 +455,42 @@ def screen(db: Session, organisation_id: int, *,
     }
 
 
+_NOW = object()   # summary(): read it from the database as it is now
+
+
 def summary(db: Session, organisation_id: int, *,
-            materiality_pct: float = DEFAULT_MATERIALITY_PCT,
-            trivial_floor_pct: float = DEFAULT_TRIVIAL_FLOOR_PCT) -> dict:
+            materiality_pct: Optional[float] = None,
+            trivial_floor_pct: Optional[float] = None,
+            data_digest=_NOW, judged_against=_NOW) -> dict:
     """The misstatement ledger: what was found, what was cleared, what remains.
 
     The figure that matters is `accumulated_uncorrected_effect_kg` — ISAE 3410
     para 51(b) has the practitioner revise the plan when accumulated misstatements
     approach materiality, and ISSA 5000 para 160 requires the same evaluation. A
     platform that hands that total over pre-computed has removed real fieldwork.
+
+    Evaluated at the thresholds of the latest screening pass, the preparer's own, unless
+    the caller names others; the defaults only where no pass was ever recorded.
+
+    A finding MARKED corrected counts as uncorrected while the data the ledger describes is
+    the data that pass read: the pass found every live finding in exactly that data, so no
+    correction has reached it (audit UNC-05). `data_digest` is that data's fingerprint
+    (screening_pass.digest): the stored activities by default, the run's own at a freeze,
+    None where the run's cannot be told, and then the mark is taken as made, as it is once
+    the data has changed. `judged_against` is the pass (default: the latest).
     """
+    from . import screening_pass
+    from .screening_rules import accumulated_effect, materiality_verdict
+    last = (screening_pass.latest(db, organisation_id) if judged_against is _NOW
+            else judged_against)
+    if data_digest is _NOW:
+        data_digest = screening_pass.fingerprint(db, organisation_id)[2]
+    unmade = (last is not None and data_digest is not None
+              and data_digest == last.activities_fingerprint)
+    if materiality_pct is None:
+        materiality_pct = last.materiality_pct if last else DEFAULT_MATERIALITY_PCT
+    if trivial_floor_pct is None:
+        trivial_floor_pct = last.trivial_floor_pct if last else DEFAULT_TRIVIAL_FLOOR_PCT
     rows = db.query(ActivityFinding).filter(
         ActivityFinding.organisation_id == organisation_id).order_by(
         ActivityFinding.id).all()
@@ -495,13 +502,17 @@ def summary(db: Session, organisation_id: int, *,
         by_severity[r.severity] += 1
         by_check[r.check_code] += 1
 
-    # UNCORRECTED = open or explicitly accepted. A corrected finding no longer
-    # contributes: its defect is gone from the figures.
-    uncorrected = [r for r in live if r.status in ("open", "accepted")]
-    quantified = [r for r in uncorrected
-                  if r.effect_quantifiable and r.estimated_effect_kg is not None]
-    unquantified = [r for r in uncorrected if r not in quantified]
-    accumulated = sum(r.estimated_effect_kg for r in quantified)
+    # UNCORRECTED = open or explicitly accepted, and corrected where the correction has not
+    # reached the data. A correction that has no longer contributes: its defect is gone
+    # from the figures.
+    uncorrected = [r for r in live if r.status in ("open", "accepted")
+                   or (unmade and r.status == "corrected")]
+    unquantified = [r for r in uncorrected
+                    if not r.effect_quantifiable or r.estimated_effect_kg is None]
+    # The part of an effect that could be quantified counts, a lower bound: dropped as nil,
+    # three copies one of them unpriced added nothing, and the gate said no over them.
+    accumulated = accumulated_effect([r for r in uncorrected
+                                      if r.estimated_effect_kg is not None])
 
     inventory_kg = 0.0
     for a in db.query(ActivityRecord).filter(
@@ -516,6 +527,7 @@ def summary(db: Session, organisation_id: int, *,
 
     return {
         "screening_version": SCREENING_VERSION,
+        "screening_pass": screening_pass.view(last),
         "findings_total": len(live),
         "by_status": dict(by_status),
         "by_severity": dict(by_severity),
@@ -524,16 +536,32 @@ def summary(db: Session, organisation_id: int, *,
         "misstatement_ledger": {
             "accumulated_uncorrected_effect_kg": round(accumulated, 6),
             "uncorrected_findings": len(uncorrected),
+            "corrected_counted_as_uncorrected": (by_status.get("corrected", 0)
+                                                 if unmade else 0),
             "uncorrected_unquantifiable": len(unquantified),
             "materiality_kg": round(materiality_kg, 6),
             "materiality_pct": materiality_pct,
             "trivial_floor_pct": trivial_floor_pct,
-            "exceeds_materiality": (materiality_kg > 0
-                                    and accumulated > materiality_kg),
-            "note": "Uncorrected = open OR explicitly accepted. A finding whose "
-                    "effect could not be quantified is counted separately and is "
+            "exceeds_materiality": materiality_verdict(
+                materiality_kg > 0 and accumulated > materiality_kg, len(unquantified)),
+            "note": "Uncorrected = open OR explicitly accepted, and marked corrected "
+                    "while the activity data is still the data the latest screening "
+                    "pass found the finding in (corrected_counted_as_uncorrected): the "
+                    "correction has not reached the figures. A finding whose "
+                    "effect could not be wholly quantified is counted separately and is "
                     "NEVER treated as nil — an unquantified misstatement is exactly "
-                    "the kind an assuror most wants raised. Mirrors ISAE 3410 "
+                    "the kind an assuror most wants raised: the part that could be "
+                    "quantified is accumulated, so the total is a lower bound, and "
+                    "exceeds_materiality is null (cannot be determined) while such a "
+                    "finding remains and that bound does not exceed materiality. Each "
+                    "defect is accumulated "
+                    "once: a copy in a duplicate group stands for the group's first "
+                    "row, so a finding naming a copy names that row's defect again, "
+                    "and one naming two copies of a group is the group's own cost "
+                    "(every copy but the smallest); then where two findings name the "
+                    "same rows, the larger effect counts, not both. "
+                    "Materiality and the trivial floor are those of the latest "
+                    "screening pass. Mirrors ISAE 3410 "
                     "paras 50-56 / ISSA 5000 paras 153-161.",
         },
         "open_blocking": len(blocking_open),
@@ -572,7 +600,10 @@ def completeness(db: Session, run) -> dict:
     A run frozen before screening existed returns the LEGACY branch and is never
     retroactively blocked — the same anti-cliff rule the residual-mix and Scope 3
     temporal gates use. A NULL version means "this predates the requirement", and
-    it is never back-filled.
+    it is never back-filled. A statement frozen at scr-v1 is read exactly as it was,
+    so its evidence pack keeps its content hash; from scr-v2 the statement also says
+    which screening pass it was judged against and whether the run's data is the data
+    that pass screened, and warns when there was none or it is not.
     """
     from ..models import RunScreeningStatement
     version = getattr(run, "screening_version", None)
@@ -606,7 +637,7 @@ def completeness(db: Session, run) -> dict:
             f"{st.materiality_pct}% materiality threshold "
             f"({st.materiality_kg:.1f} kgCO2e) — ISAE 3410 para 51(b) has the "
             f"practitioner revise the plan at this point")
-    if st.uncorrected_unquantifiable > 0:
+    if st.uncorrected_unquantifiable > 0 and st.screening_version == "scr-v1":
         warnings.append(
             f"{st.uncorrected_unquantifiable} uncorrected finding(s) have an effect "
             f"that could not be quantified and are therefore NOT in the accumulated "
@@ -615,6 +646,12 @@ def completeness(db: Session, run) -> dict:
         warnings.append(
             f"{st.findings_open} finding(s) were still open and undispositioned when "
             f"this run was computed")
+    extra = {}
+    if st.screening_version != "scr-v1":
+        from .screening_pass import statement_checks
+        more_blockers, more, extra = statement_checks(st, run.reporting_period_id)
+        blockers.extend(more_blockers)
+        warnings.extend(more)
 
     return {"assessable": True, "legacy": False, "blockers": blockers,
             "warnings": warnings,
@@ -632,7 +669,7 @@ def completeness(db: Session, run) -> dict:
                 "materiality_pct": st.materiality_pct,
                 "exceeds_materiality": st.exceeds_materiality,
                 "frozen_at": st.frozen_at,
-            }}
+            } | extra}
 
 
 def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
@@ -645,17 +682,22 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
     trade from "failing soft is only defensible when something is counting". The
     blockers are reported at DISCLOSURE time by completeness(), where a reader can
     see both the figure and the reason to doubt it.
+
+    The ledger is evaluated at the latest screening pass's materiality, and the pass is
+    frozen beside a fingerprint of the data the run was computed from
+    (screening_pass.run_data: none where that data changed while the run was computed).
+    `screened_at` is the pass's time, NULL when none was ever recorded: it was the newest
+    finding's detection time, so a clean screen had none.
     """
     from ..models import RunScreeningStatement
-    s = summary(db, organisation_id)
+    from . import screening_pass
+    last = screening_pass.latest(db, organisation_id)
+    count, dig = screening_pass.run_data(db, run)
+    s = summary(db, organisation_id, data_digest=dig, judged_against=last)
     led = s["misstatement_ledger"]
-    latest = db.query(ActivityFinding).filter(
-        ActivityFinding.organisation_id == organisation_id).order_by(
-        ActivityFinding.detected_at.desc()).first()
     db.add(RunScreeningStatement(
         run_id=run.id,
         screening_version=SCREENING_VERSION,
-        screened_at=(latest.detected_at if latest else None),
         findings_total=s["findings_total"],
         findings_open=s["by_status"].get("open", 0),
         findings_corrected=s["by_status"].get("corrected", 0),
@@ -665,8 +707,12 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
         uncorrected_unquantifiable=led["uncorrected_unquantifiable"],
         materiality_kg=led["materiality_kg"],
         materiality_pct=led["materiality_pct"],
+        trivial_floor_pct=led["trivial_floor_pct"],
+        # NOT NULL: None (cannot be determined) is stored False beside the unquantifiable
+        # count, and completeness() reads it back (screening_rules.materiality_verdict).
         exceeds_materiality=bool(led["exceeds_materiality"]),
-        frozen_at=now))
+        frozen_at=now,
+        **screening_pass.freeze_fields(last, count, dig)))
     run.screening_version = SCREENING_VERSION
 
 
@@ -730,6 +776,7 @@ def dispose(db: Session, organisation_id: int, finding_id: int, *,
 
 
 def finding_view(row: ActivityFinding) -> dict:
+    from .screening_rules import history_view
     return {
         "id": row.id, "finding_key": row.finding_key,
         "check_code": row.check_code, "severity": row.severity, "status": row.status,
@@ -749,6 +796,8 @@ def finding_view(row: ActivityFinding) -> dict:
             "by": row.disposition_actor,
             "by_user_id": row.disposition_actor_user_id,
         },
+        # The dispositions a re-opening cleared; None on a finding older than the history.
+        "disposition_history": history_view(row),
         "screening_version": row.screening_version,
         "detected_at": row.detected_at,
     }

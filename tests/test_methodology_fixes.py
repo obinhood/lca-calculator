@@ -607,26 +607,33 @@ def test_ecovadis_trend_blocks_a_cross_gwp_comparison(db):
     assert r["trend_vs_baseline"]["current_gwp_set"] == "AR6"
 
 
-def test_ecovadis_trend_blocks_a_residual_mix_methodology_change(db):
-    """Uncovered Scope 2 load starting to price at the residual mix moves the market-based
-    total on its own — the same trap gri.py already refused on 305-5."""
+def test_ecovadis_trend_is_not_refused_over_a_residual_mix_change_it_cannot_move(db):
+    """Uncovered Scope 2 load starting to price at the residual mix moves the MARKET-based
+    total on its own. The trend is built from the location-based totals (`total_co2e`),
+    so the change cannot move it — measured here, not assumed — and refusing the trend
+    over it (as this test once required) withheld a figure no residual mix touches.
+    RPT-03: refuse only the market-based figures. The GWP and period tests beside this one
+    are the controls: a change that DOES move the location-based total still refuses."""
     from app.models import ResidualMixRate
     from app.reports.ecovadis import ecovadis_readiness
     org = _org(db, "EcoResidualCo")
     f = _elec_factor(db, geo="DE")
     _elec_act(db, org.id, f, 1000.0, "2025-06-15", geo="DE")
-    base = compute_co2e(db, org.id)                            # no rate on file
+    # Both runs of one period, so the residual-mix gate is the only one the pair can
+    # trip (two unscoped runs are refused by the period gate whatever else holds).
+    base, p = _scoped(db, org.id, "FY25", "2025-01-01", "2025-12-31")   # no rate on file
     db.add(ResidualMixRate(market="DE", year=2025, kg_co2e_per_kwh=0.55,
                            publisher="AIB_RESIDUAL_MIX", status="published",
                            gas_basis="co2e"))
     db.commit()
-    cur = compute_co2e(db, org.id)                             # prices at the residual
-    assert cur.total_co2e_market != base.total_co2e_market
+    cur = compute_co2e(db, org.id, reporting_period_id=p.id)   # prices at the residual
+    assert cur.total_co2e_market != base.total_co2e_market     # the market total moved
+    assert cur.total_co2e == base.total_co2e                   # the trend's did not
 
     r = ecovadis_readiness(db, org.id, run_id=cur.id, baseline_run_id=base.id)
-    assert r["assessment_ready"] is False
-    assert any("trend_vs_baseline" in b and "not comparable" in b
-               for b in r["blockers"]), r["blockers"]
+    assert not any(b.startswith("trend_vs_baseline") for b in r["blockers"]), r["blockers"]
+    t = r["trend_vs_baseline"]
+    assert t["change_tco2e"] == pytest.approx(0.0) and t["direction"] == "flat"
 
 
 def test_ecovadis_trend_blocks_a_period_length_mismatch(db):

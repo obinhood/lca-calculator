@@ -8,17 +8,64 @@ from ..services.sbti import (
     financed_comparable, financed_included,
     run_scoped_emissions_kg, linear_pathway, assess_ambition,
 )
+from ..services.sbti_criteria import scope3_evidence
 from ..services.boundary import base_year_recalculation
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import (
-    period_comparable, period_payload, period_info, year_within_period,
+    cross_run_gates, period_payload, period_info, year_within_period,
 )
+from ..services.run_integrity import run_integrity_gate
+
+
+def _trajectory_gates(db: Session, target, base_run, current, current_year: int,
+                      base_gates: list) -> list:
+    """EVERY reason the trajectory cannot be computed for this pair of runs, or [].
+
+    Collected, never short-circuited: a chain of elifs reported only the first refusal,
+    so a preparer fixed it and met the next one, and it is how the GWP comparison came to
+    be hand-picked here while the scope-basis, pedigree and run-integrity questions were
+    never asked at all. The trajectory subtracts a base-year total from a current total
+    exactly as GRI 305-5 does, so it asks the same question: `cross_run_gates`, for both
+    runs. Without the market-based gate — the trajectory sums location-based lines
+    (`run_scoped_emissions_kg`), which no residual mix can move — and without the
+    pedigree gate, whose subject is an uncertainty interval this report does not publish:
+    a base run compiled before the pedigree correction has the same emissions, only a
+    wider band. Currency is asked of each run in its own terms (`live=False` there): the
+    base run's by `base_year_recalculation` in `base_gates`, the current run's below.
+    """
+    gates = list(base_gates)
+    # The current run supplies the actual, judged TODAY: it must be complete, non-empty
+    # and current against the data it covers, or "on track" is a claim over missing or
+    # superseded figures.
+    gates += run_integrity_gate(db, current, label="current", quantity="the trajectory",
+                                select="current_run_id")
+    gates += cross_run_gates(db, base_run, current, label_a="base", label_b="current",
+                             quantity="the trajectory",
+                             measures="progress against the target", market_based=False,
+                             uncertainty=False, live=False)
+    gates.append(financed_comparable(db, base_run.id, current.id, target.scope_coverage))
+    # current_year decides WHERE on the pathway the run is judged. Free-floating, it could
+    # place a 2024 run at 2030 and manufacture "on track" out of six years of allowance
+    # the organisation has not yet lived through.
+    gates.append(year_within_period(db, current, current_year, year_name="current_year",
+                                    run_label="current"))
+    out = []
+    for g in gates:
+        if g and g not in out:
+            out.append(g)
+    return out
 
 
 def sbti_report(db: Session, organisation_id: int, target_id: int,
                 current_run_id: Optional[int] = None,
-                current_year: Optional[int] = None) -> dict:
+                current_year: Optional[int] = None,
+                submission_year: Optional[int] = None) -> dict:
     """Pathway, minimum-ambition check, and trajectory vs actuals for one target.
+
+    `submission_year` is the year the target was or will be submitted for validation:
+    the near-term timeframe criterion (C13) counts from it, and it is not stored. A year
+    before the base year or not before the target year raises ValueError (a 400 at
+    every route that serves this report).
 
     Both years in play are ASSERTIONS about when a run's emissions occurred —
     `target.base_year` about the base run, `current_year` about the current run — and both
@@ -69,13 +116,31 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
     if (_by := year_within_period(db, base_run, target.base_year,
                                   year_name="target base_year", run_label="base")):
         blockers.append(_by)
+    # The base run's total IS the base year, so it must be a sound measurement of it: not
+    # PARTIAL (a base year missing lines makes every later year look worse or better by
+    # what is missing), not EMPTY, and not STALE — data corrected after the base run was
+    # computed is a base-year error, which GHG Protocol ch.5 and SBTi C8.3 treat as a
+    # recalculation trigger (`base_year_recalculation`). These are properties of the
+    # target's own anchor, so they are asked whether or not a current run is supplied.
+    base_gates = [*run_integrity_gate(db, base_run, label="base", quantity="the trajectory",
+                                      live=False),
+                  base_year_recalculation(db, base_run)]
+    base_gates = [g for g in base_gates if g]
+    blockers.extend(base_gates)
 
     base_kg = run_scoped_emissions_kg(db, base_run.id, target.scope_coverage)
     base_t = base_kg / 1000.0
     target_t = base_t * (1.0 - target.target_reduction_pct)
+    # Every criterion the cited clauses set, each a named result (services/sbti_criteria).
+    # Scope 3 coverage (C4) reads the BASE run's scope split and the organisation's other
+    # targets, since coverage is met company-wide (NT fn 27).
     ambition = assess_ambition(target.target_reduction_pct, target.base_year,
                                target.target_year, target.ambition,
-                               target_type=target.target_type)
+                               target_type=target.target_type,
+                               scope_coverage=target.scope_coverage,
+                               submission_year=submission_year,
+                               scope3_evidence=scope3_evidence(db, organisation_id, target,
+                                                               base_run))
 
     trajectory = None
     current = None
@@ -84,6 +149,11 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
         current = db.query(CalculationRun).filter(
             CalculationRun.id == current_run_id,
             CalculationRun.organisation_id == organisation_id).first()
+        if current is not None and current.id != base_run.id:
+            # Named for the run it is about, ahead of the trajectory's own gates, so a
+            # guessed scope in the current run reads as that run's fault first.
+            blockers.extend(f"current run: {b}" for b in
+                            scope_declaration_completeness(db, current).get("blockers", []))
         if current is None:
             blockers.append("current run not found for this organisation")
         elif current_year is None:
@@ -93,30 +163,9 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
             # (or typo'd) year — block instead.
             blockers.append(f"current_year {current_year} is before the base year "
                             f"{target.base_year} — cannot place on the pathway")
-        elif current.gwp_set != base_run.gwp_set:
-            blockers.append(f"current run GWP set {current.gwp_set} != base {base_run.gwp_set}"
-                            f" — trajectory across GWP vintages is not comparable")
-        elif (fin := financed_comparable(db, base_run.id, current.id,
-                                         target.scope_coverage)) is not None:
-            blockers.append(fin)
-        elif (recalc := base_year_recalculation(db, base_run, current)) is not None:
-            # GHG Protocol Ch.5: a change of organisational boundary between the base
-            # year and now makes the trajectory meaningless — the base year must be
-            # recalculated, not compared across (organic growth would be fine).
-            blockers.append(recalc)
-        elif (_pc := period_comparable(db, base_run, current, label_a="base year",
-                                       label_b="current", quantity="the trajectory",
-                                       measures="progress against the target")) is not None:
-            # The dimension the arithmetic cannot see: `actual_t` and `base_t` are each
-            # correct for the span they cover, so a shorter current run reads as progress.
-            blockers.append(_pc)
-        elif (_cy := year_within_period(db, current, current_year,
-                                        year_name="current_year",
-                                        run_label="current")) is not None:
-            # current_year decides WHERE on the pathway the run is judged. Free-floating,
-            # it could place a 2024 run at 2030 and manufacture "on track" out of six
-            # years of allowance the organisation has not yet lived through.
-            blockers.append(_cy)
+        elif (gates := _trajectory_gates(db, target, base_run, current, current_year,
+                                         base_gates)):
+            blockers.extend(g for g in gates if g not in blockers)
         else:
             actual_t = run_scoped_emissions_kg(db, current.id, target.scope_coverage) / 1000.0
             allowed_t = linear_pathway(base_t, target.base_year, target.target_year,
@@ -134,9 +183,6 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
             }
 
     if current is not None:
-        if current.id != base_run.id:
-            blockers.extend(f"current run: {b}" for b in
-                            scope_declaration_completeness(db, current).get("blockers", []))
         period_comparability = period_payload(
             db, base_run, current, key_a="base_year", key_b="current",
             note="Base-year and current runs must cover comparable period lengths, and "
