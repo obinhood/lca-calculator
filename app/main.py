@@ -34,7 +34,7 @@ from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
 from .services.calc import ReportingPeriodError, _parse_iso_date
-from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_record
+from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
@@ -701,13 +701,9 @@ async def _on_run_not_found(request: Request, exc: RunNotFound):
                                         detail="run not found for this organisation"))
 
 
-@app.exception_handler(NotFoundForThisOrganisation)
-async def _on_not_found_for_this_organisation(request: Request,
-                                              exc: NotFoundForThisOrganisation):
-    # A write naming a record that is not this organisation's (services.tenant_ids), raised
-    # before the write: another tenant's id and one that exists nowhere, the same 404.
-    return await _on_http_exception(request,
-                                    StarletteHTTPException(status_code=404, detail=str(exc)))
+@app.exception_handler(NotFoundForThisOrganisation)    # services.tenant_ids, before a write
+async def _on_not_found_for_this_organisation(request: Request, exc: LookupError):
+    return await _on_http_exception(request, StarletteHTTPException(404, detail=str(exc)))
 
 
 @app.get("/healthz")
@@ -1746,8 +1742,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
                             detail=f"gwp_set must be one of {list(SUPPORTED_GWP_SETS)}")
     if financed_as_of is not None and _parse_iso_date(financed_as_of) is None:
         raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
-    # Another tenant's period, or none, is 404 before the release below writes anything.
-    _own_record(db, ReportingPeriod, org.id, reporting_period_id)
+    _own_records(db, org.id, (ReportingPeriod, reporting_period_id))   # 404 before any write
     # A line still resting on a PACT figure its supplier has withdrawn goes to review
     # before the run counts it, and the run looks again as it commits: one that priced a
     # figure withdrawn meanwhile is computed again (services/pact_withdrawal).
@@ -2403,10 +2398,8 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         raise HTTPException(status_code=400, detail="quantity_tco2e must be finite > 0")
     if as_of_date is not None and _parse_iso_date(as_of_date) is None:
         raise HTTPException(status_code=400, detail="as_of_date must be an ISO date")
-    # Each id it stores names this organisation's own record, or the answer is 404.
-    for model, record_id in ((ReportingPeriod, reporting_period_id),
-                             (ReportingEntity, entity_id), (RemovalRecord, reverses_record_id)):
-        _own_record(db, model, org.id, record_id)
+    _own_records(db, org.id, (ReportingPeriod, reporting_period_id), (ReportingEntity, entity_id),
+                 (RemovalRecord, reverses_record_id))     # each one this org's own, or 404
     r = RemovalRecord(organisation_id=org.id, entity_id=entity_id,
                       reporting_period_id=reporting_period_id, record_kind=record_kind,
                       reverses_record_id=reverses_record_id, removal_category=removal_category,

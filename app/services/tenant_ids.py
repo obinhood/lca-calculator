@@ -12,8 +12,6 @@ sentence, and the app answers it with 404 (`main._on_not_found_for_this_organisa
 tests/test_tenant_ids_on_writes.py walks every write that takes an id, so a new one is
 asked the day it is added.
 """
-from typing import Optional
-
 from sqlalchemy.orm import Session
 
 from ..models import RemovalRecord, ReportingEntity, ReportingPeriod
@@ -31,14 +29,15 @@ class NotFoundForThisOrganisation(LookupError):
     """An id naming no record of this organisation's: another organisation's, or none."""
 
 
-def own(db: Session, model, organisation_id: int, record_id: Optional[int]):
-    """This organisation's `model` row with id `record_id`, or None when no id was given.
+def own(db: Session, organisation_id: int, *named) -> None:
+    """Pass when each (model, id) of `named` is this organisation's own row; None names
+    none, and passes.
 
     Any other id, another organisation's or one that exists nowhere, raises
     NotFoundForThisOrganisation, with the same sentence for both."""
-    if record_id is None:
-        return None
-    row = db.get(model, record_id) if 0 < record_id <= _MAX_ID else None
-    if row is None or row.organisation_id != organisation_id:
-        raise NotFoundForThisOrganisation(f"{_NAMES[model]} not found for this organisation")
-    return row
+    for model, record_id in named:
+        if record_id is None:
+            continue
+        row = db.get(model, record_id) if 0 < record_id <= _MAX_ID else None
+        if row is None or row.organisation_id != organisation_id:
+            raise NotFoundForThisOrganisation(f"{_NAMES[model]} not found for this organisation")
