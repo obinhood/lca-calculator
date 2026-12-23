@@ -33,7 +33,7 @@ THREE REFUSALS, because a factor is a live input to every future run:
 import json
 from typing import Optional
 
-from sqlalchemy import func, literal
+from sqlalchemy import exists, func, literal, or_
 from sqlalchemy.orm import Session
 
 from ..models import EmissionFactor, ProductFootprint
@@ -302,6 +302,29 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
 
 
 # --- after the supplier supersedes the footprint ----------------------------------------
+
+def _held_and_active():
+    """SQL, correlated to the outer EmissionFactor: the received footprint this factor was
+    materialised from is held by the factor's own tenant and is Active."""
+    pf = ProductFootprint
+    return exists().where(pf.organisation_id == EmissionFactor.organisation_id,
+                          pf.direction == "received",
+                          pf.status == "Active",
+                          func.lower(pf.pf_id) == func.lower(EmissionFactor.version))
+
+
+def usable_factor_clause():
+    """SQL: the factor may price a line. Every factor that is not a PACT factor; a PACT
+    factor only while `withdrawn_footprint` would answer None for it.
+
+    The resolver's candidate query reads this, so a withdrawn footprint is never proposed —
+    the treatment a catalogue factor superseded through `supersedes_id` already has.
+    tests/test_pact_withdrawn_footprint.py pins it against `withdrawn_footprint`.
+    """
+    return or_(EmissionFactor.source.is_(None),
+               EmissionFactor.source != PACT_FACTOR_SOURCE,
+               _held_and_active())
+
 
 def _successors(db: Session, organisation_id: int, row: ProductFootprint) -> list:
     """The received footprints of this tenant naming `row` in precedingPfIds, oldest first.

@@ -151,6 +151,35 @@ def test_approve_refuses_a_suggestion_its_supplier_has_withdrawn_since(env, supe
     assert [e for e in _journal(env, aid) if e[0] == "approved"] == []
 
 
+@CASES
+def test_upload_does_not_auto_bind_a_superseded_footprint(env, superseded):
+    fp = _footprint(env, superseded, category="polymer")
+    # An EXACT match for the factor A became: category, subcategory (the supplier) and geo.
+    mapping, aid = _upload(env, "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,"
+                                "100,kg,DE")
+    row = _activity_row(env, aid)
+    if not superseded:
+        assert (mapping["auto"], row["factor_id"], row["basis"]) == (1, fp["fid"], "exact")
+        return
+    assert row["factor_id"] != fp["fid"] and row["suggested"] != fp["fid"], row
+    # Nothing else in this tenant's catalogue is polymer: like a supersedes_id-superseded
+    # factor, the withdrawn one is simply not a candidate, and the row waits unmapped.
+    assert mapping == {"auto": 0, "needs_review": 0, "unmapped": 1}
+    run = _run(env)
+    assert "supplier_specific" not in run["method_split"]["co2e_by_method"], run["method_split"]
+
+
+def test_upload_binds_the_correction_once_it_is_materialised(env):
+    """The resolver falls through to the chain's current footprint, not to nothing."""
+    fp = _footprint(env, True, category="polymer")
+    b_row = fp["second"]["id"]
+    b_fid = env["client"].post(f"/pact/footprints/{b_row}/materialise", headers=env["hdr"],
+                               params={"category": "polymer"}).json()["factor_id"]
+    mapping, aid = _upload(env, "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,"
+                                "100,kg,DE")
+    assert mapping["auto"] == 1 and _activity_row(env, aid)["factor_id"] == b_fid
+
+
 # --- the same figure in a product LCA ------------------------------------------------------
 
 def _lca(env):
@@ -174,3 +203,49 @@ def test_an_lca_item_refuses_a_superseded_footprint(env, superseded):
         assert r.status_code == 200, r.text
         return
     _assert_names_the_correction(r, fp)
+
+
+# --- one rule, in Python and in SQL ---------------------------------------------------------
+
+def test_the_resolvers_sql_and_the_helper_agree_on_every_kind_of_factor(db):
+    """`usable_factor_clause` (the resolver) and `withdrawn_footprint` (every explicit
+    path) are the same rule twice. Pinned against each other, as gas breakdowns are."""
+    from app.models import EmissionFactor
+    from app.services.pact_factor import usable_factor_clause, withdrawn_footprint
+    mine, theirs = Organisation(name="Mine"), Organisation(name="Theirs")
+    db.add_all([mine, theirs]); db.commit()
+
+    def footprint(org, pf_id, status="Active", direction="received"):
+        db.add(ProductFootprint(organisation_id=org.id, direction=direction, pf_id=pf_id,
+                                spec_version="3.0.3", status=status, document="{}",
+                                declared_unit_amount=1.0))
+
+    def factor(version, source="PACT", org=mine):
+        f = EmissionFactor(organisation_id=org.id if org else None, source=source,
+                           version=version, geography="DE", year=2027, category="polymer",
+                           subcategory="", unit="kg", gwp_set="AR6", value=4.2,
+                           method_type="supplier_specific")
+        db.add(f); db.flush()
+        return f.id
+
+    footprint(mine, "aaaaaaaa-0000-4000-8000-000000000001")
+    footprint(mine, "aaaaaaaa-0000-4000-8000-000000000002", status="Deprecated")
+    footprint(mine, "aaaaaaaa-0000-4000-8000-000000000003", direction="published")
+    footprint(theirs, "aaaaaaaa-0000-4000-8000-000000000004")
+    footprint(mine, "aaaaaaaa-0000-4000-8000-00000000000a")
+    usable = {
+        factor("aaaaaaaa-0000-4000-8000-000000000001"): True,      # held, received, Active
+        factor("AAAAAAAA-0000-4000-8000-00000000000A"): True,      # ids compare caselessly
+        factor("aaaaaaaa-0000-4000-8000-000000000001", source="T"): True,   # not PACT
+        factor(None, source=None): True,
+        factor("aaaaaaaa-0000-4000-8000-000000000002"): False,     # Deprecated
+        factor("aaaaaaaa-0000-4000-8000-000000000003"): False,     # our own, published
+        factor("aaaaaaaa-0000-4000-8000-000000000004"): False,     # another tenant holds it
+        factor("aaaaaaaa-0000-4000-8000-000000000009"): False,     # held by nobody
+        factor("aaaaaaaa-0000-4000-8000-000000000001", org=None): False,    # no tenant
+        factor(None): False,
+    }
+    db.commit()
+    sql = {i for (i,) in db.query(EmissionFactor.id).filter(usable_factor_clause())}
+    helper = {i for i in usable if withdrawn_footprint(db, db.get(EmissionFactor, i)) is None}
+    assert sql == helper == {i for i, ok in usable.items() if ok}
