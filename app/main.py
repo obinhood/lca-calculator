@@ -5070,7 +5070,10 @@ def hourly_meter_history(meter_id: int, org: Organisation = Depends(current_org)
                          db: Session = Depends(get_db)):
     """Every recorded change to one meter registration, oldest first: registered,
     retired, corrected, withdrawn, each with who made it (`actor`, `actor_user_id`),
-    when, why, and each changed field before and after.
+    when (`at`) and each changed field before and after (`changes`). A correction or a
+    withdrawal also says why (`reason`), as it must. A registration or a retirement asks
+    for no reason: its `reason` is null, except a registration made by a Green Button
+    import, which names the import.
 
     A meter registered before the register kept a history has no `registered` revision:
     `history_complete` is false and `history_incomplete_reason` says what is missing,
