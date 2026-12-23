@@ -22,7 +22,7 @@ from app import main as main_mod
 from app.models import PactClient
 from app.services import pact_outbound as O
 from app.services.pact_host import EVENT_TYPES, validate_event
-from tests.pact_outbound_util import env, _configure, _rows, _send  # noqa: F401
+from tests.pact_outbound_util import env, _bearer, _configure, _rows, _send  # noqa: F401
 from tests.test_pact_host import _doc
 
 ACME = "urn:pact:company:customcode:buyer-assigned:acme"   # every _doc's companyIds
@@ -84,6 +84,33 @@ def test_an_active_footprint_asked_for_as_deprecated_or_active_is_served(three):
     assert r.status_code == 200, r.text
     assert answer["type"] == EVENT_TYPES["request_fulfilled"], answer["data"].get("error")
     assert _served(three, answer) == {"d1": "Active"}
+
+
+def _list(env, params):
+    return env["client"].get("/3/footprints", params=params,
+                             headers={"Authorization": f"Bearer {_bearer(env)}"})
+
+
+@pytest.mark.parametrize("params,expected", [
+    ([("status", "Active"), ("status", "Deprecated")], ALL),
+    ([("status", "Deprecated"), ("status", "active")], ALL),
+    ([("status", "Active")], {"d1", "n"}),
+    ([("status", "deprecated")], {"d0"}),
+    ([("status", "")], ALL),                                   # empty: no filter, as before
+])
+def test_list_footprints_matches_any_status_a_repeated_key_names(three, params, expected):
+    """The same narrowing on the synchronous path: GET /3/footprints read `status` with
+    q.get, which keeps the LAST of a repeated key, and dropped the others."""
+    r = _list(three, params)
+    assert r.status_code == 200, r.text
+    name = {v: k for k, v in three["ids"].items()}
+    assert {name[d["id"]] for d in r.json()["data"]} == expected
+
+
+def test_list_footprints_checks_every_status_a_repeated_key_gives(three):
+    """Only the last was checked, so an unknown status before a valid one went unread."""
+    r = _list(three, [("status", "Foo"), ("status", "Active")])
+    assert r.status_code == 400 and r.json()["code"] == "BadRequest", r.text
 
 
 # --- anything that is not what the spec types it as is a 400 -------------------------------

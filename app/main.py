@@ -3760,7 +3760,8 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
 
     Filtering is OR within a criterion and AND between criteria, with values
     compared case-insensitively. Deprecated footprints are included unless
-    status=Active is explicitly requested.
+    status=Active is explicitly requested. A repeated `status` matches ANY of its
+    values, each of which must be Active or Deprecated.
     """
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token, served_document,
@@ -3776,8 +3777,10 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                             status_code=400)
 
     q = request.query_params
-    status = q.get("status")
-    if status and status.strip().lower() not in ("active", "deprecated"):
+    # Every `status` given, each checked: q.get kept only the LAST of a repeated key and
+    # dropped the rest unchecked, the narrowing RequestCreatedEvent's status list had.
+    statuses = [s for s in q.getlist("status") if s]
+    if any(s.strip().lower() not in ("active", "deprecated") for s in statuses):
         return JSONResponse(error("BadRequest",
                                   "status must be Active or Deprecated"),
                             status_code=400)
@@ -3793,7 +3796,7 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
         product_ids=q.getlist("productId"), company_ids=q.getlist("companyId"),
         geographies=q.getlist("geography"),
         classifications=q.getlist("classification"),
-        status=status, valid_on=q.get("validOn"),
+        status=statuses or None, valid_on=q.get("validOn"),
         valid_after=q.get("validAfter"), valid_before=q.get("validBefore"))
 
     headers = {}
