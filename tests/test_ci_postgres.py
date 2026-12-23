@@ -10,6 +10,7 @@ step that runs the suite, every PostgreSQL case gets its database from one place
 The workflow is read as text: the suite has no YAML parser, and these are the lines a
 change to the workflow would have to touch.
 """
+import ast
 import os
 import pathlib
 import re
@@ -67,11 +68,84 @@ def test_the_suite_s_step_names_that_server_and_the_suite_still_runs_on_sqlite()
     assert job.count("TEST_POSTGRES_URL") == 1
 
 
+def _takes_the_server_url(tree) -> bool:
+    """Names TEST_POSTGRES_URL as a value (os.getenv, environ.get or [...], `in
+    os.environ`, however spelt or split), or takes tests/postgres_util.py's URL."""
+    bound = set()                                       # names postgres_util is bound to
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and node.value == "TEST_POSTGRES_URL":
+            return True
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if (node.module or "").endswith("postgres_util") \
+                        and alias.name in ("URL", "*"):
+                    return True
+                if alias.name == "postgres_util":
+                    bound.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            bound.update(a.asname or a.name for a in node.names
+                         if a.name.endswith("postgres_util"))
+    return any(isinstance(n, ast.Attribute) and n.attr == "URL"
+               and ast.unparse(n.value) in bound for n in ast.walk(tree))
+
+
+def _readers(root) -> list:
+    return sorted(p.relative_to(root).as_posix()
+                  for tree in ("tests", "app", "scripts", "migrations")
+                  for p in (root / tree).rglob("*.py")
+                  if _takes_the_server_url(ast.parse(p.read_text(), str(p))))
+
+
 def test_one_module_reads_TEST_POSTGRES_URL():
-    reads = re.compile(r"environ(?:\.get\(|\[)\s*[\"']TEST_POSTGRES_URL[\"']")
-    readers = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").glob("*.py")
-                     if reads.search(p.read_text()))
-    assert readers == ["tests/postgres_util.py"], readers
+    """Every other module gets PostgreSQL from its fixtures, whose require_server FAILS
+    under CI: a skip of a module's own would pass there unseen. This module names the
+    variable only to take it out of a child's environment, and in the guard's examples."""
+    readers = [m for m in _readers(ROOT) if m != "tests/test_ci_postgres.py"]
+    assert readers == ["tests/postgres_util.py"], (
+        f"{readers}: only tests/postgres_util.py may read TEST_POSTGRES_URL or hand out "
+        f"its URL; ask for the postgres_engine or seeded_postgres_engine fixture")
+
+
+# Each a module that could take the server's URL without require_server, which fails
+# under CI: so each could skip there. Then modules that do not take it.
+_TAKES = {
+    "tests/test_getenv.py": 'import os\nURL = os.getenv("TEST_POSTGRES_URL")\n',
+    "tests/test_bare_getenv.py": 'from os import getenv\nURL = getenv("TEST_POSTGRES_URL")\n',
+    "tests/test_get.py": 'import os\nURL = os.environ.get("TEST_POSTGRES_URL")\n',
+    "tests/test_index.py": 'import os\nURL = os.environ["TEST_POSTGRES_URL"]\n',
+    "tests/test_split.py": 'import os\nURL = os.environ.get(\n    "TEST_POSTGRES_URL")\n',
+    "tests/test_membership.py": (
+        'import os\nimport pytest\nneeds = pytest.mark.skipif(\n'
+        '    "TEST_POSTGRES_URL" not in os.environ, reason="no server")\n'),
+    "tests/test_shared_url.py": (
+        'import pytest\nfrom tests.postgres_util import URL\n'
+        'needs = pytest.mark.skipif(not URL, reason="no server")\n'),
+    "tests/test_shared_module.py": (
+        'import pytest\nfrom tests import postgres_util as pu\n'
+        'needs = pytest.mark.skipif(not pu.URL, reason="no server")\n'),
+    "tests/test_dotted_module.py": (
+        'import pytest\nimport tests.postgres_util\n'
+        'needs = pytest.mark.skipif(not tests.postgres_util.URL, reason="no server")\n'),
+    "app/somewhere.py": 'import os\nURL = os.getenv("TEST_POSTGRES_URL")\n',
+}
+_TAKES_NOT = {
+    "tests/test_fixtures.py": (
+        'from tests.postgres_util import BACKENDS, InFlight\n'
+        'def test_it(postgres_engine):\n    pass\n'),
+    "tests/test_prose.py": (
+        '"""Runs on PostgreSQL when TEST_POSTGRES_URL names a server: see\n'
+        'tests/postgres_util.py."""\n'),
+    "tests/test_other_url.py": (
+        'from sqlalchemy.engine import URL\nfrom tests import postgres_util\n'
+        'u = URL.create("sqlite")\nb = postgres_util.BACKENDS\n'),
+}
+
+
+def test_the_guard_finds_each_way_a_module_could_take_the_server_s_url(tmp_path):
+    for rel, src in {**_TAKES, **_TAKES_NOT}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(src)
+    assert _readers(tmp_path) == sorted(_TAKES)
 
 
 def _run_pg_case(ci: bool):
