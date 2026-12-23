@@ -13,6 +13,7 @@ was the only way to name a credential. Codes and ids (`scopes`, `user_id`,
 `expires_in_days`) stay in the query string.
 """
 import pytest
+from fastapi.dependencies.utils import get_flat_dependant
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -103,9 +104,12 @@ def test_a_label_is_still_required_and_still_at_most_200_characters(env):
 def test_the_label_is_not_a_query_parameter_of_post_tokens():
     """Asserted on the ROUTE's declared parameters, as for a person's email on POST
     /users: a handler that still accepted the query form would fail here even if it also
-    accepted a body."""
+    accepted a body. Read by the name each parameter has in the URL, its alias, and over
+    every dependency of the route: `label_q = Query(None, alias="label")` in the handler,
+    or a `label` query parameter of a dependency, reads `?label=` too, and a check of the
+    handler's own Python names passed both."""
     route = next(r for r in main_mod.app.routes
                  if isinstance(r, APIRoute) and r.path == "/tokens" and "POST" in r.methods)
-    query_names = {p.name for p in route.dependant.query_params}
+    query_names = {p.alias for p in get_flat_dependant(route.dependant).query_params}
     assert "label" not in query_names, query_names
     assert {"scopes", "user_id", "expires_in_days"} <= query_names, query_names

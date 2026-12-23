@@ -468,12 +468,16 @@ def test_a_persons_email_never_travels_in_a_query_string(env):
     Asserted against the ROUTE's declared parameters rather than by sending a request,
     so a handler that still accepts the query form fails even if it also accepts a body.
     """
+    from fastapi.dependencies.utils import get_flat_dependant
     from fastapi.routing import APIRoute
-    route = next(r for r in main_mod.app.routes
-                 if isinstance(r, APIRoute) and r.path == "/users" and "POST" in r.methods)
-    query_names = {p.name for p in route.dependant.query_params}
-    assert "email" not in query_names, query_names
-    assert "name" not in query_names, query_names
+
+    def query_names(path):  # by each parameter's name in the URL, over every dependency
+        route = next(r for r in main_mod.app.routes
+                     if isinstance(r, APIRoute) and r.path == path and "POST" in r.methods)
+        return {p.alias for p in get_flat_dependant(route.dependant).query_params}
+    assert not {"email", "name"} & query_names("/users"), query_names("/users")
+    # the control: the same reading finds a query parameter where there is one
+    assert "status" in query_names("/users/{user_id}/status")
 
 
 def test_a_token_in_use_does_not_report_itself_as_never_used(env):
