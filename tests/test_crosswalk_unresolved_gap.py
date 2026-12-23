@@ -170,16 +170,16 @@ def test_a_chain_pinned_to_a_retired_version_closes_only_once_re_declared(env, r
 def test_a_pin_to_a_retired_version_is_named_so_never_as_a_mapping_never_made(env, pin):
     """A person mapped GL 6100 in fy25 and pinned the chain to it; then fy25 was retired.
     The mapping was made, in a version that answers no new lookup, and the line froze the
-    retirement: the gap names the hop as pinned to a version the organisation retired, and
-    says no judgement was applied, never that none was made. The control pins a version
-    that does not exist, which froze no retirement."""
+    retirement: the gap names the hop as pinned to that version, which the organisation
+    retired, and says no judgement was applied, never that none was made. The control pins
+    a version that does not exist, which froze no retirement."""
     xw = _unresolved(env, code="6100", version="fy25" if pin == "retired" else "fy99")
     if pin == "retired":
         r = env.c.post(f"/crosswalks/own/{xw}/retire", headers=env.person,
                        json={"reason": "superseded by the FY26 ledger"})
         assert r.status_code == 200, r.text
     gap = _gap(_pack(env, _run(env)))
-    why, retired = gap["why_absent"], "pinned to a version the organisation retired at "
+    why, retired = gap["why_absent"], "pinned to version fy25, which the organisation retired at "
     assert why.startswith("OPEN"), why
     assert "never made" not in why and "was applied to it" in why, why
     hop, = _listed(gap).get("hops") or [{}]
@@ -189,8 +189,8 @@ def test_a_pin_to_a_retired_version_is_named_so_never_as_a_mapping_never_made(en
         assert "superseded" not in why, why          # the reason is narrative: never echoed
     else:
         assert retired not in why and hop.get("retired_at", "absent") is None, (why, hop)
-        assert (f"{COA} 6100 -> {UNSPSC} (the organisation's own table, no version of "
-                f"which answered it; 1 activity)") in why, why
+        assert (f"{COA} 6100 -> {UNSPSC} (the organisation's own table, which has no live "
+                f"version fy99; 1 activity)") in why, why
 
 
 def test_with_no_table_at_all_registering_one_with_the_row_closes_it(env):
@@ -274,6 +274,20 @@ def test_a_line_frozen_before_hops_said_why_they_failed_is_not_read_as_resolved(
     assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
     assert f"{COA} -> {UNSPSC} (version fy25; 1 activity)" in gap["why_absent"], \
         gap["why_absent"]
+    # Its code was frozen as null and its pin is named nowhere: whether a row can answer
+    # it is unknown, which is not read as "a row can", and so is the count of such hops.
+    listed = _listed(gap)
+    hop, = listed.get("hops") or [{}]
+    assert ("no_row_can_answer_as_declared" in hop,
+            hop.get("no_row_can_answer_as_declared")) == (True, None), hop
+    assert ("hops_no_row_can_answer_as_declared" in listed,
+            listed.get("hops_no_row_can_answer_as_declared"),
+            listed.get("hops_known_no_row_can_answer_as_declared")) == (True, None, 0), listed
+    unknown = "Whether a row can answer 1 of these hops as declared cannot be determined"
+    assert unknown in (listed.get("hops_no_row_can_answer_as_declared_unknown_reason") or ""), \
+        listed
+    assert unknown in gap["why_absent"], gap["why_absent"]
+    assert "No row can answer" not in gap["what_would_close_it"], gap["what_would_close_it"]
 
 
 def _store_as_the_person(e, chain, aid=None):
@@ -354,27 +368,34 @@ def test_the_gap_over_an_unresolved_hop_ships_under_a_new_pack_version(env):
 
 # The words the gap gives unresolved hops and unreadable chains, under the PACK_VERSION that
 # ships them. A change to them is a new stamp and a new line here. (evp-v11's line changed
-# once before it shipped: retired pins, escaped and cut text, hops no row can answer.)
+# before it shipped: retired pins, escaped and cut text, hops no row can answer, the pin
+# each such hop names, and a count no line says is null.)
 _UNRESOLVED_CLAUSES_BY_PACK_VERSION = {
-    "evp-v11": "ef9307cdbd55004d44660ab40c87bbd18e3b47db41eab58f934bbfb3bf72ac15",
+    "evp-v11": "f2f87e3bc756c6cc3187905e24852c265f4ecaeea2b9d7ca48c9b8640ffc59af",
 }
 
 
 def _listed_hop(code, to=UNSPSC, owner=None, table_id=None, version=None, retired=None,
-                **extra):
+                pinned=None, **extra):
     return {"from_code": code, "to_scheme": to, "table_owner": owner, "table_id": table_id,
-            "table_version": version, "retired_at": retired, "activities": 1,
-            "no_row_can_answer_as_declared": False, **extra}
+            "table_version": version, "retired_at": retired, "pinned_version": pinned,
+            "activities": 1, "no_row_can_answer_as_declared": False, **extra}
 
 
 def test_the_unresolved_clauses_of_the_gap_change_only_with_the_pack_version():
-    lines = {"activities": 4, "hop_count": 5, "activities_whose_chain_could_not_be_read": 1,
-             "hops_no_row_can_answer_as_declared": 2,
+    from app.services.crosswalk_answerable import counted   # the count, as the gap takes it
+    lines = {"activities": 6, "hop_count": 7, "activities_whose_chain_could_not_be_read": 1,
+             **counted([False, None, True, True, True, True, False]),
              "hops": [_listed_hop("6999", owner="organisation", table_id=3, version="fy25"),
-                      _listed_hop(None),
-                      _listed_hop("6100", owner="organisation", retired="2026-12-01T00:00:00"),
+                      _listed_hop(None, no_row_can_answer_as_declared=None),
+                      _listed_hop("6100", owner="organisation", retired="2026-12-01T00:00:00",
+                                  pinned="fy25", no_row_can_answer_as_declared=True),
                       _listed_hop("6100\u200b" + "7" * 59, to="UNSPSCX",
-                                  cut={"from_code": 5000}, no_row_can_answer_as_declared=True)]}
+                                  cut={"from_code": 5000}, no_row_can_answer_as_declared=True),
+                      _listed_hop("6100", owner="organisation", pinned="fy26\u200b",
+                                  no_row_can_answer_as_declared=True),
+                      _listed_hop("6100", pinned="v" * 64, cut={"pinned_version": 300},
+                                  no_row_can_answer_as_declared=True)]}
     rec = {"record": XW, "judgements": 0, "by_a_named_person": 0,
            "activities_with_an_unresolved_chart_of_accounts_hop": 1}
     alone = gap_clauses({"by_record": [rec]}, None)
