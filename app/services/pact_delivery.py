@@ -39,10 +39,16 @@ CLASSIFICATION (an HTTP status at the token or event stage)
                               NEVER the body or a token (pact_tokens.read_token_response).
   408, 429, 5xx               retry, on BACKOFF_SECONDS
   401 at the event stage      fresh token, one more send; 401 again -> `undeliverable`
-  400/401 at the token stage  `undeliverable`. The recipient refuses the credentials it
-                              issued, or a token it just issued: both are configuration —
-                              no retry will change them, and a requeue after the fix will.
-  any other 4xx               permanent -> `failed`: the partner refused this event
+  any other 4xx at the token  `undeliverable`. No event has been sent, and the token is
+  stage                       fetched per recipient, not per event: nothing the token
+                              endpoint refuses is the event. 400 or 401
+                              (`credentials_rejected`): the recipient refuses the
+                              credentials it issued. Any other (`token_endpoint_refused`):
+                              almost always a token_url that names nothing (404, 405). No
+                              retry will change either; a fix will, and then a requeue or,
+                              for a notice, the partner's next read.
+  any other 4xx at the event  permanent -> `failed`: the partner refused this event
+  stage
   3xx, at either stage        configuration -> `undeliverable`: the partner refused nothing,
                               its URL moved. Never followed (it would take the secret or
                               token to an unvetted address); once the URL is fixed, a read
@@ -66,7 +72,9 @@ none is deleted, and `POST /pact/outbox/{id}/requeue` gives one a fresh retry bu
 A row a redirect closed while a 3xx was `permanent` stays `failed`: its attempts say so,
 and no migration rewrites a status under them. GET /pact/outbox?status=failed; requeue.
 So does a row an unusable 2xx token answer closed while that was `permanent`
-(`token_response_invalid`): fix the token_url, then requeue it.
+(`token_response_invalid`), and one a token endpoint's 4xx other than 400 and 401 closed
+while that was (`http_status`, its attempt at stage `token`): fix the token_url, then
+requeue it.
 
 A REVOKED ORGANISATION'S ROWS ARE HELD, NOT FAILED AND NOT RETRIED
 ------------------------------------------------------------------
@@ -168,10 +176,19 @@ class _Stop(Exception):
 
 def _http_stop(stage: str, resp, request_url: str) -> _Stop:
     code = resp.status
-    if stage == "token" and code in (400, 401):
-        return _Stop(stage, "configuration", "credentials_rejected",
-                     f"token endpoint answered {code}: it refuses the client credentials "
-                     f"configured for it", code)
+    if stage == "token" and isinstance(code, int) and 400 <= code <= 499 \
+            and classify_status(code) == "permanent":
+        # Not the event: none has been sent, and a token is per recipient, not per event.
+        if code in (400, 401):
+            return _Stop(stage, "configuration", "credentials_rejected",
+                         f"token endpoint answered {code}: it refuses the client "
+                         f"credentials configured for it, so no event was sent: correct "
+                         f"recipient_client_id and recipient_client_secret, or token_url "
+                         f"(PUT /pact/clients/{{client_id}}/recipient)", code)
+        return _Stop(stage, "configuration", "token_endpoint_refused",
+                     f"token endpoint answered {code}, so no event was sent: correct this "
+                     f"partner's token_url (PUT /pact/clients/{{client_id}}/recipient)",
+                     code)
     outcome = classify_status(code)
     if isinstance(code, int) and 300 <= code <= 399:   # a non-int is a retry, not a crash
         field = "token_url" if stage == "token" else "events_url"
