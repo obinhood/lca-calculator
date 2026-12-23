@@ -1,8 +1,10 @@
 """A line's pedigree score describes the factor actually bound to it.
 
 The technological indicator is read from the activity's mapping_basis, which says how the
-RESOLVER's factor matched. An override kept the basis of the suggestion the reviewer
-rejected, so the factor the reviewer chose was scored on how a different one matched.
+RESOLVER's factor matched. Two paths scored a bound factor on a basis that described
+something else: an override kept the basis of the suggestion the reviewer rejected, and an
+approved vintage-fallback match carried a basis the table did not know, so it fell to the
+human-decision default (2), better than the same match inside the vintage (5).
 
 Driven through the real app on the migrated schema; expected sigmas are derived by hand
 from the published pedigree factors.
@@ -124,3 +126,60 @@ def test_an_override_to_the_suggestion_itself_scores_as_approving_it(api):
     assert scores["override"]["indicators"] == scores["approve"]["indicators"]
     assert scores["override"]["indicators"]["technological"] == 5
     assert scores["override"]["sigma_log"] == _sigma(5, 4)
+
+
+# --- UNC-03: a vintage-fallback match scores as the match it is -------------------------
+
+def _approved_run(api, name, category, gwp_set):
+    hdr = api.org(name)
+    api.upload(hdr, f"2025-01-15,{category},district,Lyon site,1000,kWh,FR\n")
+    (queued,) = api.c.get("/mappings/review", headers=hdr).json()["activities"]
+    r = api.c.post(f"/mappings/{queued['activity_id']}/approve", headers=hdr)
+    assert r.status_code == 200, r.text
+    (line,) = api.lines(hdr, api.run(hdr, gwp_set=gwp_set))
+    s = api.c.get("/results/summary", headers=hdr).json()["data_quality"]
+    return queued["mapping_basis"], line["detail"]["data_quality"], s
+
+
+def test_an_approved_vintage_fallback_scores_as_the_same_match_inside_the_vintage(api):
+    """Steam has a GB AR6 factor; heat only a GB AR5 aggregate, so its FR row is matched
+    category-only under another vintage, and computes only in an AR5 run."""
+    api.load_factors([("heat", "", "kWh", 0.2, "GB", 2024, "AR5", "average_data",
+                       "combustion"),
+                      ("steam", "", "kWh", 0.2, "GB", 2024, "AR6", "average_data",
+                       "combustion")])
+    basis_s, steam, sum_s = _approved_run(api, "PlainCategoryOnly", "steam", "AR6")
+    basis_h, heat, sum_h = _approved_run(api, "VintageFallback", "heat", "AR5")
+    assert (basis_s, basis_h) == ("category_only", "category_only+vintage_fallback")
+    # reliability 3, completeness 2 (subcategory given, no per-gas breakdown), temporal 1,
+    # geographical 4 (GB factor for an FR row), technological 5 (category only).
+    assert heat["indicators"] == steam["indicators"] == {
+        "reliability": 3, "completeness": 2, "temporal": 1, "geographical": 4,
+        "technological": 5}
+    assert heat["sigma_log"] == steam["sigma_log"] == _sigma(5, 4)   # 0.3517
+    assert heat["rating"] == "low"
+    # The disclosed emissions-weighted score is the mean indicator: (3+2+1+4+5)/5 = 3.0.
+    assert sum_h["emissions_weighted_score"] == sum_s["emissions_weighted_score"] == 3.0
+
+
+# Every basis the resolver returns (services/resolver.py _propose), each of which
+# propose_mapping may also return with '+vintage_fallback' appended.
+RESOLVER_BASES = ("exact", "global_geo_sensitive", "exact_global", "fuzzy_subcategory",
+                  "category_geo", "category_only")
+
+
+@pytest.mark.parametrize("basis", RESOLVER_BASES)
+@pytest.mark.parametrize("status", ["approved", "overridden", "needs_review", "auto"])
+def test_the_vintage_suffix_never_changes_the_technological_score(basis, status):
+    from app.services.dq import technological_score
+    assert technological_score(f"{basis}+vintage_fallback", status) == \
+        technological_score(basis, status)
+
+
+def test_a_vintage_fallback_is_not_penalised_beyond_its_match():
+    """GWP vintage is not one of the five pedigree indicators, and the engine prices an
+    aggregate factor only under its own vintage, so the fallback adds no cell."""
+    from app.services.dq import technological_score
+    assert [technological_score(f"{b}+vintage_fallback", "approved")
+            for b in ("exact", "exact_global", "fuzzy_subcategory", "category_geo",
+                      "category_only")] == [1, 2, 3, 4, 5]
