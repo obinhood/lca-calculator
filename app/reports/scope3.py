@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from ..models import EmissionLineItem, RunScope3Declaration, RunFinancedLine
 from ..services.boundary import boundary_completeness
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.ghgp import (
     CATEGORIES, GHGP_TAXONOMIES, UNASSIGNED_SOURCES, scope3_completeness,
@@ -411,9 +412,9 @@ def _run_integrity_blockers(db: Session, organisation_id: int, run) -> list:
         out.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
         out.append("run is STALE relative to current activity data — recompute first")
-    if cov["coverage_pct"] < 100.0:
-        out.append(f"coverage is {cov['coverage_pct']}% (count-based) — resolve "
-                   f"unmapped/errored activities or document exclusions")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        out.append(_coverage)
     out.extend(boundary_completeness(db, run).get("blockers", []))
     return out
 

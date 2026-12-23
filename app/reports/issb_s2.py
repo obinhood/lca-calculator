@@ -26,6 +26,7 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e, disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
@@ -105,9 +106,9 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
         blockers.append("run is STALE relative to current activity data — recompute first")
-    if cov["coverage_pct"] < 100.0:
-        blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
-                        f"resolve unmapped/errored activities or document exclusions")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        blockers.append(_coverage)
     # S2 para B23: latest IPCC GWP values unless the jurisdiction requires otherwise.
     if run.gwp_set != "AR6":
         blockers.append(f"IFRS S2 expects the latest IPCC GWP values (AR6); this run "

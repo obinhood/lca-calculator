@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from ..models import ActivityRecord, CalculationRun, EmissionLineItem
 from ..services.units import convert, UnitConversionError
 from ..services.boundary import boundary_completeness
+from ..services.run_coverage import coverage_blocker
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
 from ..services.comparability import denominator_period_comparable, period_scope_gate
@@ -290,9 +291,9 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
         blockers.append("run is STALE relative to current activity data — recompute first")
-    if cov["coverage_pct"] < 100.0:
-        blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
-                        f"resolve unmapped/errored activities or document exclusions")
+    _coverage = coverage_blocker(cov)
+    if _coverage:
+        blockers.append(_coverage)
 
     # SECR's emissions are consolidated under the GHGP Ch.3 boundary, so an
     # unresolved boundary blocks. Its ENERGY figure stays gross physical energy

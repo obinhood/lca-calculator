@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun, EmissionsTarget, MarketInstrument, AssuranceEngagement
 from ..services.boundary import boundary_completeness, boundary_comparable
+from ..services.run_coverage import coverage_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import residual_mix_comparable
 from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
@@ -158,8 +159,9 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
         results_gaps.append("no intensity metric — supply an intensity_denominator "
                             "(e.g. revenue, FTE) for a normalised KPI")
     cov = s["coverage"]["coverage_pct"]
-    if cov < 100:
-        results_gaps.append(f"inventory coverage is {cov}% of activities (count-based)")
+    _coverage = coverage_blocker(s["coverage"])
+    if _coverage:
+        results_gaps.append(_coverage)
 
     # --- ACTIONS: measures actually taken -------------------------------------
     actions_evidence, actions_gaps = [], []
