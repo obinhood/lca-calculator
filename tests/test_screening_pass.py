@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
 from app.models import ActivityRecord
-from app.services import calc, screening
+from app.services import calc, screening, screening_pass
 from app.services.screening import SCREENING_VERSION
 from tests.screening_env import (  # noqa: F401  (fixtures)
     ELEC, HEAD, activity_ids, alembic, client, dispose, findings, migrated, org, org_factor,
@@ -243,16 +243,20 @@ def _commit_from_another_request(Session, change):
 @pytest.mark.parametrize("race", [True, False])
 def test_a_row_committed_while_the_screen_runs_is_not_in_its_pass(client, migrated,
                                                                  monkeypatch, race):
-    """Another request commits a -400 kWh refund after the screen has read the data and
-    before it records its pass. The pass hashed a second read of the table, so it held a
-    row no check had seen, and the run, computed from all three, read as screened against
-    its data with no blocker. The pass is the two rows the checks read, and the run says
-    its data is not the data screened. The control commits nothing meanwhile."""
+    """A -400 kWh refund is in the table after the screen has read the data and before it
+    records its pass. The pass hashed a second read of the table, so it held a row no check
+    had seen, and the run, computed from all three, read as screened against its data with
+    no blocker. The pass is the two rows the checks read, and the run says its data is not
+    the data screened. The control writes nothing meanwhile.
+
+    Another request committed the refund here once. None can now: the screen holds the
+    organisation's lock from before its read (tests/test_screening_races.py), so the
+    screen's own transaction writes it, just before the pass is recorded."""
     hdr, oid = org(client, f"N1 screen race {race}")
     upload(client, hdr, [("2025-01-15", "electricity", "Site", 8000),
                          ("2025-02-15", "electricity", "Feb bill", 900)])
     site, feb = activity_ids(migrated, oid)
-    checks = screening._check_coverage_overlap
+    record = screening_pass.record
 
     def refund(s):
         s.add(ActivityRecord(organisation_id=oid, date="2025-03-15", category="electricity",
@@ -260,12 +264,13 @@ def test_a_row_committed_while_the_screen_runs_is_not_in_its_pass(client, migrat
                              unit="kWh", geo="GB", factor_id=s.get(ActivityRecord,
                                                                    site).factor_id))
 
-    def racing(acts):
-        _commit_from_another_request(migrated, refund)
-        return checks(acts)
+    def racing(db, organisation_id, **kw):
+        refund(db)
+        db.flush()
+        return record(db, organisation_id, **kw)
 
     if race:
-        monkeypatch.setattr(screening, "_check_coverage_overlap", racing)
+        monkeypatch.setattr(screening_pass, "record", racing)
     out = screen(client, hdr)
     monkeypatch.undo()
     p = out["screening_pass"]

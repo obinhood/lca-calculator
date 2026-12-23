@@ -419,6 +419,11 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
     if reason not in REDACTION_REASONS:
         raise ValueError("reason must be one of {}".format(", ".join(REDACTION_REASONS)))
 
+    # The organisation's write lock first, as a screen takes it before it reads: erased
+    # while a screen wrote findings on it, the row was gone from under them. The erasure
+    # waits for the screen, then deletes those findings with the row.
+    from ..database import lock_organisation
+    lock_organisation(db, organisation_id)
     activity = _own_activity(db, organisation_id, activity_id)
     if activity is None:
         return {"action": "not_found", "activity_id": activity_id}

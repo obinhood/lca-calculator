@@ -356,11 +356,16 @@ def screen(db: Session, organisation_id: int, *,
     thereby a fact, and the ledger is read at this materiality until the next screen. The
     data is read once: the rows the checks read are the rows the pass hashes.
     """
+    from ..database import lock_organisation
     from .calc import _utcnow_iso
     from . import screening_pass
     from .screening_rules import finding_effect, reopen
     now = now or _utcnow_iso()
 
+    # The organisation's write lock before the read, as an upload and an erasure take it.
+    # An activity erased between this read and the findings written on it failed the screen
+    # with a 500: a new finding's foreign key, or a re-opened one deleted with its row.
+    lock_organisation(db, organisation_id)
     acts = screening_pass.screened_rows(db, organisation_id)
     existing = {f.finding_key: f for f in db.query(ActivityFinding).filter(
         ActivityFinding.organisation_id == organisation_id).all()}
