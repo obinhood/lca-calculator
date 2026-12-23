@@ -125,7 +125,7 @@ def _materialised(live, **params):
 def _correction(a, superseded=True):
     """A's correction (3.8 kg/kg), or, for a control, a correction of an unheld footprint."""
     return _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD],
-                pcf={"pcfExcludingBiogenicUptake": "38.0"})
+                pcf={"pcfExcludingBiogenicUptake": "38.0", "fossilGhgEmissions": "37.2"})
 
 
 def _id(live, description):

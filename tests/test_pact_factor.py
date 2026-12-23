@@ -96,7 +96,8 @@ def test_a_held_footprint_becomes_a_supplier_specific_factor(db):
     assert f.unit == "kg"
     assert f.value == pytest.approx(4.2)     # 42 over declaredUnitAmount 10
     assert f.gwp_set == "AR6"
-    assert f.year == 2027                    # reference period END
+    # The year of the period's last instant: it ends 2027-01-01T00:00:00Z, EXCLUSIVE.
+    assert f.year == 2026
     assert f.geography == "DE"
 
 
@@ -189,11 +190,12 @@ def test_ar5_is_supported_as_well_as_ar6(db):
 
 
 def test_a_negative_per_unit_figure_refuses(db):
-    """A negative factor would net a removal into the gross total."""
+    """A negative factor would net a removal into the gross total. Read from the document,
+    which is what the factor is made from (services/pact_figures)."""
     org = _org(db)
-    row = _held(db, org)
-    row.kg_co2e_per_unit_excl_biogenic = -1.0
-    db.commit()
+    row = _held(db, org, pcf={"pcfExcludingBiogenicUptake": "-1.0",
+                              "pcfIncludingBiogenicUptake": "-1.0",
+                              "fossilGhgEmissions": "0"})
     v = materialisation_verdict(db, row)
     assert v["can_materialise"] is False
     assert any("negative" in p for p in v["problems"])

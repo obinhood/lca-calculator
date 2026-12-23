@@ -19,7 +19,6 @@ case sits next to a control that differs from it only in the cause under test.
     one scores 5, and the primary-data share counts a footprint at its primaryDataShare.
   * 'megabit second' is a data quantity times a time.
 """
-import json
 import math
 import shutil
 import uuid
@@ -32,8 +31,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
 from app.database import SessionLocal, _make_engine
-from app.models import (ActivityRecord, CalculationRun, EmissionFactor, Organisation,
-                        RemovalRecord)
+from app.models import ActivityRecord, CalculationRun, EmissionFactor, RemovalRecord
 from app.services.units import are_compatible, convert
 from tests.test_pact_materialise_race import _alembic
 
@@ -192,6 +190,196 @@ def _walk(obj, key):
     elif isinstance(obj, list):
         for v in obj:
             yield from _walk(v, key)
+
+
+def _sigma(*uncertainty_factors):
+    """ecoinvent: sigma = 0.5 * sqrt(sum (ln U)^2), over the five pedigree factors and Ub."""
+    return round(0.5 * math.sqrt(sum(math.log(u) ** 2 for u in uncertainty_factors)), 4)
+
+
+# --- pact-numbers-01: gross, never netted ---------------------------------------------------
+
+@pytest.mark.parametrize("pcf,gross,added_back", [
+    # fossil 10, a land removal of -4 netted into the figure: 6 - (-4) = 10 gross.
+    ({"fossilGhgEmissions": "10", "landManagementBiogenicCO2Removals": "-4",
+      "pcfExcludingBiogenicUptake": "6", "pcfIncludingBiogenicUptake": "6"},
+     10.0, {"landManagementBiogenicCO2Removals": "-4"}),
+    # fossil 8, a technological removal of -3: 5 - (-3) = 8.
+    ({"fossilGhgEmissions": "8", "technologicalCO2Removals": "-3",
+      "pcfExcludingBiogenicUptake": "5", "pcfIncludingBiogenicUptake": "5"},
+     8.0, {"technologicalCO2Removals": "-3"}),
+    # both: 6 - (-2) - (-1) = 9.
+    ({"fossilGhgEmissions": "9", "landManagementBiogenicCO2Removals": "-2",
+      "technologicalCO2Removals": "-1", "pcfExcludingBiogenicUptake": "6",
+      "pcfIncludingBiogenicUptake": "6"},
+     9.0, {"landManagementBiogenicCO2Removals": "-2", "technologicalCO2Removals": "-1"}),
+    # CONTROL, the same gross with no removal: 10.
+    ({"fossilGhgEmissions": "10", "pcfExcludingBiogenicUptake": "10",
+      "pcfIncludingBiogenicUptake": "10"}, 10.0, {}),
+], ids=["land_removal", "technological_removal", "both", "control_no_removal"])
+def test_a_declared_removal_is_added_back_and_never_nets_the_total(env, pcf, gross,
+                                                                   added_back):
+    hdr = _org(env)
+    m, run, (co2e, detail) = _priced(env, hdr, _doc(pcf))
+    assert m["factor"]["value"] == pytest.approx(gross)
+    assert run["total_co2e"] == pytest.approx(100 * gross)       # 100 kg at the gross
+    assert co2e == pytest.approx(100 * gross)
+    assert detail["factor_value"] == pytest.approx(gross)
+    derivation = m.get("derivation") or {}
+    assert derivation.get("removals_added_back") == added_back, m
+    # Disclosed, not booked: the supplier's removals are not the buyer's.
+    with env.Session() as s:
+        assert s.query(func.count(RemovalRecord.id)).scalar() == 0
+        assert s.get(CalculationRun, run["run"]["id"]).total_removals_co2e is None
+
+
+def test_the_shown_derivation_reproduces_the_factor(env):
+    """(6 - (-4)) / 2 = 5 per kilogram for a footprint quoted per 2 kilograms."""
+    hdr = _org(env)
+    m = _factor(env, hdr, _doc({"declaredUnitAmount": "2", "productMassPerDeclaredUnit": "2",
+                                "fossilGhgEmissions": "10",
+                                "landManagementBiogenicCO2Removals": "-4",
+                                "pcfExcludingBiogenicUptake": "6",
+                                "pcfIncludingBiogenicUptake": "6"}))
+    derivation = m.get("derivation") or {}
+    assert derivation.get("value_arithmetic") == "(6 - (-4)) / 2 = 5", m
+    assert m["factor"]["value"] == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("fossil,refused", [("10", True), ("6", False)],
+                         ids=["fossil_above_the_figure", "control_fossil_inside_it"])
+def test_a_figure_netting_a_removal_it_does_not_declare_is_refused(env, fossil, refused):
+    """PARTIAL NETTING. pcfExcludingBiogenicUptake 6 cannot hold fossil emissions of 10
+    unless something negative was netted into it; nothing is declared to add back, and the
+    sign-only gate passed it as a factor of 6."""
+    hdr = _org(env)
+    fp = _import(env, hdr, _doc({"fossilGhgEmissions": fossil,
+                                 "pcfExcludingBiogenicUptake": "6",
+                                 "pcfIncludingBiogenicUptake": "6"}))
+    r = _materialise(env, hdr, fp)
+    if not refused:
+        assert r.status_code == 200 and r.json()["factor"]["value"] == pytest.approx(6.0)
+        return
+    assert r.status_code == 422, r.text
+    assert any("fossilGhgEmissions" in p for p in r.json()["problems"]), r.json()
+    with env.Session() as s:
+        assert s.query(func.count(EmissionFactor.id)).filter(
+            EmissionFactor.source == "PACT").scalar() == 0
+
+
+def test_a_net_negative_figure_is_priced_at_its_gross(env):
+    """fossil 3 netted by a removal of -4 to -1: the gross is -1 - (-4) = 3."""
+    hdr = _org(env)
+    fp = _import(env, hdr, _doc({"fossilGhgEmissions": "3",
+                                 "landManagementBiogenicCO2Removals": "-4",
+                                 "pcfExcludingBiogenicUptake": "-1",
+                                 "pcfIncludingBiogenicUptake": "-1"}))
+    r = _materialise(env, hdr, fp)
+    assert r.status_code == 200, r.text
+    assert r.json()["factor"]["value"] == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("field,value", [("landManagementBiogenicCO2Removals", "4"),
+                                         ("technologicalCO2Removals", "1"),
+                                         ("landManagementBiogenicCO2Emissions", "-1")])
+def test_a_component_with_the_wrong_sign_never_becomes_a_factor(env, field, value):
+    """A removal is <= 0 and an emission >= 0 (4.7.2). Read with the wrong sign, adding it
+    back would subtract it. Refused by the import or by the materialisation, either way."""
+    hdr = _org(env)
+    imp = env.client.post("/pact/footprints/import", headers=hdr,
+                          json=_doc({"fossilGhgEmissions": "1", field: value,
+                                     "pcfExcludingBiogenicUptake": "6",
+                                     "pcfIncludingBiogenicUptake": "6"}))
+    if imp.status_code != 200:
+        assert imp.status_code in (400, 422), imp.text
+        return
+    r = _materialise(env, hdr, imp.json()["id"])
+    assert r.status_code == 422, r.text
+    assert any(field in p for p in r.json()["problems"]), r.json()
+
+
+@pytest.mark.parametrize("biogenic", ["3", None], ids=["biogenic_3", "control_fossil_10"])
+def test_land_management_biogenic_co2_goes_to_the_separate_pool(env, biogenic):
+    """The same 10 kgCO2e per kilogram, 3 of it land-management biogenic CO2: 100 kg prices
+    7 x 100 = 700 in the total and 3 x 100 = 300 kg in the biogenic pool, which ESRS E1
+    reports as 0.3 t."""
+    hdr = _org(env)
+    pcf = ({"fossilGhgEmissions": "7", "landManagementBiogenicCO2Emissions": biogenic}
+           if biogenic else {"fossilGhgEmissions": "10"})
+    pcf.update(pcfExcludingBiogenicUptake="10", pcfIncludingBiogenicUptake="10")
+    m, run, (co2e, detail) = _priced(env, hdr, _doc(pcf))
+    fossil, pool = (7.0, 3.0) if biogenic else (10.0, None)
+    assert m["factor"]["value"] == pytest.approx(fossil)
+    assert m["factor"].get("kg_co2_biogenic") == (pytest.approx(pool) if pool else None)
+    assert run["total_co2e"] == pytest.approx(100 * fossil)
+    frozen = env.client.get(f"/runs/{run['run']['id']}/lineage", headers=hdr).json()["run"]
+    assert frozen["total_biogenic_co2e"] == pytest.approx(100 * (pool or 0.0))
+    assert detail.get("biogenic_co2e") == (pytest.approx(100 * pool) if pool else None)
+    esrs = env.client.get("/reports/esrs_e1", headers=hdr,
+                          params={"run_id": run["run"]["id"]}).json()
+    reported = list(_walk(esrs, "biogenic_co2_separate"))
+    assert reported and all(t == pytest.approx(0.1 * (pool or 0.0)) for t in reported), reported
+
+
+# --- pact-numbers-03: the vintage year -------------------------------------------------------
+
+@pytest.mark.parametrize("end,year", [
+    ("2025-01-01T00:00:00Z", 2024),          # the spec's exclusive form of calendar 2024
+    ("2024-12-31T23:59:59Z", 2024),          # the same year, written inclusively
+    ("2025-01-01T00:00:00.000Z", 2024),
+    ("2025-01-01T00:00:00+01:00", 2024),     # midnight local: the supplier's 2024
+    ("2024-07-01T00:00:00Z", 2024),          # CONTROL: a mid-year end was always right
+    ("2025-01-01T00:00:00.5Z", 2025),        # CONTROL: half a second of 2025 is inside
+])
+def test_the_vintage_is_the_year_of_the_last_instant_inside_the_period(env, end, year):
+    hdr = _org(env)
+    fp = _import(env, hdr, _doc({"referencePeriodEnd": end}))
+    preview = env.client.get(f"/pact/footprints/{fp}/materialisation", headers=hdr).json()
+    assert (preview.get("factor_preview") or {}).get("year") == year, preview
+    r = _materialise(env, hdr, fp)
+    assert r.status_code == 200 and r.json()["factor"]["year"] == year, r.text
+
+
+def test_the_two_spellings_of_one_period_score_one_temporal_tier(env):
+    """Calendar 2024 against a purchase dated 2026-06-15: two years apart, temporal 2,
+    overall (1 + 2 + 2 + 1 + 1) / 5 = 1.4, whichever way the period's end is written."""
+    seen = []
+    for end in ("2025-01-01T00:00:00Z", "2024-12-31T23:59:59Z"):
+        hdr = _org(env)
+        aid = _purchase(env, hdr, date="2026-06-15")
+        m = _factor(env, hdr, _doc({"referencePeriodEnd": end}))
+        assert _bind(env, hdr, m["factor_id"], aid).status_code == 200
+        run = _run(env, hdr)
+        _, detail = _lines(env, hdr, run["run"]["id"])[aid]
+        dq = detail["data_quality"]
+        seen.append((detail["factor_provenance"]["year"], dq["indicators"]["temporal"],
+                     dq["overall"], dq["sigma_log"]))
+    # sigma = 0.5 x sqrt(ln(1.02)^2 + ln(1.03)^2 + ln(1.05)^2): completeness 2, temporal 2, Ub.
+    assert seen[0] == (2024, 2, 1.4, _sigma(1.00, 1.02, 1.03, 1.00, 1.00, 1.05)), seen
+    assert seen[0] == seen[1], seen
+
+
+# --- pact-numbers-04: one GWP vintage ---------------------------------------------------------
+
+@pytest.mark.parametrize("vintages", [["AR5", "AR6"], ["AR6", "AR5"], ["AR4", "AR6"],
+                                      ["AR5", "AR4"]])
+def test_a_blend_of_vintages_is_refused_whatever_the_order(env, vintages):
+    hdr = _org(env)
+    fp = _import(env, hdr, _doc({"ipccCharacterizationFactors": vintages}))
+    preview = env.client.get(f"/pact/footprints/{fp}/materialisation", headers=hdr).json()
+    assert preview["can_materialise"] is False, preview
+    r = _materialise(env, hdr, fp)
+    assert r.status_code == 422, r.text
+    blend = [p for p in r.json()["problems"] if "GWP set" in p]
+    assert blend and all(v in blend[0] for v in vintages), r.json()
+    assert "blend" in blend[0].lower(), blend
+
+
+@pytest.mark.parametrize("vintages,gwp_set", [(["AR5"], "AR5"), (["AR6"], "AR6")])
+def test_control_one_vintage_is_its_gwp_set(env, vintages, gwp_set):
+    hdr = _org(env)
+    assert _factor(env, hdr, _doc({"ipccCharacterizationFactors": vintages})
+                   )["factor"]["gwp_set"] == gwp_set
 
 
 # --- pact-numbers-11: megabit second -------------------------------------------------------------
