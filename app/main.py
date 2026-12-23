@@ -3304,14 +3304,18 @@ def _engagement_for_reader(db: Session, engagement_id: int,
     `POST /tokens` exists to provide instead of the org key — was refused its own
     engagement. Every credential type now gets the same revocation, expiry, suspension
     and tenant checks here as on every other route.
+
+    WHO GETS WHICH REFUSAL. A caller with no live credential (none, a dead X-API-Key,
+    or only an X-Assurance-Token that does not admit) gets ONE 401 whether the id exists
+    or not, so it cannot enumerate engagement ids. A LIVE X-API-Key is not a credential
+    failure: for another tenant's engagement and for a missing id alike it gets the 404
+    every other route gives (`_own_engagement`'s, one body for both), never a 401 that
+    tells a client holding a working key to sign in again.
     """
     import hmac
     from .models import AssuranceEngagement
     from .services.assurance import assuror_access
     eng = db.get(AssuranceEngagement, engagement_id)
-    # Check credentials against the engagement only if it exists — a nonexistent
-    # id and an unauthorized one return the SAME 401, so a credential-less caller
-    # cannot enumerate valid engagement ids (no existence oracle).
     if eng is not None:
         # The assuror's token is a credential this tenant issued, so it dies with the
         # tenant's kill switch like every other one (`organisation_accepts_credentials`),
@@ -3330,16 +3334,20 @@ def _engagement_for_reader(db: Session, engagement_id: int,
             # line for an external assuror's read says nothing about whose data it read.
             _bind_tenant(eng.organisation_id)
             return eng, "assuror"
-        if x_api_key:
-            # `_resolve_principal`'s own 401s say WHY (revoked, expired, suspended). They
-            # are swallowed into the one 401 below: raised only for an engagement that
-            # exists, they would tell a caller holding a dead credential which ids are real.
-            try:
-                principal = _resolve_principal(x_api_key, db)
-            except HTTPException:
-                principal = None
-            if principal is not None and principal.org.id == eng.organisation_id:
+    if x_api_key:
+        # `_resolve_principal`'s own 401s say WHY (revoked, expired, suspended). They are
+        # swallowed into the one 401 below, so a dead credential is answered exactly as
+        # no credential is, for a real id and an unknown one alike. Only a LIVE key gets
+        # past this, and it gets the same 404 for another tenant's id and a missing one.
+        try:
+            principal = _resolve_principal(x_api_key, db)
+        except HTTPException:
+            principal = None
+        if principal is not None:
+            if eng is not None and principal.org.id == eng.organisation_id:
                 return eng, "owner"
+            raise HTTPException(status_code=404,
+                                detail="engagement not found for this organisation")
     raise HTTPException(status_code=401, detail="valid X-API-Key (owner) or X-Assurance-Token required")
 
 
