@@ -80,10 +80,13 @@ def test_every_input_a_blocker_names_is_one_its_route_takes(w):  # noqa: F811
 
 def test_every_input_a_blocker_names_is_one_the_form_offers(w):  # noqa: F811
     """The page's own requests, with its defaults: an input a blocker asks for must be a
-    field of the form, or an id the page sends itself."""
+    field of the form, or an id the page sends itself. What the form opens unanswered
+    because the API requires it (a target, a declaration's year) is typed in, as a
+    preparer must."""
     from tests.test_spa_report_requests import _record
     typed = {"sbti": {"target_id": str(w.target)}, "csddd": {"target_id": str(w.target)},
-             "iso_14064_2": {"baseline_run_id": str(w.r24), "project_run_id": str(w.r25)}}
+             "iso_14064_2": {"baseline_run_id": str(w.r24), "project_run_id": str(w.r25)},
+             "cbam": {"year": "2026"}, "eu_taxonomy": {"reporting_year": "2025"}}
     cases = _record({"baseUrl": "http://testserver", "apiKey": "ka", "runId": w.r25,
                      "assessmentId": str(w.assessment),
                      "cases": [{"key": k, "vals": typed.get(k, {})} for k in sorted(BUILDERS)]})
