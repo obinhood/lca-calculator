@@ -60,6 +60,9 @@ export default function SectorCard({ settings, onSaved, access }:
     saveAsk.current += 1;
     setSaved(null); setErr(null); setBusy(false);
     setProfileRead(false); setProfileError(null);
+    // The lists too: kept, a list read from the URL left behind stood in for this URL's,
+    // even after this URL's read of it failed.
+    setCat(null); setVocab(null);
     api.sectors(settings).then((c) => { if (live) setCat(c); })
       .catch((e) => { if (live) setErr(String(e.message || e)); });
     api.applicabilityVocab(settings).then((v) => { if (live) setVocab(v); }).catch(() => {});
@@ -157,11 +160,15 @@ export default function SectorCard({ settings, onSaved, access }:
         <label className="field" style={{ maxWidth: 380 }}>Industry
           <select value={chosen} onChange={(e) => { setChosen(e.target.value); setSaved(null); }}>
             <option value="">Select your industry…</option>
-            {/* A stored sector the list read from the server does not hold (the list could
-                not be read, or no longer has it) is still the stored one: a select whose
-                value matches no option shows its first, "Select your industry…". */}
+            {/* A stored sector the list does not hold (it has not been read, or no longer
+                has it) is still the stored one: a select whose value matches no option
+                shows its first, "Select your industry…". That it is missing from the list
+                is said only of a list that was read. */}
             {chosen && !cat?.sectors.some((s) => s.key === chosen) && (
-              <option value={chosen}>{chosen} (not in the industry list read from the server)</option>
+              <option value={chosen}>
+                {chosen} ({cat ? "not in the industry list read from the server"
+                  : "the industry list has not been read"})
+              </option>
             )}
             {(cat?.sectors || []).map((s) => (
               <option key={s.key} value={s.key}>{s.label}</option>

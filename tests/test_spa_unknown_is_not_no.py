@@ -16,6 +16,7 @@ read as it took the next write to ask again, those resets read as facts:
 * The sector card showed an empty, editable profile form when its read of the stored
   profile failed: every field "unanswered", with values stored behind them.
 * Get started passed over a step it had not read when it chose the step marked next.
+* The sector card called the stored industry missing from a list it had not read.
 
 Each fact is now null until its own read answers, every page gives unknown wording of its
 own, a failed read is asked again when a page opens, and a run's period is named from what
@@ -393,8 +394,26 @@ def test_the_industry_shown_is_the_stored_one_even_when_the_list_is_unread():
     own whenever the list read from the server does not hold it."""
     card = flat(source("components/SectorCard.tsx"))
     unlisted = ("{chosen && !cat?.sectors.some((s) => s.key === chosen) && ( <option "
-                "value={chosen}>{chosen} (not in the industry list read from the server)"
-                "</option> )}")
+                "value={chosen}>")
     at = card.find(unlisted)
     assert -1 < card.find("<option value=\"\">Select your industry…</option>") < at, card[:0]
     assert at < card.find("{(cat?.sectors || []).map((s) => (")
+
+
+def test_the_stored_industry_is_called_missing_from_the_list_only_once_one_was_read():
+    """The stored industry's own option said it was "not in the industry list read from
+    the server" while no list had been read: with /sectors slow, the stored manufacturing,
+    which the list holds, was called missing from it until the list arrived, and with
+    /sectors at 503 the claim stood beside the error (reproduced). It is made only of a
+    list that was read; until one is, the option says so. A list read for the base URL (or
+    key) left behind is not the one in use either: it goes with that URL's profile."""
+    card = flat(source("components/SectorCard.tsx"))
+    option = ("<option value={chosen}> {chosen} ({cat ? \"not in the industry list read "
+              "from the server\" : \"the industry list has not been read\"}) </option>")
+    assert card.count(option) == 1, card
+    assert card.count("not in the industry list") == 1
+    effect = [flat(e) for e in calls(source("components/SectorCard.tsx"), "useEffect")
+              if "api.sectors(" in e]
+    assert len(effect) == 1, effect
+    reset = effect[0].find("setCat(null); setVocab(null);")
+    assert -1 < reset < effect[0].find("api.sectors("), effect[0]
