@@ -345,9 +345,17 @@ def boundary_completeness(db: Session, run) -> dict:
                     if r.entity_key != "self" and r.gross_co2e > r.consolidated_co2e]
         needed = sorted({_RESIDUAL_SCOPE3_CATEGORY.get(r.accounting_category, 15)
                          for r in excluded})
+        # "Included" is the declaration; the figure is what the run holds. Declaring the
+        # category included with nothing in it cleared this blocker while the residual
+        # appeared nowhere.
+        from .scope3_quantified import quantified_categories
+        quantified = quantified_categories(db, run)
+        unquantified = [c for c in needed if decls.get(c) is not None
+                        and decls[c].status == "included" and c not in quantified]
         undeclared = [c for c in needed
                       if decls.get(c) is None
-                      or decls[c].status not in ("included", "not_material")]
+                      or decls[c].status not in ("included", "not_material")
+                      or c in unquantified]
         if undeclared:
             names = sorted({r.entity_name for r in excluded})
             blockers.append(
@@ -355,7 +363,9 @@ def boundary_completeness(db: Session, run) -> dict:
                 f"{run.consolidation_approach} boundary ({names}). Scope 3 Standard section 5.2: "
                 f"operations excluded by the boundary move to the Scope 3 inventory "
                 f"(category {undeclared}). This platform does NOT auto-route them — declare and "
-                f"quantify the category, or the inventory is incomplete")
+                f"quantify the category, or the inventory is incomplete"
+                + (f"; category {unquantified} is declared included but this run holds "
+                   f"nothing in it" if unquantified else ""))
 
     # B9 — an entity inside the boundary for only part of the period.
     if run.reporting_period_id is not None:

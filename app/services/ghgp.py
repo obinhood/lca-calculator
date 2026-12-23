@@ -839,6 +839,10 @@ def scope3_completeness(db: Session, run) -> dict:
     # threshold a test rather than a decoration. See MATERIALITY_DENOMINATOR above.
     _mat_den = materiality_denominator(db, run, decls, lines_by_cat)
     _mat_untestable: list = []
+    # Cat 15 is carried by PCAF financed lines rather than emission lines, so it is
+    # quantified by those or by a frozen financed figure, never by its status alone.
+    from .scope3_quantified import financed_frozen
+    _cat15_financed = financed_frozen(db, run)
 
     for c in CATEGORIES:
         d = decls.get(c)
@@ -949,9 +953,10 @@ def scope3_completeness(db: Session, run) -> dict:
         if d.status in ("not_applicable", "not_material") and n_lines:
             blockers.append(f"category {c} declared {d.status} but the run contains {n_lines} "
                             f"emission line(s) in it — the declaration contradicts the data")
-        if d.status == "included" and not n_lines and c != 15:
+        if d.status == "included" and not n_lines and not (c == 15 and _cat15_financed):
             blockers.append(f"category {c} declared INCLUDED but the run contains no emission "
-                            f"lines in it")
+                            f"lines in it"
+                            + (" and froze no financed emissions" if c == 15 else ""))
         if d.status == "included" and is_boilerplate(d.method_description):
             blockers.append(f"category {c} declared INCLUDED without a method_description "
                             f"(ESRS AR 46(h))")

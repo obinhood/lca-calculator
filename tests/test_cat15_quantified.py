@@ -1,0 +1,123 @@
+"""Category 15 counts as 'included' only when the run puts a figure in it.
+
+scope3_completeness refuses every category declared INCLUDED with no emission lines in
+it, and exempted Cat 15 because it "carries PCAF financed lines rather than
+EmissionLineItem rows". It exempted Cat 15 when the run had no financed lines either:
+with no position and no Cat 15 activity, IFRS S2 and the Scope 3 inventory were ready,
+publishing Cat 15 as included at 0.0, while Cat 7 declared the same way was refused.
+
+boundary B8 says the residual a boundary excludes must be "declared and quantified" in
+Scope 3, and checked only the status, so declaring Cat 15 included with nothing in it
+cleared the blocker and the excluded kilograms appeared nowhere.
+
+Figures, from the seeded DEFRA demo factors:
+  own       electricity 10,000 kWh x 0.170 = 1,700 kg; flight 20,000 pkm x 0.110 = 2,200 kg
+  associate 30%, not operated: diesel 2,000 L x 2.676 = 5,352 kg, all of it excluded
+            under operational control
+  position  outstanding / denominator x investee Scope 1+2:
+            1,000,000 / 10,000,000 x (500 + 100) t = 60 t;  300,000 / 1,000,000 x 5.352 t
+"""
+import pytest
+
+from tests.report_gates_util import METHOD, api, seeded  # noqa: F401  (fixtures)
+
+EMPTY = "declared INCLUDED but the run contains no emission lines in it"
+B8 = "kgCO2e were EXCLUDED from the inventory"
+
+
+def _org(api, name, cat15=None, position=None, associate=False):  # noqa: F811
+    org = api.org(name)
+    org.consolidate()
+    rows = [("2025-03-15", "electricity", "", "site electricity", 10000, "kWh", "GB"),
+            ("2025-05-20", "flight", "long_haul_economy", "flight", 20000, "pkm", "GB")]
+    org.upload(rows)
+    org.ok(org.post("/activities/ghgp-categories", category="flight", ghgp_category=6))
+    if associate:
+        e = org.ok(org.post("/entities", name="Assoc", accounting_category="associate",
+                            equity_share_pct=30, in_consolidated_accounting_group=False,
+                            financial_control=False, operational_control=False))
+        org.upload([("2025-02-01", "diesel", "", "associate diesel", 2000, "L", "GB")],
+                   name="assoc.csv")
+        org.ok(org.post("/activities/entity", entity_id=e["id"], source_file="assoc.csv"))
+    if position:
+        org.ok(org.post("/finance/positions", investee_name=position[0],
+                        asset_class="listed_equity", currency="GBP",
+                        outstanding_amount=position[1], attribution_denominator=position[2],
+                        investee_scope1_tco2e=position[3], investee_scope2_tco2e=position[4],
+                        data_quality_score=3, as_of_date="2025-12-31"))
+    p = org.period()
+    org.screen(p, included=(6,) + ((cat15,) if cat15 else ()))
+    params = {"reporting_period_id": p}
+    if position:
+        # IFRS S2 B62 asks for the share of gross exposure covered: the book is this one
+        # position, so all of it.
+        org.ok(org.post("/scope3/declarations", {"method_description": METHOD},
+                        reporting_period_id=p, category=15, status="included",
+                        gross_exposure_total=position[1], gross_exposure_currency="GBP"))
+        params["include_financed"] = "true"
+    run = org.ok(org.post("/calculate/run", **params))["run"]["id"]
+    return org, run
+
+
+def _reports(org, run):
+    issb = org.report("issb_s2", run_id=run)
+    inv = org.report("scope3_inventory", run_id=run)
+    return issb, inv
+
+
+def test_an_empty_included_category_15_is_refused_like_any_other(api):  # noqa: F811
+    # The reference: Cat 7 declared included with nothing in it is refused.
+    org, run = _org(api, "Cat7", cat15=7)
+    issb, inv = _reports(org, run)
+    assert any(b.startswith(f"category 7 {EMPTY}") for b in issb["blockers"])
+
+    org, run = _org(api, "Cat15", cat15=15)
+    issb, inv = _reports(org, run)
+    assert inv["scope3"]["categories"]["15"]["co2e_kg"] == 0.0
+    assert issb["ghg_emissions_tco2e"]["scope3_cat15_financed"] is None
+    mine = [b for b in issb["blockers"] if b.startswith(f"category 15 {EMPTY}")]
+    assert mine, issb["blockers"]
+    assert "froze no financed emissions" in mine[0]
+    assert issb["disclosure_ready"] is False
+    assert inv["disclosure_ready"] is False
+    assert mine[0] in inv["blockers"]
+
+
+def test_category_15_with_a_frozen_financed_figure_is_quantified(api):  # noqa: F811
+    # The case the exemption exists for: no Cat 15 line, one PCAF position.
+    org, run = _org(api, "Pcaf", cat15=15,
+                    position=("Investee plc", 1_000_000, 10_000_000, 500, 100))
+    issb, inv = _reports(org, run)
+    assert issb["ghg_emissions_tco2e"]["scope3_cat15_financed"]["tco2e"] == pytest.approx(
+        60.0)
+    assert not any(EMPTY in b for b in issb["blockers"]), issb["blockers"]
+    assert not any(EMPTY in b for b in inv["blockers"]), inv["blockers"]
+    assert issb["disclosure_ready"] is True, issb["blockers"]
+
+
+def _b8(issb):
+    return [b for b in issb["blockers"] if B8 in b]
+
+
+def test_b8_wants_the_excluded_residual_quantified_not_only_declared(api):  # noqa: F811
+    org, run = _org(api, "Na", associate=True)
+    s = org.ok(org.get("/results/summary", run_id=run))
+    assert s["consolidation"]["excluded_by_boundary_kg"] == pytest.approx(2000 * 2.676)
+    na = _b8(org.report("issb_s2", run_id=run))
+    assert len(na) == 1 and na[0].startswith("5352.0 kgCO2e were EXCLUDED"), na
+
+    # Declared included, nothing in it: the residual is still nowhere.
+    org, run = _org(api, "Empty", cat15=15, associate=True)
+    empty = org.report("issb_s2", run_id=run)
+    assert _b8(empty) == [na[0] + "; category [15] is declared included but this run holds "
+                                  "nothing in it"], empty["blockers"]
+    sb = org.report("sb253", run_id=run, assurance_level="limited")
+    assert _b8(sb) == _b8(empty) and sb["filing_ready"] is False
+
+    # Quantified: the associate's 30% share as a financed position clears it.
+    org, run = _org(api, "Held", cat15=15, associate=True,
+                    position=("Assoc", 300_000, 1_000_000, 5.352, 0.0))
+    held = org.report("issb_s2", run_id=run)
+    assert held["ghg_emissions_tco2e"]["scope3_cat15_financed"]["tco2e"] == pytest.approx(
+        0.3 * 5.352)
+    assert _b8(held) == [], held["blockers"]
