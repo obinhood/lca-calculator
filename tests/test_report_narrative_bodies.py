@@ -9,13 +9,14 @@ preparer files. The SPA sent all three in the URL as well, so Generate failed wi
 after the text had reached the log, and the export then carried it out through the URL.
 
 The rule now has one source, a per-framework map of narrative keys, read by every route
-that renders a report. The GET forms refuse those keys; POST forms of /export and
-/compliance take them in a JSON body. The SPA marks the same keys narrative in
-frameworks.ts and sends them in that body, which the last test holds to the API's own
-answers.
+that renders a report. The GET forms refuse those keys, naming the POST that takes them,
+and refuse a body they would ignore; POST forms of /export and /compliance take them in
+a JSON body. The SPA marks the same keys narrative in frameworks.ts and sends them in
+that body, which the last test holds to the API's own answers.
 """
 import csv
 import io
+import json
 import pathlib
 import re
 
@@ -71,7 +72,8 @@ def env():
     proj = compute_co2e(db, org.id)
     ids = {"sb253": {"run_id": proj.id, "assurance_level": "limited"},
            "iso_14064_2": {"baseline_run_id": base.id, "project_run_id": proj.id,
-                           "leakage_tco2e": 0}}
+                           "leakage_tco2e": 0},
+           "secr": {"run_id": proj.id}}
     try:
         yield TestClient(main_mod.app), ids
     finally:
@@ -168,6 +170,69 @@ def test_a_body_key_this_report_does_not_take_is_refused_not_dropped(env, path):
     for kw in ({}, {"json": {}}):
         ok = client.post(path, headers=HDR, params=q, **kw)
         assert ok.status_code == 200, f"{path} {kw} -> {ok.status_code} {ok.text[:160]}"
+
+
+# --- a GET form names the POST that takes its narrative, and never ignores a body -------
+
+# The GET form of a route with a POST form for the same report, and the narrative that
+# POST takes (None: the report takes none).
+_GET_FORMS = [
+    ("/reports/sb253", "sb253", {}, {"assurance_provider": PROVIDER}),
+    ("/compliance/sb253", "sb253", {}, {"assurance_provider": PROVIDER}),
+    ("/export/sb253", "sb253", {"format": "csv"}, {"assurance_provider": PROVIDER}),
+    ("/reports/iso_14064_2", "iso_14064_2", {}, {"project_name": PROJECT}),
+    ("/compliance/iso_14064_2", "iso_14064_2", {}, {"project_name": PROJECT}),
+    ("/export/iso_14064_2", "iso_14064_2", {"format": "csv"}, {"project_name": PROJECT}),
+    ("/compliance/secr", "secr", {}, None),
+    ("/export/secr", "secr", {"format": "csv"}, None),
+]
+
+
+@pytest.mark.parametrize("path,key,extra,body", [f for f in _GET_FORMS if f[3]])
+def test_a_get_refusing_the_narrative_names_the_post_that_takes_it(env, path, key, extra,
+                                                                  body):
+    """The refusal's advice was "Resend them as JSON in the request body", which a client
+    can follow on the same GET, where a body is never read. It names the POST now, and
+    following it to the letter files the report with the narrative in it."""
+    client, ids = env
+    q = {**ids[key], **extra}
+    r = client.get(path, headers=HDR, params={**q, **body})
+    assert r.status_code == 400, r.text[:200]
+    remedy = r.json()["error"]["context"]["remedy"]
+    assert remedy.startswith(f"POST {path} "), remedy
+    assert f"POST {path}" in r.json()["detail"]
+    followed = client.post(path, headers=HDR, params=q, json=body)
+    assert followed.status_code == 200, followed.text[:200]
+    if not path.startswith("/compliance"):          # the checklist does not echo it
+        assert next(iter(body.values())) in followed.text
+
+
+@pytest.mark.parametrize("framing", ["content-length", "chunked"])
+@pytest.mark.parametrize("path,key,extra,body", _GET_FORMS)
+def test_a_get_with_a_body_is_refused_not_ignored(env, path, key, extra, body, framing):
+    """A GET never reads a body. Sent the provider in one, GET /export/sb253 answered 200
+    with a CSV whose provider row was empty: the narrative dropped from the filing under
+    a success. Refused now, on every GET form; the controls vary only the body."""
+    client, ids = env
+    q = {**ids[key], **extra}
+    raw = json.dumps(body or {"assurance_provider": PROVIDER}).encode()
+
+    def content():
+        return raw if framing == "content-length" else iter([raw])
+
+    r = client.request("GET", path, headers={**HDR, "Content-Type": "application/json"},
+                       params=q, content=content())
+    assert r.status_code == 400, f"GET {path} with a body -> {r.status_code}"
+    assert "Jane Roe" not in r.text and PROJECT not in r.text, "the refusal echoed it"
+    remedy = r.json()["error"]["context"]["remedy"]
+    assert (remedy.startswith(f"POST {path} ") if body else "no request body" in remedy), \
+        remedy
+    assert client.get(path, headers=HDR, params=q).status_code == 200
+    empty = client.request("GET", path, headers={**HDR, "Content-Length": "0"}, params=q,
+                           content=b"")
+    assert empty.status_code == 200, "an empty body is no body"
+    # A credential failure is still a 401 first, whatever the body.
+    assert client.request("GET", path, params=q, content=content()).status_code == 401
 
 
 # --- the SPA sends in the body exactly what the API refuses in the URL ----------------

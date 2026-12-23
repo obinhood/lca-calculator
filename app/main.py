@@ -149,18 +149,67 @@ def _reject_narrative_query_params(request: Request, *names: str) -> None:
     query value would DROP the assurance note or the person's name it carried, and the
     write would report success with the narrative missing — a worse outcome than the
     logging problem being fixed. So it is refused, loudly, naming what to send instead.
+
+    On a GET, "the request body" would be the GET's own, which is never read, so the
+    refusal names the POST form of the same path instead (`_post_form`).
     """
     sent = sorted(n for n in names if n in request.query_params)
     if not sent:
         return
+    post = _post_form(request)
     _refuse(400,
             "moved to the request body and no longer read from the URL: "
             + ", ".join(sent)
             + ". These carry narrative or person-identifying text, which the production "
               "access log records verbatim — including on requests that fail "
-              "authorisation, with no deletion path. Resend them as JSON in the request "
-              "body.",
-            moved_parameters=sent, remedy="send these keys in the JSON request body")
+              "authorisation, with no deletion path. "
+            + (f"Send them as JSON in the body of {post} instead, with every other "
+               "input still in the query string." if post else
+               "Resend them as JSON in the request body."),
+            moved_parameters=sent,
+            remedy=(f"{post} with these keys in the JSON request body" if post
+                    else "send these keys in the JSON request body"))
+
+
+def _post_form(request: Request) -> Optional[str]:
+    """The POST form of this GET's path, as "POST <path>": the route that takes in its
+    JSON body what the GET cannot carry. None when this is not a GET, or has no such form."""
+    if request.method != "GET":
+        return None
+    template = getattr(request.scope.get("route"), "path_format", None)
+    if any(getattr(r, "path_format", None) == template
+           and "POST" in (getattr(r, "methods", None) or ()) for r in request.app.routes):
+        return f"POST {request.url.path}"
+    return None
+
+
+def _refuse_get_body(request: Request, *names: str) -> None:
+    """Refuse a request body sent with a report's GET, which never reads one.
+
+    Told its narrative belongs in a request body, a client could send it in the body of
+    the same GET: GET /export/sb253 then answered 200 with the assurance provider dropped
+    from the filed CSV. Whether a body came is read from the message framing (RFC 9112
+    §6.3: a Content-Length above zero, or any Transfer-Encoding), never from the body.
+    `names` are the narrative keys of this report, which its POST form takes.
+    """
+    try:
+        sized = int(request.headers.get("content-length") or 0) > 0
+    except ValueError:
+        sized = True                     # framing it cannot read is not "no body"
+    if not sized and "transfer-encoding" not in request.headers:
+        return
+    post, path = _post_form(request), request.url.path
+    if names and post:
+        _refuse(400, f"GET {path} reads no request body, so the report would have been "
+                     f"built without what this one carries. Send {', '.join(names)} as "
+                     f"JSON in the body of {post}, with every other input in the query "
+                     "string.",
+                remedy=f"{post} with these keys in the JSON request body",
+                body_keys=list(names))
+    _refuse(400, f"GET {path} reads no request body"
+                 + ("" if names else ", and this report takes no narrative input")
+                 + ". Send the request without one.",
+            remedy="send no request body", body_keys=[])
 
 
 def _page_args(limit=None, offset=None):
@@ -5425,6 +5474,7 @@ def get_iso_14064_2_report(request: Request, baseline_run_id: Optional[int] = No
     justifying its baseline into the access log verbatim.
     """
     _reject_narrative_query_params(request, *_narrative_keys("iso_14064_2"))
+    _refuse_get_body(request, *_narrative_keys("iso_14064_2"))
     return JSONResponse(_iso_14064_2_payload(
         db, org.id, baseline_run_id=baseline_run_id, project_run_id=project_run_id,
         leakage_tco2e=leakage_tco2e, baseline_justification=None, project_name=None))
@@ -5516,6 +5566,7 @@ def get_sb253_report(request: Request, run_id: Optional[int] = None,
     which returns an IDENTICAL payload.
     """
     _reject_narrative_query_params(request, *_narrative_keys("sb253"))
+    _refuse_get_body(request, *_narrative_keys("sb253"))
     return JSONResponse(with_guidance(sb253_report(db, org.id, run_id=run_id,
                                      assurance_level=assurance_level,
                                      assurance_provider=None)))
@@ -5580,6 +5631,7 @@ def get_compliance(framework_key: str, request: Request,
     outstanding, never assumed.
     """
     _reject_narrative_query_params(request, *_narrative_keys(framework_key))
+    _refuse_get_body(request, *_narrative_keys(framework_key))
     return _compliance_checklist(framework_key, request, None, org, db)
 
 
@@ -5649,6 +5701,7 @@ def export_report(framework_key: str, request: Request, format: str = "csv",
     is not disclosure-ready, and states that it is unverified.
     """
     _reject_narrative_query_params(request, *_narrative_keys(framework_key))
+    _refuse_get_body(request, *_narrative_keys(framework_key))
     return _export_document(framework_key, request, format, None, org, db)
 
 
