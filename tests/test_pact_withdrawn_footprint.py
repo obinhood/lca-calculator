@@ -13,6 +13,7 @@ Every case is paired with its control, which differs in the CAUSE alone: the sec
 import is a correction of a footprint this tenant does not hold, so A stays Active.
 """
 import io
+import pathlib
 
 import pytest
 
@@ -21,6 +22,7 @@ from tests.meter_register_util import api
 from tests.test_pact_factor import _activity, _doc
 
 UNHELD = "ffffffff-0000-4000-8000-000000000000"     # a footprint this tenant never held
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 CASES = pytest.mark.parametrize("superseded", [True, False],
                                 ids=["superseded", "control_still_active"])
 
@@ -180,6 +182,102 @@ def test_upload_binds_the_correction_once_it_is_materialised(env):
     assert mapping["auto"] == 1 and _activity_row(env, aid)["factor_id"] == b_fid
 
 
+# --- a line bound while the footprint was Active ----------------------------------------
+
+@CASES
+def test_the_correction_releases_a_binding_made_while_the_footprint_was_active(
+        env, superseded):
+    c, hdr = env["client"], env["hdr"]
+    a = _import(env, _doc())
+    fid = c.post(f"/pact/footprints/{a['id']}/materialise", headers=hdr).json()["factor_id"]
+    bound = _purchase(env)
+    _purchase(env)                                  # another 100 kg, left on 1.5 kg/kg
+    assert c.post(f"/pact/factors/{fid}/bind", headers=hdr,
+                  params={"activity_ids": str(bound)}).status_code == 200
+    b = _import(env, _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD],
+                          pcf={"pcfExcludingBiogenicUptake": "38.0"}))
+    # An upload in between: its mapping pass re-proposes every row awaiting review, and
+    # `bound` is an exact match for the 1.5 kg/kg industry factor it started on.
+    mapping, new = _upload(env, "2027-04-01,steel,,unrelated purchase,5,kg,GB")
+    run = _run(env)
+    if not superseded:
+        assert _activity_row(env, bound)["factor_id"] == fid
+        assert run["total_co2e"] == pytest.approx(420.0 + 150.0)
+        assert run["method_split"]["co2e_by_method"]["supplier_specific"] == \
+            pytest.approx(420.0)
+        assert b.get("bindings_released") == 0      # and the import says it released none
+        return
+    assert b.get("bindings_released") == 1, b
+    row = _activity_row(env, bound)
+    assert row == {"factor_id": None, "status": "needs_review",
+                   "basis": "pact_footprint_withdrawn", "suggested": None}, row
+    (released,) = [e for e in _journal(env, bound) if e[0] == "unmapped"]
+    assert released[1:5] == (fid, None, "needs_review", "engine"), released
+    assert a["pf_id"] in released[5] and b["pf_id"] in released[5], released[5]
+    # It waits for a person — the upload did not swap the supplier's figure for an average.
+    assert mapping == {"auto": 0, "needs_review": 0, "unmapped": 1}
+    assert [e[0] for e in _journal(env, bound)] == ["pact_bound", "unmapped"]
+    queue = c.get("/mappings/review", headers=hdr).json()["activities"]
+    assert [q["activity_id"] for q in queue] == [bound]
+    # The run: the withdrawn figure is not in it. The released line is an exclusion the run
+    # says it made, so it is not complete; nothing in it is supplier-specific.
+    assert run["total_co2e"] == pytest.approx(150.0)
+    assert run["method_split"]["co2e_by_method"] == {"average_data": pytest.approx(150.0)}
+    assert run["partial"] is True and run["partial_reasons"] == {"unmapped": 2}
+    assert _activity_row(env, new)["status"] == "unmapped"
+
+
+def test_a_run_releases_a_binding_still_left_on_a_withdrawn_footprint(env):
+    """State no import released: a binding made before this guard existed, or one that
+    committed after the correction's own release had looked. The run looks again."""
+    fp = _footprint(env, True)
+    aid = _purchase(env)
+    _purchase(env)                                  # another 100 kg, left on 1.5 kg/kg
+    with env["Session"]() as db:                 # the legacy state, written as it was left
+        a = db.get(ActivityRecord, aid)
+        a.factor_id, a.mapping_status = fp["fid"], "overridden"
+        db.commit()
+    run = _run(env)
+    assert run["total_co2e"] == pytest.approx(150.0), run["method_split"]
+    assert "supplier_specific" not in run["method_split"]["co2e_by_method"]
+    assert _activity_row(env, aid)["factor_id"] is None
+    (released,) = [e for e in _journal(env, aid) if e[0] == "unmapped"]
+    assert released[1] == fp["fid"] and released[4] == "engine"
+
+
+def test_the_demo_seed_releases_before_it_computes(env):
+    """POST /demo/seed computes runs too: the other caller of compute_co2e."""
+    fp = _footprint(env, True)
+    aid = _purchase(env)
+    with env["Session"]() as db:
+        a = db.get(ActivityRecord, aid)
+        a.factor_id, a.mapping_status = fp["fid"], "overridden"
+        db.commit()
+    r = env["client"].post("/demo/seed", headers=env["hdr"])
+    assert r.status_code == 200, r.text
+    assert _activity_row(env, aid)["factor_id"] is None
+    run = env["client"].get("/results/summary", headers=env["hdr"],
+                            params={"run_id": r.json()["run_id"]}).json()
+    assert "supplier_specific" not in run["method_split"]["co2e_by_method"], run["method_split"]
+
+
+def test_a_refused_run_releases_nothing(env):
+    """The release commits with the run or not at all: a run refused (a frozen period)
+    leaves the bindings and the journal exactly as they were."""
+    fp = _footprint(env, True)
+    aid = _purchase(env)
+    with env["Session"]() as db:
+        a = db.get(ActivityRecord, aid)
+        a.factor_id, a.mapping_status = fp["fid"], "overridden"
+        db.commit()
+    c, hdr = env["client"], env["hdr"]
+    assert c.post(f"/reporting_periods/{env['d1']}/freeze", headers=hdr).status_code == 200
+    r = c.post("/calculate/run", headers=hdr, params={"reporting_period_id": env["d1"]})
+    assert r.status_code == 400, r.text
+    assert _activity_row(env, aid)["factor_id"] == fp["fid"]
+    assert _journal(env, aid) == []
+
+
 # --- the same figure in a product LCA ------------------------------------------------------
 
 def _lca(env):
@@ -203,6 +301,33 @@ def test_an_lca_item_refuses_a_superseded_footprint(env, superseded):
         assert r.status_code == 200, r.text
         return
     _assert_names_the_correction(r, fp)
+
+
+# --- every caller that computes a run looks first --------------------------------------
+
+def test_every_caller_that_computes_a_run_releases_withdrawn_bindings_first():
+    """compute_co2e itself must stay free of PACT (test_pact_factor pins that), so the
+    release lives in its callers. One added later that computes a run without it would
+    put the withdrawn figure straight back into the inventory: this pins every caller,
+    in the application and in its scripts."""
+    import ast
+    callers, guarded = set(), set()
+    for path in sorted([*(ROOT / "app").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]):
+        for fn in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
+            names = [getattr(n.func, "id", getattr(n.func, "attr", None)) for n in calls]
+            if "compute_co2e" not in names:
+                continue
+            where = f"{path.relative_to(ROOT)}::{fn.name}"
+            callers.add(where)
+            first = min(n.lineno for n, nm in zip(calls, names) if nm == "compute_co2e")
+            if any(nm == "release_withdrawn_bindings" and n.lineno < first
+                   for n, nm in zip(calls, names)):
+                guarded.add(where)
+    assert callers >= {"app/main.py::run_calculation", "app/main.py::seed_demo_data"}, callers
+    assert guarded == callers, f"computes a run without releasing first: {callers - guarded}"
 
 
 # --- one rule, in Python and in SQL ---------------------------------------------------------
@@ -249,3 +374,91 @@ def test_the_resolvers_sql_and_the_helper_agree_on_every_kind_of_factor(db):
     sql = {i for (i,) in db.query(EmissionFactor.id).filter(usable_factor_clause())}
     helper = {i for i in usable if withdrawn_footprint(db, db.get(EmissionFactor, i)) is None}
     assert sql == helper == {i for i, ok in usable.items() if ok}
+
+
+def test_a_released_line_is_not_priced_by_a_factor_already_loaded_in_the_session(db):
+    """The release clears the foreign key; a relationship loaded earlier in the same
+    session would still hand the engine the withdrawn factor object."""
+    from app.models import EmissionFactor
+    from app.services.calc import compute_co2e
+    from app.services.pact_factor import materialise, release_withdrawn_bindings
+    from app.services.pact_store import import_footprint
+    org = Organisation(name="Session"); db.add(org); db.commit()
+    a_doc = _doc()
+    a_row = db.get(ProductFootprint, import_footprint(db, org.id, a_doc)["id"])
+    fid = materialise(db, a_row)["factor_id"]
+    import_footprint(db, org.id, _doc(precedingPfIds=[a_doc["id"]]))
+    act = _activity(db, org)
+    act.factor_id, act.mapping_status = fid, "overridden"     # left there before the guard
+    db.commit()
+    assert db.get(ActivityRecord, act.id).factor.value == pytest.approx(4.2)   # now loaded
+    assert [r["activity_id"] for r in release_withdrawn_bindings(db, org.id)] == [act.id]
+    run = compute_co2e(db, org.id)
+    assert (run.total_co2e, run.mapped, run.unmapped) == (0.0, 0, 1)
+    assert db.get(EmissionFactor, fid) is not None      # the factor itself is kept, for filed runs
+
+
+# --- the same, on the schema the migrations build ------------------------------------------
+
+@pytest.fixture(scope="module")
+def migrated_db(tmp_path_factory):
+    import os
+    import subprocess
+    import sys
+    path = tmp_path_factory.mktemp("pact_withdrawn") / "head.db"
+    env = {**os.environ, "DATABASE_URL": f"sqlite:///{path}", "PYTHONPATH": str(ROOT)}
+    done = subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], env=env,
+                          cwd=ROOT, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-2000:]
+    return path
+
+
+def test_the_whole_story_on_the_migrated_schema(migrated_db):
+    from fastapi.testclient import TestClient
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app import main as main_mod
+    engine = create_engine(f"sqlite:///{migrated_db}",
+                           connect_args={"check_same_thread": False})
+    Session = sessionmaker(bind=engine)
+
+    def override():
+        s = Session()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    main_mod.app.dependency_overrides[main_mod.get_db] = override
+    try:
+        c = TestClient(main_mod.app)
+        made = c.post("/organisations", params={"name": "Migrated"}).json()
+        env = {"client": c, "hdr": {"X-API-Key": made["api_key"]}, "Session": Session,
+               "org_id": made["id"]}
+        a = _import(env, _doc())
+        fid = c.post(f"/pact/footprints/{a['id']}/materialise", headers=env["hdr"],
+                     params={"category": "polymer"}).json()["factor_id"]
+        bound = _purchase(env)
+        assert c.post(f"/pact/factors/{fid}/bind", headers=env["hdr"],
+                      params={"activity_ids": str(bound)}).status_code == 200
+        b = _import(env, _doc(precedingPfIds=[a["pf_id"]]))
+        assert b.get("bindings_released") == 1, b
+        assert _activity_row(env, bound)["status"] == "needs_review"
+        assert c.post(f"/mappings/{bound}/override", headers=env["hdr"],
+                      params={"factor_id": fid}).status_code == 409
+        mapping, new = _upload(env, "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,"
+                                    "100,kg,DE")
+        # The new line is offered the industry average, coarsely, for review; the withdrawn
+        # figure, an exact match, is not offered at all. `bound` is left waiting for a person.
+        assert mapping == {"auto": 0, "needs_review": 1, "unmapped": 0}
+        assert fid not in (_activity_row(env, new)["factor_id"],
+                           _activity_row(env, new)["suggested"])
+        assert _activity_row(env, bound) == {"factor_id": None, "status": "needs_review",
+                                             "basis": "pact_footprint_withdrawn",
+                                             "suggested": None}
+        run = _run(env)
+        assert "supplier_specific" not in run["method_split"]["co2e_by_method"]
+    finally:
+        main_mod.app.dependency_overrides.clear()
+        engine.dispose()

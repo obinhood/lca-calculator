@@ -1101,11 +1101,13 @@ async def upload_activities(file: UploadFile = File(...),
     # needs_review rows are RE-proposed so a later, better catalog entry (e.g. a
     # new exact factor) upgrades or refreshes stale suggestions.
     statuses = {"auto": 0, "needs_review": 0, "unmapped": 0}
+    from .services.pact_factor import reproposable
     try:
         for a in db.query(ActivityRecord).filter(
                 ActivityRecord.organisation_id == org.id,
                 ActivityRecord.factor_id.is_(None),
-                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None])).all():
+                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None]),
+                reproposable()).all():
             statuses[auto_map_activity(db, a)] += 1
         db.commit()
     except Exception:
@@ -1194,11 +1196,13 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
             for (d, cat, sub, desc, qty, unit, geo) in _DEMO_ACTIVITIES]
         db.add_all(recs); db.commit()
         seeded = len(recs)
+        from .services.pact_factor import reproposable
         try:
             for a in db.query(ActivityRecord).filter(
                     ActivityRecord.organisation_id == org.id,
                     ActivityRecord.factor_id.is_(None),
-                    ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None])).all():
+                    ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None]),
+                    reproposable()).all():
                 auto_map_activity(db, a)
             db.commit()
         except Exception:
@@ -1210,6 +1214,8 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
     # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
     # all refuse, which is a worse advert than no demo at all.
     from .services.demo_seed import seed_all
+    from .services.pact_factor import release_withdrawn_bindings
+    release_withdrawn_bindings(db, org.id)      # as POST /calculate/run: before it computes
     # Screen-then-compute, which is the realistic workflow: a first pass shows which
     # Scope 3 categories actually carry lines, the screen is declared against that, and
     # the final run freezes the screen. Guessing the set instead produced a category
@@ -1489,11 +1495,16 @@ def run_calculation(gwp_set: str = Query("AR6"),
                             detail=f"gwp_set must be one of {list(SUPPORTED_GWP_SETS)}")
     if financed_as_of is not None and _parse_iso_date(financed_as_of) is None:
         raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
+    # A line still resting on a PACT figure its supplier has withdrawn goes to review
+    # before the run counts it. Uncommitted: it commits with the run, or not at all.
+    from .services.pact_factor import release_withdrawn_bindings
+    release_withdrawn_bindings(db, org.id)
     try:
         run = compute_co2e(db, org.id, gwp_set=gwp_set, reporting_period_id=reporting_period_id,
                            include_financed=include_financed, financed_as_of=financed_as_of,
                            financed_include_scope3=financed_include_scope3)
     except ReportingPeriodError as exc:
+        db.rollback()                   # the release above goes with the refused run
         raise HTTPException(status_code=400, detail=str(exc))
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 

@@ -141,8 +141,13 @@ def _supersede(db: Session, organisation_id: int, row: ProductFootprint) -> dict
 
 def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: bool,
                   source: Optional[str]) -> dict:
-    """The import's SECOND pass, after its commit: supersession in both directions, then
-    the look for partners to notify, each over what is committed NOW.
+    """The import's SECOND pass, after its commit: supersession in both directions, the
+    release of bindings resting on a footprint now withdrawn, then the look for partners
+    to notify, each over what is committed NOW.
+
+    The release (`pact_factor.release_withdrawn_bindings`) covers the whole tenant, so it
+    also catches a binding that committed after an earlier import's own look; every run
+    looks again before it computes, which is the guarantee.
 
     Two imports of one chain can commit concurrently, each having looked before the other
     committed — N2 found no N1 to deprecate, N1 found no N2 naming it — and both rows were
@@ -155,10 +160,14 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
     again.
     """
     from . import pact_holdings as _H
+    from .pact_factor import release_withdrawn_bindings
     try:
         row = db.get(ProductFootprint, row_id)
         res = _supersede(db, organisation_id, row)
         if res["changed"]:
+            db.commit()
+        res["released"] = release_withdrawn_bindings(db, organisation_id)
+        if res["released"]:
             db.commit()
         res["queued"] = _H.notify_lineage(db, organisation_id=organisation_id,
                                           pf_id=row.pf_id, source=source) if notify else 0
@@ -172,7 +181,7 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
         except SQLAlchemyError:
             pass
         return {"deprecated": [], "superseded_by": [], "warnings": [], "changed": False,
-                "queued": 0, "failed": type(exc).__name__}
+                "released": [], "queued": 0, "failed": type(exc).__name__}
 
 
 def _merge(*lists) -> list:
@@ -181,6 +190,19 @@ def _merge(*lists) -> list:
         for x in lst:
             if x not in out:
                 out.append(x)
+    return out
+
+
+def _report_released(out: dict, released: list) -> dict:
+    """Say what the post-commit pass unbound. A count: the activities are in the review
+    queue, under the basis that says why."""
+    n = len(released)
+    out["bindings_released"] = n
+    out["bindings_released_note"] = (
+        f"{n} {'activity was' if n == 1 else 'activities were'} bound to a footprint its "
+        f"supplier has withdrawn: unbound, journalled, and waiting in GET /mappings/review "
+        f"to be bound to the current footprint's factor."
+    ) if n else None
     return out
 
 
@@ -246,6 +268,7 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
                 out["deprecated_superseded"] = again["deprecated"]
             if again["superseded_by"]:
                 out["deprecated_on_arrival_by"] = again["superseded_by"]
+            _report_released(out, again["released"])
             return _incomplete(out, again["failed"]) if again["failed"] else out
         return {
             "stored": False, "id": existing.id, "pf_id": existing.pf_id,
@@ -327,6 +350,7 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
         "errors": [],
         "warnings": _merge(verdict["warnings"], first["warnings"], again["warnings"]),
         "reason": None})
+    _report_released(out, again["released"])
     return _incomplete(out, again["failed"]) if again["failed"] else out
 
 
