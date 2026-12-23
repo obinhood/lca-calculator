@@ -333,12 +333,12 @@ class EmissionFactor(Base):
         # A negative factor would turn a source into a sink and silently understate
         # the total. NULL is allowed: per-gas factors carry no aggregate `value`.
         CheckConstraint("value >= 0", name="ck_factor_value_nonneg"),
-        # ONE factor per (organisation, received PACT footprint): `version` is the pf_id.
-        # pact_factor.materialise looks for it before inserting, and this is what refuses
-        # the second of two calls that both looked first, so a portfolio is never split
-        # across two identical factors. Partial: other sources reuse a version across
-        # rows by design. NULL organisation_id rows are distinct, as in any unique index.
-        Index("uq_factor_pact_footprint", "organisation_id", "source", "version",
+        # ONE factor per (organisation, received PACT footprint): `version` is the pf_id, in
+        # any letter case. pact_factor.materialise looks for it before inserting, and this
+        # refuses the second of two calls that both looked first, so a portfolio is never
+        # split across two identical factors. Partial: other sources reuse a version by
+        # design. NULL organisation_id rows are distinct, as in any unique index.
+        Index("uq_factor_pact_footprint", "organisation_id", "source", text("lower(version)"),
               unique=True, sqlite_where=text("source = 'PACT'"),
               postgresql_where=text("source = 'PACT'")),
     )
@@ -1882,6 +1882,8 @@ class ProductFootprint(Base):
     __tablename__ = "product_footprints"
     __table_args__ = (
         UniqueConstraint("organisation_id", "pf_id", name="uq_pf_org_pfid"),
+        # And in any letter case (RFC 4122), as the import looks: migration 475c1d8c7c00.
+        Index("uq_pf_org_lower_pfid", "organisation_id", text("lower(pf_id)"), unique=True),
         CheckConstraint("direction IN ('received','published')", name="ck_pf_direction"),
         CheckConstraint("status IN ('Active','Deprecated')", name="ck_pf_status"),
         CheckConstraint("declared_unit_amount > 0", name="ck_pf_declared_amount_pos"),

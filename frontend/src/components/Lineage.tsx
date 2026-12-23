@@ -10,26 +10,35 @@ export default function Lineage({ settings, runId, version }:
   const [selected, setSelected] = useState<number | undefined>(runId);
   const [data, setData] = useState<any>(null);
   const [open, setOpen] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Why each read last failed, its own: one error for both, never cleared, said "service
+  // unavailable" above a run's lineage that had been read since.
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [lineageError, setLineageError] = useState<string | null>(null);
 
   // `version` and the selected run change while this page is mounted, so an answer for
   // a run (or a refetch) already superseded must not replace the current one's.
   useEffect(() => {
     let live = true;
+    // Asked again, the last read's failure is not this one's.
+    setRunsError(null);
     api.runs(settings).then((r) => {
       if (!live) return;
+      setRunsError(null);
       const rs = r.runs;
       setRuns(rs);
       if (!selected && rs.length) setSelected(rs[0].id);
-    }).catch((e) => { if (live) setError(e.message); });
+    }).catch((e) => { if (live) setRunsError(e.message); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, version]);
 
   useEffect(() => {
     if (!selected) return;
     let live = true;
+    // A read that has not answered has not failed. One that fails drops the lineage shown
+    // before it: another run's, which stayed under this run's number.
+    setLineageError(null);
     api.lineage(settings, selected).then((d) => { if (live) setData(d); })
-      .catch((e) => { if (live) setError(e.message); });
+      .catch((e) => { if (live) { setData(null); setLineageError(e.message); } });
     return () => { live = false; };
   }, [selected, settings.apiKey, settings.baseUrl, version]);
 
@@ -43,7 +52,8 @@ export default function Lineage({ settings, runId, version }:
           ))}
         </select>
       </div>
-      {error && <p className="bad">{error}</p>}
+      {runsError && <p className="bad">Could not read this workspace's runs: {runsError}</p>}
+      {lineageError && <p className="bad">Could not read the lineage of run #{selected}: {lineageError}</p>}
       {data && (
         <>
           <p className="muted">

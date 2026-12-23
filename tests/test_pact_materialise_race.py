@@ -22,10 +22,9 @@ import subprocess
 import sys
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.schema import CreateIndex
 
 from app import main as main_mod
 from app.database import Base, _make_engine
@@ -186,14 +185,13 @@ def _current(db):
         return [r[0] for r in c.execute("SELECT version_num FROM alembic_version")]
 
 
-def test_upgrade_head_builds_the_index_with_its_where_clause_and_both_columns(tmp_path):
-    """`alembic check` does not compare a partial index's WHERE clause, so read it."""
+def test_the_upgrade_builds_the_index_with_its_where_clause_and_both_columns(tmp_path):
+    """`alembic check` does not compare a partial index's WHERE clause, so read it. This
+    revision's index, byte-wise on version; 475c1d8c7c00 rebuilds it on lower(version), as
+    the model now declares it (tests/test_pact_pfid_case.py)."""
     db = tmp_path / "head.db"
-    _alembic(db, "upgrade", "head")
+    _alembic(db, "upgrade", MIGRATION)
     assert _ddl(db, INDEX) == WANT_DDL
-    model = next(i for i in EmissionFactor.__table__.indexes if i.name == INDEX)
-    assert _ddl(db, INDEX) == " ".join(
-        str(CreateIndex(model).compile(create_engine("sqlite://"))).split())
     # (type, notnull, default)
     assert _columns(db, "pact_recipient_endpoints")["config_version"] == ("INTEGER", 1, "1")
     assert _columns(db, "pact_outbound_events")["endpoint_version"] == ("INTEGER", 0, None)

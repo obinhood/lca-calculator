@@ -1,7 +1,7 @@
 """hourly loads: one row per meter-hour with no entity
 
 Revision ID: d41c7a9e2b10
-Revises: c96455801a7e
+Revises: 475c1d8c7c00
 Create Date: 2026-12-23 12:00:00.000000
 
 uq_hourly_load_point_hour is unique on (organisation, entity, metering point, hour). A
@@ -42,7 +42,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'd41c7a9e2b10'
-down_revision: Union[str, None] = 'c96455801a7e'
+down_revision: Union[str, None] = '475c1d8c7c00'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

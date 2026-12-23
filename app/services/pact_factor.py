@@ -167,11 +167,14 @@ def _existing_factor(db: Session, organisation_id: int,
     """The tenant's factor for this footprint, if it has one. Scoped to the importing
     tenant: two buyers of the same supplier legitimately hold the same pf_id, and an
     unscoped check would hand the second one the first one's private row instead of
-    minting their own."""
+    minting their own. The pf_id in any letter case (RFC 4122), as `uq_factor_pact_footprint`
+    keys it and `withdrawn_footprint` ties a factor to its footprint: compared byte-wise, a
+    factor held under another spelling was minted again, two factors for one footprint."""
     return db.query(EmissionFactor).filter(
         EmissionFactor.source == PACT_FACTOR_SOURCE,
-        EmissionFactor.version == pf_id,
-        EmissionFactor.organisation_id == organisation_id).first()
+        func.lower(EmissionFactor.version) == func.lower(literal(pf_id)),
+        EmissionFactor.organisation_id == organisation_id).order_by(
+        EmissionFactor.id).first()
 
 
 def _already(existing: EmissionFactor, pf_id: str) -> dict:

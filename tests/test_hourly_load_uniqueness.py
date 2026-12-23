@@ -43,7 +43,7 @@ from tests.test_hourly_meter_register_race import POINT, ROOT, _ddl
 INDEX = "uq_hourly_load_point_hour_no_entity"
 # Upgraded TO, never to head where a test reads the revision: a later one is head in
 # its turn.
-MIGRATION, PREVIOUS = "d41c7a9e2b10", "c96455801a7e"
+MIGRATION, PREVIOUS = "d41c7a9e2b10", "475c1d8c7c00"
 H0, H1 = "2027-01-01T00:00:00", "2027-01-01T01:00:00"
 DAY = [f"2027-01-01T{h:02d}:00:00" for h in range(24)]
 
