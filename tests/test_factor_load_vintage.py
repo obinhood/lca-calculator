@@ -209,12 +209,14 @@ def test_a_same_year_version_with_no_order_is_refused(env, capsys):
 # --- JT-3: a platform load never reaches a tenant's row ----------------------------------
 
 def _materialise_supplier_factor(env, hdr):
-    """Tenant materialises a received footprint as waste/landfill_msw, GB, kg: 0.9 kg/kg."""
+    """Tenant materialises a received footprint as waste/landfill_msw, GB, kg: 0.9 kg/kg,
+    all of it fossil (a figure below its fossilGhgEmissions is refused, pact_figures)."""
     client = env[0]
     doc = _doc(pcf={"geographyCountry": "GB", "declaredUnitAmount": "1",
                     "productMassPerDeclaredUnit": "1",
                     "pcfExcludingBiogenicUptake": "0.90",
-                    "pcfIncludingBiogenicUptake": "0.90"})
+                    "pcfIncludingBiogenicUptake": "0.90",
+                    "fossilGhgEmissions": "0.90"})
     r = client.post("/pact/footprints/import", headers=hdr,
                     params={"direction": "received"}, json=doc)
     assert r.status_code == 200, r.text

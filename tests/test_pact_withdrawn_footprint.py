@@ -47,7 +47,7 @@ def _footprint(env, superseded, **materialise):
     m = c.post(f"/pact/footprints/{a['id']}/materialise", headers=hdr, params=materialise)
     assert m.status_code == 200, m.text
     second = _import(env, _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD],
-                               pcf={"pcfExcludingBiogenicUptake": "38.0"}))
+                               pcf={"pcfExcludingBiogenicUptake": "38.0", "fossilGhgEmissions": "37.2"}))
     with env["Session"]() as db:
         assert db.get(ProductFootprint, a["id"]).status == (
             "Deprecated" if superseded else "Active")
@@ -197,7 +197,7 @@ def test_the_correction_releases_a_binding_made_while_the_footprint_was_active(
     assert c.post(f"/pact/factors/{fid}/bind", headers=hdr,
                   params={"activity_ids": str(bound)}).status_code == 200
     b = _import(env, _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD],
-                          pcf={"pcfExcludingBiogenicUptake": "38.0"}))
+                          pcf={"pcfExcludingBiogenicUptake": "38.0", "fossilGhgEmissions": "37.2"}))
     # An upload in between: its mapping pass re-proposes every row awaiting review, and
     # `bound` is an exact match for the 1.5 kg/kg industry factor it started on.
     mapping, new = _upload(env, "2027-04-01,steel,,unrelated purchase,5,kg,GB")

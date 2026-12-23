@@ -1607,6 +1607,16 @@ def _refuse_a_withdrawn_footprint(db: Session, factor: Optional[EmissionFactor])
         _refuse(409, w["reason"], **{k: v for k, v in w.items() if k != "reason"})
 
 
+def _refuse_outside_validity(db: Session, factor: Optional[EmissionFactor], activity) -> None:
+    """400 when `factor` carries a PACT footprint that is not valid for the activity's date
+    (services/pact_expiry), asked before the write. The dates can move after it (a coverage
+    window), which the run's release and its last look catch (services/pact_withdrawal)."""
+    from .services.pact_expiry import outside_validity_of
+    why = outside_validity_of(db, factor, activity)
+    if why is not None:
+        _refuse(400, why["reason"], **{k: v for k, v in why.items() if k != "reason"})
+
+
 @app.post("/mappings/{activity_id}/approve")
 def approve_mapping(activity_id: int,
                     principal: "Principal" = Depends(current_principal),
@@ -1627,6 +1637,7 @@ def approve_mapping(activity_id: int,
         _refuse(400, nothing_to_approve(a), activity_id=a.id, mapping_status=a.mapping_status,
                 mapping_basis=a.mapping_basis, suggested_factor_id=None)
     suggested = a.suggested_factor
+    _refuse_outside_validity(db, suggested, a)
     from .services.mapping_audit import record as _audit
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = a.suggested_factor_id
@@ -1648,6 +1659,7 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     org = principal.org
     a = _get_own_activity(db, org, activity_id, to_decide=True)
     factor = _visible_factor(db, org, factor_id)
+    _refuse_outside_validity(db, factor, a)
     from .services.mapping_audit import record as _audit
     from .services.mapping_decision import override_basis
     prev_factor, prev_status = a.factor_id, a.mapping_status
@@ -1822,7 +1834,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
         raise HTTPException(status_code=400, detail=str(exc))
     except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
         db.rollback()
-        _refuse(503, str(exc), withdrawn=exc.withdrawn)
+        _refuse(503, str(exc), withdrawn=exc.withdrawn, outside_validity=exc.outside_validity)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 

@@ -8,23 +8,26 @@ every existing mechanism then applies to it unmodified:
   * ``services/dq.py`` maps supplier_specific to reliability 1 — the BEST pedigree
     score, against 5 for spend_based — so the line's lognormal sigma narrows and
     the Monte Carlo interval tightens without a line of new uncertainty code.
-  * the primary-data share in the summary counts it automatically.
+  * the footprint's own dqi ratings bound the line's technological, geographical and
+    temporal indicators, and the primary-data share counts the line at the footprint's
+    primaryDataShare (services/pact_quality, read by dq.py and the reports).
   * the GWP-vintage guard, the unit conversion, the boundary metadata, the frozen
     per-line lineage and the evidence pack all behave as they do for any factor.
 
 Forking `compute_co2e` to special-case supplier footprints would have duplicated
 all of that and then drifted from it.
 
-FOUR REFUSALS, because a factor is a live input to every future run:
+FIVE REFUSALS, because a factor is a live input to every future run:
 
 1. A DECLARED UNIT WE CANNOT CONVERT IS NOT MATERIALISED. PACT's unit vocabulary
    is not ours; each is mapped explicitly and an unmapped one refuses. Guessing a
    mapping is an order-of-magnitude error waiting to happen, and it would be
    invisible — the number would simply be wrong.
 
-2. A GWP SET WE DO NOT SUPPORT IS NOT MATERIALISED. The engine's gwp_mismatch
-   guard compares the run's set against the factor's; a factor carrying an
-   unrecognised set would slip past it, silently mixing AR5 and AR6 in one total.
+2. A GWP SET WE DO NOT SUPPORT, OR A BLEND OF TWO, IS NOT MATERIALISED. The engine's
+   gwp_mismatch guard compares the run's set against the factor's; a factor carrying an
+   unrecognised set, or labelled with one of the several its figure blends, would slip
+   past it, silently mixing AR5 and AR6 in one total (services/pact_figures).
 
 3. A DEPRECATED FOOTPRINT IS NOT MATERIALISED. Under v3 a Deprecated PCF has been
    superseded by its author. Turning one into a live factor would put a figure the
@@ -33,6 +36,11 @@ FOUR REFUSALS, because a factor is a live input to every future run:
 4. A FOOTPRINT THE ORGANISATION PUBLISHED IS NOT MATERIALISED. Only a received one is a
    supplier standing behind a figure (`withdrawn_footprint`), so a factor minted from the
    tenant's own could price nothing. It used to be minted, with a 200.
+
+5. A FIGURE THAT CANNOT BE MADE GROSS IS NOT MATERIALISED. The factor is the footprint's
+   gross figure, its declared removals added back and its land-management biogenic CO2
+   carried in the separate pool (services/pact_figures); a component of the wrong sign,
+   or a figure below the fossil emissions it includes, nets something it does not declare.
 
 AND A FACTOR MINTED BEFORE ITS FOOTPRINT WAS SUPERSEDED PRICES NOTHING NEW. Refusing at
 materialisation alone left the factor minted from the old footprint usable: bound by
@@ -47,7 +55,6 @@ footprint was Active is released for review (`pact_withdrawal`) rather than left
 price every later run with the withdrawn figure as best-pedigree primary data.
 """
 import json
-import math
 from typing import Optional
 
 from sqlalchemy import func, literal, or_, select
@@ -55,7 +62,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..models import EmissionFactor, ProductFootprint
-from .gwp import SUPPORTED_GWP_SETS
+from .pact_figures import factor_figures, gwp_vintage, vintage_year
 
 # PACT declared units -> the unit strings this engine's converter understands.
 # Verified against services/units.convert rather than assumed: "square meter" maps
@@ -70,7 +77,9 @@ DECLARED_UNIT_MAP = {
     "ton kilometer": "tkm",
     "square meter": "m**2",
     "hour": "hour",
-    "megabit second": "Mb*s",
+    # A data quantity times a time. "Mb" is the megabarn, an AREA, to pint: "Mb*s" refused
+    # every data-transfer activity and priced a square-metre-second as 1e22 of the unit.
+    "megabit second": "Mbit*s",
     # A count, not a physical dimension: pint cannot convert it to anything else,
     # so an activity must be recorded in exactly this unit to match. That is
     # correct behaviour — "3 pieces" and "3 kg" are not interchangeable — but it
@@ -83,27 +92,6 @@ DIMENSIONLESS_UNITS = {"piece"}
 # A PACT PCF is cradle-to-gate by definition of the methodology.
 PACT_LCA_BOUNDARY = "cradle_to_gate"
 PACT_FACTOR_SOURCE = "PACT"
-
-
-def _gwp_set_from(doc_factors) -> Optional[str]:
-    """The GWP vintage a PCF was characterised with, e.g. ['AR6'] -> 'AR6'."""
-    if not isinstance(doc_factors, list):
-        return None
-    for raw in doc_factors:
-        if isinstance(raw, str) and raw.strip().upper() in SUPPORTED_GWP_SETS:
-            return raw.strip().upper()
-    return None
-
-
-def _year_from(iso: Optional[str]) -> Optional[int]:
-    """The vintage year, from the reference period END — the latest activity data.
-
-    Drives the temporal pedigree indicator, so it must reflect how recent the
-    supplier's data actually is, not when we happened to import it.
-    """
-    if not isinstance(iso, str) or len(iso) < 4 or not iso[:4].isdigit():
-        return None
-    return int(iso[:4])
 
 
 def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
@@ -138,31 +126,31 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
     except (ValueError, TypeError):
         doc = {}
     cf = doc.get("pcf") or {}
-    gwp_set = _gwp_set_from(cf.get("ipccCharacterizationFactors"))
-    if gwp_set is None:
-        problems.append(
-            f"the footprint's ipccCharacterizationFactors "
-            f"({cf.get('ipccCharacterizationFactors')!r}) is not a GWP set this engine "
-            f"supports {list(SUPPORTED_GWP_SETS)}. The run's GWP-mismatch guard "
-            f"compares vintages, and an unrecognised one would slip past it — mixing "
-            f"AR5 and AR6 inside a single total")
+    # One IPCC vintage, compared as the set section 4.7.2 makes it (services/pact_figures).
+    gwp_set, blend = gwp_vintage(cf.get("ipccCharacterizationFactors"))
+    if blend:
+        problems.append(blend)
 
-    value = row.kg_co2e_per_unit_excl_biogenic
-    if value is None:
-        problems.append("no per-unit figure could be derived from the footprint")
-    elif not math.isfinite(value):
-        # Held from before validate() refused the documents that make one: a factor at
-        # infinity answers 500 on every list of the tenant's factors, and poisons a run.
-        problems.append(
-            f"the per-unit figure ({value}) is not a finite number: the footprint was "
-            f"imported before a figure beyond what a double holds was refused")
-    elif value < 0:
-        problems.append(
-            "the per-unit figure is negative; a negative factor would net a removal "
-            "into the gross total. Removals belong in RemovalRecord, reported separately")
+    # Gross: the declared removals added back, land-management biogenic CO2 carried apart,
+    # read from the document's own figures (services/pact_figures), never netted.
+    figures = factor_figures(cf)
+    problems.extend(figures["problems"])
 
-    year = _year_from(row.reference_period_end)
+    # The year of the last instant INSIDE the reference period, whose end is exclusive.
+    year = vintage_year(row.reference_period_end)
+    if year is None:
+        problems.append(
+            f"referencePeriodEnd {row.reference_period_end!r} is not a date, so the "
+            f"factor's vintage year (the year of the last instant of the reference period, "
+            f"which the temporal pedigree scores) cannot be read")
     geography = row.geography_value or "Global"
+
+    # Valid until validityPeriodEnd, or referencePeriodEnd + 3 years (sections 4.6.1, 7.3):
+    # an end that cannot be read shows the footprint valid for no date (services/pact_expiry).
+    from .pact_expiry import undetermined, validity
+    unreadable = undetermined(row)
+    if unreadable:
+        problems.append(unreadable)
 
     return {
         "can_materialise": not problems,
@@ -171,7 +159,8 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
             "source": PACT_FACTOR_SOURCE,
             "version": row.pf_id,
             "unit": unit,
-            "value": value,
+            "value": figures["value"],
+            "kg_co2_biogenic": figures["kg_co2_biogenic"],
             "gwp_set": gwp_set,
             "year": year,
             "geography": geography,
@@ -179,6 +168,8 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
             "lca_boundary": PACT_LCA_BOUNDARY,
             "dimensionless": row.declared_unit in DIMENSIONLESS_UNITS,
         },
+        "derivation": figures["derivation"],
+        "validity": None if unreadable else validity(row),
     }
 
 
@@ -237,6 +228,7 @@ def materialise(db: Session, row: ProductFootprint, *,
         category=(category or (row.product_name or "supplier_product")).strip().lower(),
         subcategory=(subcategory or row.company_name or "").strip(),
         unit=p["unit"], gwp_set=p["gwp_set"], value=p["value"],
+        kg_co2_biogenic=p["kg_co2_biogenic"],
         method_type="supplier_specific", lca_boundary=PACT_LCA_BOUNDARY)
     db.add(factor)
     try:
@@ -258,19 +250,25 @@ def materialise(db: Session, row: ProductFootprint, *,
             "id": factor.id, "source": factor.source, "version": factor.version,
             "category": factor.category, "subcategory": factor.subcategory,
             "unit": factor.unit, "value": factor.value, "gwp_set": factor.gwp_set,
+            "kg_co2_biogenic": factor.kg_co2_biogenic,
             "year": factor.year, "geography": factor.geography,
             "method_type": factor.method_type, "lca_boundary": factor.lca_boundary,
         },
+        # How the figure was read from the document: a shown derivation that reproduces it.
+        "derivation": verdict["derivation"],
+        # It prices no activity ending after this (services/pact_expiry).
+        "validity": verdict["validity"],
         "effect": {
             "method_type": "supplier_specific",
             "pedigree_reliability": 1,
             "note": "Binding an activity to this factor moves its calculation method "
                     "from average_data or spend_based to supplier_specific. That is "
                     "the BEST pedigree reliability score (1, against 5 for "
-                    "spend_based), so the line's lognormal sigma narrows, the Monte "
-                    "Carlo interval tightens, and the primary-data share rises — all "
-                    "through the existing machinery, with no special case in the "
-                    "calculation engine.",
+                    "spend_based). The footprint's own dqi ratings bound the line's "
+                    "technological, geographical and temporal scores (a rating not "
+                    "given scores 5), and its primaryDataShare is the share of the "
+                    "line counted as primary data — all through the existing "
+                    "machinery, with no special case in the calculation engine.",
         },
         "dimensionless_unit_note": (
             f"The declared unit {row.declared_unit!r} is a count, not a physical "
@@ -318,8 +316,10 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     # them meanwhile waits for this decision, and the journal starts each from where the
     # line is (services/mapping_pass.read_to_decide).
     from .mapping_pass import read_to_decide
+    from .pact_expiry import footprint_of, outside_validity
     from .units import convert, UnitConversionError
     held = read_to_decide(db, organisation_id, activity_ids)
+    footprint = footprint_of(db, factor)
     chosen, skipped = [], []
     for aid in activity_ids:
         a = held.get(aid)
@@ -334,6 +334,13 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
             skipped.append({"activity_id": aid,
                             "reason": f"unit {a.unit!r} cannot convert to the "
                                       f"footprint's {factor.unit!r}: {exc}"})
+            continue
+        # And the footprint must be valid for it: valid until validityPeriodEnd, or three
+        # years after referencePeriodEnd (sections 4.6.1, 7.3, services/pact_expiry).
+        expired = outside_validity(footprint, a)
+        if expired is not None:
+            skipped.append({"activity_id": aid, "reason": expired["reason"],
+                            "valid_until": expired["valid_until"]})
             continue
         chosen.append(a)
     if skipped:

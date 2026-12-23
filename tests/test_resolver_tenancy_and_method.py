@@ -286,7 +286,9 @@ def test_a_row_naming_the_supplier_is_offered_its_footprint_for_review(live):
     live.post(hdr, f"/mappings/{row['id']}/approve")
     run = live.run(hdr)
     assert run["total_co2e"] == pytest.approx(100 * 4.2)
-    assert run["method_split"]["primary_data_share_pct"] == 100.0
+    # Primary data at the footprint's declared primaryDataShare (pact_quality), not 100.
+    assert run["method_split"]["primary_data_share_pct"] == float(
+        _doc()["pcf"]["primaryDataShare"])
 
 
 def test_holding_a_footprint_never_takes_an_exact_reference_factor_off_a_line(live):

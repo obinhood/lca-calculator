@@ -209,4 +209,15 @@ def line_dq(factor, activity, mapping_basis: Optional[str],
         completeness=completeness,
         mapping_status=getattr(activity, "mapping_status", None),
     )
-    return score(ind, category=getattr(activity, "category", None))
+    return _declared_score(factor, ind, getattr(activity, "category", None))
+
+
+def _declared_score(factor, ind: dict, category: Optional[str]) -> dict:
+    """`score`, with a PACT footprint's own declared data-quality ratings bounding the
+    indicators they rate (services/pact_quality), and the block saying how attached."""
+    from .pact_quality import compose
+    ind, supplier_declared = compose(factor, ind)
+    out = score(ind, category=category)
+    if supplier_declared is not None:
+        out["supplier_declared"] = supplier_declared
+    return out

@@ -12,7 +12,9 @@ and the tenant's lists keep working.
 
 A footprint stored as infinity BEFORE this, which a database may already hold, is listed
 with that figure null and a warning saying why, and is refused materialisation rather
-than minting a factor of infinity.
+than minting a factor of infinity. Materialisation reads the figure from the footprint's
+document (services/pact_figures), so what is refused is the document such an import
+stored, its per-unit figure infinite as a double, whatever the listed column holds.
 """
 import json
 import math
@@ -140,10 +142,26 @@ def test_a_footprint_already_held_at_infinity_is_listed_with_the_figure_null(sha
         assert len(warned) == 1 and "null" in warned[0]["message"], view
 
 
-def test_a_footprint_already_held_at_infinity_is_not_materialised(shared):
+def _stored_before_the_refusal(client, path, hdr, pcf):
+    """A footprint as an import before the refusal stored it: the document verbatim, with
+    a figure a double cannot hold, and its per-unit figure stored as infinity."""
+    fid = _held_at_infinity(client, path, hdr)
+    _write(path, "UPDATE product_footprints SET document = ? WHERE id = ?",
+           json.dumps(_doc(pcf=pcf)), fid)
+    return fid
+
+
+# The factor is made from pcfExcludingBiogenicUptake over declaredUnitAmount: the cases
+# whose excluding figure a double cannot hold. pcfIncludingBiogenicUptake is not read.
+HELD_AT_INFINITY = [c for c in REFUSED if f"pcf.{EXCL}" in c[2]]
+
+
+@pytest.mark.parametrize("pcf", [c[1] for c in HELD_AT_INFINITY],
+                         ids=[c[0] for c in HELD_AT_INFINITY])
+def test_a_footprint_already_held_at_infinity_is_not_materialised(shared, pcf):
     client, path = shared
     org_id, hdr = _org(client, "Buyer")
-    fid = _held_at_infinity(client, path, hdr)
+    fid = _stored_before_the_refusal(client, path, hdr, pcf)
     preview = client.get(f"/pact/footprints/{fid}/materialisation", headers=hdr)
     assert preview.status_code == 200, preview.text[:300]
     assert preview.json()["can_materialise"] is False

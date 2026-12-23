@@ -167,7 +167,9 @@ def _derivations(run, by_scope, scope2_location, scope2_market, method_split,
 
     if total_methods:
         out.append(D.ratio(
-            "Primary-data share", "Supplier-specific + hybrid (kgCO2e)", primary_kg,
+            "Primary-data share",
+            "Supplier-specific + hybrid, a PACT footprint at its primaryDataShare (kgCO2e)",
+            primary_kg,
             "All methods (kgCO2e)", total_methods, unit="fraction",
             stated_value=primary_kg / total_methods,
             note="Reported as a percentage in method_split; shown here as the underlying "
@@ -220,6 +222,10 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     # named) without the run itself changing at all.
     method_split, by_cat_kg, scope_assumed = {}, {}, {}
     _pre_freeze = []          # lines from runs computed before the category freeze
+    # Primary data, line by line: a PACT footprint's line counts at its primaryDataShare,
+    # any other supplier-specific or hybrid line whole (services/pact_quality).
+    from ..services.pact_quality import primary_fraction
+    primary_kg = 0.0
 
     def _bucket(cat, kg, assumed):
         cat = cat or "?"
@@ -232,6 +238,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         d = parse_detail(details)
         m = d.get("method_type") or "average_data"
         method_split[m] = method_split.get(m, 0.0) + (line_co2e or 0.0)
+        primary_kg += (line_co2e or 0.0) * primary_fraction(d)
         # Surface activities whose scope was ASSUMED (unrecognised category -> Scope 3),
         # so a silent mis-scoping of purchased energy (Scope 2) or a fugitive source
         # (Scope 1) is visible to the report consumer.
@@ -252,7 +259,6 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
             _bucket(_live.get(aid), kg, assumed)
     by_cat = sorted(by_cat_kg.items())          # deterministic order, was SQL GROUP BY
     total_methods = sum(method_split.values())
-    primary_kg = method_split.get("supplier_specific", 0.0) + method_split.get("hybrid", 0.0)
 
     scope2_location = next((v for s, v in by_scope if s == "2"), 0.0) or 0.0
     scope2_market = db.query(func.sum(li.co2e))\
