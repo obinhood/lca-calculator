@@ -145,3 +145,186 @@ def test_the_bill_validator_is_reachable():
     import app.main as main_mod
     paths = {getattr(r, "path", "") for r in main_mod.app.routes}
     assert "/bills/validate" in paths
+
+
+# --- one database, many organisations: the hosted demo ----------------------------------
+#
+# Every visitor's workspace on the hosted demo lives in ONE database. The seed wrote its
+# certificates under fixed references, and (issuer, certificate_ref) is unique across the
+# whole database: the guard that stops one certificate being claimed twice. So every
+# organisation after the first answered 500, and kept half a seed: its activities, its
+# reporting periods and a first-pass run, without the hourly day, the Scope 3 screen or
+# the scoped run the reports read. Clicking again added another first-pass run each time.
+
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+_SEEDED = ("activities", "calculation_runs", "reporting_periods", "hourly_loads",
+           "granular_certificates", "scope3_category_declarations", "mapping_audit_events")
+
+
+@pytest.fixture(scope="module")
+def migrated_db(tmp_path_factory):
+    """A database built the way the container builds one: scripts.init_db (the migration
+    chain, then the demo factor catalogue) against a SQLite FILE."""
+    path = tmp_path_factory.mktemp("demo_seed") / "template.db"
+    run = subprocess.run([sys.executable, "-m", "scripts.init_db"], cwd=ROOT,
+                         env={**os.environ, "DATABASE_URL": f"sqlite:///{path}"},
+                         capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stderr[-3000:]
+    return path
+
+
+@contextmanager
+def _api_over(path):
+    """The API over the SQLite file at `path`, behind the engine the app builds
+    (database._make_engine, the sqlite branch's arguments) and SessionLocal's settings."""
+    from app.database import _make_engine
+    engine = _make_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+    Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def override():
+        s = Session()
+        try:
+            yield s
+        finally:
+            s.close()
+    saved = main_mod.app.dependency_overrides.get(main_mod.get_db)
+    main_mod.app.dependency_overrides[main_mod.get_db] = override
+    try:
+        # A 500 is the ANSWER under test here, so it is returned rather than re-raised.
+        yield TestClient(main_mod.app, raise_server_exceptions=False)
+    finally:
+        if saved is None:
+            main_mod.app.dependency_overrides.pop(main_mod.get_db, None)
+        else:
+            main_mod.app.dependency_overrides[main_mod.get_db] = saved
+        engine.dispose()
+
+
+@pytest.fixture
+def shared(migrated_db, tmp_path):
+    path = tmp_path / "shared.db"
+    shutil.copy(migrated_db, path)
+    with _api_over(path) as client:
+        yield client, path
+
+
+def _org(client, name):
+    made = client.post("/organisations", params={"name": name})
+    assert made.status_code == 200, made.text
+    return made.json()["id"], {"X-API-Key": made.json()["api_key"]}
+
+
+def _sql(path, query, *args):
+    with closing(sqlite3.connect(path)) as c:
+        return c.execute(query, args).fetchall()
+
+
+def _rows_of(path, org_id):
+    out = {t: _sql(path, f'SELECT COUNT(*) FROM "{t}" WHERE organisation_id = ?',
+                   org_id)[0][0] for t in _SEEDED}
+    out["emission_line_items"] = _sql(
+        path, "SELECT COUNT(*) FROM emission_line_items WHERE run_id IN "
+              "(SELECT id FROM calculation_runs WHERE organisation_id = ?)", org_id)[0][0]
+    return out
+
+
+_CLOCK = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+00:00")
+
+
+def _anon(value, name):
+    """`value` with ONE organisation's identity taken out (the ids the database chose,
+    a run's number quoted in text, its name, its certificate references, the clock), so
+    two organisations compare."""
+    if isinstance(value, dict):
+        return {k: ("<id>" if (k == "id" or k.endswith("_id")) and isinstance(v, int)
+                    else "<at>" if k.endswith("_at") and isinstance(v, str)
+                    else _anon(v, name)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_anon(v, name) for v in value]
+    if isinstance(value, str):
+        value = re.sub(r"DEMO-ORG\d+-", "DEMO-ORG<n>-", value.replace(name, "<org>"))
+        return _CLOCK.sub("<now>", re.sub(r"\brun #\d+", "run #<id>", value))
+    return value
+
+
+def _state(client, path, org_id, name, hdr, answer):
+    """Everything the seed promises one organisation: its answer, its runs, the
+    reports it says now have data, and the rows behind them."""
+    body = answer.json()
+    fy = body["also_seeded"]["reporting_period"]["id"]
+    runs = client.get("/runs", headers=hdr).json()["runs"]
+    got = {
+        "answer": body,
+        "runs": [dict(r, scoped_to_the_seeded_year=r["reporting_period_id"] == fy)
+                 for r in runs],
+        "summary": client.get("/results/summary", headers=hdr,
+                              params={"run_id": body["run_id"]}).json(),
+        "hourly": client.get("/reports/hourly_scope2", headers=hdr,
+                             params={"reporting_period_id": fy}).json(),
+        "secr": client.get("/reports/secr", headers=hdr).json(),
+        "scope3": client.get("/reports/scope3_inventory", headers=hdr).json(),
+        "rows": _rows_of(path, org_id),
+    }
+    return _anon(got, name)
+
+
+def test_every_organisation_in_one_database_gets_the_whole_sample(shared):
+    client, path = shared
+    orgs = [(name, *_org(client, name)) for name in ("Alpha", "Bravo", "Charlie")]
+    answers = [client.post("/demo/seed", headers=hdr) for _n, _i, hdr in orgs]
+    assert [a.status_code for a in answers] == [200, 200, 200], [a.text[:300] for a in answers]
+
+    states = [_state(client, path, org_id, name, hdr, a)
+              for (name, org_id, hdr), a in zip(orgs, answers)]
+    first = states[0]
+    # The first is the promised sample, not merely the same as the others.
+    assert {k: v for k, v in first["rows"].items() if k != "emission_line_items"} == {
+        "activities": len(main_mod._DEMO_ACTIVITIES), "calculation_runs": 2,
+        "reporting_periods": 2, "hourly_loads": 24, "granular_certificates": 11,
+        "scope3_category_declarations": 15,
+        "mapping_audit_events": len(main_mod._DEMO_ACTIVITIES)}
+    assert first["rows"]["emission_line_items"] > 0
+    assert first["answer"]["also_seeded"]["hourly_scope2"] == {
+        "seeded": True, "hours": 24, "certificate_kwh": 624.0, "load_kwh": 1614.0}
+    assert [r["scoped_to_the_seeded_year"] for r in first["runs"]] == [True, False]
+    assert first["hourly"]["available"] is True
+    assert (first["hourly"]["cfe"]["total_load_kwh"],
+            first["hourly"]["cfe"]["matched_kwh"]) == (1614.0, 612.0)
+    assert first["summary"]["total_co2e"] == first["answer"]["total_co2e_kg"] > 0
+    for later in states[1:]:
+        assert later == first
+
+    # Each organisation holds its own certificates: none is shared, none is missing.
+    held = {org_id: sorted(ref for (ref,) in _sql(
+        path, "SELECT certificate_ref FROM granular_certificates WHERE organisation_id = ?",
+        org_id)) for _n, org_id, _h in orgs}
+    assert all(len(refs) == 11 for refs in held.values())
+    assert len(set().union(*held.values())) == 33
+
+
+def test_a_second_click_for_the_same_organisation_doubles_nothing(shared):
+    client, path = shared
+    assert client.post("/demo/seed", headers=_org(client, "Alpha")[1]).status_code == 200
+    org_id, hdr = _org(client, "Bravo")
+    assert client.post("/demo/seed", headers=hdr).status_code == 200
+    again = client.post("/demo/seed", headers=hdr)
+    assert again.status_code == 200, again.text
+    assert (again.json()["seeded_activities"], again.json()["already_had_activities"]) \
+        == (0, True)
+    rows = _rows_of(path, org_id)
+    # Two more runs (the first pass and the scoped run), as the contract has always said;
+    # every other seeded row exactly once.
+    assert {k: v for k, v in rows.items() if k != "emission_line_items"} == {
+        "activities": len(main_mod._DEMO_ACTIVITIES), "calculation_runs": 4,
+        "reporting_periods": 2, "hourly_loads": 24, "granular_certificates": 11,
+        "scope3_category_declarations": 15,
+        "mapping_audit_events": len(main_mod._DEMO_ACTIVITIES)}

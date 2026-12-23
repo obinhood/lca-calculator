@@ -12,6 +12,13 @@ a worse advert than no demo.
 
 Everything here is idempotent and additive: it never touches a run, and re-seeding an org
 that already has this data does nothing.
+
+ONE DATABASE, MANY ORGANISATIONS. The hosted demo keeps every visitor's workspace in one
+database, so nothing the seed writes may assume it is the first to write there. The
+sample certificates' references were the same for everyone, and (issuer,
+certificate_ref) is unique across the database, so every organisation after the first was
+refused with a 500 and kept half a seed. They are now each organisation's own
+(`demo_certificate_ref`).
 """
 from typing import Optional
 
@@ -24,6 +31,7 @@ from ..models import (
 
 DEMO_YEAR = 2025
 DEMO_REGION = "GB"
+DEMO_ISSUER = "EnergyTag (demo)"
 
 # A representative winter day. 24 hours of load with a solar-shaped certificate supply,
 # which is the shape that makes the point: annual matching would call this 100% clean,
@@ -45,6 +53,18 @@ _RESIDUAL = 0.31
 
 def _hour(h: int) -> str:
     return f"{DEMO_YEAR}-06-15T{h:02d}:00:00"
+
+
+def demo_certificate_ref(organisation_id: int, hour: int) -> str:
+    """The reference of the sample certificate for `hour`: this organisation's own.
+
+    (issuer, certificate_ref) is unique across the whole database, because a certificate
+    is a real-world instrument and two holders of one count it twice. Keyed by the
+    organisation, the sample's references differ between organisations and are the same
+    on every seeding of one, so that guard still refuses the day's certificates to an
+    organisation that already holds them.
+    """
+    return f"DEMO-ORG{organisation_id}-GC-{hour:02d}"
 
 
 def ensure_period(db: Session, organisation_id: int) -> ReportingPeriod:
@@ -89,8 +109,8 @@ def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
         if kwh <= 0:
             continue
         db.add(GranularCertificate(
-            organisation_id=organisation_id, issuer="EnergyTag (demo)",
-            certificate_ref=f"DEMO-GC-{h:02d}",
+            organisation_id=organisation_id, issuer=DEMO_ISSUER,
+            certificate_ref=demo_certificate_ref(organisation_id, h),
             production_start=_hour(h), production_end=_hour(h + 1) if h < 23
             else f"{DEMO_YEAR}-06-16T00:00:00",
             kwh=float(kwh), technology="solar", grid_region=DEMO_REGION,
