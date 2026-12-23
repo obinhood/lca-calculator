@@ -17,13 +17,17 @@ run under the same evp-v9 stamp: both ship under a new PACK_VERSION.
 """
 import hashlib
 import json
+import re
 
 import pytest
 
+from app.models import CalculationRun
+from app.services.attribution import freeze_statement
 from app.services.attribution_crosswalk import gap_clauses
-from app.services.evidence_pack import PACK_VERSION
+from app.services.evidence_pack import PACK_VERSION, _identity_gap
 from tests.test_crosswalk_row_attribution import (
-    COA, UNSPSC, XW, _add, _hops, _rec, _refreeze_as_before, _statement, _table,
+    COA, UNSPSC, XW, _add, _hops, _rec, _refreeze_as_before, _statement, _strip_row_authors,
+    _table,
 )
 from tests.test_judgement_attribution import (  # noqa: F401  (client, env: fixtures)
     _gap, _own, _pack, _run, client, env,
@@ -129,8 +133,8 @@ def test_re_adding_only_the_shared_keys_rows_leaves_the_other_chain_unresolved(e
 
 CUT_STEPS = ("a new version of the table", "every account code the chains need",
              "at most 1 codes", "under a person's own credential",
-             "any chain pinned to the old version re-declared against it", "or unpinned",
-             "recompute")
+             "any chain pinned to the old version re-declared against the new version",
+             "or unpinned", "recompute")
 
 
 @pytest.mark.parametrize("re_declare", [True, False], ids=["every-step", "control"])
@@ -156,6 +160,73 @@ def test_every_step_of_the_cut_remedy_closes_a_pinned_chain(env, monkeypatch, re
     assert reasons == {env.act: [None]}
 
 
+# --- (d) what a recompute freezes: who added each row, up to the cap per hop -----------------
+#
+# Three remedies promised the next run "freezes who added each row", while the cut remedy
+# printed beside one of them said a run freezes no more than the cap per hop: followed
+# alone over a hop answered by more, the gap stayed OPEN. A fourth, for a run with no
+# frozen statement, promised it "freezes who made each judgement". Each claim states the
+# cap, and the cap it states is the one the run applies (1 here).
+
+def _impersonal_and_cut(e):
+    xw = _table(e, "fy25")
+    _add(e, e.admin, xw, ("6100", "U1"))                          # the shared key's row
+    _add(e, e.person, xw, ("6100", "U2"))                         # a person's
+    _declare(e, e.person, e.act, "6100", "fy25")
+    return _run(e)
+
+
+def _frozen_before_row_authors(e):
+    """Its statement frozen over lines that predate row authors."""
+    _add(e, e.person, _table(e, "fy25"), ("6100", "U1"), ("6100", "U2"))
+    _declare(e, e.person, e.act, "6100")
+    run_id = _run(e)
+    _strip_row_authors(e, run_id)
+    s = e.Session()
+    run = s.get(CalculationRun, run_id)
+    run.attribution_statement = json.dumps(freeze_statement(s, run, "2026-12-22T00:00:00"))
+    s.commit(); s.close()
+    return run_id
+
+
+def _not_measured(e):
+    """An attr-v3 statement over the shared key's own-table rows."""
+    _add(e, e.admin, _table(e, "fy25"), ("6100", "U1"), ("6100", "U2"))
+    _declare(e, e.person, e.act, "6100")
+    run_id = _run(e)
+    _refreeze_as_before(e, run_id)
+    return run_id
+
+
+def _no_statement(e):
+    """A run computed before the judgements it rests on were frozen onto it."""
+    _add(e, e.person, _table(e, "fy25"), ("6100", "U1"), ("6100", "U2"))
+    _declare(e, e.person, e.act, "6100")
+    run_id = _run(e)
+    s = e.Session()
+    s.get(CalculationRun, run_id).attribution_statement = None
+    s.commit(); s.close()
+    return run_id
+
+
+@pytest.mark.parametrize("make", [_impersonal_and_cut, _frozen_before_row_authors,
+                                  _not_measured, _no_statement],
+                         ids=["impersonal", "before", "not-measured", "no-statement"])
+def test_each_remedy_that_says_a_recompute_freezes_who_added_each_row_states_the_cap(
+        env, monkeypatch, make):
+    from app.services import attribution_crosswalk
+    monkeypatch.setattr(attribution_crosswalk, "MAX_FROZEN_ROWS_PER_HOP", 1)
+    remedy = _gap(_pack(env, make(env)))["what_would_close_it"]
+    claims = re.findall(r"freezes who (?:added|made) each[^.]*\.", remedy)
+    assert len(claims) == 1, remedy
+    assert [c for c in claims if not re.search(r"up to 1 per hop\)?\.$", c)] == [], remedy
+    # What the claim says is what a recompute does: of the two rows answering the hop, it
+    # freezes who added one, the cap, and says it cut the other.
+    hop, = _hops(env, _run(env), env.act)
+    assert (len(hop["answering_rows"]), hop["cardinality"], hop["answering_rows_cut"]) == (
+        1, 2, True)
+
+
 # --- the pack's stamp ------------------------------------------------------------------------
 
 def test_a_statement_frozen_before_rows_were_counted_reads_not_measured_under_a_new_stamp(
@@ -174,11 +245,12 @@ def test_a_statement_frozen_before_rows_were_counted_reads_not_measured_under_a_
     assert PACK_VERSION != "evp-v9"
 
 
-# The words gap_clauses gives fixed records, under the PACK_VERSION that ships them. They
-# are inside the content_hash of an unchanged run, so a change to them is a new stamp and a
-# new line here, never an edit to this one.
+# The words gap_clauses gives fixed records, and the remedy for a run with no frozen
+# statement, under the PACK_VERSION that ships them. They are inside the content_hash of an
+# unchanged run, so a change to them is a new stamp and a new line here, never an edit to
+# the line of a stamp that has shipped.
 _CLAUSES_BY_PACK_VERSION = {
-    "evp-v10": "c09dac043394c64350296c09bc7b492f579cf04a2cea941663a4f747cb5f0559",
+    "evp-v10": "0453ab3ad9f5422a05e57c14da50a1cb72b1186c5bd12674f648750c810f7768",
 }
 
 
@@ -192,6 +264,7 @@ def test_the_crosswalk_clauses_of_the_gap_change_only_with_the_pack_version():
                                        rows_beyond_the_frozen_cap=1,
                                        rows_without_a_frozen_author_why="w")]}, None),
         gap_clauses({"by_record": []}, {"record": XW, "hops": 1, "rows": 2, "why": "nm"}),
+        _identity_gap(None)["what_would_close_it"],
     ]
     digest = hashlib.sha256(json.dumps(rendered, sort_keys=True).encode()).hexdigest()
     assert _CLAUSES_BY_PACK_VERSION.get(PACK_VERSION) == digest, (PACK_VERSION, rendered)

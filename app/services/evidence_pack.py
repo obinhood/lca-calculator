@@ -63,7 +63,10 @@ from ..models import (
 # rest on the organisation's own crosswalk rows (#149 changed that under evp-v9); and its
 # remedies for rows naming no person, and for a hop cut at the frozen cap, name every step
 # that closes them: a new version holding every row the chains need, added by a person,
-# chains pinned to the old version re-declared, and a recompute.
+# chains pinned to the old version re-declared against the new one, and a recompute; and
+# each remedy saying a recompute freezes who added each crosswalk row, or who made each
+# judgement, states the per-hop cap (attribution_crosswalk.MAX_FROZEN_ROWS_PER_HOP) that
+# the run applies to crosswalk rows.
 # The stamp is inside content_hash, so the hash of every unchanged run moves once, here.
 # Old packs keep evp-v9.
 PACK_VERSION = "evp-v10"
@@ -754,15 +757,18 @@ def _identity_gap(attribution: Optional[dict],
     own lines show a hop the organisation's table answered: `crosswalk_not_measured` then
     says so, and the gap cannot read CLOSED or NOT APPLICABLE over rows nobody counted.
     """
-    from .attribution_crosswalk import gap_clauses, without_frozen_author
+    from .attribution_crosswalk import (
+        MAX_FROZEN_ROWS_PER_HOP, gap_clauses, without_frozen_author,
+    )
     item = "Reviewer identity"
     expected_by = "ISSA 5000 / ISAE 3410 — who made each judgement"
     why_not = _attribution_unusable(attribution)
     if why_not:
         return {"item": item, "expected_by": expected_by,
                 "why_absent": f"NOT MEASURED for this run: {why_not}.",
-                "what_would_close_it": "Recompute the run, which freezes who made each "
-                                       "judgement it rests on."}
+                "what_would_close_it": f"Recompute the run, which freezes who made each "
+                                       f"judgement it rests on (crosswalk rows: up to "
+                                       f"{MAX_FROZEN_ROWS_PER_HOP} per hop)."}
     total = attribution["judgements"]
     named = attribution["by_a_named_person"]
     impersonal = attribution["by_an_impersonal_credential"]
