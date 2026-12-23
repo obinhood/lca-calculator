@@ -1,4 +1,5 @@
-"""The automatic mapping pass, and the one way it writes: compare-and-set.
+"""The automatic mapping pass, the one way it writes (compare-and-set), and the lock a
+person's decision on a line takes.
 
 An upload's pass is org-wide by design: it proposes a factor for every unmapped and
 needs_review activity of the organisation, not only the file's own, so a better catalogue
@@ -56,6 +57,10 @@ _NAMED = 20
 def read_state(activity: ActivityRecord) -> dict:
     """The columns a write compares, as `activity` holds them."""
     return {c: getattr(activity, c) for c in READ_COLUMNS}
+
+
+def _postgresql(db: Session) -> bool:
+    return db.get_bind().dialect.name == "postgresql"
 
 
 @lru_cache(maxsize=None)
@@ -212,3 +217,25 @@ def skipped_note(ids: list) -> str:
             f"a supplier correction's release, or an erasure), or its supplier "
             f"withdrew the factor the pass proposed for it. GET /mappings/audit?"
             f"activity_id=<id> shows the mapping journal of each that still exists.")
+
+
+def read_to_decide(db: Session, organisation_id: int, ids) -> dict:
+    """The organisation's activities among `ids` ({id: activity}), read under the lock
+    their write takes, held to the commit: for a person's approval, override or PACT bind.
+
+    Each read the line and then wrote it unconditionally, so an upload whose pass bound the
+    line in between was written over: two transitions out of one state in the journal, and
+    an approval keeping the pass's basis and confidence on the suggestion it bound. Read
+    under the lock, the decision is on the line as it is, and a pass writing it meanwhile
+    waits for the decision and then finds the line decided (its compare-and-set no longer
+    matches). PostgreSQL locks the rows, in id order, as the write would (FOR NO KEY
+    UPDATE). SQLite drops the clause and admits one writer: the lock there is
+    `lock_organisation`'s, a write that changes nothing."""
+    from ..database import lock_organisation
+    q = db.query(ActivityRecord).filter(
+        ActivityRecord.organisation_id == organisation_id,
+        ActivityRecord.id.in_(list(ids))).order_by(ActivityRecord.id).populate_existing()
+    if _postgresql(db):
+        return {a.id: a for a in q.with_for_update(key_share=True)}
+    lock_organisation(db, organisation_id)
+    return {a.id: a for a in q}

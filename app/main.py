@@ -1500,8 +1500,12 @@ def list_review_queue(request: Request, limit: Optional[int] = None,
                         headers=next_link_headers(request, page))
 
 
-def _get_own_activity(db: Session, org: Organisation, activity_id: int) -> ActivityRecord:
-    a = db.get(ActivityRecord, activity_id)
+def _get_own_activity(db: Session, org: Organisation, activity_id: int,
+                      to_decide: bool = False) -> ActivityRecord:
+    # to_decide: read under the lock the decision's write takes (mapping_pass.read_to_decide)
+    from .services.mapping_pass import read_to_decide
+    a = (read_to_decide(db, org.id, [activity_id]).get(activity_id) if to_decide
+         else db.get(ActivityRecord, activity_id))
     if a is None or a.organisation_id != org.id:
         raise HTTPException(status_code=404, detail="activity not found for this organisation")
     return a
@@ -1553,7 +1557,7 @@ def approve_mapping(activity_id: int,
     the gap `mapping_audit` used to declare.
     """
     org = principal.org
-    a = _get_own_activity(db, org, activity_id)
+    a = _get_own_activity(db, org, activity_id, to_decide=True)
     if a.mapping_status != "needs_review":
         raise HTTPException(status_code=400, detail="activity is not awaiting review")
     if a.suggested_factor_id is None:        # in the queue, with nothing to approve
@@ -1580,7 +1584,7 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
                      db: Session = Depends(get_db)):
     """Bind a factor by hand. The reviewer decision the override log exists for."""
     org = principal.org
-    a = _get_own_activity(db, org, activity_id)
+    a = _get_own_activity(db, org, activity_id, to_decide=True)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
     from .services.pact_withdrawal import WITHDRAWN_BASES

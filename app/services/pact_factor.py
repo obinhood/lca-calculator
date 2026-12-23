@@ -272,8 +272,6 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     a fuzzy match would put someone else's footprint on their line and there would
     be nothing in the result to reveal it.
     """
-    from ..models import ActivityRecord
-
     from ..models import factor_visible_to
     factor = db.query(EmissionFactor).filter(
         EmissionFactor.id == factor_id,
@@ -290,12 +288,15 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     # ALL OR NOTHING: every activity is checked before any is bound. The buyer named
     # these purchases as this supplier's product; binding some leaves that decision half
     # made under a 200, and each binding is a reviewer decision the evidence pack counts.
+    # Read under the lock the binding's write takes, so an automatic pass binding one of
+    # them meanwhile waits for this decision, and the journal starts each from where the
+    # line is (services/mapping_pass.read_to_decide).
+    from .mapping_pass import read_to_decide
     from .units import convert, UnitConversionError
+    held = read_to_decide(db, organisation_id, activity_ids)
     chosen, skipped = [], []
     for aid in activity_ids:
-        a = db.query(ActivityRecord).filter(
-            ActivityRecord.id == aid,
-            ActivityRecord.organisation_id == organisation_id).first()
+        a = held.get(aid)
         if a is None:
             skipped.append({"activity_id": aid, "reason": "not found for this organisation"})
             continue
