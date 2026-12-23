@@ -9,7 +9,6 @@ mid-pass; and on PostgreSQL, the order rows are locked in, by the pass, by a per
 a hard delete. Same harness: the real app, on a file database the migrations built, behind
 the engine the app builds. Where a case has a control, it differs in the cause alone.
 """
-import re
 import sys
 import threading
 from contextlib import contextmanager
@@ -68,6 +67,21 @@ def _race(live, monkeypatch, kind):
     return body, [sid]
 
 
+# The note, whole: a claim it must not make fails the test however it is worded.
+_NOTE_ONE = ("1 row was left as it is by this upload's mapping pass and is not counted in "
+             "`mapping`: activity {first}. After the pass read it, another writer changed or "
+             "erased it (another mapping pass, a person's decision, a supplier correction's "
+             "release, or an erasure), or its supplier withdrew the factor the pass proposed "
+             "for it. GET /mappings/audit?activity_id={first} shows its mapping journal while "
+             "it exists.")
+_NOTE_MANY = ("{n} rows were left as they are by this upload's mapping pass and are not "
+              "counted in `mapping`: activities {named}. After the pass read them, another "
+              "writer changed or erased each (another mapping pass, a person's decision, a "
+              "supplier correction's release, or an erasure), or its supplier withdrew the "
+              "factor the pass proposed for it. GET /mappings/audit?activity_id=<id> shows the "
+              "mapping journal of each that still exists.")
+
+
 @pytest.mark.parametrize("kind", ["another_upload", "a_released_persons_binding",
                                   "a_hard_delete"])
 def test_the_upload_names_the_rows_its_pass_left_alone_and_claims_nothing_untrue(
@@ -75,19 +89,15 @@ def test_the_upload_names_the_rows_its_pass_left_alone_and_claims_nothing_untrue
     """The note promised that a row left alone is proposed again by the next upload's pass,
     and that whoever changed it journalled it. A person's binding the release put back in
     the queue waits for a person; a hard delete takes the row's journal with it. The note
-    now names the rows, so each can be looked up, and says only what holds for every one."""
+    now names the rows, so each can be looked up, and says only what holds for every one.
+    Pinned whole: a ban on phrases let the same promise through in other words."""
+    from app.services.mapping_pass import skipped_note
     body, ids = _race(live, monkeypatch, kind)
-    notes = _skip_notes(body)
-    assert len(notes) == 1, body
-    note, n = notes[0], len(ids)
-    assert note.startswith(f"{n} row{'s were' if n > 1 else ' was'} "), note
-    named = re.search(r"\bactivit(?:y|ies) (\d+(?:, \d+)*)", note)
-    assert named and [int(i) for i in named.group(1).split(", ")] == ids, (ids, note)
-    for untrue in ("proposed again", "journalled it", "journaled it"):
-        assert untrue not in note, note
-    assert "  " not in note, note
-    if n == 1:
-        assert " each " not in note and " they " not in note.lower(), note
+    assert _skip_notes(body) == [
+        _NOTE_ONE.format(first=ids[0]) if len(ids) == 1 else
+        _NOTE_MANY.format(n=len(ids), named=", ".join(str(i) for i in ids))], (ids, body)
+    assert skipped_note(list(range(1, 23))) == _NOTE_MANY.format(n=22, named=(
+        "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, and 2 more"))
 
 
 # --- a binding the pass made, released, with nothing as good to replace it ----------------
