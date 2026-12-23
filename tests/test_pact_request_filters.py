@@ -138,6 +138,15 @@ MALFORMED = [
     ({"validOn": "2026-06-01 00:00:00Z"}, "data.validOn"),      # not the T form compared
     ({"validAfter": ["2027-01-01T00:00:00Z"]}, "data.validAfter"),
     ({"validBefore": {"x": 1}}, "data.validBefore"),
+    # A zone offset's hours run to 23 and its minutes to 59; it is +hh:mm, with the colon,
+    # as the extended format is. A fraction has a digit; nothing follows the zone; and the
+    # digits are ASCII, which `_lte` compares as text ('２' sorts after every '0'-'9').
+    ({"validOn": "2027-01-01T00:00:00+24:00"}, "data.validOn"),
+    ({"validOn": "2027-01-01T00:00:00+02:60"}, "data.validOn"),
+    ({"validOn": "2027-01-01T00:00:00+0200"}, "data.validOn"),
+    ({"validOn": "2027-01-01T00:00:00.Z"}, "data.validOn"),
+    ({"validOn": "2027-01-01T00:00:00Z "}, "data.validOn"),
+    ({"validOn": "２０２７-01-01T00:00:00Z"}, "data.validOn"),
 ]
 
 
@@ -157,6 +166,8 @@ WELL_FORMED = [
     # on it, as start <= validOn <= end. Compared as written, 't' sorted after 'T'.
     ({"validOn": "2027-01-01t00:00:00z"}, ALL),
     ({"validOn": "2026-06-01T02:00:00+02:00"}, ALL),
+    ({"validOn": "2026-06-01T23:59:00+23:59"}, ALL),        # the widest offsets there are
+    ({"validOn": "2026-06-01T00:00:00-23:59"}, ALL),
     ({"validOn": "2028-06-01T00:00:00Z"}, set()),           # applied, not dropped
     ({"validAfter": "2025-12-31T00:00:00Z", "validBefore": "2027-06-01T00:00:00Z"}, ALL),
     ({"companyId": [ACME], "geography": ["de"],
