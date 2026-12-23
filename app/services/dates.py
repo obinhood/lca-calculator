@@ -104,10 +104,17 @@ def instant_utc(value) -> Optional[datetime]:
 
 
 def require_instant(value, name: str) -> datetime:
-    """A caller's instant as an aware UTC datetime, or DateRefused naming `name`."""
-    dt = instant_utc(value)
-    if dt is None:
+    """A caller's instant as an aware UTC datetime, or DateRefused naming `name` and why:
+    text that is not an instant, or an instant that cannot be moved to UTC because, in
+    UTC, it lies past an end of the range a datetime holds."""
+    from .calc import parse_instant
+    if (parse_instant(value) if isinstance(value, str) else None) is None:
         raise DateRefused(
             f"{name} must be an ISO 8601 date or date-time, such as 2026-12-23 or "
             f"2026-12-23T09:30:00+01:00, not {value!r}")
+    dt = instant_utc(value)
+    if dt is None:
+        raise DateRefused(
+            f"{name} {value!r} is an instant outside the range that can be compared: in "
+            f"UTC it falls before 0001-01-01T00:00:00Z or after 9999-12-31T23:59:59Z")
     return dt

@@ -115,6 +115,23 @@ def test_a_time_that_is_not_an_instant_is_refused(env, at):
     assert "at must be an ISO 8601 date or date-time" in r.json()["detail"]
 
 
+@pytest.mark.parametrize("at", ["9999-12-31T23:59:59-12:00", "0001-01-01T00:00:00+14:00"])
+def test_an_instant_that_cannot_be_placed_in_utc_is_refused_for_that_reason(env, at):
+    """Both are ISO 8601 instants (calc.parse_instant reads them), but each is past the end
+    of the range a UTC datetime holds (years 0001 to 9999 in UTC), so it cannot be compared
+    as a moment. It was refused as 'must be an ISO 8601 date or date-time', which it is.
+    Refused, saying why. The E1-7 cutoff is read by the same rule."""
+    r = _as_at(env, at)
+    assert r.status_code == 400, r.text
+    detail = r.json()["detail"]
+    assert "outside the range" in detail and "must be an ISO 8601" not in detail, detail
+    run = env.c.post("/calculate/run", headers=env.h).json()["run"]["id"]
+    r = env.c.get("/reports/esrs_e1", headers=env.h, params={
+        "run_id": run, "net_revenue_millions": 10, "revenue_period_days": 365,
+        "credits_as_of": at})
+    assert r.status_code == 400 and "outside the range" in r.json()["detail"], r.text
+
+
 def test_a_decision_whose_time_cannot_be_read_leaves_the_binding_unknown(env):
     """A later override journalled with an unreadable time may or may not have been made
     by the moment asked about, so the binding then cannot be stated. As text, 'garbage'
