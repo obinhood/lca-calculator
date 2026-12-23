@@ -1101,7 +1101,7 @@ async def upload_activities(file: UploadFile = File(...),
     # needs_review rows are RE-proposed so a later, better catalog entry (e.g. a
     # new exact factor) upgrades or refreshes stale suggestions.
     statuses = {"auto": 0, "needs_review": 0, "unmapped": 0}
-    from .services.pact_factor import reproposable
+    from .services.pact_withdrawal import reproposable
     try:
         for a in db.query(ActivityRecord).filter(
                 ActivityRecord.organisation_id == org.id,
@@ -1196,7 +1196,7 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
             for (d, cat, sub, desc, qty, unit, geo) in _DEMO_ACTIVITIES]
         db.add_all(recs); db.commit()
         seeded = len(recs)
-        from .services.pact_factor import reproposable
+        from .services.pact_withdrawal import reproposable
         try:
             for a in db.query(ActivityRecord).filter(
                     ActivityRecord.organisation_id == org.id,
@@ -1214,7 +1214,7 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
     # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
     # all refuse, which is a worse advert than no demo at all.
     from .services.demo_seed import seed_all
-    from .services.pact_factor import release_withdrawn_bindings
+    from .services.pact_withdrawal import release_withdrawn_bindings
     release_withdrawn_bindings(db, org.id)      # as POST /calculate/run: before it computes
     # Screen-then-compute, which is the realistic workflow: a first pass shows which
     # Scope 3 categories actually carry lines, the screen is declared against that, and
@@ -1497,7 +1497,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
         raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
     # A line still resting on a PACT figure its supplier has withdrawn goes to review
     # before the run counts it. Uncommitted: it commits with the run, or not at all.
-    from .services.pact_factor import release_withdrawn_bindings
+    from .services.pact_withdrawal import release_withdrawn_bindings
     release_withdrawn_bindings(db, org.id)
     try:
         run = compute_co2e(db, org.id, gwp_set=gwp_set, reporting_period_id=reporting_period_id,

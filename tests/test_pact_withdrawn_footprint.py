@@ -397,7 +397,8 @@ def test_a_released_line_is_not_priced_by_a_factor_already_loaded_in_the_session
     session would still hand the engine the withdrawn factor object."""
     from app.models import EmissionFactor
     from app.services.calc import compute_co2e
-    from app.services.pact_factor import materialise, release_withdrawn_bindings
+    from app.services.pact_factor import materialise
+    from app.services.pact_withdrawal import release_withdrawn_bindings
     from app.services.pact_store import import_footprint
     org = Organisation(name="Session"); db.add(org); db.commit()
     a_doc = _doc()

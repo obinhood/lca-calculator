@@ -145,7 +145,7 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
     release of bindings resting on a footprint now withdrawn, then the look for partners
     to notify, each over what is committed NOW.
 
-    The release (`pact_factor.release_withdrawn_bindings`) covers the whole tenant, so it
+    The release (`pact_withdrawal.release_withdrawn_bindings`) covers the whole tenant, so it
     also catches a binding that committed after an earlier import's own look; every run
     looks again before it computes, which is the guarantee.
 
@@ -160,7 +160,7 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
     again.
     """
     from . import pact_holdings as _H
-    from .pact_factor import release_withdrawn_bindings
+    from .pact_withdrawal import release_withdrawn_bindings
     try:
         row = db.get(ProductFootprint, row_id)
         res = _supersede(db, organisation_id, row)
