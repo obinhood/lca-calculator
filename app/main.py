@@ -39,6 +39,7 @@ from .services.resolver import auto_map_activity
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
+from .services.pact_validity import LIST_FOOTPRINTS_CONTRACT
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
 )
@@ -4067,19 +4068,14 @@ def pact_openid_configuration(request: Request):
                          "token_endpoint_auth_methods_supported": ["client_secret_basic"]})
 
 
-@app.get("/3/footprints")
+@app.get("/3/footprints", description=LIST_FOOTPRINTS_CONTRACT)
 def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                          db: Session = Depends(get_db)):
-    """ListFootprints. Array filters arrive as REPEATED query keys.
-
-    Filtering is OR within a criterion and AND between criteria, with values
-    compared case-insensitively. Deprecated footprints are included unless
-    status=Active is explicitly requested. A repeated `status` matches ANY of its
-    values, each of which must be Active or Deprecated.
-    """
+    """ListFootprints (section 5.6.3); partners read LIST_FOOTPRINTS_CONTRACT."""
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token, served_document,
     )
+    from .services.pact_validity import query_date_filters
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
         return JSONResponse(error(auth["code"], auth["message"]), status_code=401)
@@ -4104,14 +4100,17 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                                   "the OData $filter syntax was deprecated in v3; use "
                                   "the discrete query parameters"),
                             status_code=400)
+    try:
+        dates = query_date_filters(q)
+    except ValueError as exc:
+        return JSONResponse(error("BadRequest", str(exc)), status_code=400)
 
     page = list_footprints(
         db, auth["organisation_id"], limit=limit, offset=offset,
         product_ids=q.getlist("productId"), company_ids=q.getlist("companyId"),
         geographies=q.getlist("geography"),
         classifications=q.getlist("classification"),
-        status=statuses or None, valid_on=q.get("validOn"),
-        valid_after=q.get("validAfter"), valid_before=q.get("validBefore"))
+        status=statuses or None, **dates)
 
     headers = {}
     if page["has_more"]:
@@ -4187,11 +4186,12 @@ def pact_events(request: Request, db: Session = Depends(get_db),
       Error object `{code, message}`.
     * A `RequestCreatedEvent`'s filters are checked as section 5.8.1 types them before
       anything is queued: `productId`, `companyId`, `geography` and `classification` are
-      arrays of strings; `validOn`, `validAfter` and `validBefore` date-times in ISO 8601
-      extended format to the second (`2027-01-01T00:00:00Z`); `status` the string
-      `Active` or `Deprecated`, in any case — a non-empty array of those is accepted too,
-      and matches either. A filter that is absent or null filters nothing. Any other value
-      is answered `400` `BadRequest` naming the field, and nothing is queued.
+      arrays of strings; `validOn`, `validAfter` and `validBefore` date-times with their
+      zone (`2027-01-01T00:00:00Z`), matched as `GET /3/footprints` matches them; `status`
+      the string `Active` or `Deprecated`, in any case — a non-empty array of those is
+      accepted too, and matches either. A filter that is absent or null filters nothing.
+      Any other value, `""` too, or a filter named twice, is `400` `BadRequest` naming the
+      field; nothing is queued.
     * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
       body is returned at all; a client that read the former `callback` description will
       find nothing, and must wait for the event instead.
@@ -4277,9 +4277,8 @@ def pact_events(request: Request, db: Session = Depends(get_db),
 
     Not yet verified against the official conformance tool.
     """
-    from .services.pact_host import (
-        EVENT_TYPES, error, is_cloudevents_media_type, resolve_token, validate_event,
-    )
+    from .services.pact_host import (EVENT_TYPES, error, event_object,
+                                     is_cloudevents_media_type, resolve_token, validate_event)
     from .services.pact_outbound import accept_request_created
     auth = resolve_token(db, request.headers.get("authorization"))
     if not auth["ok"]:
@@ -4291,7 +4290,7 @@ def pact_events(request: Request, db: Session = Depends(get_db),
                   "media type application/cloudevents+json"),
             status_code=400)
     try:
-        body = _json.loads(raw)
+        body = _json.loads(raw, object_pairs_hook=event_object)
     except ValueError:
         return JSONResponse(error("BadRequest", "event body is not valid JSON"),
                             status_code=400)
