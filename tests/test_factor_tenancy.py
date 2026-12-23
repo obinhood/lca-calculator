@@ -132,8 +132,11 @@ def test_resolver_will_not_auto_bind_another_tenants_factor(env):
     a = _org(db, "Alpha", "ka"); b = _org(db, "Beta", "kb")
     # Beta's private row is an EXACT match for Alpha's activity and outranks any
     # average-data factor on the resolver's own ordering (supplier_specific first).
-    secret = _factor(db, org_id=b.id, value=99.0, method="supplier_specific")
-    act = _activity(db, a.id)
+    # Natural gas, not electricity: a contractual factor never prices Scope 2 energy,
+    # and that rule would keep the row out whoever owned it.
+    secret = _factor(db, org_id=b.id, category="natural_gas", value=99.0,
+                     method="supplier_specific")
+    act = _activity(db, a.id, category="natural_gas")
 
     status = auto_map_activity(db, act)
     assert act.factor_id != secret.id, \
@@ -141,7 +144,7 @@ def test_resolver_will_not_auto_bind_another_tenants_factor(env):
     assert status == "unmapped" and act.factor_id is None
 
     # A platform factor still binds normally.
-    glob = _factor(db, value=0.17)
+    glob = _factor(db, category="natural_gas", value=0.17)
     auto_map_activity(db, act)
     assert act.factor_id == glob.id
 
@@ -149,10 +152,10 @@ def test_resolver_will_not_auto_bind_another_tenants_factor(env):
 def test_propose_mapping_defaults_to_platform_data_only(env):
     _, db = env
     b = _org(db, "Beta", "kb")
-    _factor(db, org_id=b.id, method="supplier_specific")
+    _factor(db, org_id=b.id, category="natural_gas", method="supplier_specific")
     # No org_id: a caller that cannot name a tenant must not be handed a tenant's row.
-    assert propose_mapping(db, "electricity", "", None, "GB") is None
-    assert propose_mapping(db, "electricity", "", None, "GB", org_id=b.id) is not None
+    assert propose_mapping(db, "natural_gas", "", None, "GB") is None
+    assert propose_mapping(db, "natural_gas", "", None, "GB", org_id=b.id) is not None
 
 
 # --- binding by id: the 404 must not distinguish "someone else's" from "no such row" -----

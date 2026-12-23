@@ -21,8 +21,9 @@ from app import main as main_mod
 from app.models import ActivityRecord, EmissionFactor, MappingAuditEvent
 from app.services import units
 from tests.test_automap_transitions import (  # noqa: F401  (live, migrated: fixtures)
-    X, Y, _add_factor, _correction, _id, _import, _materialised, _post, _queue, _row,
-    _skip_notes, _upload, _upload_response, _write_lock_free, live, migrated, parked)
+    NAMED, X, Y, _add_factor, _as_uploads_once_bound_footprints, _correction, _id, _import,
+    _materialised, _post, _queue, _row, _skip_notes, _upload, _upload_response,
+    _write_lock_free, live, migrated, parked)
 
 
 def _events(live, aid):
@@ -49,13 +50,13 @@ def _race(live, monkeypatch, kind):
         return body, sorted(_id(live, d) for d in ("X one", "X two"))
     if kind == "a_released_persons_binding":
         a, fa = _materialised(live, category="polymer")
-        _upload(live, "R", "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
-        aid = _id(live, "coarse PP purchase")
+        _upload(live, "R", NAMED)
+        aid = _id(live, "named PP purchase")
 
         def decided_then_withdrawn():
             assert _post(live, f"/mappings/{aid}/approve").status_code == 200
             assert _import(live, _correction(a))["bindings_released"] == 1
-        with parked(monkeypatch, "coarse PP purchase", decided_then_withdrawn):
+        with parked(monkeypatch, "named PP purchase", decided_then_withdrawn):
             body = _upload(live, "P", "2027-04-01,steel,,P purchase,5,kg,GB")
         return body, [aid]
     _upload(live, "S", "2025-01-01,steel,,old steel,5,kg,GB")
@@ -109,10 +110,12 @@ def test_a_released_automatic_binding_waits_in_the_queue_until_one_as_good_is_fo
     uploaded before the correction is materialised. The pass may bind the line again, as
     it bound it before; with nothing to bind it to, it demoted the line to `unmapped`, out
     of the review queue, and an industry average replaced the reason it was queued with a
-    suggestion. Until the pass can bind it, the line stays as released.
-    tests/test_automap_transitions.py pins the binding once the correction is there."""
+    suggestion. Until the pass can bind it, the line stays as released. The binding is one
+    an upload made before uploads stopped binding footprints (pact-numbers-02).
+    tests/test_automap_transitions.py pins the binding once a reference factor is there."""
     a, fa = _materialised(live, category="polymer")
-    _upload(live, "B", "2027-03-01,polymer,Acme Chemicals GmbH,the line,100,kg,DE")
+    with _as_uploads_once_bound_footprints():
+        _upload(live, "B", "2027-03-01,polymer,Acme Chemicals GmbH,the line,100,kg,DE")
     assert _row(live, "the line")["factor_id"] == fa
     assert _import(live, _correction(a))["bindings_released"] == 1
     if meanwhile == "an_industry_average_matches":
@@ -201,10 +204,11 @@ def test_a_persons_decision_reads_the_line_it_writes_over(live, monkeypatch, rac
     lock its write takes, so the upload waits for it, then finds the line decided.
     Control: the upload after the decision."""
     a, fa = _materialised(live, category="polymer")
-    _upload(live, "R", "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
-    aid, before = _id(live, "coarse PP purchase"), _row(live, "coarse PP purchase")
+    _upload(live, "R", NAMED)
+    aid, before = _id(live, "named PP purchase"), _row(live, "named PP purchase")
     assert (before["suggested"], before["status"]) == (fa, "needs_review")
-    _add_factor(live, "polymer", "GB", "kg", 1.5)       # the next pass binds the line to this
+    # An exact reference factor: the next pass binds the line to this.
+    _add_factor(live, "polymer", "GB", "kg", 1.5, "Acme Chemicals GmbH")
     line, meanwhile = "2027-04-01,steel,,P purchase,5,kg,GB", []
     if racing:
         fired = _while_deciding(monkeypatch, how, lambda: meanwhile.append(
@@ -220,7 +224,7 @@ def test_a_persons_decision_reads_the_line_it_writes_over(live, monkeypatch, rac
     events = _events(live, aid)
     assert [e[0] for e in events] == ["suggested", _ACTION[how]], events
     assert _a_chain(events), events
-    row = _row(live, "coarse PP purchase")
+    row = _row(live, "named PP purchase")
     assert (row["factor_id"], row["status"]) == (
         fa, "approved" if how == "approve" else "overridden"), row
     if how == "approve":                # the basis and confidence it was approved on

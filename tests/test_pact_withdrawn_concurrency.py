@@ -235,9 +235,9 @@ def _upload(live, line):
 def _a_person_binds(live, path):
     """Footprint A materialised, a line, and the call by which a person binds the line to
     A's factor: (A, A's factor, the line, the call, the journal action it writes)."""
-    if path == "approve":           # suggested while A is Active: the only polymer factor
+    if path == "approve":           # suggested while A is Active: the row names its supplier
         a, fa = _materialised(live, category="polymer")
-        aid = _upload(live, "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
+        aid = _upload(live, "2027-03-01,polymer,Acme Chemicals GmbH,named PP purchase,100,kg,GB")
         with live["Session"]() as db:
             assert db.get(ActivityRecord, aid).suggested_factor_id == fa
         return a, fa, aid, (lambda: _post(live, f"/mappings/{aid}/approve")), "approved"

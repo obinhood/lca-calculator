@@ -53,10 +53,12 @@ _METHOD_RELIABILITY = {
     "average_data": 3,
     "spend_based": 5,
 }
-# Resolver mapping basis -> technological representativeness.
+# Resolver mapping basis -> technological representativeness. A supplier footprint is
+# the supplier's own product.
 _BASIS_TECH = {
     "exact": 1, "exact_global": 2, "fuzzy_subcategory": 3,
     "category_geo": 4, "category_only": 5,
+    "supplier_footprint": 1,
 }
 
 _MISSING = 5  # conservative default for any indicator we cannot actually score

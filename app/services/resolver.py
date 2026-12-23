@@ -7,10 +7,11 @@ so a human can approve or override them (Gap 6) — a plausible-but-wrong factor
 silently bound is an audit finding waiting to happen.
 
 Selection is deterministic and vintage-aware: factors that have been superseded
-(their id appears in another factor's ``supersedes_id``) are never proposed, nor is a
-PACT factor whose supplier has superseded its footprint (``pact_factor.
-usable_factor_clause``), and ties are broken by newest year then newest id — never by
-insertion order.
+(their id appears in the ``supersedes_id`` of another row of the same owner) are never
+proposed, nor is a PACT factor whose supplier has superseded its footprint
+(``pact_factor.usable_factor_clause``), and ties are broken by newest year then newest
+id — never by insertion order. A tenant's PACT footprint is never bound automatically, and
+Scope 2 energy is never priced from a contractual factor (``resolver_rules``).
 """
 from sqlalchemy import case, or_, select
 from sqlalchemy.orm import Session
@@ -18,6 +19,7 @@ from rapidfuzz import process, fuzz
 from typing import Optional, Tuple
 from ..models import EmissionFactor, ActivityRecord, FactorGasMass, factor_visible_to
 from .pact_factor import usable_factor_clause
+from .resolver_rules import not_contractual, not_superseded, pact_only, supplier_footprints
 from .units import are_compatible
 
 # GHG Protocol Scope 3 calculation-method hierarchy (lower = preferred).
@@ -42,6 +44,9 @@ CONFIDENCE = {
     # geography (e.g. DEFRA flight factors): geography-agnostic by design,
     # so it binds automatically — unlike true geography fallbacks below.
     "exact_global": 0.95,
+    # The tenant's own supplier footprint, on a row naming that supplier: offered for
+    # review, never bound by a match (pact-numbers-02).
+    "supplier_footprint": 0.9,
     "category_geo": 0.8,
     "fuzzy_subcategory": 0.75,
     "vintage_fallback": 0.7,
@@ -66,8 +71,24 @@ def _has_gas_breakdown_clause():
                EmissionFactor.id.in_(select(FactorGasMass.factor_id)))
 
 
+def scope2_energy(category: Optional[str], declared_scope: Optional[str] = None) -> bool:
+    """Whether the activity is Scope 2 energy, priced location-based from the grid.
+
+    A declared scope decides. Otherwise the engine's own scope rule for the category
+    (calc.scope_of), the geo-sensitive grid categories above, or a category naming
+    electricity: the classification the run will make, read the same way."""
+    if declared_scope:
+        return declared_scope == "2"
+    from .calc import scope_of
+    from .energy_carrier import names_electricity
+    cat = (category or "").lower()
+    return (scope_of(None, cat)[0] == "2" or cat in GEO_SENSITIVE_CATEGORIES
+            or names_electricity(cat))
+
+
 def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
-                org_id: Optional[int] = None):
+                org_id: Optional[int] = None, *, contractual: bool = True,
+                footprints: bool = False):
     """Candidate factors: never superseded, visible to this tenant, deterministically ordered.
 
     `org_id` is the tenant the proposal is for. It gates visibility through
@@ -80,19 +101,25 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     supplier-specific beats average-data beats spend-based), then newest year,
     then newest id. Never insertion order.
 
+    `contractual=False` leaves out supplier-specific and hybrid factors: Scope 2 energy
+    is priced location-based from the grid (resolver_rules.not_contractual).
+    `footprints` selects the tenant's PACT factors instead of every other factor: the
+    tier ladder never offers one (resolver_rules.pact_only).
+
     A PACT supplier factor is a candidate only while its footprint is held and Active.
     Supersession of a PACT footprint never sets `supersedes_id` — the supplier's
     correction is a new footprint, not a catalogue row — so the first filter alone let an
     upload auto-bind, at basis exact, a figure its supplier had withdrawn.
     """
-    superseded_ids = db.query(EmissionFactor.supersedes_id)\
-        .filter(EmissionFactor.supersedes_id.isnot(None))
     method_rank = case(METHOD_RANK, value=EmissionFactor.method_type, else_=2)
     q = db.query(EmissionFactor)\
-        .filter(~EmissionFactor.id.in_(superseded_ids))\
+        .filter(not_superseded(org_id))\
         .filter(usable_factor_clause())\
         .filter(factor_visible_to(org_id))\
+        .filter(pact_only(footprints))\
         .order_by(method_rank.asc(), EmissionFactor.year.desc(), EmissionFactor.id.desc())
+    if not contractual:
+        q = q.filter(not_contractual())
     if gwp_set:
         # A factor's `gwp_set` describes the vintage baked into its AGGREGATE `value`.
         # A factor carrying per-gas masses is VINTAGE-FREE — the GWP set is applied to
@@ -127,13 +154,17 @@ def _norm_text(s: Optional[str]) -> str:
 
 
 def suggest_subcategory(db: Session, category: str, text: str,
-                        org_id: Optional[int] = None) -> Optional[str]:
+                        org_id: Optional[int] = None, candidates=None) -> Optional[str]:
     # Scoped too: the subcategory vocabulary is derived from factor rows, and an
     # unscoped DISTINCT would spell another tenant's supplier and product names
-    # back to this one even though no factor value is returned.
-    subs = [r[0] for r in db.query(EmissionFactor.subcategory)
+    # back to this one even though no factor value is returned. `candidates` is the
+    # proposal's own candidate query: a subcategory only rows it excludes would carry
+    # wins the fuzzy match and then finds no factor.
+    base = (candidates.order_by(None) if candidates is not None
+            else db.query(EmissionFactor).filter(factor_visible_to(org_id)))
+    subs = [r[0] for r in base.with_entities(EmissionFactor.subcategory)
             .filter(EmissionFactor.category == category)
-            .filter(factor_visible_to(org_id)).distinct().all()]
+            .distinct().all()]
     subs = [s for s in subs if s]
     if not subs:
         return None
@@ -183,12 +214,14 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
              description: Optional[str], geo: str, gwp_set: Optional[str],
              year: Optional[int],
              org_id: Optional[int] = None,
-             unit: Optional[str] = None) -> Optional[Tuple[EmissionFactor, str, float]]:
-    q = _base_query(db, gwp_set, year, org_id)
+             unit: Optional[str] = None, *,
+             scope2: bool = False) -> Optional[Tuple[EmissionFactor, str, float]]:
+    q = _base_query(db, gwp_set, year, org_id, contractual=not scope2)
+    same_category = EmissionFactor.category == category
 
     # 1. Exact: category + subcategory-as-given (possibly empty) + geo.
     ef = _first_usable(q.filter(
-        EmissionFactor.category == category,
+        same_category,
         EmissionFactor.subcategory == (subcategory or ""),
         EmissionFactor.geography == (geo or "Global")), unit)
     if ef:
@@ -197,7 +230,7 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
     # 1b. Exact category+subcategory against a Global-geography factor.
     if (geo or "Global") != "Global":
         ef = _first_usable(q.filter(
-            EmissionFactor.category == category,
+            same_category,
             EmissionFactor.subcategory == (subcategory or ""),
             EmissionFactor.geography == "Global"), unit)
         if ef:
@@ -205,9 +238,24 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
             # categories (combustion fuels). For grid electricity/heat it must NOT
             # auto-bind (a Global grid factor on a low-carbon grid overstates
             # Scope 2 ~25x): route to review with category_geo-level confidence.
-            if category and category.lower() in GEO_SENSITIVE_CATEGORIES:
+            if scope2:
                 return ef, "global_geo_sensitive", CONFIDENCE["category_geo"]
             return ef, "exact_global", CONFIDENCE["exact_global"]
+
+    # 1c. The tenant's own supplier footprint, on a row that names its supplier: a
+    #     suggestion for review, never a binding (pact-numbers-02). After the exact
+    #     tiers, so holding a footprint never takes an exact reference factor off a line;
+    #     before the coarse ones, which would offer an average in its place. Not for
+    #     Scope 2 energy, which a contractual factor never prices.
+    if org_id is not None and (subcategory or "").strip() and not scope2:
+        fq = supplier_footprints(
+            _base_query(db, gwp_set, year, org_id, footprints=True),
+            org_id, category or "", subcategory)
+        for geog in ((geo or "Global"), None):
+            ef = _first_usable(fq if geog is None
+                               else fq.filter(EmissionFactor.geography == geog), unit)
+            if ef:
+                return ef, "supplier_footprint", CONFIDENCE["supplier_footprint"]
 
     # 2. Fuzzy subcategory (suggestion only). Uses the GIVEN subcategory text when
     #    present (catches typos/case like "Short-Haul Economy"), else free-text
@@ -215,11 +263,11 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
     #    subcategory-blind pick.
     fuzz_text = (subcategory or "").strip() or (description or "")
     if fuzz_text:
-        sub = suggest_subcategory(db, category, fuzz_text, org_id)
+        sub = suggest_subcategory(db, category, fuzz_text, org_id, candidates=q)
         if sub:
             for geog in ((geo or "Global"), "Global"):
                 ef = _first_usable(q.filter(
-                    EmissionFactor.category == category,
+                    same_category,
                     EmissionFactor.subcategory == sub,
                     EmissionFactor.geography == geog), unit)
                 if ef:
@@ -227,13 +275,13 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
 
     # 3. Category + geo, any subcategory (coarse: review required).
     ef = _first_usable(q.filter(
-        EmissionFactor.category == category,
+        same_category,
         EmissionFactor.geography == (geo or "Global")), unit)
     if ef:
         return ef, "category_geo", CONFIDENCE["category_geo"]
 
     # 4. Category only (coarsest: review required).
-    ef = _first_usable(q.filter(EmissionFactor.category == category), unit)
+    ef = _first_usable(q.filter(same_category), unit)
     if ef:
         return ef, "category_only", CONFIDENCE["category_only"]
     return None
@@ -243,19 +291,27 @@ def propose_mapping(db: Session, category: str, subcategory: Optional[str],
                     description: Optional[str], geo: str, gwp_set: str = "AR6",
                     year: Optional[int] = None,
                     org_id: Optional[int] = None,
-                    unit: Optional[str] = None) -> Optional[Tuple[EmissionFactor, str, float]]:
+                    unit: Optional[str] = None, *,
+                    scope2: Optional[bool] = None) -> Optional[Tuple[EmissionFactor, str, float]]:
     """Best factor proposal as (factor, basis, confidence); None if nothing fits.
 
     `org_id` scopes the candidate set to what this tenant may see (models.
     factor_visible_to). Omitting it proposes from platform reference data only.
+    `scope2` says the activity is Scope 2 energy (`scope2_energy`), and defaults to what
+    its category alone says.
     """
-    hit = _propose(db, category, subcategory, description, geo, gwp_set, year, org_id, unit)
+    if scope2 is None:
+        scope2 = scope2_energy(category)
+    kw = {"scope2": scope2}
+    hit = _propose(db, category, subcategory, description, geo, gwp_set, year, org_id, unit,
+                   **kw)
     if hit:
         return hit
     # Vintage fallback: nothing under the requested GWP set — propose from any
     # vintage but ALWAYS route to review (the calc engine's vintage check still
     # guards aggregate factors at run time, so this cannot silently mix sets).
-    hit = _propose(db, category, subcategory, description, geo, None, year, org_id, unit)
+    hit = _propose(db, category, subcategory, description, geo, None, year, org_id, unit,
+                   **kw)
     if hit:
         factor, basis, _ = hit
         return factor, f"{basis}+vintage_fallback", CONFIDENCE["vintage_fallback"]
@@ -288,10 +344,12 @@ def proposed_state(db: Session, activity: ActivityRecord,
     # without the caller having to remember. "" rather than None when the activity
     # has no unit: nothing is compatible with an unknown unit, so it routes to a
     # human instead of binding on publication order.
+    # Its own scope decides whether a contractual factor may price it.
     hit = propose_mapping(db, activity.category, activity.subcategory,
                           activity.description, activity.geo, gwp_set=gwp_set,
                           org_id=activity.organisation_id,
-                          unit=(activity.unit or ""))
+                          unit=(activity.unit or ""),
+                          scope2=scope2_energy(activity.category, activity.scope))
     if hit is not None and hit[2] >= AUTO_BIND_THRESHOLD:
         factor, basis, confidence = hit
         new.update(factor_id=factor.id, suggested_factor_id=None, mapping_status="auto",
