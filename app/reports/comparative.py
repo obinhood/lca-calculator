@@ -50,26 +50,19 @@ from ..models import CalculationRun
 from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
+from ..services.prior_period import intervening_period_problem
+from ..services.run_integrity import (FINISHED_STATUSES, completeness_gate,
+                                      empty_run_gate, run_integrity_gate,
+                                      sound_and_current)
 
 # How a comparative reports a figure it cannot compute. Mirrors the engine's convention
 # that a missing input yields a cannot-determine and never a silent zero.
 CANNOT_DETERMINE = "cannot_determine"
 
 
-# The four buckets `compute_co2e` drops an activity into when it could not be computed.
-# Every one of them means the run's total covers less than the run's own period.
-_EXCLUSION_BUCKETS = ("unmapped", "unit_errors", "data_errors", "gwp_mismatch")
-
-
-def _excluded_lines(run: CalculationRun) -> int:
-    """How many of a run's activities landed in an exclusion bucket."""
-    return sum(int(getattr(run, b, 0) or 0) for b in _EXCLUSION_BUCKETS)
-
-
-def _exclusion_summary(run: CalculationRun) -> str:
-    """Which buckets, with counts — so a refusal says what to go and fix."""
-    return ", ".join(f"{b}={int(getattr(run, b, 0) or 0)}" for b in _EXCLUSION_BUCKETS
-                     if int(getattr(run, b, 0) or 0))
+# Whether a run's total covers its own period — its status, its exclusion buckets, its
+# mapped count — is decided once, in services.run_integrity.completeness_gate, for every
+# consumer; this module asks it of a prior run and of every candidate it offers.
 
 
 def _run_descriptor(db: Session, run: CalculationRun) -> dict:
@@ -92,7 +85,7 @@ def _run_descriptor(db: Session, run: CalculationRun) -> dict:
 
 def prior_period_candidates(db: Session, organisation_id: int,
                             run: CalculationRun) -> list:
-    """Completed runs of this organisation scoped to a DIFFERENT reporting period.
+    """Sound runs of the reporting period immediately preceding this run's.
 
     "A different period" is the whole test, and it is deliberately not "an earlier run":
     a preparer re-runs the same period many times while resolving mappings, and offering
@@ -103,10 +96,21 @@ def prior_period_candidates(db: Session, organisation_id: int,
     `period_comparable` would refuse it anyway. Reported so a renderer can say "a prior
     period is on file and you did not compare against it" instead of staying silent.
 
-    PRIOR means prior: a period that ends before this one starts. A later period is a
-    pair `_pairing_problem` refuses, so offering one here would name as a remedy
-    something the builder goes on to reject.
+    PRIOR means the IMMEDIATELY preceding period: it ends before this one starts, with
+    no period on file between them. Any other is a pair `_pairing_problem` refuses, so
+    offering it here would name as a remedy something the builder goes on to reject.
+
+    And SOUND means the builder's own standard — complete, non-empty and current
+    against its data (`services.run_integrity`, the question `cross_run_gates` asks of
+    each run). A stale or empty run was offered here and then refused by the builder.
     """
+    memo = {}
+    return [_run_descriptor(db, r) for r in _prior_period_runs(db, organisation_id, run)
+            if sound_and_current(db, r, memo=memo)]
+
+
+def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -> list:
+    """Every finished run of a PRIOR reporting period, newest first, sound or not."""
     if run is None or not run.reporting_period_id:
         # Nothing can be "prior" to a run that covers no stated window. The absence of
         # candidates here is a consequence of the current run being unscoped, which is
@@ -115,13 +119,10 @@ def prior_period_candidates(db: Session, organisation_id: int,
     rows = db.query(CalculationRun).filter(
         CalculationRun.organisation_id == organisation_id,
         CalculationRun.id != run.id,
-        CalculationRun.status == "complete",
+        CalculationRun.status.in_(FINISHED_STATUSES),
         CalculationRun.reporting_period_id.isnot(None),
         CalculationRun.reporting_period_id != run.reporting_period_id,
     ).order_by(CalculationRun.id.desc()).all()
-    # The same standard the builder applies below, for the same reason: a candidate it
-    # would go on to refuse is not a remedy, it is a round trip.
-    #
     # The date check is explicit rather than inherited from `_pairing_problem`, which
     # returns None — "no problem" — when it cannot PARSE the two periods, because
     # ordering is then `period_comparable`'s answer to give. That is correct inside the
@@ -129,9 +130,29 @@ def prior_period_candidates(db: Session, organisation_id: int,
     # there is no afterwards: a run whose period dates are not ISO would be published as
     # an available comparative on the strength of a check that could not read it, which
     # is the same thing as a figure's absence passing a gate.
-    return [_run_descriptor(db, r) for r in rows
-            if _pairing_problem(db, r, run) is None and not _excluded_lines(r)
+    return [r for r in rows if _pairing_problem(db, r, run) is None
             and period_days(run_period(db, r)) is not None]
+
+
+def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRun, *,
+                           quantity: str) -> list:
+    """[(label, run, reasons)] for each immediately preceding period whose LATEST run
+    cannot be the comparative, asked when no candidate is sound: a prior period whose
+    only run was partial vanished from the candidates, and the statement went ready.
+    A latest run that is EMPTY and nothing else is not listed (a period with no activity
+    data is the first-year case); empty AND stale (data uploaded since) is listed.
+    """
+    latest = {}
+    for r in _prior_period_runs(db, organisation_id, run):
+        latest.setdefault(r.reporting_period_id, r)
+    out = []
+    for r in latest.values():
+        reasons = run_integrity_gate(db, r, label="comparative", quantity=quantity,
+                                     select="comparative_run_id")
+        empty = empty_run_gate(r, label="comparative", quantity=quantity)
+        if [x for x in reasons if x != empty]:
+            out.append(((period_info(db, r) or {}).get("label"), r, reasons))
+    return out
 
 
 def _pairing_problem(db: Session, prior: CalculationRun,
@@ -142,8 +163,9 @@ def _pairing_problem(db: Session, prior: CalculationRun,
     rather than pushed into it: that function answers "can these two totals be
     subtracted?", which is SYMMETRIC — swap the arguments and every one of its five
     answers is unchanged. A prior-period comparative is DIRECTIONAL, because it
-    publishes `current - prior` and calls the result a year-on-year change. Three things
-    can therefore be wrong about a pair that every symmetric gate accepts:
+    publishes `current - prior` and calls the result a year-on-year change. Four things
+    can therefore be wrong about a pair that every symmetric gate accepts (the fourth,
+    an earlier period that is not the IMMEDIATELY preceding one, `services.prior_period`):
 
     * The two runs are the same run. The delta is zero, and a zero delta is not "no
       comparative available" — it is a published claim that emissions did not change.
@@ -179,7 +201,7 @@ def _pairing_problem(db: Session, prior: CalculationRun,
                 f"period. The change is published as current minus comparative, so a "
                 f"later or overlapping period reports a rise as a fall, with both "
                 f"totals correct and every comparability gate passed")
-    return None
+    return intervening_period_problem(db, run.organisation_id, p_prior, p_run)
 
 
 def _delta(current: Optional[float], prior: Optional[float]) -> dict:
@@ -216,7 +238,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                              comparative_run_id: Optional[int], *,
                              extract: Callable[[Session, CalculationRun], dict],
                              clause: str, quantity: str, measures: str,
-                             prefix: str = "") -> dict:
+                             prefix: str = "", market_figures: tuple = ()) -> dict:
     """The prior-period comparative block for one disclosure, and its blockers.
 
     `extract(db, run) -> {figure_name: value|None}` is applied to BOTH runs, so each
@@ -226,6 +248,14 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     `measures` are passed through to the shared gates so a blocker reads as this
     renderer's own sentence — "the ESRS E1-6 comparative ... measure a year-on-year
     change" — rather than a generic one.
+
+    `market_figures` names the extractor's MARKET-based figures. A refusal that bears on
+    them alone (a change in how uncovered Scope 2 load was priced) then withholds only
+    those figures, each as cannot_determine with the reason, and computes the rest: no
+    residual mix moves a Scope 1 or a location-based total, and withholding them with
+    the market figures refused a second-year filer's whole comparative. Undeclared (or
+    naming a figure the extractor does not return), the whole comparative is refused as
+    before — the scoping is opt-in and fails closed.
 
     Returns ``{"comparative": <block>, "blockers": [...]}``. The block is ALWAYS present
     and always says what it knows; `blockers` is what the renderer must fold into its own
@@ -265,20 +295,34 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         # filer whose statement would otherwise omit a mandatory comparative in silence.
         if candidates:
             _ids = ", ".join(f"#{c['run_id']}" for c in candidates[:5])
+            _lbl = ", ".join(dict.fromkeys(repr((c["reporting_period"] or {}).get("label"))
+                                           for c in candidates))
             return _cannot(
                 "no_prior_run_requested",
-                f"no comparative_run_id was supplied, but this organisation has "
-                f"{len(candidates)} completed run(s) scoped to a different reporting "
-                f"period ({_ids}) — {clause} requires the prior period's figures, so "
+                f"no comparative_run_id was supplied, but the period immediately preceding "
+                f"this one ({_lbl}) holds {len(candidates)} sound, current run(s) "
+                f"({_ids}) — {clause} requires the prior period's figures, so "
                 f"supply one of these as comparative_run_id. Omitting it publishes a "
                 f"single-period statement where a comparative is mandatory.",
                 blockers=[f"{prefix}{clause}: a prior reporting period is on file "
                           f"({_ids}) but no comparative_run_id was supplied — the "
                           f"comparative this framework requires is absent, not zero"])
+        unsound = _unsound_prior_periods(db, organisation_id, run, quantity=quantity)
+        if unsound:
+            _which = ", ".join(f"{lbl!r} (run #{r.id})" for lbl, r, _ in unsound)
+            return _cannot(
+                "no_prior_run_requested",
+                f"no comparative_run_id was supplied, and a prior reporting period is on "
+                f"file ({_which}) whose latest run is not a sound, current inventory — "
+                f"{clause} requires the prior period's figures. Each blocker says how to "
+                f"replace that run; then supply the new one as comparative_run_id.",
+                blockers=[f"{prefix}{clause}: a prior reporting period is on file "
+                          f"({lbl!r}) but its latest run #{r.id} cannot be the "
+                          f"comparative — {'; '.join(why)}" for lbl, r, why in unsound])
         return _cannot(
             "no_prior_period_on_file",
-            f"no comparative_run_id was supplied and this organisation has no completed "
-            f"run scoped to a different reporting period — there is no prior period to "
+            f"no comparative_run_id was supplied and no inventory of the period "
+            f"immediately preceding this one is on file — there is no prior period to "
             f"compare against. A first reporting period legitimately has no comparative; "
             f"{clause} is satisfied by stating that, not by a zero.",
             blockers=[])
@@ -293,31 +337,23 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
             blockers=[f"{prefix}{clause}: comparative_run_id {comparative_run_id} not "
                       f"found for this organisation"])
 
-    _excluded = _excluded_lines(prior)
-    if prior.status != "complete" or _excluded:
-        # TWO conditions, because either alone fails open.
-        #
-        # The status alone is not enough: a run that excluded EVERY line — the real
-        # case is an AR5 factor file computed on the AR6 default, where each line is
-        # dropped on vintage — reports total_co2e 0.0, and has historically called
-        # itself "complete". Subtracting that publishes the whole of the current year
-        # as an increase from nothing, with every comparability gate passing, because
-        # 0.0 is a number like any other.
-        #
-        # The counters alone are not enough either: a 'pending' run has no exclusions
-        # yet because it has not finished computing.
-        _why = (f"has status {prior.status!r}" if prior.status != "complete"
-                else "reports status 'complete'")
-        _detail = (f", and {_excluded} of its {prior.total_activities} activities were "
-                   f"EXCLUDED ({_exclusion_summary(prior)}), so its total is a partial "
-                   f"figure" if _excluded else "")
+    _incomplete = completeness_gate(prior, label="comparative", quantity=quantity)
+    if _incomplete:
+        # Asked here, ahead of the shared gates (which ask it too), for its own
+        # reason_code: a partial prior run is a different fact, with a different remedy,
+        # from two sound runs that cannot be subtracted. The rule itself — the status AND
+        # the exclusion counters, because either alone fails open — is the one in
+        # services.run_integrity. A run that excluded EVERY line (an AR5 factor file
+        # computed on the AR6 default) reports total_co2e 0.0 and has historically called
+        # itself "complete"; a 'pending' run has no exclusions yet because it has not
+        # finished. Subtracting either publishes the missing lines as a change.
         return _cannot(
             "prior_run_incomplete",
-            f"comparative run #{prior.id} {_why}{_detail} — a total that does not cover "
+            f"comparative run #{prior.id}: {_incomplete} — a total that does not cover "
             f"the whole of its own period is not a figure this year's can be subtracted "
-            f"from: the difference would report the missing lines as a change",
+            f"from",
             blockers=[f"{prefix}{clause}: comparative run #{prior.id} is not a complete "
-                      f"inventory ({_why}{_detail})"],
+                      f"inventory — {_incomplete}"],
             prior=_run_descriptor(db, prior))
 
     _pairing = _pairing_problem(db, prior, run)
@@ -331,7 +367,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     # renderer's voice.
     gate_reasons = cross_run_gates(
         db, prior, run, label_a="comparative", label_b="reporting",
-        quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ")
+        quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
+        select_a="comparative_run_id")
 
     # The period block is published whether or not the gates passed: a reader of a
     # COMPARABLE delta needs both windows just as much as a reader of a refused one.
@@ -343,7 +380,19 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
              f"missing nine months as a 75% fall, with both totals correct for what they "
              f"cover. Both windows are stated so the comparison can be checked.")
 
-    if gate_reasons:
+    # The refusals that bear on the MARKET-based figures alone: everything the full
+    # question returned that the same question, asked without the market-based total,
+    # did not. Asked of the shared function twice rather than assembled from its parts.
+    market_only = []
+    if gate_reasons and market_figures:
+        location_reasons = cross_run_gates(
+            db, prior, run, label_a="comparative", label_b="reporting",
+            quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
+            market_based=False, select_a="comparative_run_id")
+        if not location_reasons:
+            market_only = [r for r in gate_reasons if r not in location_reasons]
+
+    if gate_reasons and not market_only:
         out = _cannot(
             "not_comparable",
             f"a prior run (#{prior.id}) was supplied but the two runs cannot be "
@@ -370,27 +419,55 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
             blockers=[f"{prefix}{clause}: comparative figure sets disagree ({_diff})"],
             prior=_run_descriptor(db, prior))
 
-    figures = {name: _delta(cur_figs[name], prior_figs[name]) for name in sorted(cur_figs)}
+    if market_only and not set(market_figures) <= set(cur_figs):
+        _unknown = sorted(set(market_figures) - set(cur_figs))
+        out = _cannot(
+            "not_comparable",
+            f"a prior run (#{prior.id}) was supplied but its market-based figures cannot "
+            f"be differenced, and the figures declared market-based ({_unknown}) are not "
+            f"ones this comparative states — so none is differenced",
+            blockers=list(gate_reasons), prior=_run_descriptor(db, prior))
+        out["comparative"]["period_comparability"] = periods
+        return out
+
+    def _withheld(name: str) -> dict:
+        return {"current": cur_figs[name], "prior": prior_figs[name], "change": None,
+                "change_pct": None, "status": CANNOT_DETERMINE,
+                "reason": "; ".join(market_only)}
+
+    figures = {name: (_withheld(name) if market_only and name in market_figures
+                      else _delta(cur_figs[name], prior_figs[name]))
+               for name in sorted(cur_figs)}
+    scoped = {
+        "reason_code": "market_based_not_comparable",
+        "reason": (f"the market-based figures ({', '.join(sorted(market_figures))}) are "
+                   f"NOT differenced — {len(market_only)} comparability gate(s) refused "
+                   f"them; every other figure is: no residual mix moves a Scope 1 or a "
+                   f"location-based total"),
+    } if market_only else {"reason_code": None}
     return {
         "comparative": {
             "clause": clause,
             "status": "computed",
-            "reason_code": None,
-            # The gates RAN and returned nothing. Distinct from the None above, which
-            # means there was no pair to ask about.
-            "blockers": [],
+            **scoped,
+            # The gates RAN and returned nothing that bears on the figures computed here.
+            # Distinct from the None above, which means there was no pair to ask about.
+            # The market-only refusals, when there are any, are listed: they still keep
+            # the statement from being ready, since the withheld figures are mandatory.
+            "blockers": list(market_only),
             "reporting_run": _run_descriptor(db, run),
             "comparative_run": _run_descriptor(db, prior),
             "period_comparability": periods,
             "figures": figures,
             "prior_periods_on_file": candidates,
             "note": "Exact difference between two immutable runs; `change` is current "
-                    "minus prior, so a NEGATIVE change is a fall in emissions. Published "
-                    "only after services.comparability.cross_run_gates returned no "
-                    "reason the two runs cannot be subtracted — read `period_comparability` "
-                    "to see the two windows the difference spans.",
+                    "minus prior, so a NEGATIVE change is a fall in emissions. Each "
+                    "change is published only where services.comparability."
+                    "cross_run_gates returned no reason it cannot be computed; a figure "
+                    "a refusal bears on is cannot_determine with that reason — read "
+                    "`period_comparability` to see the two windows the difference spans.",
         },
-        "blockers": [],
+        "blockers": list(market_only),
     }
 
 

@@ -2,7 +2,7 @@ from typing import Tuple
 
 import pandas as pd
 
-from .csv_identifiers import read_csv_keeping_text
+from .csv_identifiers import cut_text, read_upload_csv
 
 CANON_COLUMNS = [
     "date","category","subcategory","description","quantity","unit","geo","source_file"
@@ -31,30 +31,30 @@ class CoverageWindowRefused(ValueError):
         more = f"; and {len(refusals) - 10} more" if len(refusals) > 10 else ""
         super().__init__(
             f"{len(refusals)} row(s) give a coverage window that cannot be stored as "
-            f"written, so nothing in this file was stored (rows are counted from 0, the "
-            f"first row under the header): {shown}{more}. A window needs both "
+            f"written, so nothing in this file was stored. A window needs both "
             f"coverage_start and coverage_end, each YYYY-MM-DD or day-first DD/MM/YYYY, "
-            f"with the end on or after the start — or neither.")
+            f"with the end on or after the start — or neither. The rows (counted from 0, "
+            f"the first row under the header): {shown}{more}.")
 
 
 # The columns a factor is matched on, read as the text in the file (csv_identifiers).
 # Inferred, a geography "NA" (Namibia) was read as missing and stored as the default,
-# GB; a NAICS code beside a blank cell became "111110.0"; SIC "01" became "1". The
-# headers are matched before the mapping below renames country/region to geo.
-IDENTIFIER_COLUMNS = {"category", "subcategory", "geo", "country", "region"}
+# GB; a NAICS code beside a blank cell became "111110.0"; SIC "01" became "1".
+IDENTIFIER_COLUMNS = {"category", "subcategory", "geo"}
+# Other header names read as a canonical column. Two names for one column in a header
+# ("quantity" and "amount") refuse the file: which figure to keep would be a guess.
+HEADER_RENAMES = {"amount": "quantity", "qty": "quantity", "country": "geo", "region": "geo"}
+# The columns the upload page marks required. A file without them is refused rather than
+# stored as a blank activity per row: a semicolon-delimited file reads as one column.
+REQUIRED_COLUMNS = ("date", "category", "quantity", "unit")
+
 
 def parse_csv(file_bytes: bytes, filename: str) -> pd.DataFrame:
-    df = read_csv_keeping_text(file_bytes, IDENTIFIER_COLUMNS)
-    # Normalise headers
-    df.columns = [c.strip().lower() for c in df.columns]
-    # Minimal mapping heuristics
-    mapping = {
-        "amount":"quantity",
-        "qty":"quantity",
-        "country":"geo",
-        "region":"geo",
-    }
-    df = df.rename(columns={k:v for k,v in mapping.items() if k in df.columns})
+    """The activity rows of an uploaded CSV. Raises csv_identifiers.UploadRefused for a
+    file the reader would misread, and CoverageWindowRefused for a row whose window
+    cannot be stored as written."""
+    df = read_upload_csv(file_bytes, text_columns=IDENTIFIER_COLUMNS,
+                         required=REQUIRED_COLUMNS, renames=HEADER_RENAMES)
 
     for col in CANON_COLUMNS + COVERAGE_COLUMNS:
         if col not in df.columns:
@@ -85,8 +85,8 @@ def parse_csv(file_bytes: bytes, filename: str) -> pd.DataFrame:
         try:
             windows.append(coverage_window(start, end))
         except ValueError as exc:
-            refusals.append({"row": int(i), "coverage_start": _text(start),
-                             "coverage_end": _text(end), "reason": str(exc)})
+            refusals.append({"row": int(i), "coverage_start": cut_text(_text(start)),
+                             "coverage_end": cut_text(_text(end)), "reason": str(exc)})
     if refusals:
         raise CoverageWindowRefused(refusals)
     df["coverage_start"] = [s for s, _ in windows]
@@ -132,7 +132,9 @@ def coverage_window(start, end) -> Tuple[str, str]:
     cells = {"coverage_start": _text(start), "coverage_end": _text(end)}
     dates = {k: _parse_iso_date(_normalise_date(v)) for k, v in cells.items()}
     given = [k for k, v in cells.items() if v]
-    reasons = [f"{k} {cells[k]!r} is not a date" for k in given if dates[k] is None]
+    # A cell is quoted back cut: one of 1 MiB was echoed in full, in every refusal.
+    reasons = [f"{k} {cut_text(cells[k])!r} is not a date" for k in given
+               if dates[k] is None]
     if len(given) == 1:
         reasons.append(f"only {given[0]} is given: a window needs both dates, or neither")
     elif given and not reasons and dates["coverage_end"] < dates["coverage_start"]:

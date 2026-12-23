@@ -245,8 +245,13 @@ def test_a_run_releases_a_binding_still_left_on_a_withdrawn_footprint(env):
     assert released[1] == fp["fid"] and released[4] == "engine"
 
 
-def test_the_demo_seed_releases_before_it_computes(env):
-    """POST /demo/seed computes runs too: the other caller of compute_co2e."""
+def test_the_demo_seed_never_computes_over_a_supplier_figure(env):
+    """POST /demo/seed computes runs too, the other caller of compute_co2e, and it used
+    to compute over whatever the workspace held: a line left on a withdrawn footprint
+    included. The sample now loads only into a workspace that holds nothing of its own
+    (services/demo_sample.py), and a supplier's figure is the organisation's own: the
+    workspace is refused before anything is computed, released or written. Its next run
+    releases the line (above)."""
     fp = _footprint(env, True)
     aid = _purchase(env)
     with env["Session"]() as db:
@@ -254,11 +259,11 @@ def test_the_demo_seed_releases_before_it_computes(env):
         a.factor_id, a.mapping_status = fp["fid"], "overridden"
         db.commit()
     r = env["client"].post("/demo/seed", headers=env["hdr"])
-    assert r.status_code == 200, r.text
-    assert _activity_row(env, aid)["factor_id"] is None
-    run = env["client"].get("/results/summary", headers=env["hdr"],
-                            params={"run_id": r.json()["run_id"]}).json()
-    assert "supplier_specific" not in run["method_split"]["co2e_by_method"], run["method_split"]
+    assert r.status_code == 409, r.text
+    held = r.json()["error"]["context"]["own_data"]
+    assert held["activities"] >= 1 and held.get("emission_factors (its own)", 0) >= 1, held
+    assert _activity_row(env, aid)["factor_id"] == fp["fid"]
+    assert env["client"].get("/runs", headers=env["hdr"]).json()["runs"] == []
 
 
 def test_a_refused_run_releases_nothing(env):

@@ -14,9 +14,9 @@ refused with a reason instead of estimated.
 | | |
 |---|---|
 | Framework registry | 42 entries — 24 `built`, 16 `partial`, 2 `reference` |
-| API | 181 endpoints over 53 ORM models |
-| Engine | 40,000+ lines of Python across 100+ modules |
-| Tests | 3,600+, including property-based (Hypothesis) and calculation oracles |
+| API | 181 endpoints over 54 ORM models |
+| Engine | 45,000+ lines of Python across 120+ modules |
+| Tests | 4,500+, including property-based (Hypothesis) and calculation oracles |
 
 `GET /frameworks` is the authoritative inventory and each entry states its own
 `platform_support` level. `partial` means partial — the guidance says what is not
@@ -93,8 +93,10 @@ produced.
   the network: `GET /3/footprints`, OAuth2 client credentials, CloudEvents.
 - **SBTi Corporate Net-Zero Standard V2.0** — the ≥5% significance test on
   categories 1–14 with the WTW-uplift denominator, company categorisation,
-  C14.2/3 exclusion validation and C12 Scope 2 conformance. (C8.3 recalculation
-  triggers are implemented in the service layer but no endpoint emits them yet.)
+  C14.2/3 exclusion validation and C12 Scope 2 conformance. With a `base_run_id`
+  it reports the C8.3 recalculation triggers: a category crossing the 5% line, and
+  a ≥5% change in any scope of a base year whose data was corrected, measured
+  against a recomputation of the base period.
 - **Versioned classification crosswalks** whose uncertainty is *measured* —
   σ = ln(GSD) of the candidate set's own factors, so a one-to-one hop is exactly
   zero. A direct UNSPSC→NAICS hop is flagged uncitable, because UNSPSC classifies

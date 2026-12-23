@@ -128,10 +128,18 @@ def test_sbti_blocks_cross_gwp_trajectory(db):
 
 # --- Carbon credits + ISO 14068 neutrality ---
 
+def _fy25_run(db, org):
+    """A neutrality claim is made FOR a period, so the run it rests on is scoped to one:
+    an unscoped run is a whole-history total and the assessment refuses it. FY2025
+    contains the default activity date (2025-01-01)."""
+    p = _period(db, org.id, "FY25", "2025-01-01", "2025-12-31")
+    return compute_co2e(db, org.id, reporting_period_id=p.id)
+
+
 def _mixed_run(db):
     org = _org(db)
     _activity(db, org.id, _factor(db, "gas", "kWh", 0.184).id, "gas", 10000, "kWh")  # 1840 kg = 1.84 t
-    run = compute_co2e(db, org.id)
+    run = _fy25_run(db, org)
     return org, run
 
 
@@ -160,7 +168,11 @@ def test_neutrality_removals_conformant(db):
     n = neutrality_assessment(db, org.id, run)
     assert n["neutral"] is True
     assert n["residual_tco2e"] == pytest.approx(-0.16)         # 2.0 - 1.84
-    assert n["iso14068_conformant_claim"] is True
+    # Every criterion the assessment tests passes; the reduction hierarchy it does not
+    # test, so conformance is NOT DETERMINED rather than certified.
+    assert n["iso14068_conformant_claim"] is None
+    assert all(v is True for k, v in n["iso14068_conformance"]["criteria"].items()
+               if k != "reductions_before_credits")
     # ECGT product-claim caution surfaces even when conformant
     assert any("ECGT" in w for w in n["claim_warnings"])
 
@@ -268,7 +280,7 @@ def test_neutrality_tolerance_scales_with_the_inventory(db):
     org = _org(db)
     # ~1,840 tCO2e — 1e-9 relative is ~1.8 micrograms, still far below any real residual.
     _activity(db, org.id, _factor(db, "gas", "kWh", 0.184).id, "gas", 10_000_000, "kWh")
-    run = compute_co2e(db, org.id)
+    run = _fy25_run(db, org)
     n0 = neutrality_assessment(db, org.id, run)
     assert n0["neutrality_tolerance_tco2e"] > 1e-9          # scaled, not the fixed floor
     # Retire exactly the gross: neutral, and the tolerance is disclosed beside it.
@@ -282,7 +294,7 @@ def test_the_tolerance_can_never_forgive_a_real_residual(db):
     """It may only absorb rounding: 1e-9 relative on a megatonne is a single kilogram."""
     org = _org(db)
     _activity(db, org.id, _factor(db, "gas", "kWh", 0.184).id, "gas", 10_000_000, "kWh")
-    run = compute_co2e(db, org.id)
+    run = _fy25_run(db, org)
     gross = neutrality_assessment(db, org.id, run)["gross_tco2e"]
     _credit(db, org.id, gross - 0.001, retired=True, run_id=run.id)   # 1 kg short
     n = neutrality_assessment(db, org.id, run)

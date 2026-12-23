@@ -1,10 +1,11 @@
 """Initialise the database (via alembic) and seed the demo emission factors.
 
 NOTE on the demo catalog: the per-gas columns (kg_co2/kg_ch4/kg_n2o) in
-``defra_2024_demo.csv`` are BACK-SOLVED from the published aggregate value so
-that the AR6 recomposition reproduces it exactly — they are structural demo
-data, NOT independently published DEFRA per-gas figures. Replace with licensed
-per-gas data for real use.
+``defra_2024_demo.csv`` are structural demo data, NOT independently published
+DEFRA per-gas figures, and each row's aggregate ``value`` is their exact AR6
+recomposition — with combustion (and grid) CH4 at the NON-FOSSIL GWP the GHG
+Protocol prescribes for it, which is what ch4_origin "biogenic" selects. Replace
+with licensed per-gas data for real use.
 """
 from pathlib import Path
 import csv

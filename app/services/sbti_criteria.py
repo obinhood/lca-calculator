@@ -48,6 +48,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from .ghgp import scope3_completeness
+from .report_inputs import ReportInputError
 from .sbti import (
     NET_ZERO_MIN_REDUCTION, SBTI_MIN_ANNUAL_RATE, _cat15_double_declared,
     implied_annual_rate, run_scoped_emissions_kg, scopes_from_coverage,
@@ -70,7 +71,8 @@ _B5_PREFIX = "Scope 3 lines carry no GHGP category"
 
 def check_submission_year(submission_year: Optional[int], base_year: Optional[int],
                           target_year: Optional[int]) -> None:
-    """Raise ValueError unless base_year <= submission_year < target_year.
+    """Raise ReportInputError (a ValueError: 400 on the report route, its export and its
+    checklist alike) unless base_year <= submission_year < target_year.
 
     C13 counts the near-term window from submission. A target is submitted once its
     base-year inventory exists, and before the year it is due, so a year outside that range
@@ -80,11 +82,11 @@ def check_submission_year(submission_year: Optional[int], base_year: Optional[in
     if submission_year is None:
         return
     if base_year is not None and submission_year < base_year:
-        raise ValueError(
+        raise ReportInputError(
             f"submission_year {submission_year} is before the target's base year "
             f"{base_year}: a target is submitted once its base-year inventory exists")
     if target_year is not None and submission_year >= target_year:
-        raise ValueError(
+        raise ReportInputError(
             f"submission_year {submission_year} is not before the target year "
             f"{target_year}: a target is submitted for validation before the year it is "
             f"due, so none of it would lie ahead of the submission")
@@ -351,7 +353,7 @@ def assess_criteria(target_reduction_pct: float, base_year: int, target_year: in
                     scope3_evidence: Optional[dict] = None) -> dict:
     """Every criterion for the target's horizon, and the verdict over all of them.
 
-    Raises ValueError for a submission_year outside [base_year, target_year)."""
+    Raises ReportInputError for a submission_year outside [base_year, target_year)."""
     check_submission_year(submission_year, base_year, target_year)
     long_term = target_type in LONG_TERM_TYPES
     scopes = None if scope_coverage is None else scopes_from_coverage(scope_coverage)

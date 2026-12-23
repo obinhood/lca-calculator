@@ -249,18 +249,28 @@ def test_an_attested_absence_is_a_first_class_fact(db):
 
 def test_reductions_across_a_residual_mix_policy_change_are_refused(db):
     """A year-on-year market-based 'reduction' spanning the methodology change is an
-    artefact, not abatement — the same trap the GWP-vintage guard already closes."""
+    artefact, not abatement — the same trap the GWP-vintage guard already closes.
+
+    Refused as a FIGURE, not as the disclosure (RPT-03): the change moves the market-
+    based total alone, so the market-based 305-5 reduction is withheld with the reason
+    and the location-based one, which no residual mix moves, is still stated."""
     org = _org(db)
     _elec(db, org.id)
     base = compute_co2e(db, org.id)                  # no rate on file -> nothing repriced
     _rate(db, "DE", 2025, 0.55)                      # the table gains a rate...
     run = compute_co2e(db, org.id)                   # ...so THIS run prices at residual
     assert run.total_co2e_market != base.total_co2e_market
+    assert run.total_co2e == base.total_co2e
     assert residual_mix_comparable(db, base, run) is not None
     from app.reports.gri import gri_report
     r = gri_report(db, org.id, run_id=run.id, base_run_id=base.id,
                    intensity_denominator=1.0)
-    assert any("not comparable" in b for b in r["blockers"])
+    red = r["gri_305_5_reductions"]
+    assert red["reduction_market_based_tco2e"] is None
+    assert red["market_based_status"] == "cannot_determine"
+    assert "not comparable" in red["market_based_reason"]
+    assert not any("market-based totals are not comparable" in b for b in r["blockers"])
+    assert red["reduction_location_based_tco2e"] == pytest.approx(0.0)
     assert residual_mix_comparable(db, run, run) is None
 
 

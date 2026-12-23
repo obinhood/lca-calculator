@@ -295,11 +295,14 @@ def test_every_whole_document_readiness_key_drives_the_pdf_banner():
     """
     import inspect
     from app.reports import export
-    src = inspect.getsource(export.to_pdf)
+    from app.reports.compliance import report_readiness
+    # The banner reads the one readiness rule the required-data checklist reads too.
+    assert "report_readiness(payload)" in inspect.getsource(export.to_pdf)
     for key in ("report_ready", "declaration_ready", "assessment_ready", "submission_ready"):
-        assert key in src, f"to_pdf cannot stamp DRAFT for a payload keyed {key!r}"
+        assert report_readiness({key: False}) is False, (
+            f"to_pdf cannot stamp DRAFT for a payload keyed {key!r}")
     # Sub-verdicts must NOT drive a whole-document banner.
-    assert ".endswith(" not in src.split("blockers =")[0], (
+    assert ".endswith(" not in inspect.getsource(report_readiness), (
         "a suffix rule would promote tcfd/pef SUB-verdicts to whole-document verdicts")
 
 

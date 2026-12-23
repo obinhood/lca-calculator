@@ -32,6 +32,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from ..services.biogenic import carry
 from ..services.lca import compute_assessment, EN_MODULES
 
 # Each life-cycle module → the RICS aggregation it belongs to. A1/A2/A3 are folded into
@@ -186,6 +187,7 @@ def rics_report(db: Session, organisation_id: int, assessment_id: int,
         # whole-life carbon (the LCA engine already enforces this non-netting).
         "module_D_beyond_boundary_kg": module_d,
         "biogenic_co2_kg_separate": r.get("biogenic_co2_kg_separate", 0.0),
+        **carry(r, "biogenic_co2_kg_separate_reason"),     # None is never shown as 0
         "biogenic_co2_note": ("Physical biogenic CO2 (own line, never in the carbon "
                               "figures). This is NOT RICS biogenic sequestration accounting, "
                               "which uses a signed uptake/release convention over the study "

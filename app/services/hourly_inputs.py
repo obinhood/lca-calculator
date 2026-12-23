@@ -298,9 +298,18 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                  unplaced["period_cannot_be_scoped_refs"])})
 
 
-def _intensities(db: Session, start: datetime, end: datetime) -> tuple:
+def _intensities(db: Session, start: datetime, end: datetime,
+                 organisation_id: Optional[int] = None) -> tuple:
     """({(hour, region): {average, residual}}, what could not be used) — latest
     source/version wins per key.
+
+    THE SAMPLE DATA'S RATES PRICE ONLY THE SAMPLE'S LOAD
+    POST /demo/seed stores its day's grid intensities here, as reference rows every
+    tenant reads: another organisation's own load in those hours was priced at the
+    sample's made-up rates and its total published. A sample row
+    (demo_sample.is_sample_grid_row) prices only a bucket in which every row of
+    `organisation_id`'s load is the sample's (demo_sample.sample_load_buckets); in any
+    other it is not used, and the bucket is returned (`sample_only`).
 
     AN HOUR PUBLISHED IN PIECES HAS NO RATE HERE
     A row stored at a time that is not the start of a UTC hour (a half-hourly series'
@@ -314,8 +323,10 @@ def _intensities(db: Session, start: datetime, end: datetime) -> tuple:
     A row whose hour cannot be read at all is skipped and returned by region and
     spelling (`unparseable`); it could be any hour's rate, so it is disclosed, not used.
     """
+    from .demo_sample import is_sample_grid_row, sample_load_buckets
     rows = db.query(HourlyGridIntensity).order_by(HourlyGridIntensity.id).all()
-    out, sub_hourly, unparseable = {}, defaultdict(list), []
+    out, sub_hourly, unparseable, sample_only = {}, defaultdict(list), [], set()
+    samples_own = None
     for r in rows:
         dt = _parse_hour(r.hour_start)
         if dt is None:
@@ -325,7 +336,15 @@ def _intensities(db: Session, start: datetime, end: datetime) -> tuple:
         if not (start <= dt < end):
             continue
         key, _ = hour_start_key(r.hour_start)
-        sub_hourly[(_hour_key(dt), _region(r.grid_region))].append(r.hour_start)
+        bucket = (_hour_key(dt), _region(r.grid_region))
+        if is_sample_grid_row(r):
+            if samples_own is None:
+                samples_own = set() if organisation_id is None else sample_load_buckets(
+                    db, organisation_id, start, end)
+            if bucket not in samples_own:
+                sample_only.add(bucket)
+                continue
+        sub_hourly[bucket].append(r.hour_start)
         if key is None:
             continue
         out[(key, _region(r.grid_region))] = {
@@ -339,4 +358,5 @@ def _intensities(db: Session, start: datetime, end: datetime) -> tuple:
         out.pop(k, None)
     return out, {"not_on_an_hour": sum(1 for v in pieces.values() for s in v
                                        if hour_start_key(s)[0] is None),
-                 "sub_hourly": pieces, "unparseable": unparseable}
+                 "sub_hourly": pieces, "unparseable": unparseable,
+                 "sample_only": sample_only}

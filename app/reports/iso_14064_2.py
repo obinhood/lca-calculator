@@ -107,10 +107,13 @@ def iso_14064_2_report(db: Session, organisation_id: int,
         return {"framework": "ISO 14064-2 (GHG project quantification)",
                 "disclosure_ready": False, "blockers": blockers}
 
-    # Each scenario run must be a SOUND computation of its own scenario. The gate here is
-    # PARTIAL — did the run silently drop activities it could not compute (unmapped factor,
-    # bad unit)? — which is an IMMUTABLE property of the frozen run and understates that
-    # scenario's total on its side of the delta.
+    # Each scenario run must be a SOUND computation of its own scenario: not PARTIAL (it
+    # silently dropped activities it could not compute, understating its side of the
+    # delta) and not EMPTY (a 0 kg project scenario reads as a 100%-of-baseline reduction).
+    # Both are IMMUTABLE properties of a frozen run, and both are asked by
+    # `cross_run_gates` below, of each scenario, through the one run-integrity gate — this
+    # renderer used to ask them itself, which is how the other subtracting renderers came
+    # to ask neither.
     #
     # Deliberately NOT gated: staleness-vs-current-data. A 14064-2 baseline is a FROZEN
     # counterfactual and the project scenario is equally a frozen snapshot; "this run no
@@ -120,21 +123,6 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     scenario_notes = {}
     for label, run in (("baseline", base), ("project", proj)):
         s = summary(db, organisation_id=organisation_id, run_id=run.id)
-        if s.get("partial"):
-            blockers.append(f"{label} run is PARTIAL — it silently excluded activities and "
-                            f"understates that scenario's total: {s.get('partial_reasons')}")
-        # An EMPTY run (zero activities) is the one incompleteness `partial` cannot see:
-        # partial is mapped < total_activities, i.e. 0 < 0 = False, so a run computed over
-        # NO activities looks complete with a 0 kg total. On the project side that 0 would
-        # be dressed up as a 100%-of-baseline reduction; on the baseline side it makes the
-        # project look catastrophically worse. Gate it explicitly on the FROZEN run count
-        # (never against current data — that would be the staleness gate this renderer
-        # deliberately omits). For any run with total_activities > 0, `partial` already
-        # subsumes coverage < 100%, so this closes the single remaining gap.
-        if (run.total_activities or 0) == 0:
-            blockers.append(f"{label} run computed over ZERO activities — an empty scenario "
-                            f"total (0 kg) is not a substantiated 14064-2 scenario; it would "
-                            f"turn a data gap into a fabricated reduction")
         cov = s.get("coverage") or {}
         if cov.get("stale"):
             scenario_notes[label] = ("run no longer matches the org's current activities — "
@@ -179,15 +167,24 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # project run reports the missing nine months as abatement, and a change of GWP set or
     # organisational boundary shows up the same way. Each is a blocker, not a note —
     # a non-comparable delta is not a smaller reduction, it is not a reduction at all.
-    blockers.extend(cross_run_gates(
-        db, base, proj, label_a="baseline", label_b="project",
-        quantity="the project reduction", measures="a project effect"))
+    #
+    # Frozen questions only (`live=False`), for the reason given above. And asked twice,
+    # with the market-based total and without: what only the first returns (a change in
+    # how uncovered Scope 2 load was priced) bears on the market-based reduction alone,
+    # which is withheld with the reason. No residual mix moves the location-based one.
+    _ask = dict(label_a="baseline", label_b="project", quantity="the project reduction",
+                measures="a project effect", live=False)
+    _location = cross_run_gates(db, base, proj, market_based=False, **_ask)
+    market_only = [r for r in cross_run_gates(db, base, proj, **_ask)
+                   if r not in _location]
+    blockers.extend(_location)
 
     # The exact delta. Positive = the project emitted LESS than the baseline = a reduction.
     gross_loc = (base.total_co2e - proj.total_co2e) / 1000.0
-    gross_mkt = (base.total_co2e_market - proj.total_co2e_market) / 1000.0
+    gross_mkt = (None if market_only else
+                 (base.total_co2e_market - proj.total_co2e_market) / 1000.0)
     net_loc = (gross_loc - leakage) if leakage is not None else None
-    net_mkt = (gross_mkt - leakage) if leakage is not None else None
+    net_mkt = (gross_mkt - leakage) if leakage is not None and gross_mkt is not None else None
 
     # A net INCREASE is a legitimate quantification result — the project didn't reduce. It
     # is NOT a disclosure defect (so not a blocker), but it must never be dressed up as a
@@ -197,7 +194,9 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # to both net figures would label that market increase as abatement, so each basis
     # carries its own flag and the note says they can diverge.
     is_reduction_location_based = (net_loc is not None and net_loc > 0)
-    is_reduction_market_based = (net_mkt is not None and net_mkt > 0)
+    # A withheld market-based reduction is not determined, which is not "no reduction".
+    is_reduction_market_based = (None if market_only else
+                                 (net_mkt is not None and net_mkt > 0))
 
     return {
         "framework": "ISO 14064-2 (GHG project quantification)",
@@ -227,12 +226,15 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             "baseline_scenario_market_based": round(base.total_co2e_market / 1000.0, 6),
             "project_scenario_market_based": round(proj.total_co2e_market / 1000.0, 6),
             "gross_reduction_location_based": round(gross_loc, 6),
-            "gross_reduction_market_based": round(gross_mkt, 6),
+            "gross_reduction_market_based": (round(gross_mkt, 6) if gross_mkt is not None
+                                             else None),
             "leakage": (round(leakage, 6) if leakage is not None else None),
             "net_reduction_location_based": (round(net_loc, 6) if net_loc is not None else None),
             "net_reduction_market_based": (round(net_mkt, 6) if net_mkt is not None else None),
             "is_reduction_location_based": is_reduction_location_based,
             "is_reduction_market_based": is_reduction_market_based,
+            "market_based_status": "cannot_determine" if market_only else "computed",
+            "market_based_reason": "; ".join(market_only) or None,
             "note": ("baseline - project - leakage; POSITIVE = a reduction, NEGATIVE = the "
                      "project scenario emitted MORE than the baseline (an increase, not "
                      "abatement). Leakage is subtracted from the gross benefit. Reduction "
@@ -259,6 +261,7 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             f"ISO 14064-2 project quantification: exact difference between immutable "
             f"baseline run #{base.id} and project run #{proj.id}, less supplied leakage; "
             f"{proj.gwp_set} GWP-100. Fossil CO2e total on each side; biogenic removals "
-            f"tracked separately and not folded in. Reductions across a GWP vintage or a "
-            f"residual-mix methodology change are blocked as non-comparable."),
+            f"tracked separately and not folded in. Reductions across a GWP vintage are "
+            f"blocked as non-comparable; a residual-mix methodology change withholds the "
+            f"market-based reduction alone (market_based_status)."),
     }
