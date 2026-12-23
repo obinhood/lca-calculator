@@ -14,6 +14,8 @@ were stored, and every later read of the row was a 500 (Starlette will not rende
 Each is now a 400 naming the field, through one shared rule (services/finite.py), and
 nothing is stored. On PostgreSQL a NaN is stored as NaN; SQLite stores it as NULL.
 """
+import math
+
 import pytest
 
 from app.services.ghgp import SEVEN_CRITERIA
@@ -54,6 +56,22 @@ def test_a_finite_scope3_and_revenue_are_stored_and_attributed(fenv):
     assert pcaf.status_code == 200, pcaf.text
     assert (body(pcaf) or {}).get("financed_emissions_tco2e") == {
         "scope1": 50.0, "scope2": 0.0, "scope3": 20.0, "total": 70.0}
+
+
+def test_a_position_whose_financed_emissions_overflow_is_refused_at_the_write(fenv):
+    """1.797693134862316e305 outstanding over 100, at 100 t of Scope 1, finances
+    1.797693134862316e305 t, which a run holds in kg: 1.797693134862316e308 kg is past the
+    largest float, and every run with financed emissions was refused, with no route to
+    correct or remove the position. The control: 1e302 finances 1e302 t, 1e305 kg."""
+    big = 1.797693134862316e305
+    assert math.isinf(big / 100 * 100 * 1000.0) and math.isfinite(1e302 / 100 * 100 * 1000.0)
+    r = _position(fenv, outstanding_amount=big)
+    assert r.status_code == 400, r.text
+    assert detail(r).startswith("the financed emissions this position attributes are not "
+                                "a finite number of kgCO2e"), r.text
+    assert stored(fenv, "select count(*) from financed_positions") == [(0,)]
+    assert _position(fenv, outstanding_amount=1e302).status_code == 200
+    assert stored(fenv, "select outstanding_amount from financed_positions") == [(1e302,)]
 
 
 def _declare(e, pid, status, *, criteria=None, **numbers):

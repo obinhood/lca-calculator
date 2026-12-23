@@ -1752,7 +1752,9 @@ def run_calculation(gwp_set: str = Query("AR6"),
         _refuse(503, str(exc), withdrawn=exc.withdrawn)
     except _finite.NonFiniteRun as exc:  # a figure is not finite: the run was rolled back
         db.rollback()
-        _refuse(422, str(exc), not_finite=exc.found[:100], not_finite_count=len(exc.found))
+        fixes = _finite.remedies(db, exc.found, reporting_period_id)
+        _refuse(422, exc.explained(fixes), not_finite=exc.found[:100],
+                not_finite_count=len(exc.found), remedies=fixes)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 
@@ -2304,6 +2306,23 @@ def get_epd_report(assessment_id: DbInt, pcr_reference: Optional[str] = Query(No
                 programme_operator=programme_operator)))
 
 
+def _finite_financed(outstanding, denominator, s1, s2, s3) -> None:
+    """400 unless the run can hold what the position finances: `pcaf.position_financed`,
+    the rule every run and report computes it by, in the kg a run holds it in."""
+    from .models import FinancedPosition
+    from .services.pcaf import position_financed
+    t = position_financed(FinancedPosition(
+        outstanding_amount=outstanding, attribution_denominator=denominator,
+        investee_scope1_tco2e=s1, investee_scope2_tco2e=s2, investee_scope3_tco2e=s3,
+        data_quality_score=5), include_scope3=True)["financed_total_tco2e"]
+    if not math.isfinite(t * 1000.0):
+        raise HTTPException(status_code=400, detail=(
+            f"the financed emissions this position attributes are not a finite number of "
+            f"kgCO2e: outstanding_amount / attribution_denominator x the investee's "
+            f"emissions is {t:.6g} tCO2e, and a run holds it in kg (x1000). No run could "
+            f"include it, and no route corrects or removes a stored position."))
+
+
 @app.post("/finance/positions")
 def add_financed_position(investee_name: str = Query(...), asset_class: str = Query(...),
                           currency: str = Query(...), outstanding_amount: float = Query(...),
@@ -2329,6 +2348,8 @@ def add_financed_position(investee_name: str = Query(...), asset_class: str = Qu
         _finite.number(name, v, low=0)
     if attribution_denominator <= 0:
         raise HTTPException(status_code=400, detail="attribution_denominator must be > 0")
+    _finite_financed(outstanding_amount, attribution_denominator, investee_scope1_tco2e,
+                     investee_scope2_tco2e, investee_scope3_tco2e)
     p = FinancedPosition(organisation_id=org.id, investee_name=investee_name,
                          asset_class=asset_class, currency=currency.upper(),
                          outstanding_amount=outstanding_amount,

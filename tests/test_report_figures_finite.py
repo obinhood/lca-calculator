@@ -14,7 +14,7 @@
 import pytest
 
 from tests.finite_util import (  # noqa: F401  (fixtures)
-    activity, body, detail, factor, fenv, finite_migrated, period)
+    activity, body, detail, factor, fenv, finite_migrated, legacy_position, period)
 from tests.test_run_figures_finite import _diesel_run, _inf_tokens
 
 # 5 L of diesel at 2.5 kg/L: 12.5 kg, 0.0125 t, a numerator no finite denominator
@@ -113,11 +113,10 @@ def test_a_cbam_line_whose_embedded_emissions_overflow_is_unresolvable_with_the_
 
 
 def _position(e, outstanding, denominator):
-    r = e.c.post("/finance/positions", headers=e.hdr, params={
-        "investee_name": "Huge", "asset_class": "listed_equity", "currency": "EUR",
-        "outstanding_amount": outstanding, "attribution_denominator": denominator,
-        "investee_scope1_tco2e": 100})                 # data_quality_score defaults to 5
-    assert r.status_code == 200, r.text
+    """At 100 t of Scope 1 and data-quality score 5. Each figure below finances more kg
+    than a float holds, so POST /finance/positions now refuses it: the position is one
+    stored before it did, which the report must still read."""
+    legacy_position(e, outstanding, denominator, as_of=None)
 
 
 def test_a_pcaf_score_whose_weighting_overflows_is_still_the_weighted_mean(fenv):

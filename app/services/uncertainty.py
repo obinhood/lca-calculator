@@ -236,7 +236,9 @@ def _crosswalk_counts(lines: list) -> dict:
     def _share(bucket):
         if not gross:
             return None
-        return round(100.0 * sum(abs(ln["median"]) for ln in bucket) / gross, 2)
+        part = sum(abs(ln["median"]) for ln in bucket)
+        pct = 100.0 * part / gross          # x100 first, as always; /gross first only
+        return round(pct if math.isfinite(pct) else part / gross * 100.0, 2)  # if it overflows
 
     return {
         "lines_with_declared_chain": sum(1 for ln in lines if ln["crosswalk_declared"]),

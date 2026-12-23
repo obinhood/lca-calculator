@@ -142,3 +142,19 @@ def body(r):
         return r.json()
     except ValueError:
         return None
+
+
+def legacy_position(e, outstanding, denominator, scope1=100.0, as_of="2025-06-30") -> int:
+    """A financed position stored before the write refused one whose financed emissions
+    are not a finite number of kg (POST /finance/positions now answers 400 for it)."""
+    from app.models import FinancedPosition
+    with e.Session() as s:
+        p = FinancedPosition(organisation_id=e.org_id, investee_name="Huge",
+                             asset_class="listed_equity", currency="EUR",
+                             outstanding_amount=outstanding,
+                             attribution_denominator=denominator,
+                             investee_scope1_tco2e=scope1, investee_scope2_tco2e=0.0,
+                             data_quality_score=5, as_of_date=as_of)
+        s.add(p)
+        s.commit()
+        return p.id

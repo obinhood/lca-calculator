@@ -191,7 +191,18 @@ def _effect_kg(db: Session, activity: ActivityRecord) -> Optional[float]:
         qty = convert(abs(activity.quantity), activity.unit, factor.unit)
     except UnitConversionError:
         return None
-    return abs(qty * factor.value)
+    effect = abs(qty * factor.value)
+    # 1e308 L at 2.5 kg/L overflows: as undeterminable as an inf quantity, and summed into
+    # the ledger's inventory it made every run's frozen materiality inf.
+    return effect if math.isfinite(effect) else None
+
+
+def _pct_of(total: float, pct: float) -> float:
+    """pct % of total. Multiplied first, as it always was, so every result a float held is
+    unchanged; divided first only where the product overflows (9e307 kg x 5.0), so a
+    finite inventory has a finite materiality and the run that freezes it can be stored."""
+    value = total * pct / 100.0
+    return value if math.isfinite(value) or not math.isfinite(total) else total / 100.0 * pct
 
 
 def _mk(check_code, severity, activity_ids, expectation, threshold, observed,
@@ -396,8 +407,8 @@ def screen(db: Session, organisation_id: int, *,
         eff = _effect_kg(db, a)
         if eff is not None:
             inventory_kg += eff
-    trivial_floor_kg = inventory_kg * trivial_floor_pct / 100.0
-    materiality_kg = inventory_kg * materiality_pct / 100.0
+    trivial_floor_kg = _pct_of(inventory_kg, trivial_floor_pct)
+    materiality_kg = _pct_of(inventory_kg, materiality_pct)
 
     existing = {f.finding_key: f for f in db.query(ActivityFinding).filter(
         ActivityFinding.organisation_id == organisation_id).all()}
@@ -509,7 +520,7 @@ def summary(db: Session, organisation_id: int, *,
         eff = _effect_kg(db, a)
         if eff is not None:
             inventory_kg += eff
-    materiality_kg = inventory_kg * materiality_pct / 100.0
+    materiality_kg = _pct_of(inventory_kg, materiality_pct)
 
     blocking_open = [r for r in live
                      if r.severity == "blocking" and r.status == "open"]

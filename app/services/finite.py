@@ -176,21 +176,71 @@ def ratio(numerator: float, denominator: float, name: str) -> float:
 
 
 class NonFiniteRun(Exception):
-    """A run with a figure that is not finite, refused before anything is committed."""
+    """A run with a figure that is not finite, refused before anything is committed.
+    `explained(remedies(...))` is its message with what the API accepts for each source."""
 
     def __init__(self, found: List[dict]):
         self.found = found
         shown = "; ".join(f["where"] for f in found[:5])
         more = f"; and {len(found) - 5} more" if len(found) > 5 else ""
-        super().__init__(
-            f"the run is refused: {len(found)} of its figures are not finite numbers "
-            f"({shown}{more}). Nothing was written. Correct what it names (a quantity or "
-            f"amount too large for its factor, or a stored inf or NaN) and run again.")
+        self.said = (f"the run is refused: {len(found)} of its figures are not finite "
+                     f"numbers ({shown}{more}). Nothing was written.")
+        super().__init__(f"{self.said} Correct what it names and run again.")
+
+    def explained(self, fixes: List[str]) -> str:
+        return f"{self.said} What the API accepts: {'; '.join(fixes)}." if fixes else str(self)
 
 
 _NAMED_BY = (("activity_id", "activity"), ("position_id", "financed position"),
              ("removal_record_id", "removal record"), ("category", "Scope 3 category"),
              ("entity_key", "entity"), ("market_key", "residual mix market"))
+# A row a run is computed FROM, whose remedy is its own. A row that pools the run's lines
+# (the run, an entity's consolidation, a residual mix market) is remedied by its largest
+# lines'; any other row is named with no remedy rather than a wrong one.
+_SOURCES = ("activity", "financed position", "removal record", "Scope 3 category")
+_POOLS = ("entity", "residual mix market")
+
+
+def remedies(db, found: List[dict], reporting_period_id=None) -> List[str]:
+    """For each source a refused run names, once and in order, the remedy the API takes:
+    a remedy the product prints must be one it accepts, so where none exists it says so."""
+    seen, out = set(), []
+    for f in found:
+        for kind, ident in ([f["source"]] if f.get("source") else f.get("lines") or []):
+            if (kind, ident) not in seen:
+                seen.add((kind, ident))
+                out.append(_remedy(db, kind, ident, reporting_period_id))
+    return out
+
+
+def _remedy(db, kind: str, ident, period_id) -> str:
+    if kind == "activity":
+        from ..models import ActivityRecord
+        from .lifecycle import runs_freezing_activity
+        froze = [str(b["run_id"]) for b in runs_freezing_activity(db, ident)]
+        if not froze:
+            return (f"activity {ident}: remove it with DELETE /activities/{ident}?reason="
+                    f"correction, then upload the row again with a quantity its factor can "
+                    f"multiply")
+        row = db.get(ActivityRecord, ident)
+        when = row.date if row is not None and row.date else "its date"
+        return (f"activity {ident}: run(s) {', '.join(froze)} froze it, so DELETE "
+                f"/activities/{ident} keeps it (mode=hard is refused with 409, mode=auto "
+                f"redacts its text only) and no route changes its quantity: a run leaves it "
+                f"out only over a reporting period whose dates exclude {when} (POST "
+                f"/reporting_periods, then POST /calculate/run?reporting_period_id=<its id>)")
+    if kind == "financed position":
+        of = f"reporting_period_id={period_id}&" if period_id is not None else ""
+        return (f"financed position {ident}: no route corrects or removes a financed "
+                f"position, so compute the run without financed emissions: POST "
+                f"/calculate/run?{of}include_financed=false")
+    if kind == "Scope 3 category":
+        of = period_id if period_id is not None else "<its period's id>"
+        return (f"Scope 3 category {ident}: declare it again with finite figures, POST "
+                f"/scope3/declarations?reporting_period_id={of}&category={ident}, which "
+                f"replaces the stored declaration")
+    return (f"{kind} {ident}: no route the API offers corrects or removes it, so no run "
+            f"that includes it can be computed")
 
 
 def _non_finite_fields(obj) -> List[str]:
@@ -213,19 +263,25 @@ def _non_finite_fields(obj) -> List[str]:
     return out
 
 
-def _largest_lines(session, run_id: int) -> str:
+def _largest_lines(session, run_id: int) -> list:
     """The run's three largest lines, for a pool that overflows though each line is finite."""
     rows = [(abs(d["co2e"]), o) for o in list(session.identity_map.values()) + list(session.new)
             for d in (inspect(o).dict,)
             if d.get("run_id") == run_id and isinstance(d.get("co2e"), float)]
     rows.sort(key=lambda r: r[0] if math.isfinite(r[0]) else math.inf, reverse=True)
-    return ", ".join(f"{_name(o)} ({o.co2e:.3g} kg)" for _, o in rows[:3])
+    return [o for _, o in rows[:3]]
+
+
+def _source(obj):
+    """(what, id) of the first key that names `obj`, or (its table, None)."""
+    loaded = inspect(obj).dict
+    return next(((what, loaded[k]) for k, what in _NAMED_BY if loaded.get(k) is not None),
+                (obj.__tablename__, None))
 
 
 def _name(obj) -> str:
-    loaded = inspect(obj).dict
-    return next((f"{what} {loaded[k]}" for k, what in _NAMED_BY
-                 if loaded.get(k) is not None), obj.__tablename__)
+    what, ident = _source(obj)
+    return what if ident is None else f"{what} {ident}"
 
 
 class guard_run:
@@ -250,9 +306,17 @@ class guard_run:
                 run_id is not None and inspect(obj).dict.get("run_id") == run_id)
             for field in (_non_finite_fields(obj) if mine else ()):
                 where = f"{'the run' if obj is self.run else _name(obj)}: {field}"
-                if obj is self.run and run_id is not None:
+                entry = {"row": obj.__tablename__}
+                what, ident = _source(obj)
+                if obj is not self.run and what in _SOURCES:
+                    entry["source"] = [what, ident]
+                elif run_id is not None and (obj is self.run or what in _POOLS):
                     largest = _largest_lines(session, run_id)
-                    where += f" (its largest lines: {largest})" if largest else ""
-                found.append({"where": where, "row": obj.__tablename__})
+                    entry["lines"] = [list(_source(o)) for o in largest
+                                      if _source(o)[0] in _SOURCES]
+                    if obj is self.run and largest:
+                        where += " (its largest lines: " + ", ".join(
+                            f"{_name(o)} ({o.co2e:.3g} kg)" for o in largest) + ")"
+                found.append({"where": where, **entry})
         if found:
             raise NonFiniteRun(found)

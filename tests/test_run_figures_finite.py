@@ -21,7 +21,8 @@ from sqlalchemy import text
 from app.services import calc
 from app.services.filed_document import OWN_VERDICTS
 from tests.finite_util import (  # noqa: F401  (fixtures)
-    activity, body, detail, factor, fenv, fenv_both, finite_migrated, period, stored)
+    activity, body, detail, factor, fenv, fenv_both, finite_migrated, legacy_position,
+    period, stored)
 from tests.postgres_util import postgres_engine, postgres_templates  # noqa: F401
 
 FLOAT_MAX = 1.7976931348623157e308
@@ -45,6 +46,12 @@ def test_a_line_that_overflows_refuses_the_run_naming_its_activity(fenv_both):
     assert r.status_code == 422, r.text
     assert f"activity {big}: co2e inf" in detail(r), detail(r)
     _nothing_committed(e)
+    # The remedy it prints is one the API accepts: no run froze the row, so it can go.
+    fix = f"remove it with DELETE /activities/{big}?reason=correction"
+    assert fix in detail(r), detail(r)
+    gone = e.c.delete(f"/activities/{big}", headers=e.hdr, params={"reason": "correction"})
+    assert gone.status_code == 200, gone.text
+    assert _run(e, pid).status_code == 200
 
 
 def test_a_finite_line_is_computed_and_committed(fenv_both):
@@ -69,25 +76,44 @@ def test_a_pool_that_overflows_though_each_line_is_finite_names_its_largest_line
     assert "the run: total_co2e inf" in said, said
     assert f"activity {first} (9e+307 kg)" in said and f"activity {second} (9e+307 kg)" in said
     _nothing_committed(e)
+    # No line is at fault alone, so the remedy is each of its largest lines', and taking
+    # either away leaves a total a float holds.
+    for aid in (first, second):
+        assert f"activity {aid}: remove it with DELETE /activities/{aid}?reason=correction" \
+            in said, said
+    gone = e.c.delete(f"/activities/{first}", headers=e.hdr, params={"reason": "correction"})
+    assert gone.status_code == 200, gone.text
+    assert _run(e, pid).status_code == 200
+    # Its screening statement holds 5 % of the 9e307 kg left: 9e307 x 5.0 overflows a
+    # float before the /100, and refused this finite run as an inf materiality.
+    with e.Session() as s:
+        held = s.execute(text("select materiality_kg from run_screening_statements")).all()
+    assert held == [(9e307 / 100.0 * 5.0,)], held
 
 
 def test_a_financed_line_that_overflows_refuses_the_run_naming_its_position(fenv_both):
     """1.797693134862316e305 outstanding over 100 attributes 1.797693134862316e303 of the
-    investee; at 100 t that is 1.797693134862316e305 t, and 1.797693134862316e308 kg."""
+    investee; at 100 t that is 1.797693134862316e305 t, and 1.797693134862316e308 kg. The
+    write now refuses such a position, so this one was stored before it did."""
     e = fenv_both
     outstanding = 1.797693134862316e305
     assert math.isinf(outstanding / 100 * 100 * 1000.0)
-    made = e.c.post("/finance/positions", headers=e.hdr, params={
-        "investee_name": "Big", "asset_class": "listed_equity", "currency": "EUR",
-        "outstanding_amount": outstanding, "attribution_denominator": 100,
-        "investee_scope1_tco2e": 100, "as_of_date": "2025-06-30"})
-    assert made.status_code == 200, made.text
+    held = legacy_position(e, outstanding, 100)
     pid, f = period(e), factor(e, value=2.5)
     activity(e, f, 5.0)
     r = _run(e, pid)
     assert r.status_code == 422, r.text
-    assert f"financed position {made.json()['id']}: co2e inf" in detail(r), detail(r)
+    assert f"financed position {held}: co2e inf" in detail(r), detail(r)
     _nothing_committed(e)
+    # No route corrects or removes a position: the remedy it prints is the run without
+    # financed emissions, and that run is the 5 L at 2.5 kg/L, 12.5 kg.
+    fix = f"POST /calculate/run?reporting_period_id={pid}&include_financed=false"
+    assert fix in detail(r), detail(r)
+    done = e.c.post("/calculate/run", headers=e.hdr,
+                    params={"reporting_period_id": pid, "include_financed": "false"})
+    assert done.status_code == 200, done.text
+    assert stored(e, "select total_co2e, financed_co2e from calculation_runs") == [
+        (12.5, None)]
 
 
 def test_a_stored_scope3_screen_holding_nan_refuses_the_run_naming_its_category(fenv_both):
@@ -109,6 +135,15 @@ def test_a_stored_scope3_screen_holding_nan_refuses_the_run_naming_its_category(
     assert r.status_code == 422, r.text
     assert "Scope 3 category 1: criteria.size" in detail(r), detail(r)
     _nothing_committed(e)
+    # The remedy it prints is the declaration again, which replaces the stored one.
+    fix = f"POST /scope3/declarations?reporting_period_id={pid}&category=1"
+    assert fix in detail(r), detail(r)
+    again = e.c.post("/scope3/declarations", headers=e.hdr, params={
+        "reporting_period_id": pid, "category": 1, "status": "included",
+        "criteria_json": '{"size": 1}'},
+        json={"method_description": "spend-based EEIO over the year's supplier invoices"})
+    assert again.status_code == 200, again.text
+    assert _run(e, pid).status_code == 200
 
 
 # --- a run stored before the guard ----------------------------------------------------
@@ -175,6 +210,13 @@ def test_a_stored_inf_run_is_listed_with_its_figures_null_and_the_reason(fenv_bo
 
 def test_every_read_of_a_stored_inf_run_answers_with_nulls_never_a_500(fenv, monkeypatch):
     rid = _diesel_run(fenv, monkeypatch, 1e308)
+    # The screening ledger summed the row's 1e308 L x 2.5 kg/L into its inventory, and
+    # froze an inf materiality; the engine now reads that effect as undeterminable, so
+    # the statement such a run froze is written here as it was.
+    with fenv.Session() as s:
+        s.execute(text("update run_screening_statements set materiality_kg = :inf"),
+                  {"inf": math.inf})
+        s.commit()
     reads = ["/runs", "/results/summary", f"/runs/{rid}/lineage", f"/runs/{rid}/uncertainty",
              "/activities/findings", "/reports/screening", "/organisations/export",
              f"/assurance/evidence_pack?run_id={rid}"]
@@ -290,6 +332,29 @@ def test_a_finite_run_reads_as_before(fenv, monkeypatch):
     neutral = body(fenv.c.get("/reports/neutrality", headers=fenv.hdr))
     assert (neutral["residual_tco2e"], neutral["neutral"]) == (0.0125, False)
     assert not any("not a finite number" in b for b in neutral["blockers"])
+
+
+def test_an_activity_a_run_froze_is_named_with_the_one_way_a_run_leaves_it_out(fenv,
+                                                                            monkeypatch):
+    """The run stored before the guard froze the 1e308 L row: DELETE now keeps it (409 for
+    mode=hard; mode=auto redacts its text only) and no route changes its quantity, so
+    "correct what it names" was a remedy the API does not take. The refusal says so and
+    names the one the API does: a period whose dates exclude the row's 2025-05-01."""
+    rid = _diesel_run(fenv, monkeypatch, 1e308)
+    aid = stored(fenv, "select id from activities")[0][0]
+    pid = stored(fenv, "select id from reporting_periods")[0][0]
+    r = _run(fenv, pid)
+    assert r.status_code == 422, r.text
+    said = detail(r)
+    assert f"activity {aid}: run(s) {rid} froze it" in said, said
+    assert "no route changes its quantity" in said, said
+    assert "a reporting period whose dates exclude 2025-05-01" in said, said
+    assert f"remove it with DELETE /activities/{aid}" not in said, said
+    hard = fenv.c.delete(f"/activities/{aid}", headers=fenv.hdr,
+                         params={"mode": "hard", "reason": "correction"})
+    assert hard.status_code == 409, hard.text
+    later = period(fenv, start="2025-06-01", end="2025-12-31", label="H2 2025")
+    assert _run(fenv, later).status_code == 200
 
 
 def _sha(pack, run_id, kind, extra_key):
