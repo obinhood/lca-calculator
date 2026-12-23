@@ -162,3 +162,23 @@ def test_a_chain_stored_with_an_unknown_key_still_resolves_as_it_did(env):
     assert (frozen.get("version"), frozen.get("quantifiable")) == (CROSSWALK_VERSION, True)
     assert [(h["table_version"], h["unresolved_reason"]) for h in frozen["hops"]] == [
         ("fy27", None)]
+
+
+def test_a_key_holding_a_character_that_prints_as_nothing_is_named_escaped(env):
+    """str.isprintable() accepts a variation selector, a combining grapheme joiner, a
+    Hangul filler and a braille blank, yet each prints as nothing or as a blank, so
+    'table_version' followed by one read as table_version itself in the refusal. Each is
+    named escaped, so that it reads back as the key sent, at declaration and in the
+    preview; nothing is declared."""
+    _two_versions(env)
+    aid = _new_activity(env)
+    for key, named in (("tv\ufe0f", "tv\\ufe0f"), ("table_version\u034f", "table_version\\u034f"),
+                       ("table_version\u3164", "table_version\\u3164"),
+                       ("table_version\u2800", "table_version\\u2800")):
+        for r in (_declare(env, aid, [{**GOOD, key: "fy26"}]),
+                  _preview(env, [{**GOOD, key: "fy26"}])):
+            assert r.status_code == 400, (named, r.status_code, r.text[:300])
+            assert [b["key"] for b in _ctx(r)["bad_hops"]] == [named], _ctx(r)
+            assert f"'{named}'" in r.json()["detail"], r.json()["detail"]
+            assert named.encode().decode("unicode_escape") == key
+    assert all(chain is None for _, chain, _ in _declared(env))

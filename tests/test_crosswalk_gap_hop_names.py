@@ -47,12 +47,18 @@ def _named(gap, code: str) -> str:
 
 
 # The code declared, what the gap must name it as, and whether a row could carry it. The
-# last prints as itself, backslash and all, so a row can: it is the control for the mark.
+# rest print as themselves to str.isprintable(), so a row can carry them: a backslash,
+# which a name shows escaped so that an escape it shows is never one that was sent, and
+# characters that print as nothing or as a blank, which a name shows escaped too.
 CODES = {
     "a pasted zero-width space": ("6100\u200b", "6100\\u200b", False),
     "a bidirectional override": ("6999\u202eDESOLC", "6999\\u202eDESOLC", False),
     "a line break": ("69\n99", "69\\n99", False),
     "a code spelling an escape": ("61\\00", "61\\\\00", True),
+    "a variation selector": ("6100\ufe0f", "6100\\ufe0f", True),
+    "a combining grapheme joiner": ("6100\u034f", "6100\\u034f", True),
+    "a Hangul filler": ("6100\u3164", "6100\\u3164", True),
+    "a braille blank": ("6100\u2800", "6100\\u2800", True),
 }
 
 
@@ -74,14 +80,15 @@ def test_a_code_is_named_so_that_it_reads_back_as_the_code_frozen(env, case):
     assert (NO_ROW in gap["what_would_close_it"]) is (not a_row_can)
 
 
-def test_a_code_shown_escaped_that_a_row_can_carry_is_closed_by_adding_the_row(env):
-    """Its backslash is shown escaped, but every character prints as itself, so the first
-    step of the remedy is one the API accepts: the row is added, and the next run closes."""
+@pytest.mark.parametrize("code", ["61\\00", "6100\ufe0f"], ids=["backslash", "selector"])
+def test_a_code_shown_escaped_that_a_row_can_carry_is_closed_by_adding_the_row(env, code):
+    """Shown escaped, but every character is one a row's code may hold, so the first step
+    of the remedy is one the API accepts: the row is added, and the next run closes."""
     xw = _table(env, "fy25")
     _add(env, env.person, xw, ("6100", "U1"))
-    _declare(env, env.act, "61\\00")
+    _declare(env, env.act, code)
     assert _gap(_pack(env, _run(env)))["why_absent"].startswith("OPEN")
-    _add(env, env.person, xw, ("61\\00", "U2"))
+    _add(env, env.person, xw, (code, "U2"))
     gap = _gap(_pack(env, _run(env)))
     assert gap["why_absent"].startswith("CLOSED"), gap["why_absent"]
 

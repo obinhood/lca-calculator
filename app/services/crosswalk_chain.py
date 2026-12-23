@@ -110,15 +110,25 @@ def _problem(hop: dict, key: str) -> Optional[str]:
     return None if bad is None else f"{bad}: remove it"
 
 
+# Characters str.isprintable() accepts that print as nothing or as a blank: the
+# default-ignorable ones that are not format characters (variation selectors, the
+# combining grapheme joiner, the Hangul fillers, the Khmer and Mongolian ones) and the
+# braille blank. 'tv' and a variation selector read as 'tv'.
+_SHOWN_AS_NOTHING = frozenset(map(chr, (
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F, 0x2800, 0x3164,
+    0xFFA0, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0))))
+
+
 def named_text(text: str) -> str:
     """Text that was sent, as the product names it back (an unknown key in a refusal, a
     hop's code in the reviewer-identity gap): as sent when it prints as itself, escaped
     otherwise, and cut either way. So no text makes a response unencodable (a lone
     surrogate has no UTF-8), reorders or hides the words after it, reads as other text
-    ('6100' and a zero-width space is named 6100\\u200b), or runs as long as the body. A
-    sent backslash is escaped too, so a name not cut reads back as exactly what was sent."""
-    shown = text if text.isprintable() and "\\" not in text else (
-        text.encode("unicode_escape").decode("ascii"))
+    ('6100' and a zero-width space is named 6100\\u200b, and so is one that prints as
+    nothing, `_SHOWN_AS_NOTHING`), or runs as long as the body. A sent backslash is
+    escaped too, so a name not cut reads back as exactly what was sent."""
+    shown = text if text.isprintable() and "\\" not in text and _SHOWN_AS_NOTHING.isdisjoint(
+        text) else text.encode("unicode_escape").decode("ascii")
     return shown if len(shown) <= MAX_NAMED_LENGTH else (
         shown[:MAX_NAMED_LENGTH - 3] + "...")
 
