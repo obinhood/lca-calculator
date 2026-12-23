@@ -17,6 +17,10 @@ the tree this was fixed on:
     removals the export filed another payload, without the gross, removals and net.
     every input the route refuses (a 422, or a 400 from its check) the export took, or
             refused with another status, or ("maybe" for a boolean) read as False.
+    PDF     the SB 253 assurance provider and the ISO 14064-2 project and baseline
+            justification were in the CSV and not in the PDF; and a text input with a
+            "<" in it (a unit, a jurisdiction, a currency) made the PDF a 500 where the
+            route answered 200, because the PDF read the route's text as markup.
 
 The fix is one reading of the request: the builder parses it with the route's own
 declaration and renders the route's own computation. This file holds that by
@@ -47,7 +51,7 @@ from app.models import (ActivityRecord, EmissionFactor, LcaAssessment, LcaItem,
 from app.reports.compliance import evaluate
 from app.reports.export import BUILDERS, _flatten
 from app.services.calc import compute_co2e
-from app.services.report_narrative import narrative_keys
+from app.services.report_narrative import REPORT_NARRATIVE_BODIES, narrative_keys
 from tests.scope3_util import make_period, screen_complete
 
 H, HF = {"X-API-Key": "ka"}, {"X-API-Key": "kf"}
@@ -376,3 +380,61 @@ def test_an_organisation_with_no_run_yet_is_told_so_in_a_200(w):
         if r.status_code != 200 or "no calculation run exists" not in r.text:
             failures.append(f"{key}: {r.status_code} {r.text[:160]}")
     assert failures == [], "\n".join(failures)
+
+
+def test_the_filed_pdf_prints_the_narrative_it_was_sent(w):
+    """Every narrative input of every report that takes one, sent in the POST form's
+    body. The CSV printed each; the PDF, the document that is filed, printed none. The
+    text carries markup characters because it is the preparer's, printed as typed."""
+    failures = []
+    for key in sorted(REPORT_NARRATIVE_BODIES):
+        query = {n: w.values[n] for n in _declared(key)}
+        sent = {n: f"<b>{key}:{n}</b> & <i>Co" for n in narrative_keys(key)}
+        r = w.c.post(f"/export/{key}", params={**query, "format": "pdf"}, headers=H,
+                     json=sent)
+        assert r.status_code == 200, r.text[:200]
+        text = _pdf_text(r)
+        failures += [f"{key}.{n}" for n, v in sent.items()
+                     if "".join(v.split()).lower() not in text]
+    assert failures == [], f"the PDF does not print {failures}"
+
+
+def _pdf_text(r):
+    from pypdf import PdfReader
+    return "".join("".join(p.extract_text() for p in PdfReader(io.BytesIO(r.content)).pages)
+                   .split()).lower()
+
+
+def test_the_filed_pdf_prints_text_as_text(w):
+    """Every text input of every report, and an organisation's name, with markup
+    characters in them. Where the route answers, the PDF answers; wherever the PDF
+    prints the text, it prints it as the route has it, tags and all."""
+    c = TestClient(main_mod.app, raise_server_exceptions=False)
+    failures, printed = [], 0
+    for key in sorted(BUILDERS):
+        query = {n: w.values[n] for n in _declared(key)}
+        for field in _fields(_report_route(key)):
+            if str not in (set(typing.get_args(field.field_info.annotation))
+                           or {field.field_info.annotation}):
+                continue
+            q, body = {**query, field.name: "<i>Zq9 & co"}, _narrative(key)
+            route = _ask(w, key, q, body)[0]
+            pdf = c.request("GET" if body is None else "POST", f"/export/{key}",
+                            params={**q, "format": "pdf"}, headers=H,
+                            **({} if body is None else {"json": body}))
+            if pdf.status_code != route.status_code:
+                failures.append(f"{key}.{field.name}: route {route.status_code}, PDF "
+                                f"{pdf.status_code} {pdf.text[:100]}")
+            elif pdf.status_code == 200:
+                text = _pdf_text(pdf)
+                printed += text.count("<i>zq9&co")
+                if text.count("zq9") != text.count("<i>zq9&co"):
+                    failures.append(f"{key}.{field.name}: the PDF printed it without its tags")
+    reg = c.post("/organisations", params={"name": "<i>Zq8 & co"})
+    assert reg.status_code == 200, reg.text
+    pdf = c.get("/export/neutrality", params={"format": "pdf"},
+                headers={"X-API-Key": reg.json()["api_key"]})
+    if pdf.status_code != 200 or "<i>zq8&co" not in _pdf_text(pdf):
+        failures.append(f"organisation name: PDF {pdf.status_code} {pdf.text[:100]}")
+    assert failures == [], "\n".join(failures)
+    assert printed >= 5, printed          # the guard: text inputs do reach the PDF

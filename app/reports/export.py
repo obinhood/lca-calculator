@@ -17,6 +17,7 @@ that it is unverified. See `_DISCLAIMER`.
 import csv
 import io
 from typing import Any, Callable, Dict, Optional
+from xml.sax.saxutils import escape as _escape
 
 from sqlalchemy.orm import Session
 
@@ -292,6 +293,15 @@ _FIGURE_BLOCKS = [
     ("gri_305_3_scope3", "GRI 305-3 Scope 3"),
 ]
 
+# Statements the preparer supplied, printed as given: whose assurance an SB 253 filing
+# rests on, and which project an ISO 14064-2 assertion is about and why its baseline is
+# the baseline. The CSV carried them and the PDF, the document that is filed, did not.
+# Their text is the preparer's, so it is escaped rather than read as markup.
+_STATEMENT_BLOCKS = [
+    ("assurance", "Assurance"),
+    ("project", "Project"),
+]
+
 _LIMITATION_KEYS = [
     ("not_covered", "Not covered"),
     ("not_produced", "Not produced"),
@@ -331,6 +341,12 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     small = ParagraphStyle("small", parent=ss["Normal"], fontSize=8, leading=11,
                            textColor=colors.HexColor("#5f6f68"))
 
+    def _p(text, style=body):
+        # Payload text is data (a preparer's unit, a jurisdiction, an activity category,
+        # a name), never markup: read as markup, a "<" in it made the filed document a
+        # 500 where the route answered 200, or dropped what the route reported.
+        return Paragraph(_escape(str(text)), style)
+
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, title=f"{framework_label} — {organisation}",
                             author="Carbon Platform",
@@ -338,10 +354,10 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
                             topMargin=16 * mm, bottomMargin=16 * mm)
     story = []
 
-    story.append(Paragraph(framework_label, h1))
+    story.append(_p(framework_label, h1))
     story.append(Paragraph(
-        f"Disclosure report · Organisation: <b>{organisation}</b><br/>"
-        f"Generated {generated_at}", sub))
+        f"Disclosure report · Organisation: <b>{_escape(organisation)}</b><br/>"
+        f"Generated {_escape(generated_at)}", sub))
     story.append(Spacer(1, 10))
 
     # --- Verdict, carried through from the same fail-closed gate as the JSON. ---
@@ -374,12 +390,12 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     if blockers:
         story.append(Paragraph("Outstanding items before this can be filed", h2))
         story.append(ListFlowable(
-            [ListItem(Paragraph(str(b), body)) for b in blockers],
+            [ListItem(_p(b)) for b in blockers],
             bulletType="bullet", start="•", leftIndent=12))
 
     if payload.get("report_scope"):
         story.append(Paragraph("Scope of this report", h2))
-        story.append(Paragraph(str(payload["report_scope"]), body))
+        story.append(_p(payload["report_scope"]))
 
     # --- Reported figures. ---
     def _table(rows, title):
@@ -403,7 +419,7 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     for key, title in _FIGURE_BLOCKS:
         block = payload.get(key)
         if isinstance(block, dict):
-            rows = [[Paragraph(k.replace("_", " "), body), Paragraph(_fmt(v), body)]
+            rows = [[_p(k.replace("_", " ")), _p(_fmt(v))]
                     for k, v in block.items() if not isinstance(v, (dict, list))]
             if rows:
                 _table(rows, title)
@@ -411,12 +427,18 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
 
     # Fall back to top-level scalars so a framework with an unusual shape still shows figures.
     if not shown:
-        rows = [[Paragraph(k.replace("_", " "), body), Paragraph(_fmt(v), body)]
+        rows = [[_p(k.replace("_", " ")), _p(_fmt(v))]
                 for k, v in payload.items()
                 if isinstance(v, (int, float, str, bool))
                 and k not in ("framework", "report_scope", "methodology",
                               "methodology_statement", "disclosure_ready", "filing_ready", "ok")]
         _table(rows[:40], "Reported values")
+
+    for key, title in _STATEMENT_BLOCKS:
+        block = payload.get(key)
+        if isinstance(block, dict):
+            _table([[_p(k.replace("_", " ")), _p(_fmt(v))]
+                    for k, v in block.items() if not isinstance(v, (dict, list))], title)
 
     # --- Assumed scopes. This is the document that gets FILED, so the caveat has to be
     # printed beside the figures it qualifies: where a category was unrecognised, which
@@ -426,38 +448,36 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
         story.append(Paragraph("Assumed scope classification", h2))
         story.append(Paragraph(
             "Unrecognised categories defaulted to Scope 3 (activity count): "
-            + ", ".join(f"<b>{k}</b> — {v}" for k, v in
+            + ", ".join(f"<b>{_escape(str(k))}</b> — {_escape(str(v))}" for k, v in
                         sorted(_sa["assumed_scope3_by_category"].items())), body))
-        story.append(Paragraph(f"<i>{_sa.get('note', '')}</i>", body))
+        story.append(Paragraph(f"<i>{_escape(str(_sa.get('note', '')))}</i>", body))
 
     # --- How each figure was arrived at. The point of the section is reperformance:
     # an assurer should be able to rebuild every number from what is printed here.
     dvs = payload.get("derivations") or {}
     if dvs.get("figures"):
         story.append(Paragraph("How these figures were calculated", h2))
-        story.append(Paragraph(str(dvs.get("note", "")), body))
+        story.append(_p(dvs.get("note", "")))
         if dvs.get("independently_verified"):
-            story.append(Paragraph(
+            story.append(_p(
                 "Independently verified (checked against a separately derived value, so "
-                "these fail on bad data): "
-                + ", ".join(dvs["independently_verified"]), body))
+                "these fail on bad data): " + ", ".join(dvs["independently_verified"])))
         if dvs.get("warning"):
-            story.append(Paragraph(f"<b>{dvs['warning']}</b>", body))
+            story.append(Paragraph(f"<b>{_escape(str(dvs['warning']))}</b>", body))
         for d in dvs["figures"]:
             unit = f" {d['unit']}" if d.get("unit") else ""
-            story.append(Paragraph(
-                f"<b>{d['figure']}</b> = {_fmt(d.get('reported'))}{unit}", body))
+            story.append(Paragraph(f"<b>{_escape(str(d['figure']))}</b> = "
+                                   f"{_escape(_fmt(d.get('reported')) + unit)}", body))
             drows = []
             if d.get("basis"):
-                drows.append([Paragraph("basis", body), Paragraph(str(d["basis"]), body)])
+                drows.append([Paragraph("basis", body), _p(d["basis"])])
             for t in d.get("terms", []):
                 lbl = t["label"] + (f"  [{t['count']} record(s)]"
                                     if t.get("count") is not None else "")
-                drows.append([Paragraph(lbl, body),
-                              Paragraph(_fmt(t.get("value")), body)])
+                drows.append([_p(lbl), _p(_fmt(t.get("value")))])
             if d["operation"] not in ("stated", "alternatives", "blocked"):
                 drows.append([Paragraph("<b>=</b>", body),
-                              Paragraph(f"<b>{d['expression']}</b>", body)])
+                              Paragraph(f"<b>{_escape(str(d['expression']))}</b>", body)])
             elif d["operation"] == "alternatives":
                 drows.append([Paragraph("", body),
                               Paragraph("<i>alternative measurements of the same "
@@ -467,15 +487,15 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
             # A blocked figure's `note` and `reconciliation_error` carry the same text,
             # so printing both said it twice.
             if d.get("note") and d["operation"] != "blocked":
-                story.append(Paragraph(f"<i>{d['note']}</i>", body))
+                story.append(Paragraph(f"<i>{_escape(str(d['note']))}</i>", body))
             if not d.get("reconciles"):
                 _err = d.get("reconciliation_error") or "this figure could not be reconciled"
-                story.append(Paragraph(f"<b>{_err}</b>", body))
+                story.append(Paragraph(f"<b>{_escape(str(_err))}</b>", body))
 
     method = payload.get("methodology_statement") or payload.get("methodology")
     if method:
         story.append(Paragraph("Methodology", h2))
-        story.append(Paragraph(str(method), body))
+        story.append(_p(method))
 
     # --- Scope limitations: what this platform does NOT produce for this framework. ---
     lim_rows = []
@@ -483,7 +503,7 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
         vals = payload.get(key)
         if isinstance(vals, list) and vals:
             for v in vals:
-                lim_rows.append(f"<b>{title}:</b> {v if isinstance(v, str) else _fmt(v)}")
+                lim_rows.append(f"<b>{title}:</b> {_escape(v if isinstance(v, str) else _fmt(v))}")
     if lim_rows:
         story.append(Paragraph("Scope limitations", h2))
         story.append(ListFlowable([ListItem(Paragraph(x, body)) for x in lim_rows[:40]],
@@ -493,13 +513,14 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     chk = payload.get("required_data_check") or {}
     if chk.get("assessable"):
         story.append(Paragraph("Required-data checklist", h2))
-        story.append(Paragraph(str(chk.get("verdict", "")), body))
-        rows = [[Paragraph(f"<b>{r['ref']}</b><br/>{r['requirement']}", body),
-                 Paragraph({"present": "Present",
-                            "missing": "MISSING",
-                            "preparer_must_supply": "You must supply",
-                            "requires_independent_assurance": "Independent assurance",
-                            }.get(r["status"], r["status"]), body)]
+        story.append(_p(chk.get("verdict", "")))
+        rows = [[Paragraph(f"<b>{_escape(str(r['ref']))}</b><br/>"
+                           f"{_escape(str(r['requirement']))}", body),
+                 _p({"present": "Present",
+                     "missing": "MISSING",
+                     "preparer_must_supply": "You must supply",
+                     "requires_independent_assurance": "Independent assurance",
+                     }.get(r["status"], r["status"]))]
                 for r in chk.get("requirements", [])]
         _table(rows, f"Coverage of required disclosures "
                      f"({chk.get('data_fields_present')}/{chk.get('required_data_fields')} "
@@ -507,10 +528,10 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
 
         thr = chk.get("thresholds") or []
         if thr:
-            trows = [[Paragraph(t["metric"], body),
-                      Paragraph(f"{_fmt(t['actual'])} {t.get('unit','')}", body),
-                      Paragraph(f"{_fmt(t['required'])} {t.get('unit','')}", body),
-                      Paragraph(t["explanation"], body)] for t in thr]
+            trows = [[_p(t["metric"]),
+                      _p(f"{_fmt(t['actual'])} {t.get('unit','')}"),
+                      _p(f"{_fmt(t['required'])} {t.get('unit','')}"),
+                      _p(t["explanation"])] for t in thr]
             story.append(Paragraph("Thresholds — achieved vs required", h2))
             tt = Table([["Metric", "Achieved", "Required", "Gap"]] + trows,
                        colWidths=[doc.width * .28, doc.width * .18, doc.width * .18,
@@ -522,16 +543,16 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
                 ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#e2e8e4")),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"), ("PADDING", (0, 0), (-1, -1), 5)]))
             story.append(tt)
-        story.append(Paragraph(str(chk.get("scope_note", "")), small))
+        story.append(_p(chk.get("scope_note", ""), small))
 
     run = payload.get("run") or {}
     if isinstance(run, dict) and run.get("id"):
         story.append(Paragraph("Traceability", h2))
-        story.append(Paragraph(
+        story.append(_p(
             f"Generated from immutable calculation run #{run.get('id')}"
             + (f", created {run.get('created_at')}" if run.get("created_at") else "")
             + (f", GWP set {run.get('gwp_set')}" if run.get("gwp_set") else "")
-            + ". Recalculating creates a new run; this one is unchanged and reproducible.", body))
+            + ". Recalculating creates a new run; this one is unchanged and reproducible."))
 
     story.append(Spacer(1, 14))
     story.append(Paragraph(_DISCLAIMER, small))
