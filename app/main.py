@@ -4886,18 +4886,23 @@ def bind_pact_factor(factor_id: int, activity_ids: str = Query(...),
 
 
 @app.post("/pact/validate")
-def validate_product_footprint(org: Organisation = Depends(current_org),
+def validate_product_footprint(direction: str = "received",
+                               org: Organisation = Depends(current_org),
                                raw: bytes = Depends(_request_body)):
     """Validate a document against the v3 spec WITHOUT storing it.
 
     Errors block an import; warnings do not. Useful before publishing one of your
-    own footprints to a customer.
+    own footprints to a customer: `direction=published` answers as that import would,
+    refusing a JSON-number quantity a received footprint is only warned of.
     """
     from .services.pact import parse_document, validate
+    if direction not in ("received", "published"):
+        raise HTTPException(status_code=422,
+                            detail="direction must be 'received' or 'published'")
     doc, err = parse_document(raw)
     if err:
         raise HTTPException(status_code=400, detail=err)
-    return JSONResponse(validate(doc))
+    return JSONResponse(validate(doc, direction=direction))
 
 
 # --- Hourly Scope 2 (proposed GHG Protocol revision: temporal matching) -------

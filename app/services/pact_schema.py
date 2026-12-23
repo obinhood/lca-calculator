@@ -20,10 +20,16 @@ and every later list, read and materialisation of the tenant's footprints answer
 when divided, '3' over a declaredUnitAmount of '1e-308'), as parse_document already refused
 a JSON number that overflows.
 
-A JSON number where a quantity belongs is accepted, with a warning.
+A JSON NUMBER where a quantity belongs is accepted in a footprint the organisation
+RECEIVES, with a warning: real senders emit them, and the buyer keeps what was sent. In one
+it PUBLISHES it is refused, naming each field: a published footprint is what /3 serves the
+organisation's partners, and serving a number there does not conform. One stored before
+that refusal is served by `wire_quantities` as the exact decimal string of the number
+stored, never in exponent form and never with float noise: 1e-07 is served "0.0000001".
 """
 import math
 import re
+from decimal import Decimal
 from typing import Optional
 
 _DECIMAL_RE = re.compile(r"^-?(?:\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?$")
@@ -101,6 +107,31 @@ def _iso_datetime(v) -> bool:
     head = v[:10]
     return (head[4:5] == "-" and head[7:8] == "-"
             and head.replace("-", "").isdigit())
+
+
+def decimal_text(value) -> Optional[str]:
+    """A JSON number as the decimal string it is: the shortest digits that read back as the
+    same double (`repr`), written out without an exponent. None for what is no finite
+    number (a boolean, infinity, not a number at all)."""
+    if not _is_number(value):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    return format(Decimal(repr(value)), "f") if math.isfinite(value) else None
+
+
+def wire_quantities(doc: dict) -> dict:
+    """`doc` with each quantity stored as a JSON number rewritten as its decimal string, as
+    /3 serves a footprint (section 4.3.1). A string is left byte-identical."""
+    cf = doc.get("pcf")
+    for obj, names in ((cf, CF_DECIMALS),
+                       (cf.get("dqi") if isinstance(cf, dict) else None, DQI_DECIMALS)):
+        if isinstance(obj, dict):
+            for name in names:
+                text = decimal_text(obj.get(name))
+                if text is not None:
+                    obj[name] = text
+    return doc
 
 
 # --- types ----------------------------------------------------------------------------
@@ -212,9 +243,9 @@ def check_types(doc: dict, errors: list) -> None:
                  cf.get("productOrSectorSpecificRules"), RULE)
 
 
-def check_quantities(cf: dict, errors: list, warnings: list) -> None:
-    """Every quantity present is a decimal string a double holds. A JSON number is
-    accepted, with a warning: real senders emit them."""
+def check_quantities(cf: dict, errors: list, warnings: list, *, published: bool) -> None:
+    """Every quantity present is a decimal string a double holds. A JSON number is a
+    warning in a received footprint and an error in a published one."""
     numbers = []
     for f in CF_DECIMALS:
         raw = cf.get(f)
@@ -231,9 +262,20 @@ def check_quantities(cf: dict, errors: list, warnings: list) -> None:
                    f"{f} ({_kind(raw) if isinstance(raw, str) else 'a number'}) is beyond "
                    f"what a double holds (a magnitude over about 1.8e308): the figure "
                    f"stored from it could never be served again")
+    dqi = cf.get("dqi")
+    if isinstance(dqi, dict):
+        numbers += [f"dqi.{k}" for k in DQI_DECIMALS if _is_number(dqi.get(k))]
     for f in numbers:
-        warnings.append({
-            "field": f"pcf.{f}", "severity": "warning",
-            "message": f"{f} is a JSON number; the spec types every quantity as a "
-                       f"decimal STRING. Accepted on read, but emitting it this way "
-                       f"would fail conformance."})
+        name = f.split(".")[-1]
+        if published:
+            _error(errors, f"pcf.{f}",
+                   f"{name} is a JSON number. A footprint this organisation publishes is "
+                   f"served to its partners as it is stored, and the specification types "
+                   f"every quantity as a decimal STRING (section 4.3.1): send it as one, "
+                   f'"0.5" rather than 0.5')
+        else:
+            warnings.append({
+                "field": f"pcf.{f}", "severity": "warning",
+                "message": f"{name} is a JSON number; the spec types every quantity as a "
+                           f"decimal STRING. Accepted on read, but emitting it this way "
+                           f"would fail conformance."})

@@ -163,7 +163,7 @@ def _validate_dqi(cf: dict, errors: list, warnings: list) -> None:
                            "message": f"{key} must be in [1, 5]; got {val}"})
 
 
-def validate(doc: dict) -> dict:
+def validate(doc: dict, *, direction: str = "received") -> dict:
     """Validate a PACT v3 ProductFootprint document.
 
     Returns ``{valid, errors, warnings, spec_version, geography_level}``. `valid`
@@ -171,7 +171,8 @@ def validate(doc: dict) -> dict:
     as though it had passed. Warnings do not block: a conditional or recommended
     field being absent is information for the reader, not grounds to reject a
     supplier's data. Each property present is checked against its type too
-    (`pact_schema`).
+    (`pact_schema`); `direction="published"` refuses a JSON-number quantity, which a
+    received footprint is warned of.
     """
     errors, warnings = [], []
 
@@ -263,7 +264,7 @@ def validate(doc: dict) -> dict:
                            "message": f"declaredUnitOfMeasurement must be one of "
                                       f"{list(DECLARED_UNITS)}; got {unit!r}"})
 
-        check_quantities(cf, errors, warnings)
+        check_quantities(cf, errors, warnings, published=direction == "published")
 
         amt = parse_decimal(cf.get("declaredUnitAmount"))
         if amt is not None and amt <= 0:

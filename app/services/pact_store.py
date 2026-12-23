@@ -224,7 +224,7 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
                                              "message": parse_error}],
                 "warnings": [], "reason": parse_error}
 
-    verdict = validate(doc)
+    verdict = validate(doc, direction=direction)
     if not verdict["valid"]:
         return {"stored": False, "pf_id": doc.get("id"),
                 "errors": verdict["errors"], "warnings": verdict["warnings"],

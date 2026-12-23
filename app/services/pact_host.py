@@ -53,6 +53,7 @@ from sqlalchemy.orm import Session
 from ..models import (Organisation, PactClient, PactToken, ProductFootprint,
                       organisation_accepts_credentials)
 from .pact import _UUID_RE  # one rule for what an id is: the whole string
+from .pact_schema import wire_quantities
 from .pact_validity import DATE_FILTERS, filter_instant, valid_for
 
 PACT_API_VERSION = "3"
@@ -261,11 +262,13 @@ def served_document(row: ProductFootprint) -> dict:
     `status` the row's. Section 7.2: after creation a footprint MUST NOT change "EXCEPT
     for changing its status property to Deprecated", and 7.2.1: "The old PCF MUST have its
     status set to Deprecated". The stored document is kept verbatim, as received; serving
-    it verbatim served a superseded footprint as Active — under `status=Deprecated` too."""
+    it verbatim served a superseded footprint as Active — under `status=Deprecated` too.
+    A quantity stored as a JSON number, before a published import refused one, is served
+    as the decimal string section 4.3.1 requires (`wire_quantities`); a string verbatim."""
     doc = json.loads(row.document)
     if row.status in ("Active", "Deprecated"):
         doc["status"] = row.status
-    return doc
+    return wire_quantities(doc)
 
 
 def link_header(base_url: str, path: str, params: dict, next_offset: int) -> str:
