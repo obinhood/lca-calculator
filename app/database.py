@@ -75,11 +75,18 @@ def savepoint(session):
     releasing it COMMITS: what was written under it is committed at once, and a later
     rollback of the session does not undo it. So on SQLite a connection not yet in a
     transaction is put in one first, and the savepoint nests as it does on Postgres.
+
+    IMMEDIATE, as `one_transaction` opens its transaction and for the same reason: a
+    savepoint is taken to write, and the write under it reads first (is the point
+    registered yet?). Under a deferred BEGIN that read takes a reader's lock, and while
+    another connection holds the write lock SQLite refuses the reader's upgrade at once
+    ("database is locked") rather than wait; IMMEDIATE waits the busy timeout for the
+    lock before anything is read, as every other write does.
     """
     conn = session.connection()
     raw = conn.connection.dbapi_connection
     if isinstance(raw, sqlite3.Connection) and not raw.in_transaction:
-        conn.exec_driver_sql("BEGIN")
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
     return session.begin_nested()
 
 
