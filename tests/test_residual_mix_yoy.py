@@ -213,3 +213,74 @@ def test_the_withheld_figures_are_exactly_the_ones_a_pricing_change_moves(api):
         assert withheld == moved[name], (name, withheld, moved[name])
         assert figs and all(f["status"] == "computed" for k, f in figs.items()
                             if k not in moved[name]), (name, figs)
+
+
+# --- Round 4 fix-up: the subtractions outside the comparative builder ------------------
+
+def _grid_to_residual(api, name, *, residual_in_fy25):
+    """FY24 computed before any residual mix is on file. With `residual_in_fy25`, a GB
+    2025 rate is loaded before FY25 is computed (the methodology change); without it,
+    both years price uncovered load at the grid (the control)."""
+    o, p24, p25 = _filer(api, name)
+    r24 = o.run(p24)
+    if residual_in_fy25:
+        api.residual_mix("GB", 2025, 0.35)
+    return o, r24, o.run(p25)
+
+
+@pytest.mark.parametrize("change", [True, False], ids=["grid_to_residual", "control"])
+def test_gri_305_5_withholds_only_its_market_based_reduction(api, change):
+    o, r24, r25 = _grid_to_residual(api, f"Gri305Residual{change}", residual_in_fy25=change)
+    g = o.get("/reports/gri", run_id=r25, base_run_id=r24, intensity_denominator=1,
+              intensity_denominator_period_days=365)
+    red = g["gri_305_5_reductions"]
+    # Identical data both years: the location-based reduction is 0.0 either way, and no
+    # residual mix can move it, so the disclosure is not refused over one.
+    assert red["reduction_location_based_tco2e"] == pytest.approx(0.0)
+    assert not any(MARKET_REASON in b for b in g["blockers"]), g["blockers"]
+    assert g["disclosure_ready"] is True, g["blockers"]
+    if change:
+        assert red["reduction_market_based_tco2e"] is None
+        assert red["market_based_status"] == "cannot_determine"
+        assert MARKET_REASON in red["market_based_reason"]
+    else:
+        assert red["reduction_market_based_tco2e"] == pytest.approx(0.0)
+        assert red.get("market_based_reason") is None
+
+
+@pytest.mark.parametrize("change", [True, False], ids=["grid_to_residual", "control"])
+def test_iso_14064_2_withholds_only_its_market_based_reduction(api, change):
+    o, r24, r25 = _grid_to_residual(api, f"IsoResidual{change}", residual_in_fy25=change)
+    r = o.c.post("/reports/iso_14064_2", headers=o.h,
+                 params={"baseline_run_id": r24, "project_run_id": r25, "leakage_tco2e": 0},
+                 json={"baseline_justification": "The plant as it ran before the project "
+                                                 "began, on the same metered sites."})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    q = j["quantification_tco2e"]
+    assert not any(MARKET_REASON in b for b in j["blockers"]), j["blockers"]
+    assert j["disclosure_ready"] is True, j["blockers"]
+    assert q["gross_reduction_location_based"] == pytest.approx(0.0)
+    assert q["net_reduction_location_based"] == pytest.approx(0.0)
+    if change:
+        assert (q["gross_reduction_market_based"], q["net_reduction_market_based"],
+                q["is_reduction_market_based"]) == (None, None, None)
+        assert q["market_based_status"] == "cannot_determine"
+        assert MARKET_REASON in q["market_based_reason"]
+    else:
+        assert q.get("market_based_reason") is None
+        assert q["gross_reduction_market_based"] == pytest.approx(0.0)
+        assert q["is_reduction_market_based"] is False                  # 0.0 is no fall
+
+
+def test_the_ecovadis_trend_is_not_refused_over_a_residual_mix_change(api):
+    """The trend subtracts total_co2e, the location-based total: measured equal in both
+    years although the market-based totals differ."""
+    o, r24, r25 = _grid_to_residual(api, "EcoTrendResidual", residual_in_fy25=True)
+    a = o.get("/results/summary", run_id=r24)
+    b = o.get("/results/summary", run_id=r25)
+    assert a["total_co2e"] == pytest.approx(b["total_co2e"])
+    assert a["total_co2e_market"] != pytest.approx(b["total_co2e_market"])
+    r = o.get("/reports/ecovadis", run_id=r25, baseline_run_id=r24)
+    assert not any(b.startswith("trend_vs_baseline") for b in r["blockers"]), r["blockers"]
+    assert r["trend_vs_baseline"]["change_tco2e"] == pytest.approx(0.0)
