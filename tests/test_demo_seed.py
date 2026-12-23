@@ -413,11 +413,15 @@ def test_a_seed_that_fails_at_any_step_leaves_nothing_and_says_where(
     assert _rows_of(path, org_id)["calculation_runs"] == 2
 
 
-def test_a_certificate_reference_another_organisation_holds_refuses_the_whole_seed(
-        shared, tmp_path):
+@pytest.mark.parametrize("holder", ["another organisation", "this organisation"])
+def test_a_certificate_reference_already_taken_refuses_the_whole_seed(
+        shared, tmp_path, holder):
     """Any tenant can register a certificate under any reference. One holding a reference
     the seed would give this organisation is refused BY NAME, and nothing is loaded: the
-    guard against a certificate claimed twice is kept, never worked around."""
+    guard against a certificate claimed twice is kept, never worked around. So is this
+    organisation's own certificate under such a reference when it is not the sample's:
+    taken for the sample's, it left the day without the sample's 104 kWh at noon while
+    the answer still reported all 624."""
     client, path = shared
     _bravo_id, bravo = _org(client, "Bravo")
     org_id, hdr = _org(client, "Alpha")
@@ -432,10 +436,11 @@ def test_a_certificate_reference_another_organisation_holds_refuses_the_whole_se
                                         "ORDER BY production_start", org_id)]
     assert len(refs) == 11
     issuer, ref = refs[5].split("/", 1)
-    taken = client.post("/hourly/certificates", headers=bravo, params={
+    taken = client.post("/hourly/certificates", params={
         "issuer": issuer, "certificate_ref": ref,
         "production_start": "2025-06-15T12:00:00", "production_end": "2025-06-15T13:00:00",
-        "kwh": 1.0, "grid_region": "GB"})
+        "kwh": 1.0, "grid_region": "GB"},
+        headers=bravo if holder == "another organisation" else hdr)
     assert taken.status_code == 200, taken.text
     before = _everything(path)
 
@@ -444,6 +449,7 @@ def test_a_certificate_reference_another_organisation_holds_refuses_the_whole_se
     assert r.status_code == 409, r.text
     assert f"{issuer}/{ref}" in r.json()["detail"] and "nothing" in r.json()["detail"], \
         r.json()
+    assert r.json()["error"]["context"]["certificates"] == [f"{issuer}/{ref}"]
 
 
 def test_a_grid_hour_another_seed_wrote_meanwhile_is_not_an_error(shared, monkeypatch):
