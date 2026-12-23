@@ -343,7 +343,8 @@ def scope_basis_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: 
 
 
 def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
-                    quantity: str, measures: str, prefix: str = "") -> list:
+                    quantity: str, measures: str, prefix: str = "",
+                    market_based: bool = True) -> list:
     """EVERY reason two runs cannot be subtracted, in one call.
 
     THE POINT OF THIS FUNCTION IS THAT THERE IS ONLY ONE OF IT.
@@ -362,6 +363,12 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
 
     `prefix` is for renderers that tag their blockers by clause ("305-5: "). It changes
     the label, never the set.
+
+    `market_based=False` is for a quantity that reads NO market-based figure (the SBTi
+    trajectory over location-based lines, the V2 Scope 3 significance test). It drops
+    exactly one gate, the residual-mix one — the only gate whose subject is the market-
+    based total alone — so a Scope 2 pricing change cannot refuse a figure it cannot
+    move. Every other answer is unchanged.
     """
     reasons = [
         # Each run's own total must be a sound measurement of its own period before the
@@ -394,6 +401,7 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # The market-based total moves when uncovered load starts being priced at the
         # residual mix instead of the grid average. A "reduction" spanning that change is
         # a methodology artefact.
-        residual_mix_comparable(db, run_a, run_b),
+        residual_mix_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b)
+        if market_based else None,
     ]
     return [f"{prefix}{r}" if prefix else r for r in reasons if r]

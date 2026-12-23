@@ -257,7 +257,10 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         extract=_e1_comparative_figures,
         clause="ESRS E1-6 comparative",
         quantity="the year-on-year change",
-        measures="a real change in emissions")
+        measures="a real change in emissions",
+        # The two figures a Scope 2 pricing change moves; a refusal on that ground alone
+        # withholds these and differences the rest (comparative.py).
+        market_figures=("scope2_market_based_tco2e", "total_market_based_tco2e"))
     comparative = _comp["comparative"]
     blockers.extend(_comp["blockers"])
 

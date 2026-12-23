@@ -138,9 +138,11 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         # categories CROSSED the 5% line; across a boundary change or a GWP vintage the
         # shares moved for reasons that have nothing to do with the company's emissions,
         # so a "crossing" would be an artefact of the comparison.
+        # Without the market-based gate: significance and the per-scope test read
+        # location-based lines, which no Scope 2 pricing change can move.
         blockers = cross_run_gates(db, base_run, run, label_a="base", label_b="current",
                                    quantity="the C8.3 recalculation test",
-                                   measures="a change in significance")
+                                   measures="a change in significance", market_based=False)
         # The current run is judged TODAY, so it must also be current against its data.
         blockers += [b for b in run_integrity_gate(
             db, run, label="current", quantity="the C8.3 recalculation test")

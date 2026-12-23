@@ -207,7 +207,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                              comparative_run_id: Optional[int], *,
                              extract: Callable[[Session, CalculationRun], dict],
                              clause: str, quantity: str, measures: str,
-                             prefix: str = "") -> dict:
+                             prefix: str = "", market_figures: tuple = ()) -> dict:
     """The prior-period comparative block for one disclosure, and its blockers.
 
     `extract(db, run) -> {figure_name: value|None}` is applied to BOTH runs, so each
@@ -217,6 +217,14 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     `measures` are passed through to the shared gates so a blocker reads as this
     renderer's own sentence — "the ESRS E1-6 comparative ... measure a year-on-year
     change" — rather than a generic one.
+
+    `market_figures` names the extractor's MARKET-based figures. A refusal that bears on
+    them alone (a change in how uncovered Scope 2 load was priced) then withholds only
+    those figures, each as cannot_determine with the reason, and computes the rest: no
+    residual mix moves a Scope 1 or a location-based total, and withholding them with
+    the market figures refused a second-year filer's whole comparative. Undeclared (or
+    naming a figure the extractor does not return), the whole comparative is refused as
+    before — the scoping is opt-in and fails closed.
 
     Returns ``{"comparative": <block>, "blockers": [...]}``. The block is ALWAYS present
     and always says what it knows; `blockers` is what the renderer must fold into its own
@@ -326,7 +334,19 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
              f"missing nine months as a 75% fall, with both totals correct for what they "
              f"cover. Both windows are stated so the comparison can be checked.")
 
-    if gate_reasons:
+    # The refusals that bear on the MARKET-based figures alone: everything the full
+    # question returned that the same question, asked without the market-based total,
+    # did not. Asked of the shared function twice rather than assembled from its parts.
+    market_only = []
+    if gate_reasons and market_figures:
+        location_reasons = cross_run_gates(
+            db, prior, run, label_a="comparative", label_b="reporting",
+            quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
+            market_based=False)
+        if not location_reasons:
+            market_only = [r for r in gate_reasons if r not in location_reasons]
+
+    if gate_reasons and not market_only:
         out = _cannot(
             "not_comparable",
             f"a prior run (#{prior.id}) was supplied but the two runs cannot be "
@@ -353,27 +373,55 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
             blockers=[f"{prefix}{clause}: comparative figure sets disagree ({_diff})"],
             prior=_run_descriptor(db, prior))
 
-    figures = {name: _delta(cur_figs[name], prior_figs[name]) for name in sorted(cur_figs)}
+    if market_only and not set(market_figures) <= set(cur_figs):
+        _unknown = sorted(set(market_figures) - set(cur_figs))
+        out = _cannot(
+            "not_comparable",
+            f"a prior run (#{prior.id}) was supplied but its market-based figures cannot "
+            f"be differenced, and the figures declared market-based ({_unknown}) are not "
+            f"ones this comparative states — so none is differenced",
+            blockers=list(gate_reasons), prior=_run_descriptor(db, prior))
+        out["comparative"]["period_comparability"] = periods
+        return out
+
+    def _withheld(name: str) -> dict:
+        return {"current": cur_figs[name], "prior": prior_figs[name], "change": None,
+                "change_pct": None, "status": CANNOT_DETERMINE,
+                "reason": "; ".join(market_only)}
+
+    figures = {name: (_withheld(name) if market_only and name in market_figures
+                      else _delta(cur_figs[name], prior_figs[name]))
+               for name in sorted(cur_figs)}
+    scoped = {
+        "reason_code": "market_based_not_comparable",
+        "reason": (f"the market-based figures ({', '.join(sorted(market_figures))}) are "
+                   f"NOT differenced — {len(market_only)} comparability gate(s) refused "
+                   f"them; every other figure is: no residual mix moves a Scope 1 or a "
+                   f"location-based total"),
+    } if market_only else {"reason_code": None}
     return {
         "comparative": {
             "clause": clause,
             "status": "computed",
-            "reason_code": None,
-            # The gates RAN and returned nothing. Distinct from the None above, which
-            # means there was no pair to ask about.
-            "blockers": [],
+            **scoped,
+            # The gates RAN and returned nothing that bears on the figures computed here.
+            # Distinct from the None above, which means there was no pair to ask about.
+            # The market-only refusals, when there are any, are listed: they still keep
+            # the statement from being ready, since the withheld figures are mandatory.
+            "blockers": list(market_only),
             "reporting_run": _run_descriptor(db, run),
             "comparative_run": _run_descriptor(db, prior),
             "period_comparability": periods,
             "figures": figures,
             "prior_periods_on_file": candidates,
             "note": "Exact difference between two immutable runs; `change` is current "
-                    "minus prior, so a NEGATIVE change is a fall in emissions. Published "
-                    "only after services.comparability.cross_run_gates returned no "
-                    "reason the two runs cannot be subtracted — read `period_comparability` "
-                    "to see the two windows the difference spans.",
+                    "minus prior, so a NEGATIVE change is a fall in emissions. Each "
+                    "change is published only where services.comparability."
+                    "cross_run_gates returned no reason it cannot be computed; a figure "
+                    "a refusal bears on is cannot_determine with that reason — read "
+                    "`period_comparability` to see the two windows the difference spans.",
         },
-        "blockers": [],
+        "blockers": list(market_only),
     }
 
 

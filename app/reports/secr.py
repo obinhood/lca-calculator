@@ -304,7 +304,10 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         extract=_secr_comparative_figures,
         clause="SECR prior-year comparative",
         quantity="the year-on-year change",
-        measures="a real change in emissions")
+        measures="a real change in emissions",
+        # The one figure a Scope 2 pricing change moves; a refusal on that ground alone
+        # withholds it and differences the headline and the rest (comparative.py).
+        market_figures=("scope2_market_based_tco2e",))
     comparative = _comp["comparative"]
     blockers.extend(_comp["blockers"])
 
