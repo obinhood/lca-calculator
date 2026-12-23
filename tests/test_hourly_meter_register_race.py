@@ -14,7 +14,10 @@ nothing at the database refused any of them.
 The tests below assert status codes and row counts, so on main they FAIL rather than
 error. The migration tests run the real chain with `alembic` in a subprocess.
 
-A refusal that said the wrong thing, reproduced on 9671389:
+Two refusals that said the wrong thing, reproduced on 9671389:
+  * a Green Button point derived with surrounding space (an href with a space after the
+    scheme) and registered meanwhile: the import asked who registered it under the
+    unstripped name, found nobody, and answered 500 with every load rolled back;
   * POST /hourly/meters for an entity deleted after the check: the database refused the
     row's foreign key, and the answer was 409 "already registered", with nothing
     registered at all.
@@ -36,8 +39,8 @@ import app.services.hourly_meter_corrections as corrections
 import app.services.hourly_meter_register as reg
 from app import main as main_mod
 from app.models import HourlyMeter
-from tests.green_button_util import BASE, RESIDENTIAL, RESIDENTIAL_METER, URL, feed, \
-    read_fixture
+from tests.green_button_util import BASE, CUSTOMER, RESIDENTIAL, RESIDENTIAL_METER, URL, \
+    feed, read_fixture
 from tests.meter_register_util import api, register
 from tests.test_green_button_meter_register import _day
 
@@ -203,6 +206,64 @@ def test_an_import_whose_only_point_was_registered_meanwhile_did_not_create_the_
     assert "created the organisation's meter register" not in (block["warning"] or "")
     assert _live(env, RESIDENTIAL_METER) == [(other["id"], None)]
     assert _loads(env, RESIDENTIAL_METER) == 4
+
+
+def test_a_point_derived_with_surrounding_space_registered_meanwhile_is_reported(
+        env, monkeypatch):
+    """The customer href has a space after its scheme, so the point the import derives
+    starts with one; the register stores every point stripped. Another request registered
+    it after the import read the register and after the check in `add`."""
+    spaced = CUSTOMER.replace("://", ":// ")
+    stored = " " + POINT + "UPA"                  # the derived point, as the loads store it
+    other = register(env, stored.strip())
+    read = _import_reads_the_register_before_the_other_commit(monkeypatch, stored.strip())
+    calls = _check_runs_before_the_other_commit(monkeypatch, reg)
+    # A 500 is an answer under test here, so it is returned rather than re-raised.
+    r = TestClient(main_mod.app, raise_server_exceptions=False).post(
+        URL, headers=env["hdr"], params={"grid_region": "GB", "register_meters": "true"},
+        files={"file": ("gb.xml", feed(_day("UPA"), customer=spaced),
+                        "application/atom+xml")})
+    assert read and calls, "the race was not simulated"
+    assert r.status_code == 200, r.text
+    (point,) = r.json()["meter_register"]["points"]
+    assert point["metering_point"] == stored
+    assert (point["register"], point["registered_by_this_import"]) == ("registered", False)
+    assert f"already registered (id {other['id']}): another request registered it" in \
+        point["registration_refused"]
+    assert _live(env, stored.strip()) == [(other["id"], None)] and _live(env, stored) == []
+    assert _loads(env, stored) == 24
+
+
+def test_an_import_whose_point_met_a_registration_withdrawn_meanwhile_keeps_its_loads(
+        env, monkeypatch):
+    """The live-point index refused the import's registration, and the registration it
+    met was withdrawn before the import read it back. There is none to name: the import
+    stores its loads and reports the point as not registered, with the database's reason,
+    never a 500 and never "already registered"."""
+    other = register(env, POINT + "UPA")
+    _import_reads_the_register_before_the_other_commit(monkeypatch, POINT + "UPA")
+    real, calls = reg.live_duplicate, []
+
+    def check(*a, **k):
+        calls.append(a)
+        if len(calls) == 1:
+            return None                    # the check in `add` ran before the other commit
+        if len(calls) == 2:
+            env["client"].post(f"/hourly/meters/{other['id']}/withdraw",
+                               headers=env["hdr"], json={"reason": "registered in error"})
+        return real(*a, **k)
+    monkeypatch.setattr(reg, "live_duplicate", check)
+    r = TestClient(main_mod.app, raise_server_exceptions=False).post(
+        URL, headers=env["hdr"], params={"grid_region": "GB", "register_meters": "true"},
+        files={"file": ("gb.xml", feed(_day("UPA")), "application/atom+xml")})
+    assert len(calls) >= 2, "the race was not simulated"
+    assert r.status_code == 200, r.text
+    (point,) = r.json()["meter_register"]["points"]
+    assert (point["register"], point["registered_by_this_import"]) == (
+        "not_registered", False)
+    assert "no longer live" in point["registration_refused"]
+    assert "already registered" not in point["registration_refused"]
+    assert _live(env, POINT + "UPA") == [] and _loads(env, POINT + "UPA") == 24
 
 
 def _entity(client, hdr):

@@ -55,10 +55,12 @@ from typing import Optional
 from sqlalchemy.exc import IntegrityError
 
 from ..database import savepoint
+from .csv_identifiers import text_cell
 from .hourly_inputs import meter_of
 from .hourly_meter_register import (
     NOT_REGISTERED, OTHER_DATES, RegisterRefused, _active_in, _parse_stored, add,
-    registered_meanwhile, registered_rows, view,
+    no_longer_live, refused_as_live_duplicate, registered_meanwhile, registered_rows,
+    view,
 )
 from .hourly_meter_wording import DATES_REMEDY_EACH, dates_remedy
 from .hourly_time import _parse_hour
@@ -106,13 +108,18 @@ def after_import(db, organisation_id: int, stored: list,
                     raise
                 refused[p] = exc.detail     # a live row registered since it was read
                 continue
-            except IntegrityError:
+            except IntegrityError as exc:
                 # Registered by a concurrent request after the check in `add` read the
-                # register: the database refused a second live registration.
-                meanwhile = registered_meanwhile(db, organisation_id, p, None)
-                if meanwhile is None:
+                # register: the database refused a second live registration. Read back
+                # as `add` registered it, stripped: a derived point can carry space the
+                # register never stores.
+                if not refused_as_live_duplicate(exc):
                     raise                   # refused for something else: not this case
-                refused[p] = meanwhile.detail
+                point = text_cell(p)
+                refused[p] = (registered_meanwhile(db, organisation_id, point, None)
+                              or no_longer_live(point, None, (
+                                  "this import did not register it, and its loads "
+                                  "stand."))).detail
                 continue
             new.append(p)
             log.info("hourly meter registered", extra={"fields": {
