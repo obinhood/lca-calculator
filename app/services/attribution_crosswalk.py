@@ -243,10 +243,17 @@ def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
                 f"rows per hop, and recomputing freezes no more.")
         if (rec.get("by_an_impersonal_credential") or rec.get("by_the_engine")
                 or (rec.get("no_actor_recorded") or 0) > missing):
+            # Every step, since each one left out was a way to follow this and stay OPEN:
+            # a chain pinned to the old version keeps its rows, and an unpinned hop takes
+            # the newest version, so a row left out of it leaves that chain unresolved.
             out["remedy"].append(
-                "Add those chart-of-accounts mappings again under a person's own "
-                "credential, as a new version of the table (rows are add-only), and "
-                "recompute: the next run freezes who added each row it rests on.")
+                "Register a new version of the table and add to it, under a person's own "
+                "credential, every row the chains need, not only those naming no person: "
+                "rows are add-only, so the old ones cannot be re-attributed, and an "
+                "unpinned hop resolves through the newest version alone. Have a person "
+                "re-declare any chain pinned to the old version against the new one, or "
+                "unpin it. Then recompute: the next run freezes who added each row it "
+                "rests on.")
     if not_measured:
         out["why"] += " " + not_measured["why"]
         out["remedy"].append("Recompute the run: it freezes who added each crosswalk row "

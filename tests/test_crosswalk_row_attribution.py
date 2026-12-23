@@ -173,7 +173,7 @@ def test_a_run_counts_the_rows_its_hops_rested_on_and_names_the_shared_keys(env)
     assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
     assert (f"the {LABEL} — 1 of 2 name no person (1 by a credential naming no person)"
             in gap["why_absent"]), gap["why_absent"]
-    assert "as a new version of the table" in gap["what_would_close_it"]
+    assert "Register a new version of the table" in gap["what_would_close_it"]
 
 
 @pytest.mark.parametrize("cred", ["person", "org_key", "firm"])

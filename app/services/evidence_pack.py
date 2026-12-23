@@ -58,7 +58,14 @@ from ..models import (
 # variance when a line carries one. The pedigree-only `monte_carlo` band is unchanged key
 # for key, but section 8 is inside content_hash, so the hash of an unchanged run moves
 # once. Old packs keep evp-v8.
-PACK_VERSION = "evp-v9"
+# evp-v10: the reviewer-identity gap (inside the hash) reads NOT MEASURED for a run whose
+# statement was frozen before crosswalk rows were counted (attr-v3) and whose own lines
+# rest on the organisation's own crosswalk rows (#149 changed that under evp-v9); and its
+# remedy for rows naming no person names every step that closes it: a new version holding
+# every row the chains need, added by a person, pinned chains re-declared, a recompute.
+# The stamp is inside content_hash, so the hash of every unchanged run moves once, here.
+# Old packs keep evp-v9.
+PACK_VERSION = "evp-v10"
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
