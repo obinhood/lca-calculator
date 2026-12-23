@@ -22,7 +22,7 @@ from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
     CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
-    CrosswalkRegistrationBody,
+    CrosswalkRegistrationBody, CertificateWithdrawalBody,
     Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody, TokenBody,
@@ -5039,38 +5039,22 @@ def create_granular_certificate(
     with no offset is read as UTC. Stored as given, "13:00+02:00" was matched at 13:00
     UTC, two hours late — and the window's SQL check compared the strings, not the
     instants. A window off the hour is accepted (sub-hourly certificates exist) and
-    apportioned at an even rate over the time it covers.
+    apportioned at an even rate over the time it covers; one longer than a day is 422
+    (a market instrument's). Issuer and reference are stored stripped and composed
+    (NFC), the issuer compared without case: one certificate is one row however it is
+    spelled, across organisations (services.hourly_certificate_register, hourly_bounds).
     """
-    from .models import GranularCertificate
+    from .services import hourly_certificate_register as certificates
     from .services.calc import _utcnow_iso
-    from .services.hourly_time import _parse_hour
-    if not math.isfinite(kwh) or kwh <= 0:
-        raise HTTPException(status_code=400, detail="kwh must be a positive finite number")
-    if not math.isfinite(kg_co2e_per_kwh) or kg_co2e_per_kwh < 0:
-        raise HTTPException(status_code=400, detail="kg_co2e_per_kwh must be >= 0")
-    s, e = _parse_hour(production_start), _parse_hour(production_end)
-    if s is None or e is None:
-        raise HTTPException(status_code=400,
-                            detail="production_start/end must be ISO-8601 datetimes")
-    if e <= s:
-        raise HTTPException(status_code=400, detail="production_end must be after production_start")
-    production_start = s.strftime("%Y-%m-%dT%H:%M:%S")
-    production_end = e.strftime("%Y-%m-%dT%H:%M:%S")
-    dup = db.query(GranularCertificate).filter(
-        GranularCertificate.issuer == issuer,
-        GranularCertificate.certificate_ref == certificate_ref).first()
-    if dup is not None:
-        # Global uniqueness is the anti-double-counting guard: the same certificate
-        # loaded twice under two ids would be matched twice.
-        raise HTTPException(status_code=409,
-                            detail=f"certificate {issuer}/{certificate_ref} already registered")
-    c = GranularCertificate(
-        organisation_id=org.id, issuer=issuer, certificate_ref=certificate_ref,
-        production_start=production_start, production_end=production_end, kwh=kwh,
-        technology=technology, grid_region=grid_region,
-        production_device_id=production_device_id,
-        kg_co2e_per_kwh=kg_co2e_per_kwh, created_at=_utcnow_iso())
-    db.add(c); db.commit(); db.refresh(c)
+    try:
+        c = certificates.register(
+            db, org.id, issuer=issuer, certificate_ref=certificate_ref,
+            production_start=production_start, production_end=production_end, kwh=kwh,
+            grid_region=grid_region, technology=technology,
+            production_device_id=production_device_id, kg_co2e_per_kwh=kg_co2e_per_kwh,
+            now=_utcnow_iso())
+    except certificates.Refused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
     return {"id": c.id, "issuer": c.issuer, "certificate_ref": c.certificate_ref,
             "kwh": c.kwh, "grid_region": c.grid_region,
             "production_start": c.production_start, "production_end": c.production_end}
@@ -5080,34 +5064,48 @@ def create_granular_certificate(
 def retire_granular_certificate(certificate_id: int, reporting_period_id: int = Query(...),
                                 org: Organisation = Depends(current_org),
                                 db: Session = Depends(get_db)):
-    """Retire a certificate against ONE reporting period.
+    """Retire a certificate against ONE reporting period, one its production falls in.
 
     Retirement is the double-counting guard and it is one-way: a certificate already
     retired against a different period cannot be re-retired, because that is exactly
-    the claim the guard exists to prevent.
+    the claim the guard exists to prevent; two retirements at once cannot both land. An
+    undated period, or one the certificate's window misses, is 409: retired there, the
+    certificate would count in no period's report.
     """
-    from .models import GranularCertificate, ReportingPeriod
+    from .services import hourly_certificate_register as certificates
     from .services.calc import _utcnow_iso
-    c = db.query(GranularCertificate).filter(
-        GranularCertificate.id == certificate_id,
-        GranularCertificate.organisation_id == org.id).first()
-    if c is None:
-        raise HTTPException(status_code=404, detail="certificate not found for this organisation")
-    p = db.query(ReportingPeriod).filter(
-        ReportingPeriod.id == reporting_period_id,
-        ReportingPeriod.organisation_id == org.id).first()
-    if p is None:
-        raise HTTPException(status_code=404, detail="reporting period not found for this organisation")
-    if c.retired_for_period_id is not None and c.retired_for_period_id != reporting_period_id:
-        raise HTTPException(
-            status_code=409,
-            detail=f"certificate already retired against period {c.retired_for_period_id}; "
-                   f"retiring it again would be the double count this guard prevents")
-    c.retired_for_period_id = reporting_period_id
-    c.retired_at = c.retired_at or _utcnow_iso()
-    db.commit()
-    return {"id": c.id, "retired_for_period_id": c.retired_for_period_id,
-            "retired_at": c.retired_at}
+    try:
+        return certificates.retire(db, org.id, certificate_id, reporting_period_id,
+                                   now=_utcnow_iso())
+    except certificates.Refused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+@app.post("/hourly/certificates/{certificate_id}/withdraw")
+def withdraw_granular_certificate(certificate_id: int, request: Request,
+                                  body: Optional[CertificateWithdrawalBody] = None,
+                                  principal: "Principal" = Depends(current_principal),
+                                  db: Session = Depends(get_db)):
+    """Withdraw a certificate registered in error, while it is not retired or its
+    retirement counts in no period. JSON body: a REQUIRED non-blank `reason`.
+
+    Its row is deleted, so no report reads it and the same issuer and reference may be
+    registered again; what it was, who withdrew it and why are kept (GET
+    /hourly/certificate_withdrawals). A retirement that counts is a claim made in its
+    period's report: 409, also when it was retired after this request read it.
+    """
+    from .services import hourly_certificate_register as certificates
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    _reject_narrative_query_params(request, "reason")
+    reason = _require_body(body, "reason").reason
+    actor, actor_user_id = actor_fields(principal)
+    try:
+        return certificates.withdraw(db, principal.org.id, certificate_id, reason=reason,
+                                     actor=actor, actor_user_id=actor_user_id,
+                                     now=_utcnow_iso())
+    except certificates.Refused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
 
 
 @app.post("/hourly/loads")
@@ -5288,12 +5286,19 @@ def add_hourly_grid_intensity(grid_region: str = Query(...), hour_start: str = Q
     """
     from sqlalchemy.exc import IntegrityError
     from .models import HourlyGridIntensity
+    from .services import hourly_certificate_register as certificates
     from .services.calc import _utcnow_iso
+    from .services.hourly_bounds import intensity_refusal
     from .services.hourly_time import hour_start_key
     # Stored under the canonical UTC hour, like a load row: "…T00:00:00Z" is the same
     # region-hour-source-version as "…T00:00:00", so the unique key refuses it instead
     # of a second spelling silently replacing the rate in force. A half-hourly value
     # ("00:30") is not the hour's rate and is refused rather than allowed to stand in.
+    # The region likewise, as the matcher reads it: "gb" and " GB" are GB.
+    try:
+        grid_region = certificates.region(grid_region, "grid_region")
+    except certificates.Refused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
     key, why = hour_start_key(hour_start)
     if key is None:
         if why["reason"] == "unparseable hour_start":
@@ -5304,8 +5309,9 @@ def add_hourly_grid_intensity(grid_region: str = Query(...), hour_start: str = Q
             f"the hour's own figure (average sub-hourly values to the hour first)."))
     for nm, v in (("kg_co2e_per_kwh_average", kg_co2e_per_kwh_average),
                   ("kg_co2e_per_kwh_residual", kg_co2e_per_kwh_residual)):
-        if v is not None and (not math.isfinite(v) or v < 0):
-            raise HTTPException(status_code=400, detail=f"{nm} must be finite and >= 0")
+        refused = intensity_refusal(nm, v)
+        if refused:
+            raise HTTPException(status_code=400, detail=refused)
     if (kg_co2e_per_kwh_residual is not None
             and kg_co2e_per_kwh_residual + 1e-9 < kg_co2e_per_kwh_average):
         # Residual strips out attributes other purchasers already claimed, so it can
@@ -5323,8 +5329,11 @@ def add_hourly_grid_intensity(grid_region: str = Query(...), hour_start: str = Q
     db.add(row)
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
+        if not certificates.refused_by(exc, certificates.INTENSITY_KEYS,
+                                       certificates.SQLITE_INTENSITY_KEYS):
+            raise
         raise HTTPException(status_code=409, detail=(
             f"intensity for {grid_region!r} at {key} from source {source!r} version "
             f"{version!r} is already registered; publish a new version to change it"))
@@ -5338,18 +5347,19 @@ def create_deliverability_link(request: Request, from_region: str = Query(...),
                                body: Optional[DeliverabilityLinkBody] = None,
                                org: Organisation = Depends(current_org),
                                db: Session = Depends(get_db)):
-    """Declare that certificates from one region are physically deliverable to another."""
-    from .models import DeliverabilityLink
+    """Declare that certificates from one region are physically deliverable to another.
+    The regions are stored as the matcher reads them (stripped, upper case), never blank;
+    a pair already declared is 409 naming its link."""
+    from .services import hourly_certificate_register as certificates
     from .services.calc import _utcnow_iso
     _reject_narrative_query_params(request, "rationale")
     rationale = body.rationale if body else None
-    if from_region.strip().upper() == to_region.strip().upper():
-        raise HTTPException(status_code=400,
-                            detail="same-region supply is deliverable implicitly; no link needed")
-    link = DeliverabilityLink(organisation_id=org.id, from_region=from_region,
-                              to_region=to_region, basis=basis, rationale=rationale,
-                              created_at=_utcnow_iso())
-    db.add(link); db.commit(); db.refresh(link)
+    try:
+        link = certificates.declare_link(db, org.id, from_region=from_region,
+                                         to_region=to_region, basis=basis,
+                                         rationale=rationale, now=_utcnow_iso())
+    except certificates.Refused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail)
     return {"id": link.id, "from_region": link.from_region, "to_region": link.to_region}
 
 
@@ -6276,8 +6286,8 @@ def _register_list_endpoints():
         ActivityRecord as _Act, ApiToken as _Tok, AssuranceEngagement as _AsEng,
         CarbonCredit as _Cred, CbamGood as _Cbam, DeliverabilityLink as _Deliv,
         EmissionsTarget as _Tgt, FinancedPosition as _Fin, GranularCertificate as _Gc,
-        HourlyLoad as _Hl, HourlyMeter as _Hm, LcaAssessment as _Lca,
-        MarketInstrument as _Mi,
+        GranularCertificateWithdrawal as _GcW, HourlyLoad as _Hl, HourlyMeter as _Hm,
+        LcaAssessment as _Lca, MarketInstrument as _Mi,
         NatureSite as _NSite, NatureTarget as _NTgt, PactClient as _PClient,
         RemovalRecord as _Rem, ReportingEntity as _Ent, ReportingPeriod as _Per,
         Scope3CategoryDeclaration as _S3Decl, TaxonomyActivity as _Tax, User as _User,
@@ -6302,6 +6312,7 @@ def _register_list_endpoints():
         ("/assurance/engagements", _AsEng, "list_assurance_engagements"),
         ("/pact/clients", _PClient, "list_pact_clients"),
         ("/hourly/certificates", _Gc, "list_granular_certificates"),
+        ("/hourly/certificate_withdrawals", _GcW, "list_granular_certificate_withdrawals"),
         ("/hourly/loads", _Hl, "list_hourly_loads"),
         ("/hourly/meters", _Hm, "list_hourly_meters"),
         ("/hourly/deliverability_links", _Deliv, "list_deliverability_links"),

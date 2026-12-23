@@ -55,8 +55,11 @@ CHECKED_BY_THE_ROUTE = {("POST", "/crosswalks", ("query",)),
 
 # (method, path, loc) whose route refuses NUL itself, as one of the control characters its
 # rule for the field refuses (hourly_load_store.point_refusal, hourly_meter_corrections
-# .valid_reason), but not a lone surrogate, which the boundary still refuses there.
+# .valid_reason, hourly_certificate_register.identity_part); a lone surrogate the boundary
+# still refuses there.
 NUL_CHECKED_BY_THE_ROUTE = {("POST", "/hourly/meters", ("query", "metering_point")),
+                            ("POST", "/hourly/certificates", ("query", "issuer")),
+                            ("POST", "/hourly/certificates", ("query", "certificate_ref")),
                             ("POST", "/hourly/meters/{meter_id}/correct",
                              ("body", "metering_point")),
                             ("POST", "/hourly/meters/{meter_id}/correct", ("body", "reason")),

@@ -96,10 +96,13 @@ CHECKED_BY_THE_ROUTE = frozenset({
 
 # (method, path, loc) at which the route refuses NUL itself, as one of the control
 # characters its rule for the field refuses, in words that say what the field may hold
-# (hourly_load_store.point_refusal, hourly_meter_corrections.valid_reason). Those rules let a
-# lone surrogate through, so the boundary still refuses that there.
+# (hourly_load_store.point_refusal, hourly_meter_corrections.valid_reason,
+# hourly_certificate_register.identity_part). The first two let a lone surrogate through,
+# so the boundary still refuses that there, as it does at all of them.
 NUL_CHECKED_BY_THE_ROUTE = frozenset({
     ("POST", "/hourly/meters", ("query", "metering_point")),
+    ("POST", "/hourly/certificates", ("query", "issuer")),
+    ("POST", "/hourly/certificates", ("query", "certificate_ref")),
     ("POST", "/hourly/meters/{meter_id}/correct", ("body", "metering_point")),
     ("POST", "/hourly/meters/{meter_id}/correct", ("body", "reason")),
     ("POST", "/hourly/meters/{meter_id}/withdraw", ("body", "reason"))})

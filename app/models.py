@@ -1647,7 +1647,8 @@ class GranularCertificate(Base):
     check: a certificate carries the ONE period it was retired against, and the
     matcher will not consider a certificate retired against a different period.
     (issuer, certificate_ref) is globally unique so the same certificate cannot be
-    loaded twice under two ids and matched twice.
+    loaded twice under two ids and matched twice: stored stripped and composed (NFC), and
+    the issuer compared without case (services.hourly_certificate_register).
 
     `kg_co2e_per_kwh` is usually 0 for renewables but is stored rather than
     assumed — a carbon-free-energy claim covering nuclear or biomass is not
@@ -1657,6 +1658,9 @@ class GranularCertificate(Base):
     __tablename__ = "granular_certificates"
     __table_args__ = (
         UniqueConstraint("issuer", "certificate_ref", name="uq_gc_issuer_ref"),
+        # And with the issuer in any letter case: migration 9b3e5d7c1a2f.
+        Index("uq_gc_issuer_lower_ref", text("lower(issuer)"), "certificate_ref",
+              unique=True),
         CheckConstraint("kwh > 0", name="ck_gc_kwh_pos"),
         CheckConstraint("kg_co2e_per_kwh >= 0", name="ck_gc_intensity_nonneg"),
         CheckConstraint("production_end > production_start", name="ck_gc_window"),
@@ -1677,6 +1681,42 @@ class GranularCertificate(Base):
     retired_at = Column(String, nullable=True)
     retired_for_period_id = Column(Integer, ForeignKey("reporting_periods.id"), nullable=True)
     created_at = Column(String)
+
+
+class GranularCertificateWithdrawal(Base):
+    """A certificate withdrawn from the register: what it was, and who withdrew it, when
+    and why (POST /hourly/certificates/{id}/withdraw).
+
+    The certificate's row is deleted, so no report reads it and its identity is free for
+    a correct registration; this record stays. `certificate_id` is the deleted row's id,
+    with no ForeignKey for that reason. A route withdraws only a certificate unretired or
+    retired for nothing (counting in no period). Migration 9b3e5d7c1a2f withdrew the
+    later copies of certificates registered twice under two spellings, `actor` 'engine',
+    a retired copy with its `retired_for_period_id` (no ForeignKey either: it is the
+    record of a claim, read as it was).
+    """
+    __tablename__ = "granular_certificate_withdrawals"
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    certificate_id = Column(Integer, nullable=False)
+    issuer = Column(String, nullable=False)
+    certificate_ref = Column(String, nullable=False)
+    production_start = Column(String, nullable=False)
+    production_end = Column(String, nullable=False)
+    kwh = Column(Float, nullable=False)
+    technology = Column(String, nullable=True)
+    grid_region = Column(String, nullable=False)
+    production_device_id = Column(String, nullable=True)
+    kg_co2e_per_kwh = Column(Float, nullable=True)
+    registered_at = Column(String, nullable=True)        # the certificate's created_at
+    retired_for_period_id = Column(Integer, nullable=True)
+    retired_at = Column(String, nullable=True)
+    reason = Column(Text, nullable=False)
+    actor = Column(String, nullable=False)
+    # No ForeignKey, as on every other `*_actor_user_id`: `actor` is the evidence.
+    actor_user_id = Column(Integer, nullable=True)
+    withdrawn_at = Column(String, nullable=False)        # ISO-8601 UTC
 
 
 class HourlyLoad(Base):
