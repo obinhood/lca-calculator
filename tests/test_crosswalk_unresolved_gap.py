@@ -224,18 +224,24 @@ def _as_xw_v1(e, run_id):
     s.commit(); s.close()
 
 
-@pytest.mark.parametrize("code", ["6999", "6100"], ids=["unresolved", "control-resolved"])
-def test_a_line_frozen_before_hops_said_why_they_failed_is_not_read_as_resolved(env, code):
+@pytest.mark.parametrize("chain", ["unresolved", "control-resolved", "control-platform"])
+def test_a_line_frozen_before_hops_said_why_they_failed_is_not_read_as_resolved(env, chain):
     """Its hop carries no unresolved_reason at all; only its frozen cardinality, 0, and
-    the chain's own list say it failed. The control is the same rewrite of a hop that
-    resolved (cardinality 1): it still closes."""
-    _unresolved(env, code=code)
+    the chain's own list say it failed. One control is the same rewrite of a hop that
+    resolved (cardinality 1); the other, of an unresolved platform hop (ISIC -> NAICS),
+    whose schemes, frozen as null, only the chain's list still names. Both close."""
+    _unresolved(env, code="6100" if chain == "control-resolved" else "6999")
+    if chain == "control-platform":
+        r = env.c.post("/activities/crosswalk_chain", headers=env.person,
+                       params={"activity_ids": str(env.act)},
+                       json=[{"from_scheme": "ISIC", "from_code": "9999", "to_scheme": "NAICS"}])
+        assert r.status_code == 200, r.text
     run_id = _run(env)
     _refreeze_as_before(env, run_id)
     _as_xw_v1(env, run_id)
     assert all("unresolved_reason" not in h for h in _hops(env, run_id, env.act))
     gap = _gap(_pack(env, run_id))
-    if code == "6100":
+    if chain != "unresolved":
         assert gap["why_absent"].startswith("CLOSED"), gap["why_absent"]
         return
     assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
