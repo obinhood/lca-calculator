@@ -22,7 +22,7 @@ from app.database import Base, _make_engine
 from app.ef_catalog.loaders.defra import parse_defra_flat_csv
 from app.models import ActivityRecord, EmissionFactor
 from app.services.resolver import propose_mapping
-from app.services.units import are_compatible
+from app.services.units import UnitConversionError, are_compatible, convert
 
 # The published DESNZ flat-file layout and UOM labels. The figures are illustrative: the
 # gross row is the repository sample's natural gas (0.18293), the net row gross x 1.1078.
@@ -122,6 +122,9 @@ def test_the_net_cv_row_records_its_basis_and_never_prices_a_plain_kwh_line(env)
     co2e, exclusions = _gas_line_after_binding(env, by_unit["kWh_net_CV"])
     assert co2e is None
     assert any("kWh_net_CV" in str(x) for x in exclusions), exclusions
+    # The reason names the two bases and the ways out, not pint's UndefinedUnitError.
+    assert any("NET calorific-value basis" in str(x) and "GROSS one" in str(x)
+               for x in exclusions), exclusions
 
 
 def test_a_line_declared_net_cv_is_priced_with_the_net_row(env):
@@ -156,3 +159,22 @@ def test_every_cv_qualified_uom_is_mapped_by_its_basis(uom, unit):
             f"Scope 1,Fuels,Liquid fuels,Gas oil,,,{uom},kg CO2e,0.25\n")
     (row,) = parse_defra_flat_csv(flat.encode())
     assert row.unit == unit
+
+
+@pytest.mark.parametrize("a, b", [("kWh", "kWh_net_CV"), ("kWh_net_CV", "kWh"),
+                                  ("MWh", "GJ_net_CV"), (" kwh ", "kWh_net_CV")])
+def test_a_refusal_between_calorific_bases_names_them_and_the_ways_out(a, b):
+    with pytest.raises(UnitConversionError) as refused:
+        convert(1.0, a, b)
+    why = str(refused.value)
+    assert "one is on a NET calorific-value basis (_net_CV) and the other on a GROSS one" in why
+    assert "bind the fuel's factor on the quantity's basis" in why
+    assert "record a net-CV quantity in '<unit>_net_CV'" in why
+
+
+@pytest.mark.parametrize("a, b", [("tonne", "kWh_net_CV"), ("kWh_net_CV", "MWh_net_CV"),
+                                  ("kWh", "kg")])
+def test_a_refusal_that_is_not_about_the_basis_is_not_called_one(a, b):
+    with pytest.raises(UnitConversionError) as refused:
+        convert(1.0, a, b)
+    assert "calorific" not in str(refused.value)

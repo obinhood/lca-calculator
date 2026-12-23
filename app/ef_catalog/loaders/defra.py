@@ -69,6 +69,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from ...services.gwp import GAS_BLENDS, GWP_100, gwp, is_known_gas
+from ...services.units import NET_CV_SUFFIX   # units refuses to bridge it to a plain unit
 from .base import FactorRow
 
 # The GWP set DESNZ weights its published per-gas CO2e lines with. Stated in the
@@ -103,7 +104,6 @@ _UOM = {
 #     excluded, with the reason); a line declared in "kWh_net_CV" is priced by identity.
 _CV_QUALIFIED = re.compile(r"^(?P<unit>.+?)\s*\(\s*(?P<basis>gross|net|gcv|ncv)(?:\s*cv)?\s*\)$",
                            re.IGNORECASE)
-NET_CV_SUFFIX = "_net_CV"
 
 
 def _slug(*parts) -> str:

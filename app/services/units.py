@@ -86,6 +86,33 @@ def _normalise(unit: str) -> str:
     return _ALIASES.get(u.lower(), u)
 
 
+# An energy unit on a NET calorific-value basis carries it in its token: the DESNZ loader
+# stores a "kWh (Net CV)" factor as "kWh_net_CV". A plain energy unit is GROSS, as UK bills
+# and the Government's gross-CV factors are. The two differ by the fuel's own gross:net
+# ratio, a physical bridge this module never applies, so they never convert into each other.
+NET_CV_SUFFIX = "_net_CV"
+
+
+def _calorific_basis_gap(from_unit: str, to_unit: str) -> Optional[str]:
+    """Why two energy units on different calorific-value bases do not convert, or None."""
+    units = [(u or "").strip() for u in (from_unit, to_unit)]
+    net = [u.endswith(NET_CV_SUFFIX) for u in units]
+    if net[0] == net[1]:
+        return None
+    try:
+        if not all(_UREG.Quantity(1.0, _normalise(u[:-len(NET_CV_SUFFIX)] if n else u))
+                   .check("[energy]") for u, n in zip(units, net)):
+            return None
+    except Exception:  # noqa: BLE001 - an unknown unit: the generic refusal says so
+        return None
+    return (f"cannot convert {from_unit!r} -> {to_unit!r}: one is on a NET calorific-value "
+            f"basis ({NET_CV_SUFFIX}) and the other on a GROSS one (a plain energy unit, as "
+            f"UK bills and the Government's gross-CV factors are). They differ by the fuel's "
+            f"own gross:net ratio (about 10% for natural gas), which no unit conversion "
+            f"supplies: bind the fuel's factor on the quantity's basis, or record a net-CV "
+            f"quantity in '<unit>{NET_CV_SUFFIX}'")
+
+
 def convert(quantity: Optional[float], from_unit: str, to_unit: str) -> float:
     """Return ``quantity`` expressed in ``to_unit``. Fail-closed on any incompatibility."""
     # 1. The quantity must be a finite number — reject None / "abc" / inf / NaN.
@@ -126,7 +153,8 @@ def convert(quantity: Optional[float], from_unit: str, to_unit: str) -> float:
         return float(_UREG.Quantity(q, fu).to(tu).magnitude)
     except Exception as exc:  # DimensionalityError, UndefinedUnitError, TokenError, etc.
         raise UnitConversionError(
-            f"cannot convert {from_unit!r} -> {to_unit!r}: {exc.__class__.__name__}"
+            _calorific_basis_gap(from_unit, to_unit)
+            or f"cannot convert {from_unit!r} -> {to_unit!r}: {exc.__class__.__name__}"
         ) from exc
 
 
