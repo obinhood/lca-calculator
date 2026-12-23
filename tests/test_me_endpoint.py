@@ -166,12 +166,14 @@ def test_what_me_says_is_what_the_gates_do(env):
 
     The write probe is the request this endpoint replaces: a writable credential reaches
     the handler, which refuses the empty from_scheme (400) before storing anything; a
-    read-only one is refused by the write gate (403). GET /tokens is admin-gated."""
+    read-only one is refused by the write gate (403). The probe sends an empty JSON body,
+    which the handler requires, so it reaches the scheme check. GET /tokens is
+    admin-gated."""
     creds = (env.org_key, env.read, env.member_write, env.member_admin, env.auditor_read,
              env.auditor_write, env.owner_admin, env.other_org_key)
     for hdr in creds:
         me = _me(env, hdr)
-        wrote = env.c.post("/crosswalks/own", headers=hdr).status_code
+        wrote = env.c.post("/crosswalks/own", headers=hdr, json={}).status_code
         assert wrote in (400, 403), (hdr, wrote)
         assert me.get("may_write") is (wrote == 400), (hdr, me, wrote)
         listed = env.c.get("/tokens", headers=hdr).status_code

@@ -242,10 +242,16 @@ export const api = {
                  offset = 0): Promise<OwnCrosswalkView> =>
     request<OwnCrosswalkView>(s, "GET", `/crosswalks/own/${id}`, { params: { limit, offset } }),
   // from_scheme is not a choice: an organisation registers only its chart of accounts.
+  // The schemes and version are codes and go in the URL. `source` (who prepared the
+  // mapping), `licence` and `url` go in the JSON body: the API refuses them in the URL,
+  // which access logs keep.
   registerOwnCrosswalk: (s: Settings, p: { to_scheme: string; source: string;
                          table_version: string; licence?: string; url?: string }) =>
-    request<RegisterCrosswalkResult>(s, "POST", "/crosswalks/own",
-                                     { params: { from_scheme: "CHART_OF_ACCOUNTS", ...p } }),
+    request<RegisterCrosswalkResult>(s, "POST", "/crosswalks/own", {
+      params: { from_scheme: "CHART_OF_ACCOUNTS", to_scheme: p.to_scheme,
+                table_version: p.table_version },
+      json: { source: p.source, licence: p.licence, url: p.url },
+    }),
   // All or nothing: a 400 names every bad row in `error.context.bad_rows`.
   addOwnCrosswalkRows: (s: Settings, id: number, rows: CrosswalkRowInput[]) =>
     request<AddCrosswalkRowsResult>(s, "POST", `/crosswalks/own/${id}/mappings`,

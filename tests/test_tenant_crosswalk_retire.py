@@ -155,8 +155,8 @@ def test_a_retired_table_takes_no_rows_and_its_version_is_not_registered_again(e
     assert r.status_code == 409 and "nothing was added" in r.json()["detail"]
     assert _view(env, fy27)["total_matched"] == 1
     r = env.c.post("/crosswalks/own", headers=env.preparer, params={
-        "from_scheme": "CHART_OF_ACCOUNTS", "to_scheme": "UNSPSC", "source": "x",
-        "table_version": "fy27"})
+        "from_scheme": "CHART_OF_ACCOUNTS", "to_scheme": "UNSPSC", "table_version": "fy27"},
+        json={"source": "x"})
     assert r.status_code == 409 and "retired" in r.json()["detail"]
     fy28 = _register(env, env.preparer, version="fy28")
     assert fy28.get("registered") is True                     # a new version is the way

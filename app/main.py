@@ -22,6 +22,7 @@ from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
     DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
     CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
+    CrosswalkRegistrationBody,
     Iso140642Body,
     LcaItemBody, MarketInstrumentBody, NatureImpactBody, PactClientBody,
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody,
@@ -129,7 +130,10 @@ def get_db():
 # A handler that needs the raw body takes it from one of these instead, which only AWAIT
 # the request (tests/test_handlers_off_event_loop.py pins both rules).
 async def _request_body(request: Request) -> bytes:
-    """The raw request body, read on the loop so the handler can be a plain `def`."""
+    """The raw request body, read on the loop so the handler can be a plain `def`.
+
+    Listed AFTER the credential in a handler's signature, it is read only once the
+    credential has been checked (`_narrative_body`)."""
     return await request.body()
 
 
@@ -157,6 +161,44 @@ def _require_body(body, *fields: str):
             status_code=422,
             detail="a JSON request body is required, carrying: " + ", ".join(fields))
     return body
+
+
+def _narrative_body(request: Request, raw: bytes, model):
+    """`raw` (from `_request_body`) validated as `model`, or None when no body was sent.
+
+    A body FastAPI parses itself is decoded before any dependency runs, so a malformed
+    one was a 422 to a caller with no credential, or one that may not write, instead of
+    401 or 403. A handler that takes its body this way checks the credential first.
+    Refusals keep FastAPI's: 422 naming the body, and the same content types."""
+    from pydantic import ValidationError
+    if not raw:
+        return None
+    ctype = (request.headers.get("content-type") or "application/json").split(";")[0]
+    ctype, problem = ctype.strip().lower(), None
+    if ctype != "application/json" and not (ctype.startswith("application/")
+                                            and ctype.endswith("+json")):
+        problem = "the body must be JSON, sent as Content-Type: application/json"
+    else:
+        try:
+            data = _json.loads(raw)
+        except ValueError as exc:
+            problem = f"JSON decode error: {exc}"
+    if problem:
+        raise RequestValidationError([{"type": "json_invalid", "loc": ("body",),
+                                       "msg": problem}])
+    if data is None:
+        return None
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])}
+                                      for e in exc.errors(include_url=False)])
+
+
+def _documented_body(model) -> dict:
+    """`openapi_extra` for a route that reads `model` through `_narrative_body`."""
+    return {"requestBody": {"content": {"application/json": {
+        "schema": model.model_json_schema()}}}}
 
 
 def _reject_narrative_query_params(request: Request, *names: str) -> None:
@@ -3490,14 +3532,14 @@ def _json_body(raw: bytes):
         raise HTTPException(status_code=400, detail="body must be a JSON array")
 
 
-@app.post("/crosswalks/own")
-def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
+@app.post("/crosswalks/own", openapi_extra=_documented_body(CrosswalkRegistrationBody))
+def register_own_crosswalk(request: Request,
+                           from_scheme: Optional[str] = Query(None),
                            to_scheme: Optional[str] = Query(None),
-                           source: Optional[str] = Query(None),
                            table_version: Optional[str] = Query(None),
-                           licence: Optional[str] = None, url: Optional[str] = None,
                            principal: "Principal" = Depends(current_principal),
-                           db: Session = Depends(get_db)):
+                           db: Session = Depends(get_db),
+                           raw: bytes = Depends(_request_body)):
     """Register a version of this organisation's OWN chart of accounts mapped to another
     scheme (GL 6100 -> UNSPSC 44121600): the first hop of a spend line's chain.
 
@@ -3508,16 +3550,24 @@ def register_own_crosswalk(from_scheme: Optional[str] = Query(None),
     against its own tables only, and a pinned version it lacks is unresolved rather than
     answered by a platform table. Re-registering a version it has is idempotent.
     Same write gate as every POST: a read-only token or an auditor is 403.
+
+    The schemes and `table_version` are codes and stay in the query. `source` (who
+    prepared the mapping, REQUIRED), `licence` and `url` travel in the JSON body: the
+    access log keeps URLs verbatim, so any of them in the query string is refused. The
+    body is read after the credential is checked (`_narrative_body`).
     """
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, register_own
+    _reject_narrative_query_params(request, "source", "licence", "url")
+    body = _require_body(_narrative_body(request, raw, CrosswalkRegistrationBody),
+                         "source", "licence (optional)", "url (optional)")
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(register_own(
             db, principal.org.id, from_scheme=from_scheme, to_scheme=to_scheme,
-            source=source, table_version=table_version, licence=licence, url=url,
-            actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso()))
+            source=body.source, table_version=table_version, licence=body.licence,
+            url=body.url, actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso()))
     except CrosswalkRefused as exc:
         _refuse(exc.status, exc.message, **exc.context)
 
@@ -3548,11 +3598,12 @@ def add_own_crosswalk_mappings(crosswalk_id: int,
         _refuse(exc.status, exc.message, **exc.context)
 
 
-@app.post("/crosswalks/own/{crosswalk_id}/retire")
+@app.post("/crosswalks/own/{crosswalk_id}/retire",
+          openapi_extra=_documented_body(CrosswalkRetirementBody))
 def retire_own_crosswalk(crosswalk_id: int, request: Request,
-                         body: Optional[CrosswalkRetirementBody] = None,
                          principal: "Principal" = Depends(current_principal),
-                         db: Session = Depends(get_db)):
+                         db: Session = Depends(get_db),
+                         raw: bytes = Depends(_request_body)):
     """Withdraw one of this organisation's own tables from resolution. JSON body: a
     REQUIRED non-blank `reason`, recorded with who retired it and when. It is narrative,
     so a `reason` in the query string is refused rather than read (the access log keeps
@@ -3565,12 +3616,13 @@ def retire_own_crosswalk(crosswalk_id: int, request: Request,
     rows, because frozen lines name it, so no frozen run changes; it takes no more rows
     and is not reinstated (register a new version). Retiring it again changes nothing.
     Another organisation's table, or a platform table, is 404. Same write gate as every
-    POST.
+    POST, checked before the body is read (`_narrative_body`).
     """
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, retire_own
     _reject_narrative_query_params(request, "reason")
+    body = _narrative_body(request, raw, CrosswalkRetirementBody)
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(retire_own(db, principal.org.id, crosswalk_id,
@@ -3620,11 +3672,17 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
     is asked to include it.
 
     Explicit `activity_ids` are ALL OR NOTHING (`_named_activity_ids`): one that is not
-    this organisation's activity is 404, and nothing is updated.
+    this organisation's activity is 404, and nothing is updated. So is the chain: a hop
+    whose from_scheme, from_code or to_scheme is not a non-empty string, or whose
+    table_version or factor_source is not a string, is 400 naming the hop's index and
+    the key (`error.context.bad_hops`), and nothing is declared. So is a table_version
+    that is blank (leave it out, or null, for an unpinned hop), and hop text holding a
+    character the database cannot store (NUL, or half of a surrogate pair).
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     from .services.crosswalk import chain_uncertainty
+    from .services.crosswalk_chain import MalformedChain, check_chain
     org = principal.org
     try:
         hops = _json.loads(raw)
@@ -3633,6 +3691,10 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
     if not isinstance(hops, list) or not hops:
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
+    try:
+        hops = check_chain(hops)
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was declared")
     if not (activity_ids or category or source_file):
         raise HTTPException(
             status_code=400,
@@ -3650,13 +3712,14 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
 
     rows = q.all()
     _refuse_ids_excluded(ids, rows)
+    # Show the caller what they are committing to, resolved now: built BEFORE the commit,
+    # so a preview that cannot be built leaves nothing declared.
+    preview = chain_uncertainty(db, hops, org.id)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.crosswalk_chain = _json.dumps(hops)
         stamp_declaration(a, "crosswalk_chain", who, now)
     db.commit()
-    # Show the caller what they just committed to, resolved now.
-    preview = chain_uncertainty(db, hops, org.id)
     return JSONResponse({
         "activities_updated": len(rows),
         "activity_ids": [a.id for a in rows],
@@ -3681,12 +3744,20 @@ def resolve_crosswalk(from_scheme: str, from_code: str, to_scheme: str,
     A CHART_OF_ACCOUNTS hop resolves against this organisation's own table when it has
     one for the pair (POST /crosswalks/own), and then only against its own; every other
     hop against platform tables. `table_owner`, `table_id` and `table_version` say which
-    table answered.
+    table answered. The hop is checked as a declared chain's are: a blank pin, or
+    text the database cannot store, is 400 naming the key.
     """
     from .services.crosswalk import hop_uncertainty
+    from .services.crosswalk_chain import MalformedChain, check_chain
+    hop = {"from_scheme": from_scheme, "from_code": from_code, "to_scheme": to_scheme,
+           "table_version": table_version}
+    try:
+        (hop,) = check_chain([hop])
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was resolved")
     return JSONResponse(hop_uncertainty(
         db, from_scheme=from_scheme, from_code=from_code, to_scheme=to_scheme,
-        table_version=table_version, org_id=org.id))
+        table_version=hop["table_version"], org_id=org.id))
 
 
 @app.post("/crosswalks/chain")
@@ -3694,8 +3765,10 @@ def resolve_crosswalk_chain(org: Organisation = Depends(current_org),
                             db: Session = Depends(get_db),
                             raw: bytes = Depends(_request_body)):
     """Combine a chain of hops. Body is a JSON array of
-    {from_scheme, from_code, to_scheme, table_version?}."""
+    {from_scheme, from_code, to_scheme, table_version?}. A malformed hop is 400 naming
+    its index and key, as at declaration."""
     from .services.crosswalk import chain_uncertainty
+    from .services.crosswalk_chain import MalformedChain
     try:
         hops = _json.loads(raw)
     except ValueError:
@@ -3703,7 +3776,16 @@ def resolve_crosswalk_chain(org: Organisation = Depends(current_org),
     if not isinstance(hops, list) or not hops:
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
-    return JSONResponse(chain_uncertainty(db, hops, org.id))
+    try:
+        return JSONResponse(chain_uncertainty(db, hops, org.id))
+    except MalformedChain as exc:
+        _refuse_malformed_chain(exc, "nothing was resolved")
+
+
+def _refuse_malformed_chain(exc, outcome: str):
+    """400 for a chain with a hop the resolver cannot read, naming every problem."""
+    _refuse(400, f"{exc}; {outcome}", bad_hops=exc.problems[:100],
+            bad_hop_count=len(exc.problems))
 
 
 # --- PACT v3 HOST side: serving the network ----------------------------------

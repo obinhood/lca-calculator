@@ -51,7 +51,8 @@ WHOSE TABLE. Tables here are platform reference data, registered by the platform
 operator. A tenant's OWN chart of accounts mapped to another scheme is a preparer
 judgement held per organisation (services/crosswalk_tenant.py); a CHART_OF_ACCOUNTS
 hop resolves against it when the organisation has one, and each resolution says
-which table answered.
+which table answered. A declared CHAIN of hops is checked and combined in
+services/crosswalk_chain.py (`chain_uncertainty`, imported here and read from here).
 """
 import math
 import statistics
@@ -61,11 +62,16 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import Crosswalk, CrosswalkMapping, EmissionFactor, factor_visible_to
+from .crosswalk_chain import (MalformedChain, chain_uncertainty, pinned_version,
+                              unstorable_problem)
 
 # xw-v2: a CHART_OF_ACCOUNTS hop may resolve against the organisation's own table, and
 # every hop names the table that answered it (owner, id, version).
 # xw-v3: a hop the organisation's own table answered freezes who added each answering row.
-CROSSWALK_VERSION = "xw-v3"
+# xw-v4: a pin is read as registration stores it (stripped, so ' fy27 ' resolves; a blank
+# pin is malformed, never unpinned); a malformed hop, text the database cannot store
+# included, names its index and key; and every verdict carries this stamp.
+CROSSWALK_VERSION = "xw-v4"
 # The keys that freeze them: what attribution_crosswalk.answering_rows returns, named here
 # so that importing this module does not import that one.
 FROZEN_ROW_KEYS = ("answering_rows", "answering_rows_cut", "answering_rows_note")
@@ -132,16 +138,22 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
     not make this one idempotent: only platform rows are compared.
     """
     from .calc import _utcnow_iso
+    from .crosswalk_tenant import platform_table
     a, b = _norm(from_scheme), _norm(to_scheme)
     if a not in SCHEMES or b not in SCHEMES:
         return {"registered": False,
                 "reason": f"scheme must be one of {list(SCHEMES)}"}
     if a == b:
         return {"registered": False, "reason": "a crosswalk needs two schemes"}
-    existing = db.query(Crosswalk).filter(
-        Crosswalk.organisation_id.is_(None),
-        Crosswalk.from_scheme == a, Crosswalk.to_scheme == b,
-        Crosswalk.table_version == table_version).first()
+    # Stored as a pin is read (pinned_version), or a hop pinning it would be unresolved.
+    table_version = pinned_version(table_version)
+    if table_version is None:
+        return {"registered": False, "reason": "table_version is required"}
+    problem = unstorable_problem(table_version=table_version, source=source,
+                                 licence=licence, url=url)
+    if problem:
+        return {"registered": False, "reason": problem}
+    existing = platform_table(db, a, b, table_version)
     if existing is not None:
         return {"registered": False, "idempotent": True, "id": existing.id,
                 "reason": "this table version is already registered"}
@@ -219,7 +231,8 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
                           f"{xw.table_version} ({owner} table {xw.id})",
                 "candidates": [], "cardinality": 0}
 
-    partial = [r for r in rows if r.partial or r.note]
+    # A blank note is no qualifier: rows stored before notes were stripped keep theirs.
+    partial = [r for r in rows if r.partial or (r.note or "").strip()]
     authors = {}
     if row_authors and owner == OWNER_ORGANISATION:
         from .attribution_crosswalk import answering_rows
@@ -356,59 +369,6 @@ def hop_uncertainty(db: Session, *, from_scheme: str, from_code: str,
     }
 
 
-def chain_uncertainty(db: Session, hops: list,
-                      org_id: Optional[int] = None, row_authors: bool = False) -> dict:
-    """Combine a chain of hops, e.g. chart of accounts -> UNSPSC -> CPC -> ISIC.
-
-    Variances add on the log scale. An UNRESOLVABLE hop makes the whole chain
-    unquantifiable rather than contributing zero — a chain is only as citable as
-    its weakest link.
-    """
-    results, total_var = [], 0.0
-    unresolved, uncitable, unmeasurable = [], [], []
-    for h in hops:
-        r = hop_uncertainty(db, from_scheme=h["from_scheme"],
-                            from_code=h["from_code"], to_scheme=h["to_scheme"],
-                            table_version=h.get("table_version"),
-                            factor_source=h.get("factor_source"),
-                            org_id=org_id, row_authors=row_authors)
-        results.append(r)
-        if not r["resolved"]:
-            unresolved.append(f"{h['from_scheme']}->{h['to_scheme']}")
-            continue
-        if r.get("uncitable"):
-            uncitable.append(f"{h['from_scheme']}->{h['to_scheme']}")
-        # A hop that RESOLVED but is ambiguous with too few factors to measure the spread
-        # is unknown, not zero. Adding 0.0 here would have quietly declared the chain
-        # clean — the same failure the unresolved branch above already refuses.
-        if r["variance_contribution"] is None:
-            unmeasurable.append(f"{h['from_scheme']}->{h['to_scheme']}")
-            continue
-        total_var += r["variance_contribution"]
-
-    quantifiable = not unresolved and not unmeasurable
-    return {
-        "version": CROSSWALK_VERSION,
-        "hops": results,
-        "hop_count": len(hops),
-        "quantifiable": quantifiable,
-        "total_variance": round(total_var, 6) if quantifiable else None,
-        "total_sigma": round(math.sqrt(total_var), 6) if quantifiable else None,
-        "combined_gsd": round(math.exp(math.sqrt(total_var)), 4) if quantifiable else None,
-        "unresolved_hops": unresolved,
-        "uncitable_hops": uncitable,
-        "unmeasurable_hops": unmeasurable,
-        "note": "Variances add on the log scale. A hop that cannot be resolved, or that "
-                "resolves ambiguously with too few factors loaded to measure its spread, "
-                "makes the CHAIN unquantifiable rather than contributing zero — a chain "
-                "is only as citable as its weakest link.",
-        "version_pinning_note": "Every hop carries its table version. A frozen report "
-                                "must freeze its crosswalk versions exactly as it "
-                                "freezes FX rates, or a concordance revision silently "
-                                "moves a filed figure.",
-    }
-
-
 def effective_resolution(db: Session, scheme: str,
                          org_id: Optional[int] = None) -> dict:
     """Distinct factor VALUES behind a scheme's codes.
@@ -436,6 +396,12 @@ def effective_resolution(db: Session, scheme: str,
     }
 
 
+def _undeterminable(reason: str) -> dict:
+    """The verdict on a declared chain that cannot be read: unquantifiable, saying why."""
+    return {"declared": True, "version": CROSSWALK_VERSION, "quantifiable": False,
+            "reason": reason}
+
+
 def activity_verdict(db: Session, activity) -> Optional[dict]:
     """The declared chain's contribution for one activity, frozen onto its line.
 
@@ -451,19 +417,20 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
     try:
         hops = _json.loads(raw)
     except (ValueError, TypeError):
-        return {"declared": True, "quantifiable": False,
-                "reason": "crosswalk_chain is not valid JSON"}
+        return _undeterminable("crosswalk_chain is not valid JSON")
     if not isinstance(hops, list) or not hops:
-        return {"declared": True, "quantifiable": False,
-                "reason": "crosswalk_chain must be a non-empty array of hops"}
+        return _undeterminable("crosswalk_chain must be a non-empty array of hops")
     try:
         # The activity names its own tenant, so the frozen verdict is scoped
         # without activity_verdict's callers having to pass anything.
         out = chain_uncertainty(db, hops, getattr(activity, "organisation_id", None),
                                 row_authors=True)
+    except MalformedChain as exc:
+        # Declaration refuses such a chain, but one stored before it did is still here:
+        # reported on the line, never raised (raised, it failed every run with a 500).
+        return _undeterminable(str(exc))
     except (KeyError, TypeError) as exc:
-        return {"declared": True, "quantifiable": False,
-                "reason": f"malformed hop: {exc}"}
+        return _undeterminable(f"malformed hop: {exc}")
     return {
         "declared": True,
         "version": out["version"],
