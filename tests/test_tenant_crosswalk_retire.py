@@ -13,6 +13,7 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
 from sqlalchemy import create_engine, text
 
 from app.models import Crosswalk, CrosswalkMapping, EmissionLineItem
@@ -122,9 +123,9 @@ def _engagement_lineage(e, run_id, hdr):
     return r.text, hops
 
 
-def _as_frozen_by_150(e, run_id, xw):
-    """The run's lines as #150 froze them: who retired the version INSIDE the reason, and
-    no retirement keys, under crosswalk xw-v3."""
+def _as_frozen_by_150(e, run_id, xw, pin):
+    """The run's lines as #150 froze them for a chain pinned with `pin`: who retired the
+    version INSIDE the reason, and no retirement keys, under crosswalk xw-v3."""
     s = e.Session()
     for li in s.query(EmissionLineItem).filter(EmissionLineItem.run_id == run_id):
         d = json.loads(li.details)
@@ -135,7 +136,7 @@ def _as_frozen_by_150(e, run_id, xw):
             for k in RETIRED_KEYS:
                 hop.pop(k, None)
             hop["unresolved_reason"] = (
-                f"version {xw['table_version']!r} of this organisation's own "
+                f"version {pin!r} of this organisation's own "
                 f"{xw['from_scheme']} -> {xw['to_scheme']} table was retired at "
                 f"{xw['retired_at']} by {xw['retired_actor']}: {xw['retirement_reason']}. "
                 f"A retired table answers no new lookup and no other table is substituted: "
@@ -144,16 +145,24 @@ def _as_frozen_by_150(e, run_id, xw):
     s.commit(); s.close()
 
 
-def test_the_assuror_reads_who_retired_it_as_a_role_on_lines_frozen_before_and_after(env):
+# #150 took a hop's pin from the chain's JSON as it came and wrote it as its repr(): quoted
+# only for a string. On SQLite a JSON number or boolean pin matched the version holding its
+# text (True as '1'), so a retired one froze it bare: "version 2027 of this ...".
+PINS_150 = [("fy27", "fy27"), ("2027", 2027), ("2027.5", 2027.5), ("1", True)]
+
+
+@pytest.mark.parametrize("version,pin", PINS_150, ids=["string", "int", "float", "bool"])
+def test_the_assuror_reads_who_retired_it_as_a_role_on_lines_frozen_before_and_after(
+        env, version, pin):
     """A line frozen now carries who in `retired_actor`, which the assuror reads as a role.
     A line #150 froze keeps the email in its bytes: the assuror is shown the role in its
     place and the tenant's own words around it exactly. The tenant reads both as stored."""
-    fy27 = _table(env, env.preparer, "fy27", [("6100", "U3")])
-    _retire(env, env.preparer, fy27, reason=WHY_150)
-    xw = _view(env, fy27)["crosswalk"]
-    now_run, _, _ = _run_line(env, env.a, env.hdr_a, _hop("fy27"))
+    fy = _table(env, env.preparer, version, [("6100", "U3")])
+    _retire(env, env.preparer, fy, reason=WHY_150)
+    xw = _view(env, fy)["crosswalk"]
+    now_run, _, _ = _run_line(env, env.a, env.hdr_a, _hop(version))
     old_run = env.c.post("/calculate/run", headers=env.hdr_a).json()["run"]["id"]
-    _as_frozen_by_150(env, old_run, xw)
+    _as_frozen_by_150(env, old_run, xw, pin)
 
     def stored():
         s = env.Session()

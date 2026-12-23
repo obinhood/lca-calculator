@@ -194,12 +194,16 @@ _TOKEN_ACTOR = re.compile(r"token:[0-9]+")
 # those bytes as the hop's `unresolved_reason`. Only that actor is shown as its role: the
 # version and the reason around it are the tenant's text. Matched from the start, the
 # version as the repr() it was written with, so nothing the tenant typed is taken for the
-# slot; `<when>` is an ISO instant ending in a digit, so an xw-v4 sentence ("retired at
-# <when>: <why>") never matches, even when the tenant's reason opens with "by ".
+# slot: quoted for a string, and bare for the number or boolean a chain's JSON pinned,
+# which #150 took as it came (on SQLite 2025 matched version '2025', True version '1';
+# 2026.5, 1e+20, -5 and inf were written too). A string's repr opens with a quote, which
+# the bare form never holds, so the two cannot be confused. `<when>` is an ISO instant
+# ending in a digit, so an xw-v4 sentence ("retired at <when>: <why>") never matches, even
+# when the tenant's reason opens with "by ".
 _ENGINE_PROSE_KEYS = frozenset(("unresolved_reason",))
-_RETIRED_BY = re.compile(r"version (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\") of this "
-                         r"organisation's own [A-Z_]+ -> [A-Z_]+ table was retired at "
-                         r"\S*[0-9] by ")
+_RETIRED_BY = re.compile(r"version (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^\s'\"]+) "
+                         r"of this organisation's own [A-Z_]+ -> [A-Z_]+ table was retired "
+                         r"at \S*[0-9] by ")
 # An actor ended by the ": " that follows it there, when it names nobody on the user table.
 # A person's address cannot be delimited by pattern (one may hold ':' or a space), so a
 # person this tenant knows is matched against its own addresses first (_actor_opening).

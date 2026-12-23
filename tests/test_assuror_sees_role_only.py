@@ -365,14 +365,18 @@ def _as_150(version, actor, why):
 
 def test_the_actor_a_frozen_hop_reason_names_is_reduced_exactly_and_nothing_else(db):
     """Only the slot #150 wrote the actor into is reduced, by the actor grammar: an address
-    another extends, one holding ': ', a person since suspended, one not on the user table,
-    a token, the key. The ':' after the actor and the tenant's version and reason, which
-    may hold "user:" text of their own, are kept exactly. Under any other key, or in an
-    xw-v4 sentence whose reason opens with "by ...", the same text is the tenant's."""
+    another extends (by '.uk', or by ': hr', so the longer is tried first), one holding
+    ': ', a person since suspended, one not on the user table, a token, the key. The ':'
+    after the actor and the tenant's version and reason, which may hold "user:" text of
+    their own, are kept exactly. The version is as #150 wrote it, its repr(): quoted for a
+    string, bare for the number or boolean a chain's JSON pinned, which it took as it came.
+    Under any other key, or in an xw-v4 sentence whose reason opens with "by ...", the same
+    text is the tenant's."""
     org = Organisation(name="T", api_key_hash="x")
     db.add(org); db.commit()
     for email, role, status in (("jo@t.test", "admin", "active"),
                                 ("jo@t.test.uk", "owner", "active"),
+                                ("jo@t.test: hr", "member", "active"),
                                 ("a: b@t.test", "auditor", "active"),
                                 ("gone@t.test", "member", "suspended")):
         db.add(User(organisation_id=org.id, email=email, role=role, status=status))
@@ -381,12 +385,15 @@ def test_the_actor_a_frozen_hop_reason_names_is_reduced_exactly_and_nothing_else
     fake = "fy25's table was retired at 5 by user:jo@t.test: "
     cases = [("fy25", "user:jo@t.test", ADMIN),
              ("fy25", "user:jo@t.test.uk", OWNER),
+             ("fy25", "user:jo@t.test: hr", MEMBER),
              ("fy25", "user:a: b@t.test", "tenant auditor"),
              ("fy25", "user:gone@t.test", SUSPENDED),
              ("fy25", "user:nobody@else.test", assurance_mod.UNRESOLVED_LABEL),
              ("fy25", "token:17", TOKEN),
              ("fy25", "org_key", ORG_KEY),
              (fake, "user:jo@t.test", ADMIN)]
+    cases += [(pin, "user:jo@t.test", ADMIN)
+              for pin in (2025, -5, 2026.5, 1e20, True, float("inf"))]
     for version, actor, label in cases:
         frozen = _as_150(version, actor, why)
         out = assurance_mod.assuror_body(db, org.id, {"hops": [{"unresolved_reason": frozen,
@@ -394,11 +401,13 @@ def test_the_actor_a_frozen_hop_reason_names_is_reduced_exactly_and_nothing_else
         hop = out["hops"][0]
         assert hop["unresolved_reason"] == _as_150(version, label, why), (actor, hop)
         assert hop["note"] == frozen                              # tenant text, as typed
-    now = ("version 'fy25' of this organisation's own CHART_OF_ACCOUNTS -> UNSPSC table was "
-           "retired at 2026-12-22T23:05:38.331396+00:00: by user:jo@t.test: twice. A retired "
-           "table answers no new lookup and no other table is substituted: pin a live version")
-    out = assurance_mod.assuror_body(db, org.id, {"unresolved_reason": now})
-    assert out["unresolved_reason"] == now
+    for version in ("'fy25'", "2025"):
+        now = (f"version {version} of this organisation's own CHART_OF_ACCOUNTS -> UNSPSC "
+               f"table was retired at 2026-12-22T23:05:38.331396+00:00: by user:jo@t.test: "
+               f"twice. A retired table answers no new lookup and no other table is "
+               f"substituted: pin a live version")
+        out = assurance_mod.assuror_body(db, org.id, {"unresolved_reason": now})
+        assert out["unresolved_reason"] == now
 
 
 # --- 6. render time only ---------------------------------------------------------------------
