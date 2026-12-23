@@ -365,3 +365,46 @@ def test_a_row_recorded_before_versions_keeps_the_updated_at_rule(env, closed_at
     env["db"].commit()
     assert _get(env, env["creds"], d0).status_code == 200
     assert _state(env, row.id)["status"] == ("pending" if revived else "undeliverable")
+
+
+def test_a_row_that_died_again_on_the_new_configuration_while_a_read_looked_is_left_alone(
+        file_env, monkeypatch):
+    """A read judges the row revivable: the endpoint is no longer the configuration its
+    attempt used. Between that look and its write the admin requeues the row, and it dies
+    again ON THE NEW configuration in the second it first closed: the status and
+    `closed_at` the read judged by are back as they were. Only the version the attempt
+    recorded tells the two deaths apart. The compare-and-set must hold it, or the read
+    revives the row to fail again on the configuration it has just failed on."""
+    env, still_wrong = file_env, WRONG + "/v2"
+
+    def at(ms):
+        return NOW + timedelta(milliseconds=ms)
+
+    assert _configure(env, token_url=WRONG).status_code == 200             # version 1
+    d0, n, row = _held_notice(env)
+    assert _deliver(env, Partner(token_url=WRONG))["undeliverable"] == 1   # 12:00:00.000
+    monkeypatch.setattr(O, "utcnow", lambda: at(200))
+    assert _configure(env, token_url=still_wrong).status_code == 200       # version 2
+    engine, fired, inside = env["Session"].kw["bind"], [], []
+
+    def died_again_before_the_write(conn, cursor, statement, params, context, many):
+        sql = " ".join(statement.split()).upper()
+        if sql.startswith("UPDATE PACT_OUTBOUND_EVENTS") and not fired \
+                and "CLOSED_AT =" in sql.split(" WHERE ", 1)[-1]:    # the revival's CAS
+            fired.append(1)
+            r = env["client"].post(f"/pact/outbox/{row.id}/requeue", headers=env["hdr"])
+            inside.append(r.status_code)
+            inside.append(_deliver(env, Partner(token_url=still_wrong),
+                                   now=at(600))["undeliverable"])       # 12:00:00.600
+    event.listen(engine, "before_cursor_execute", died_again_before_the_write)
+    try:
+        monkeypatch.setattr(O, "utcnow", lambda: at(400))
+        assert _get(env, env["creds"], d0).status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", died_again_before_the_write)
+    assert (fired, inside) == ([1], [200, 1])
+    again = _state(env, row.id)
+    assert (again["status"], again["closed_at"]) == ("undeliverable", "2027-03-01T12:00:00Z")
+    assert _outbox_item(env, row.id)["endpoint_version"] == 2
+    assert _deliver(env, Partner(token_url=still_wrong), now=LATER)["attempted"] == 0
+    assert len(_attempts(env, row.id)) == 2
