@@ -188,8 +188,12 @@ def test_the_migrations_copy_of_the_identity_agrees_with_the_app_at_this_version
     m = _migration()
     assert (ident.CREDIT_IDENTITY_VERSION, ident.REMOVAL_IDENTITY_VERSION) == ("cc-v1", "rr-v1")
     assert m.REMOVAL_FIELDS == ident.REMOVAL_IDENTITY_FIELDS
-    for value in (None, "", "  ", "Puro", " PURO ", "ﬁ-1", "Straße", "\tVCS-77 "):
+    for value in (None, "", "  ", "Puro", " PURO ", "ﬁ-1", "Straße", "\tVCS-77 ",
+                  "S1\u200b", "pu\u00adro", "\ufeffpuro", "\u200b", "VCS  77", "VCS\t77"):
         assert m._key(value) == ident.identity_key(value), value
+    # Both drop what draws nothing and read a run of whitespace as one space.
+    assert [m._key(v) for v in ("S1\u200b", "pu\u00adro", "\u200b", "VCS \t 77")] == [
+        "s1", "puro", None, "vcs 77"]
     credit = SimpleNamespace(organisation_id=3, registry=" Gold_Standard", project_id="GS-9",
                              serial_number=None, vintage_year=2021, quantity_tco2e=5,
                              credit_type="removal", ccp_approved=True, vcmi_claim="Gold ")

@@ -8,13 +8,16 @@ this module PINNED to the versions below, as a migration must keep doing what it
 
 A REGISTRY SERIAL is one credit however it is typed. `identity_key` compares it as
 Unicode NFKC, case-folded and stripped: 'puro', 'Puro' and ' PURO ' are one registry,
-and 'PURO-2025-000001 ' the serial 'PURO-2025-000001'. The global unique key on
-carbon_credits compared the raw strings, so the one credit could be registered, held and
-retired two or three times, by one organisation or by two. Each credit stores its key
-(`registry_key`, `serial_key`), kept by the model whenever its registry or serial is set,
-and the unique index is on the keys. The text as entered is kept beside them, for
+and 'PURO-2025-000001 ' the serial 'PURO-2025-000001'. What draws nothing is dropped,
+the format characters (category Cf: zero-width space, soft hyphen, byte-order mark, word
+joiner), as Unicode's own NFKC_Casefold mapping drops them; and a run of whitespace is
+one space, as the SPA's HTML draws it: two serials that look alike are one. The global
+unique key on carbon_credits compared the raw strings, so one credit could be registered,
+held and retired two or three times, by one organisation or by two. Each credit stores
+its key (`registry_key`, `serial_key`), kept by the model whenever its registry or serial
+is set, and the unique index is on the keys. The text as entered is kept beside them, for
 display. Registry ALIASES ('gold_standard' and 'Gold Standard') are not folded: they
-differ by more than case and whitespace.
+differ by more than case and whitespace, and 'ver ra' is not 'verra'.
 
 A SUBMISSION is identified by its fields, so a replayed POST (a client retry) is refused
 instead of storing a second record that every figure counts. Following the market
@@ -26,6 +29,7 @@ its serial alone, so it carries no submission hash.
 """
 import hashlib
 import json
+import re
 import unicodedata
 from datetime import date
 from typing import Optional
@@ -50,15 +54,19 @@ REMOVAL_PROSE_FIELDS = ("monitoring_method", "reversal_accounting")
 _KEYED = frozenset(("method", "storage_medium", "credit_registry",
                     "credit_serial_if_sold"))
 _FLOATS = frozenset(("quantity_tco2e", "uncertainty_pct", "buffer_pct"))
+_WHITESPACE = re.compile(r"\s+")
 
 
 def identity_key(value) -> Optional[str]:
-    """A registry, serial or code as identity compares it: NFKC, case-folded, stripped.
-    None and blank are None: no serial is not the empty serial."""
+    """A registry, serial or code as identity compares it: NFKC, case-folded, format
+    characters dropped, each run of whitespace one space, stripped. None and blank (an
+    invisible character alone included) are None: no serial is not the empty serial."""
     if value is None:
         return None
-    key = unicodedata.normalize(
-        "NFKC", unicodedata.normalize("NFKC", str(value)).casefold()).strip()
+    text = unicodedata.normalize(
+        "NFKC", unicodedata.normalize("NFKC", str(value)).casefold())
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    key = _WHITESPACE.sub(" ", text).strip()
     return key or None
 
 

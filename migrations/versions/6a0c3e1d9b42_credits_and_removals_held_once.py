@@ -12,7 +12,9 @@ could correct a record entered by mistake.
 
 carbon_credits
     registry_key, serial_key   The registry and serial as identity compares them (NFKC,
-                               case-folded, stripped; services/credit_identity.py). The
+                               case-folded, format characters dropped, a run of
+                               whitespace one space, stripped;
+                               services/credit_identity.py). The
                                raw unique constraint uq_credit_registry_serial is
                                replaced by uq_credit_live_serial_key on the keys, over
                                the entries not voided.
@@ -55,6 +57,7 @@ live again and counted; each is logged.
 import hashlib
 import json
 import logging
+import re
 import unicodedata
 from datetime import date, datetime, timezone
 from typing import Sequence, Union
@@ -82,8 +85,10 @@ VOID_COLUMNS = ("voided_at", "void_reason", "voided_actor", "voided_actor_user_i
 def _key(value):
     if value is None:
         return None
-    key = unicodedata.normalize(
-        "NFKC", unicodedata.normalize("NFKC", str(value)).casefold()).strip()
+    text = unicodedata.normalize(
+        "NFKC", unicodedata.normalize("NFKC", str(value)).casefold())
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    key = re.sub(r"\s+", " ", text).strip()
     return key or None
 
 

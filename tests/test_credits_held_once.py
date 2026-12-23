@@ -53,6 +53,28 @@ def test_one_registry_serial_is_one_credit_however_it_is_typed(api):
     assert len(_credits(api, a)) == 2
 
 
+def test_an_invisible_character_or_a_run_of_spaces_makes_no_other_credit(api):
+    """A zero-width space, a soft hyphen, a byte-order mark or a word joiner (Unicode format
+    characters, category Cf) draws nothing, and the SPA's HTML draws a run of spaces or a
+    tab as one space: each pair below looks like one serial, and each was registered and
+    retirable as a second credit beside the first."""
+    a, b = org(api, "Alpha"), org(api, "Bravo")
+    first = credit(api, a, registry="puro", serial_number=SERIAL)
+    spaced = credit(api, a, registry="verra", serial_number="VCS 77-1")
+    for hdr, registry, serial in (
+            (a, "puro", SERIAL + "\u200b"), (a, "pu\u00adro", SERIAL),
+            (b, "\ufeffpuro", SERIAL), (b, "puro", "PURO-2025-\u2060000001"),
+            (a, "verra", "VCS  77-1"), (b, "verra", "VCS\t77-1"), (a, "ver ra", "VCS 77-1")):
+        r = _post_credit(api, hdr, registry=registry, serial_number=serial)
+        if (registry, serial) == ("ver ra", "VCS 77-1"):
+            # The control: a space where there was none is another registry.
+            assert r.status_code == 200, r.text[:200]
+            continue
+        assert r.status_code == 409, (registry, serial, r.status_code, r.text[:200])
+    assert sorted(c["id"] for c in _credits(api, a))[:2] == [first["id"], spaced["id"]]
+    assert len(_credits(api, a)) == 3 and _credits(api, b) == []
+
+
 def test_the_serial_is_stored_as_entered_less_its_surrounding_whitespace(api):
     a = org(api, "Alpha")
     made = credit(api, a, registry="  Puro ", serial_number="\t" + SERIAL + "  ")
@@ -63,6 +85,9 @@ def test_the_serial_is_stored_as_entered_less_its_surrounding_whitespace(api):
     # blank registry names no registry at all.
     blank = credit(api, a, serial_number="   ", project_id="P-1")
     assert next(c for c in _credits(api, a) if c["id"] == blank["id"])["serial_number"] is None
+    unseen = credit(api, a, serial_number=" \u200b ", project_id="P-2")    # draws nothing
+    assert next(c for c in _credits(api, a)
+                if c["id"] == unseen["id"])["serial_number"] is None
     r = _post_credit(api, a, registry="   ", serial_number="X-1")
     assert r.status_code == 400 and "registry" in message(r), r.text[:200]
 
@@ -104,7 +129,8 @@ def test_a_credit_with_no_serial_sent_twice_is_registered_once(api):
 # --- the removals gate: a tonne sold is not also counted --------------------------------
 
 @pytest.mark.parametrize("registry,serial", [
-    ("PURO", SERIAL.lower()), (" puro ", " " + SERIAL), (None, SERIAL)])
+    ("PURO", SERIAL.lower()), (" puro ", " " + SERIAL), (None, SERIAL),
+    ("pu\u00adro", SERIAL + "\u200b")])
 def test_a_removal_carrying_the_serial_of_a_credit_this_org_holds_is_a_double_claim(
         api, registry, serial):
     a = org(api, "Alpha")

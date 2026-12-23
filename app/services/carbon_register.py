@@ -88,12 +88,14 @@ def add_credit(db: Session, org_id: int, *, registry: str, project_id: Optional[
                quantity_tco2e: float, credit_type: str, ccp_approved: bool,
                vcmi_claim: Optional[str], now: str) -> CarbonCredit:
     """Register a credit, its registry and serial as entered less surrounding whitespace
-    (a blank serial is none). 409 if it is already held."""
+    (a serial with nothing to compare, blank or invisible, is none). 409 if it is already
+    held."""
     shown = (registry or "").strip()
     if ident.identity_key(shown) is None:
         raise RegisterRefused(400, "registry is required: the registry that issued the "
                                    "credit (verra, gold_standard, puro, ...), not blank")
-    serial = (serial_number or "").strip() or None
+    serial = (serial_number or "").strip()
+    serial = serial if ident.identity_key(serial) is not None else None
     c = CarbonCredit(organisation_id=org_id, registry=shown, project_id=project_id,
                      serial_number=serial, vintage_year=vintage_year,
                      quantity_tco2e=quantity_tco2e, credit_type=credit_type,
@@ -133,8 +135,8 @@ def _credit_held(db, org_id, registry, serial, reg_key, ser_key, h) -> RegisterR
                 f"it is typed, so nothing was added"), credit_id=other.id)
         return RegisterRefused(409, (
             f"a credit with registry {registry!r} serial {serial!r} is already registered "
-            f"(compared without case or surrounding whitespace): a registry serial is one "
-            f"credit, held once, so nothing was added"))
+            f"(compared without case, invisible characters or extra whitespace): a "
+            f"registry serial is one credit, held once, so nothing was added"))
     other = live.filter(CarbonCredit.organisation_id == org_id,
                         CarbonCredit.submission_hash == h).first()
     if other is None:
