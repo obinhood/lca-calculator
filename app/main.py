@@ -6088,7 +6088,6 @@ from .services import lifecycle as _lifecycle
 from .services.calc import _utcnow_iso as _lc_now
 
 LIST_PAGE_DEFAULT = 50
-LIST_PAGE_MAX = 500
 
 
 def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
@@ -6105,13 +6104,10 @@ def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
 
     limit/offset with has_more/next_offset, matching pact_list_footprints — the one good
     pagination example already in the codebase — so every paginated endpoint in the
-    platform answers "is there more?" identically.
+    platform answers "is there more?" identically. The window is checked by the one gate
+    (`_page_args`, 1..1000): a cap of its own made limit=600 a 400 here and a 200 on /runs.
     """
-    if limit < 1 or limit > LIST_PAGE_MAX:
-        raise HTTPException(status_code=400,
-                            detail=f"limit must be 1..{LIST_PAGE_MAX}")
-    if offset < 0:
-        raise HTTPException(status_code=400, detail="offset must be >= 0")
+    limit, offset = _page_args(limit, offset)
     q = db.query(model).filter(model.organisation_id == org.id)
     q = q.order_by(model.id.desc() if order_desc else model.id)
     page = _lifecycle.paginate(q, limit, offset)
