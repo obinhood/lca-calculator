@@ -129,7 +129,9 @@ def test_sbti_refuses_a_change_of_scope_basis(api):
 
 def _v2(api, name, car_unit):
     """Waste (cat 5), flights (cat 6) and 600,000 km of car travel (cat 7). 'kg' on the
-    car row is a unit the car factor cannot take, so the row is excluded."""
+    car row is a unit the car factor cannot take, so the row is excluded. Cat 3 is
+    screened out as not material: declared not applicable beside a gas bill, it is a
+    screen the completeness gate refuses (B9, upstream fuel exists)."""
     o = api.org(name)
     fy = o.period(*FY25)
     o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB"),
@@ -138,7 +140,7 @@ def _v2(api, name, car_unit):
               ("2025-06-01", "car", "average", 600_000, car_unit, "GB")])
     o.ghgp("waste", 5)
     o.ghgp("car", 7)
-    o.screen(fy, included=(5, 6, 7), not_material=())
+    o.screen(fy, included=(5, 6, 7))
     return o, o.run(fy)
 
 
