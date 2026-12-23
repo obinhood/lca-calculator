@@ -360,14 +360,16 @@ def test_a_row_redacted_mid_pass_is_mapped_all_the_same(live, monkeypatch, racin
 # --- on PostgreSQL, the order rows are locked in ------------------------------------------
 
 @contextmanager
-def _as_postgresql_receives_them(live):
-    """The statements the app's sessions execute meanwhile, compiled for PostgreSQL."""
+def _as_postgresql_receives_them(live, values=False):
+    """The statements the app's sessions execute meanwhile, compiled for PostgreSQL [each
+    with the values it binds]."""
     from sqlalchemy.dialects import postgresql
     seen = []
 
     def capture(state):
-        seen.append(" ".join(str(state.statement.compile(
-            dialect=postgresql.dialect())).split()))
+        compiled = state.statement.compile(dialect=postgresql.dialect())
+        sql = " ".join(str(compiled).split())
+        seen.append((sql, compiled.params) if values else sql)
     event.listen(live["Session"], "do_orm_execute", capture)
     try:
         yield seen
@@ -437,3 +439,38 @@ def test_a_hard_delete_waits_for_whoever_is_journalling_the_row_on_postgresql(li
         assert locks and journal and locks[0] < journal[0], erased
     else:
         assert not locks and not journal, erased
+
+
+@pytest.mark.parametrize("on_postgresql", [True, False], ids=["postgresql", "control_sqlite"])
+def test_retention_locks_every_row_it_writes_in_id_order_before_it_writes(live, monkeypatch,
+                                                                          on_postgresql):
+    """Retention hard-deletes the rows no run froze and redacts those one did, and locked
+    each as its write reached it: the delete's lock on a later row was held while the
+    redaction of an earlier one, flushed at the commit, waited for a mapping pass holding
+    the earlier row and waiting for the later. PostgreSQL 16 found a deadlock in 4 runs of
+    4: a 500 for the retention or a 207 for the upload. Every row it writes is now locked
+    first, in id order, as the pass locks its rows. SQLite admits one writer and drops the
+    clause: nothing is locked first there. Control: the dialect the suite runs on."""
+    from app.services import mapping_pass
+    _upload(live, "D", "2025-03-01,electricity,,d line,100,kWh,GB")     # priced, then frozen
+    assert _post(live, "/calculate/run").status_code == 200
+    _upload(live, "H", "2025-03-02,steel,,h line,5,kg,GB")               # in no run
+    d, h = _id(live, "d line"), _id(live, "h line")
+    assert _post(live, "/organisations/retention", retention_days=30).status_code == 200
+    if on_postgresql:
+        monkeypatch.setattr(mapping_pass, "_postgresql", lambda db: True)
+    with _as_postgresql_receives_them(live, values=True) as applied:
+        r = _post(live, "/retention/apply", confirm="true")
+    assert r.status_code == 200, r.text
+    assert (r.json()["hard_deleted"], r.json()["redacted"]) == ([h], [d]), r.json()
+    held = "ORDER BY activities.id FOR NO KEY UPDATE"
+    locks = [(i, sorted(v for vs in p.values() for v in vs)) for i, (s, p) in enumerate(applied)
+             if s.startswith("SELECT activities.id FROM activities") and s.endswith(held)]
+    writes = [i for i, (s, _) in enumerate(applied)
+              if s.startswith(("DELETE ", "UPDATE ")) or s.endswith(" FOR UPDATE")]
+    assert writes, applied
+    if on_postgresql:
+        assert locks and locks[0][0] < writes[0], applied
+        assert [v for _, vs in locks for v in vs] == [d, h], locks
+    else:
+        assert not locks, applied

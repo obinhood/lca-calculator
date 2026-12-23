@@ -623,8 +623,13 @@ def retention_apply(db: Session, organisation_id: int, retention_days: int,
     Recomputes the candidate set rather than taking it from the caller: a preview the
     client replayed later could act on a row a run has frozen in the meantime.
     """
+    from .mapping_pass import hold_rows
     plan = retention_candidates(db, organisation_id, retention_days, as_of)
     exclusions = exclusion_index(db, organisation_id)
+    # Every row it writes, locked first in id order, as the mapping pass locks its rows.
+    # Locked as each write reached it, a delete's lock on a later row was held while the
+    # redaction of an earlier one waited for a pass holding it: a deadlock on PostgreSQL.
+    hold_rows(db, plan["would_hard_delete"] + plan["would_redact"])
     deleted, redacted = [], []
     for aid in plan["would_hard_delete"]:
         a = _own_activity(db, organisation_id, aid)
