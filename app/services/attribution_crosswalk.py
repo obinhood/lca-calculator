@@ -33,14 +33,15 @@ JUDGEMENT, its decider classified by `attribution.actor_kind` like every other.
     add nothing here. An unresolved chart-of-accounts hop is not "no judgement needed":
     the chain declaring it is still counted (activity_crosswalk_chain), its error is
     reported unquantified, and how many activities carry one is disclosed here.
-  * NOR IS IT A CLOSED GAP. The judgement such a line needs (which code the account maps
-    to) was never made, and an absent row is not an attributed one, yet the pack's
-    reviewer-identity gap read CLOSED over it. It now reads OPEN, naming each such hop
-    from the run's own lines and the remedy (`unresolved_on_lines`, `gap_clauses`), and
-    so it does over a declared chain the engine could not read: whether that rests on such
-    a hop is unknown, and unknown is not no. One predicate (`_unresolved_chart_hops`)
-    serves the statement's count and the gap, so the two cannot disagree; it reads a line
-    frozen before hops said why they failed (crosswalk xw-v1) by its frozen cardinality.
+  * NOR IS IT A CLOSED GAP. No judgement of which code the account maps to was applied to
+    such a line (the mapping may never have been made, or sit in a version since retired),
+    and an absent row is not an attributed one, yet the pack's reviewer-identity gap read
+    CLOSED over it. It now reads OPEN, naming each such hop from the run's own lines and
+    the remedy (`unresolved_on_lines`, `gap_clauses`), and so it does over a declared
+    chain the engine could not read: whether that rests on such a hop is unknown, and
+    unknown is not no. One predicate (`_unresolved_chart_hops`) serves the statement's
+    count and the gap, so the two cannot disagree; it reads a line frozen before hops said
+    why they failed (crosswalk xw-v1) by its frozen cardinality.
 """
 from typing import Optional
 
@@ -235,7 +236,8 @@ def not_measured_for_statement(db: Session, run, statement) -> Optional[dict]:
                     f"person's nor as nobody's.")}
 
 
-_HOP_NAME_KEYS = ("from_code", "to_scheme", "table_owner", "table_id", "table_version")
+_HOP_NAME_KEYS = ("from_code", "to_scheme", "table_owner", "table_id", "table_version",
+                  "retired_at")
 
 
 def unresolved_on_lines(db: Session, run) -> Optional[dict]:
@@ -289,12 +291,14 @@ def _activities(n: int) -> str:
 
 def _hop_named(h: dict) -> str:
     """A hop as the gap names it: by scheme, code and table, never by the engine's prose
-    (which can carry a retirement reason)."""
+    (which can carry a retirement reason). A pin to a version the organisation retired is
+    named so: its mapping may well have been made."""
     code = f" {h['from_code']}" if h.get("from_code") else ""
     if h.get("table_owner") == OWNER_ORGANISATION:
-        where = (f"the organisation's own table {h['table_id']}, version "
-                 f"{h.get('table_version')}" if _is_count(h.get("table_id")) else
-                 "the organisation's own table, no version of which answered it")
+        where = "the organisation's own table" + (
+            f" {h['table_id']}, version {h.get('table_version')}" if _is_count(h.get("table_id"))
+            else f", pinned to a version the organisation retired at {h['retired_at']}"
+            if h.get("retired_at") else ", no version of which answered it")
     elif h.get("table_owner"):
         where = f"{h['table_owner']} table {h.get('table_id')}, version {h.get('table_version')}"
     else:
@@ -322,9 +326,9 @@ def _unresolved_clauses(found: dict, per_hop: str) -> tuple:
     why, remedy, n = "", [], found["activities"]
     if n:
         why += (f" {_activities(n)} in this run rest{'s' if n == 1 else ''} on a "
-                f"chart-of-accounts hop that resolved to no row, so the judgement "
-                f"{'it' if n == 1 else 'each'} needs (which code the account maps to) was "
-                f"never made, and an absent row is not an attributed one")
+                f"chart-of-accounts hop that resolved to no row, so no judgement of which "
+                f"code the account maps to was applied to {'it' if n == 1 else 'them'}, "
+                f"and an absent row is not an attributed one")
         hops = found.get("hops")
         if hops:
             more = (found.get("hop_count") or len(hops)) - len(hops)

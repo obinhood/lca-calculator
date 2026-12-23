@@ -166,6 +166,33 @@ def test_a_chain_pinned_to_a_retired_version_closes_only_once_re_declared(env, r
         gap["why_absent"]
 
 
+@pytest.mark.parametrize("pin", ["retired", "control-missing"])
+def test_a_pin_to_a_retired_version_is_named_so_never_as_a_mapping_never_made(env, pin):
+    """A person mapped GL 6100 in fy25 and pinned the chain to it; then fy25 was retired.
+    The mapping was made, in a version that answers no new lookup, and the line froze the
+    retirement: the gap names the hop as pinned to a version the organisation retired, and
+    says no judgement was applied, never that none was made. The control pins a version
+    that does not exist, which froze no retirement."""
+    xw = _unresolved(env, code="6100", version="fy25" if pin == "retired" else "fy99")
+    if pin == "retired":
+        r = env.c.post(f"/crosswalks/own/{xw}/retire", headers=env.person,
+                       json={"reason": "superseded by the FY26 ledger"})
+        assert r.status_code == 200, r.text
+    gap = _gap(_pack(env, _run(env)))
+    why, retired = gap["why_absent"], "pinned to a version the organisation retired at "
+    assert why.startswith("OPEN"), why
+    assert "never made" not in why and "was applied to it" in why, why
+    hop, = _listed(gap).get("hops") or [{}]
+    if pin == "retired":
+        assert f"{COA} 6100 -> {UNSPSC} (the organisation's own table, {retired}" in why, why
+        assert hop.get("retired_at") and hop["retired_at"] in why, hop
+        assert "superseded" not in why, why          # the reason is narrative: never echoed
+    else:
+        assert retired not in why and hop.get("retired_at", "absent") is None, (why, hop)
+        assert (f"{COA} 6100 -> {UNSPSC} (the organisation's own table, no version of "
+                f"which answered it; 1 activity)") in why, why
+
+
 def test_with_no_table_at_all_registering_one_with_the_row_closes_it(env):
     _declare(env, env.person, env.act, "6100")
     run_id = _run(env)
@@ -326,18 +353,24 @@ def test_the_gap_over_an_unresolved_hop_ships_under_a_new_pack_version(env):
 
 
 # The words the gap gives unresolved hops and unreadable chains, under the PACK_VERSION that
-# ships them. A change to them is a new stamp and a new line here.
+# ships them. A change to them is a new stamp and a new line here. (evp-v11's line was
+# amended before it shipped: retired pins.)
 _UNRESOLVED_CLAUSES_BY_PACK_VERSION = {
-    "evp-v11": "2f16c7cb0b5171c7eb554ef6af9e33c199ee36e8588b50e3989f34c194fc4ded",
+    "evp-v11": "6ab306bd59484c045422b4a1807ee04d7f3cd92c44ce421f0f3a1c1da6c0d9a6",
 }
 
 
+def _listed_hop(code, to=UNSPSC, owner=None, table_id=None, version=None, retired=None,
+                **extra):
+    return {"from_code": code, "to_scheme": to, "table_owner": owner, "table_id": table_id,
+            "table_version": version, "retired_at": retired, "activities": 1, **extra}
+
+
 def test_the_unresolved_clauses_of_the_gap_change_only_with_the_pack_version():
-    lines = {"activities": 2, "hop_count": 2, "activities_whose_chain_could_not_be_read": 1,
-             "hops": [{"from_code": "6999", "to_scheme": UNSPSC, "table_owner": "organisation",
-                       "table_id": 3, "table_version": "fy25", "activities": 1},
-                      {"from_code": None, "to_scheme": UNSPSC, "table_owner": None,
-                       "table_id": None, "table_version": None, "activities": 1}]}
+    lines = {"activities": 3, "hop_count": 4, "activities_whose_chain_could_not_be_read": 1,
+             "hops": [_listed_hop("6999", owner="organisation", table_id=3, version="fy25"),
+                      _listed_hop(None),
+                      _listed_hop("6100", owner="organisation", retired="2026-12-01T00:00:00")]}
     rec = {"record": XW, "judgements": 0, "by_a_named_person": 0,
            "activities_with_an_unresolved_chart_of_accounts_hop": 1}
     alone = gap_clauses({"by_record": [rec]}, None)
