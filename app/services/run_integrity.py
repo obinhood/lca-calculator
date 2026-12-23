@@ -26,11 +26,13 @@ run and can never change. Stale is a comparison with today's data, so it is aske
 where a claim is made now: a frozen counterfactual (an ISO 14064-2 scenario, the earlier
 run of a subtraction) is judged on the frozen questions alone.
 """
+import math
 from typing import Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..models import ReportingPeriod
+from ..models import CalculationRun, EmissionLineItem, ReportingPeriod
 
 # The four buckets `compute_co2e` drops an activity into when it could not be computed.
 EXCLUSION_BUCKETS = ("unmapped", "unit_errors", "data_errors", "gwp_mismatch")
@@ -130,3 +132,59 @@ def run_integrity_gate(db: Session, run, *, label: str, quantity: str,
     if live:
         reasons.append(currency_gate(db, run, label=label, quantity=quantity))
     return [r for r in reasons if r]
+
+
+# --- The base year, recomputed --------------------------------------------------------
+
+def base_period_recomputation(db: Session, base_run) -> Optional[CalculationRun]:
+    """The latest SOUND, CURRENT run of the base run's own reporting period computed after
+    it, under the same GWP vintage — what the base year says today — or None.
+
+    Sound and current by the gates above, so a recomputation that is itself partial or
+    stale is never offered as the corrected base year. The same vintage, so the change it
+    measures is the base year's data and not a choice of GWP set made for some other
+    report. An unscoped base run has no period to recompute, so it has none.
+    """
+    if not base_run.reporting_period_id:
+        return None
+    later = (db.query(CalculationRun)
+             .filter(CalculationRun.organisation_id == base_run.organisation_id,
+                     CalculationRun.reporting_period_id == base_run.reporting_period_id,
+                     CalculationRun.gwp_set == base_run.gwp_set,
+                     CalculationRun.id > base_run.id)
+             .order_by(CalculationRun.id.desc()).all())
+    for r in later:
+        if not run_integrity_gate(db, r, label="recomputed", quantity="the base year"):
+            return r
+    return None
+
+
+#: The per-scope totals C8.3 tests: Scope 1, Scope 2 on both bases, and Scope 3.
+_VARIATION_SCOPES = (("1", "location", "1"), ("2", "location", "2"),
+                     ("2_market_based", "market", "2"), ("3", "location", "3"))
+
+
+def _scope_totals_kg(db: Session, run) -> dict:
+    rows = (db.query(EmissionLineItem.method, EmissionLineItem.scope,
+                     func.sum(EmissionLineItem.co2e))
+            .filter(EmissionLineItem.run_id == run.id)
+            .group_by(EmissionLineItem.method, EmissionLineItem.scope).all())
+    got = {(m, s): float(v or 0.0) for m, s, v in rows}
+    return {key: got.get((method, scope), 0.0) for key, method, scope in _VARIATION_SCOPES}
+
+
+def scope_variation(db: Session, base_run, recomputed) -> dict:
+    """{scope: fractional change} from the base run to its recomputation.
+
+    A scope that was zero and is still zero did not vary (0.0). One that was zero and is
+    not has varied without bound: it is reported as `math.inf`, never as None — the C8.3
+    trigger skips a None, and a base year that gained a whole scope must trigger.
+    """
+    a, b = _scope_totals_kg(db, base_run), _scope_totals_kg(db, recomputed)
+    out = {}
+    for key in a:
+        if a[key] == 0.0:
+            out[key] = 0.0 if b[key] == 0.0 else math.copysign(math.inf, b[key])
+        else:
+            out[key] = (b[key] - a[key]) / a[key]
+    return out

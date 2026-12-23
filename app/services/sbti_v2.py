@@ -405,10 +405,17 @@ def recalculation_triggers(base_significance: dict, current_significance: dict,
         if variation is None:
             continue
         if abs(variation) >= RECALCULATION_SCOPE_VARIATION:
+            # A scope that was zero in the base year and is not now has varied without
+            # bound. That must trigger, and an infinite percentage is not a number a
+            # payload can carry, so it is stated in words instead.
+            finite = math.isfinite(variation)
             triggers.append({
                 "trigger": "scope_variation",
                 "scope": scope,
-                "variation_pct": round(variation * 100, 4),
+                "variation_pct": round(variation * 100, 4) if finite else None,
+                **({} if finite else {"variation_basis": (
+                    "the scope was zero in the base year and is not now — a change from "
+                    "zero has no finite percentage, and exceeds any threshold")}),
                 "criterion": f"C8.3 — cumulative changes varying total emissions of "
                              f"any individual scope by "
                              f">= {RECALCULATION_SCOPE_VARIATION:.0%} in the target "

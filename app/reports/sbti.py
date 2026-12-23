@@ -8,6 +8,7 @@ from ..services.sbti import (
     financed_comparable, financed_included,
     run_scoped_emissions_kg, linear_pathway, assess_ambition,
 )
+from ..services.boundary import base_year_recalculation
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import (
     cross_run_gates, period_payload, period_info, year_within_period,
@@ -103,10 +104,14 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
         blockers.append(_by)
     # The base run's total IS the base year, so it must be a sound measurement of it: not
     # PARTIAL (a base year missing lines makes every later year look worse or better by
-    # what is missing) and not EMPTY. These are properties of the target's own anchor,
-    # so they are asked whether or not a current run is supplied.
-    base_gates = run_integrity_gate(db, base_run, label="base", quantity="the trajectory",
-                                    live=False)
+    # what is missing), not EMPTY, and not STALE — data corrected after the base run was
+    # computed is a base-year error, which GHG Protocol ch.5 and SBTi C8.3 treat as a
+    # recalculation trigger (`base_year_recalculation`). These are properties of the
+    # target's own anchor, so they are asked whether or not a current run is supplied.
+    base_gates = [*run_integrity_gate(db, base_run, label="base", quantity="the trajectory",
+                                      live=False),
+                  base_year_recalculation(db, base_run)]
+    base_gates = [g for g in base_gates if g]
     blockers.extend(base_gates)
 
     base_kg = run_scoped_emissions_kg(db, base_run.id, target.scope_coverage)

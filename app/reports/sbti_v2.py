@@ -11,7 +11,9 @@ from ..models import CalculationRun, RunScope3Declaration
 from ..services.frozen import parse_detail
 from ..services.comparability import cross_run_gates
 from ..services.calc import scope_declaration_completeness
-from ..services.run_integrity import run_integrity_gate
+from ..services.run_integrity import (
+    base_period_recomputation, currency_gate, run_integrity_gate, scope_variation,
+)
 from ..services.sbti_v2 import (
     SBTI_V2_VERSION, HIGH_INCOME_SCOPE12_TCO2E,
     company_category, significance, target_boundary,
@@ -165,6 +167,21 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             blockers.extend(
                 f"{_label} run: {b}" for b in
                 scope_declaration_completeness(db, _r).get("blockers", []))
+        # C8.3's per-scope trigger: a >= 5% change in any scope of the BASE YEAR. The
+        # base year as the data now stands is a recomputation of its period; a base run
+        # the product flags STALE (its data corrected after it was computed) with no
+        # such recomputation cannot be measured, and "no recalculation required" over it
+        # would be a guess.
+        recomputed, variation = None, None
+        if currency_gate(db, base_run, label="base", quantity="C8.3") is not None:
+            recomputed = base_period_recomputation(db, base_run)
+            if recomputed is None:
+                blockers.append(currency_gate(
+                    db, base_run, label="base",
+                    quantity="the C8.3 per-scope test (no recomputation of the base "
+                             "period is on file to measure the change against)"))
+            else:
+                variation = scope_variation(db, base_run, recomputed)
         if blockers:
             recalculation = {
                 "determinable": False,
@@ -175,10 +192,25 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                           "change in the inventory rather than to the comparison itself",
             }
         else:
-            recalculation = recalculation_triggers(base_sig, sig)
+            recalculation = recalculation_triggers(base_sig, sig, scope_variation=variation)
             recalculation["determinable"] = True
             recalculation["base_run_id"] = base_run.id
             recalculation["blockers"] = []
+            recalculation["base_year_recomputation"] = None if recomputed is None else {
+                "run_id": recomputed.id,
+                # JSON has no infinity: a scope that went from zero is stated in words by
+                # the trigger itself, and None here.
+                "scope_variation_pct": {
+                    k: (round(v * 100, 4) if v not in (float("inf"), float("-inf"))
+                        else None) for k, v in variation.items()},
+            }
+            recalculation["scope_variation_basis"] = (
+                f"the base run is stale against its own data, so each scope of the base "
+                f"year is compared with run #{recomputed.id}, a sound and current "
+                f"recomputation of the same period under the same GWP vintage"
+                if recomputed is not None else
+                "the base run still matches its own period's data, so the base year has "
+                "not varied since it was computed and no per-scope variation is measured")
     # company_category consults the INVENTORY in exactly one place: the A.1 high-income
     # test "scope 1+2 >= 10,000 tCO2e", and only where no turnover/FTE threshold has
     # already settled Category A. `_scope12_tco2e` sums scope IN ("1","2"), which on a run
