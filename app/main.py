@@ -4131,7 +4131,7 @@ def list_pact_outbox(status: Optional[str] = None,
     filter, so a dead letter is visible from any page. Nothing in a dead-letter state is
     deleted; requeue one with `POST /pact/outbox/{id}/requeue`. Admin only.
     """
-    from .services.pact_outbound import outbox_page
+    from .services.pact_outbox import outbox_page
     limit, offset = _page_args(limit, offset)
     try:
         return JSONResponse(outbox_page(db, principal.org.id, status=status,
