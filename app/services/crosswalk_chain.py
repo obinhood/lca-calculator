@@ -14,12 +14,19 @@ cannot be caught once it has reached the database.
 Scheme names are not checked against crosswalk.SCHEMES: a hop through an unknown scheme
 is unresolved, which the chain reports. `chain_uncertainty` is imported from
 services/crosswalk.py too, where it lived; it reads each hop through that module.
+
+A KEY THE RESOLVER DOES NOT READ is refused where a chain is declared or previewed
+(`refuse_unknown_keys`): a hop pinned as "tableVersion" was stored, its pin ignored, and
+answered by the newest version. A stored chain is read without that check, so one declared
+before it resolves exactly as it did.
 """
 import math
 from typing import Optional
 
 HOP_REQUIRED_KEYS = ("from_scheme", "from_code", "to_scheme")     # non-empty strings
 HOP_OPTIONAL_KEYS = ("table_version", "factor_source")            # absent, null or a string
+HOP_KEYS = HOP_REQUIRED_KEYS + HOP_OPTIONAL_KEYS
+MAX_NAMED_KEY_LENGTH = 64
 
 
 def pinned_version(table_version: Optional[str]) -> Optional[str]:
@@ -103,13 +110,31 @@ def _problem(hop: dict, key: str) -> Optional[str]:
     return None if bad is None else f"{bad}: remove it"
 
 
-def check_chain(hops: list) -> list:
+def _named_key(key: str) -> str:
+    """An unknown key as a refusal names it: as sent when it prints as itself, escaped
+    otherwise, and cut either way, so no key can make the 400 unencodable (a lone surrogate
+    has no UTF-8) or as long as the body."""
+    shown = key if key.isprintable() else ascii(key)[1:-1]
+    return shown if len(shown) <= MAX_NAMED_KEY_LENGTH else (
+        shown[:MAX_NAMED_KEY_LENGTH - 3] + "...")
+
+
+def _unknown_keys(i: int, hop: dict) -> list:
+    return [{"index": i, "key": shown,
+             "problem": f"unknown key '{shown}', which the resolver would ignore: a hop "
+                        f"carries only {', '.join(HOP_KEYS)}"}
+            for shown in map(_named_key, sorted(set(hop) - set(HOP_KEYS)))]
+
+
+def check_chain(hops: list, refuse_unknown_keys: bool = False) -> list:
     """The hops as they are resolved and stored, or MalformedChain naming every problem.
 
     A hop is an object whose from_scheme, from_code and to_scheme are non-empty strings,
     whose table_version is absent, null or a non-blank string, and whose factor_source is
     absent, null or a string, none holding a character the database cannot store
-    (`unstorable`). A pinned table_version is stripped (`pinned_version`).
+    (`unstorable`). A pinned table_version is stripped (`pinned_version`). With
+    `refuse_unknown_keys`, as where a chain is declared or previewed, a hop carries no other
+    key; a stored chain is read without it, as it always was.
     """
     problems, out = [], []
     for i, h in enumerate(hops):
@@ -118,8 +143,9 @@ def check_chain(hops: list) -> list:
                              "problem": f"a hop must be a JSON object, not {_kind(h)}"})
             continue
         problems += [{"index": i, "key": k, "problem": p}
-                     for k in HOP_REQUIRED_KEYS + HOP_OPTIONAL_KEYS
-                     for p in (_problem(h, k),) if p]
+                     for k in HOP_KEYS for p in (_problem(h, k),) if p]
+        if refuse_unknown_keys:
+            problems += _unknown_keys(i, h)
         if isinstance(h.get("table_version"), str):
             h = {**h, "table_version": pinned_version(h["table_version"])}
         out.append(h)
