@@ -18,16 +18,23 @@ database, so nothing the seed writes may assume it is the first to write there. 
 sample certificates' references were the same for everyone, and (issuer,
 certificate_ref) is unique across the database, so every organisation after the first was
 refused with a 500 and kept half a seed. They are now each organisation's own
-(`demo_certificate_ref`).
+(`demo_certificate_ref`). And `load_sample_data`, which is all of POST /demo/seed, writes
+in ONE transaction: a step that fails leaves the organisation with nothing of the sample,
+not with a first-pass run and some of its rows.
 """
+import logging
+from contextlib import contextmanager
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from ..database import one_transaction
 from ..models import (
     ReportingPeriod, HourlyLoad, GranularCertificate, HourlyGridIntensity,
     ActivityRecord, Scope3CategoryDeclaration,
 )
+
+log = logging.getLogger("app.demo_seed")
 
 DEMO_YEAR = 2025
 DEMO_REGION = "GB"
@@ -65,6 +72,32 @@ def demo_certificate_ref(organisation_id: int, hour: int) -> str:
     organisation that already holds them.
     """
     return f"DEMO-ORG{organisation_id}-GC-{hour:02d}"
+
+
+class SampleDataNotLoaded(Exception):
+    """POST /demo/seed's refusal: nothing of the sample was kept. `status` and `message`
+    are the answer; `context` (always `failed_step`) is what a client can act on."""
+
+    def __init__(self, status: int, message: str, **context):
+        super().__init__(message)
+        self.status, self.message, self.context = status, message, context
+
+
+class _StepFailed(Exception):
+    def __init__(self, step: str):
+        super().__init__(f"the sample data failed at {step}")
+        self.step = step
+
+
+@contextmanager
+def _step(name: str):
+    """Names the step a failure came from; the innermost name wins."""
+    try:
+        yield
+    except _StepFailed:
+        raise
+    except Exception as exc:
+        raise _StepFailed(name) from exc
 
 
 def ensure_period(db: Session, organisation_id: int) -> ReportingPeriod:
@@ -239,17 +272,116 @@ def seed_all(db: Session, organisation_id: int, *, run=None) -> dict:
     `run` is a first-pass calculation used only to read which Scope 3 categories actually
     carry lines. The realistic workflow is screen-then-compute: you cannot honestly
     declare a category included until you have looked at what is in it.
+
+    Each step commits what it writes, so this holds together only inside
+    `one_transaction`, as `load_sample_data` runs it.
     """
-    period = ensure_period(db, organisation_id)
-    prior = ensure_prior_period(db, organisation_id)
-    with_lines = scope3_categories_in_run(db, run) if run is not None else set()
-    has_energy = _run_has_scope12_energy(db, run) if run is not None else False
+    with _step("the reporting periods"):
+        period = ensure_period(db, organisation_id)
+        prior = ensure_prior_period(db, organisation_id)
+    with _step("the hourly Scope 2 day"):
+        hourly = seed_hourly(db, organisation_id, period.id)
+    with _step("the series screening keys"):
+        series = seed_series_keys(db, organisation_id)
+    with _step("the Scope 3 screen"):
+        with_lines = scope3_categories_in_run(db, run) if run is not None else set()
+        has_energy = _run_has_scope12_energy(db, run) if run is not None else False
+        screen = seed_scope3_declarations(
+            db, organisation_id, period.id, categories_with_lines=with_lines,
+            scope12_energy=has_energy)
     return {
         "reporting_period": {"id": period.id, "label": period.label},
         "prior_period": {"id": prior.id, "label": prior.label},
-        "hourly_scope2": seed_hourly(db, organisation_id, period.id),
-        "series_screening": seed_series_keys(db, organisation_id),
-        "scope3_screen": seed_scope3_declarations(
-            db, organisation_id, period.id, categories_with_lines=with_lines,
-            scope12_energy=has_energy),
+        "hourly_scope2": hourly,
+        "series_screening": series,
+        "scope3_screen": screen,
     }
+
+
+def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
+    """POST /demo/seed: the sample activities (if the organisation has none), a
+    calculation, everything `seed_all` adds, and the run the reports read.
+
+    ALL OR NOTHING. It runs in ONE transaction of `db`'s connection (`one_transaction`),
+    so the commits the engine and each step make only release savepoints, and a step
+    that fails rolls back everything the seed wrote: the organisation is left without
+    an activity, a period, an hourly row, a certificate, a screen or a run of the
+    sample, and the refusal (SampleDataNotLoaded) names the step. Before this a failure
+    kept whatever the steps before it had committed, a first-pass run among them.
+    """
+    try:
+        with one_transaction(db) as s:
+            return _load(s, organisation_id, activities)
+    except _StepFailed as failed:
+        log.error("sample data not loaded", exc_info=failed, extra={"fields": {
+            "organisation_id": organisation_id, "failed_step": failed.step}})
+        raise SampleDataNotLoaded(
+            500, f"Loading the sample data failed at {failed.step}, so nothing was "
+                 f"loaded: everything this attempt wrote was undone, its calculation "
+                 f"runs included.", failed_step=failed.step) from failed.__cause__
+    except Exception as exc:
+        step = "saving the sample data"
+        log.error("sample data not loaded", exc_info=exc, extra={"fields": {
+            "organisation_id": organisation_id, "failed_step": step}})
+        raise SampleDataNotLoaded(
+            500, "Saving the sample data failed, so nothing was loaded: everything this "
+                 "attempt wrote was undone, its calculation runs included.",
+            failed_step=step) from exc
+
+
+def _load(db: Session, organisation_id: int, activities) -> dict:
+    from . import calc
+    from .resolver import auto_map_activity
+    with _step("the sample activities"):
+        existing = db.query(ActivityRecord).filter(
+            ActivityRecord.organisation_id == organisation_id).count()
+        seeded = 0
+        if existing == 0:
+            db.add_all([ActivityRecord(
+                organisation_id=organisation_id, date=d, category=cat, subcategory=sub,
+                description=desc, quantity=float(qty), unit=unit, geo=geo,
+                source_file="demo", upload_hash="demo_seed", provenance="process")
+                for (d, cat, sub, desc, qty, unit, geo) in activities])
+            db.flush()
+            seeded = len(activities)
+    if seeded:
+        # The auto-mapper binds each activity to a factor exactly as an upload would. A
+        # failure here used to be swallowed, leaving the sample unmapped under a 200 and
+        # two runs that carried none of it; now it is a step that failed.
+        with _step("mapping the sample activities"):
+            for a in db.query(ActivityRecord).filter(
+                    ActivityRecord.organisation_id == organisation_id,
+                    ActivityRecord.factor_id.is_(None),
+                    ActivityRecord.mapping_status.in_(
+                        ["unmapped", "needs_review", None])).all():
+                auto_map_activity(db, a)
+            db.flush()
+
+    # Screen-then-compute, which is the realistic workflow: a first pass shows which
+    # Scope 3 categories actually carry lines, the screen is declared against that, and
+    # the final run freezes the screen. Guessing the set instead produced a category
+    # declared "included" with no lines — the demo shipping the defect the product
+    # exists to catch.
+    with _step("the first-pass calculation"):
+        first_pass = calc.compute_co2e(db, organisation_id, gwp_set="AR6")
+    # Everything the demo used to omit: a reporting period, an hourly day with
+    # certificates, series keys, and a Scope 3 screen. Without them the demo showed a
+    # spend-and-energy calculator and none of the rest of the product — and since the
+    # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
+    # all refuse, which is a worse advert than no demo at all.
+    extras = seed_all(db, organisation_id, run=first_pass)
+    # Always (re)compute so a run exists for the reports to read — SCOPED to the demo
+    # reporting period, which is what every intensity ratio needs.
+    with _step("the final calculation"):
+        run = calc.compute_co2e(db, organisation_id, gwp_set="AR6",
+                                reporting_period_id=extras["reporting_period"]["id"])
+        return {
+            "seeded_activities": seeded,
+            "already_had_activities": existing > 0,
+            "run_id": run.id,
+            "total_co2e_kg": run.total_co2e,
+            "also_seeded": extras,
+            "next": "Open the Dashboard to see the run, then the Reports tab to generate "
+                    "disclosures. Hourly Scope 2, period-over-period screening and the "
+                    "Scope 3 screen now have data too.",
+        }

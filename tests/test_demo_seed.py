@@ -237,6 +237,13 @@ def _rows_of(path, org_id):
     return out
 
 
+def _everything(path):
+    """Every row of every table: 'nothing was written' measured, not assumed."""
+    tables = [t for (t,) in _sql(path, "SELECT name FROM sqlite_master WHERE type = 'table' "
+                                       "ORDER BY name")]
+    return {t: _sql(path, f'SELECT * FROM "{t}" ORDER BY rowid') for t in tables}
+
+
 _CLOCK = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+00:00")
 
 
@@ -328,3 +335,53 @@ def test_a_second_click_for_the_same_organisation_doubles_nothing(shared):
         "reporting_periods": 2, "hourly_loads": 24, "granular_certificates": 11,
         "scope3_category_declarations": 15,
         "mapping_audit_events": len(main_mod._DEMO_ACTIVITIES)}
+
+
+def _fail_after(real, call):
+    """`real`, except that its `call`-th invocation does its work and THEN raises: the
+    step has written what it writes before it fails."""
+    calls = []
+
+    def wrapper(*a, **kw):
+        calls.append(None)
+        out = real(*a, **kw)
+        if len(calls) == call:
+            raise RuntimeError("forced failure for the test")
+        return out
+    return wrapper
+
+
+@pytest.mark.parametrize("module, attr, call, step", [
+    ("app.services.resolver", "auto_map_activity", 1, "mapping the sample activities"),
+    ("app.services.calc", "compute_co2e", 1, "the first-pass calculation"),
+    ("app.services.demo_seed", "ensure_prior_period", 1, "the reporting periods"),
+    ("app.services.demo_seed", "seed_hourly", 1, "the hourly Scope 2 day"),
+    ("app.services.demo_seed", "seed_series_keys", 1, "the series screening keys"),
+    ("app.services.demo_seed", "seed_scope3_declarations", 1, "the Scope 3 screen"),
+    ("app.services.calc", "compute_co2e", 2, "the final calculation"),
+])
+def test_a_seed_that_fails_at_any_step_leaves_nothing_and_says_where(
+        shared, monkeypatch, module, attr, call, step):
+    client, path = shared
+    assert client.post("/demo/seed", headers=_org(client, "Alpha")[1]).status_code == 200
+    org_id, hdr = _org(client, "Bravo")
+    before = _everything(path)
+    import importlib
+    target = importlib.import_module(module)
+    monkeypatch.setattr(target, attr, _fail_after(getattr(target, attr), call))
+
+    r = client.post("/demo/seed", headers=hdr)
+    # Nothing the seed wrote survives, in any table: no run, no activity, no period, no
+    # hourly row, no certificate, no screen, no audit event; Alpha is untouched.
+    assert _everything(path) == before
+    assert client.get("/runs", headers=hdr).json()["runs"] == []
+    # And the answer says what failed, as the API's error body, not a bare 500.
+    assert r.status_code == 500
+    assert r.headers["content-type"].startswith("application/json"), r.text[:200]
+    assert step in r.json()["detail"] and "nothing" in r.json()["detail"], r.json()
+    assert r.json()["error"]["context"]["failed_step"] == step
+
+    # The control: the same organisation, the cause removed, gets the whole sample.
+    monkeypatch.undo()
+    assert client.post("/demo/seed", headers=hdr).status_code == 200
+    assert _rows_of(path, org_id)["calculation_runs"] == 2
