@@ -25,6 +25,7 @@ read as it took the next write to ask again, those resets read as facts:
   failed read of the vocabulary hid the jurisdiction and listing controls unsaid.
 * Footprint kept a failed read of its runs or periods as the page's one error, unnamed,
   after every read had answered.
+* Audit trail kept its runs' failure on screen while they were asked again.
 
 Each fact is now null until its own read answers, every page gives unknown wording of its
 own, a failed read is asked again when a page opens, and a run's period is named from what
@@ -281,6 +282,9 @@ def test_the_audit_trail_says_a_read_failed_only_of_the_read_that_did():
     runs = [e for e in effects if "api.runs(" in e]
     lineage = [e for e in effects if "api.lineage(" in e]
     assert len(runs) == len(lineage) == 1, effects
+    # Asked again (a write elsewhere bumps `version`), the runs' last failure is not the
+    # new read's: it stayed up while that read was out (reproduced, held).
+    assert "setRunsError(null); api.runs(settings)" in runs[0], runs[0]
     assert "if (!live) return; setRunsError(null);" in calls(runs[0], ".then")[0], runs[0]
     assert calls(runs[0], ".catch")[0] == "((e) => { if (live) setRunsError(e.message); })"
     assert "setLineageError(null); api.lineage(settings, selected)" in lineage[0], lineage[0]

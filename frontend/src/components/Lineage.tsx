@@ -19,6 +19,8 @@ export default function Lineage({ settings, runId, version }:
   // a run (or a refetch) already superseded must not replace the current one's.
   useEffect(() => {
     let live = true;
+    // Asked again, the last read's failure is not this one's.
+    setRunsError(null);
     api.runs(settings).then((r) => {
       if (!live) return;
       setRunsError(null);
