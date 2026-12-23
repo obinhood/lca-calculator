@@ -338,8 +338,8 @@ export const FRAMEWORKS: Framework[] = [
         help: "consolidated group, two-year average" },
       { name: "fte", label: "FTE", def: "", width: 90 },
       { name: "balance_sheet_eur", label: "Balance sheet (EUR)", def: "", width: 140 },
-      { name: "high_income_country", label: "High-income country", def: "false", width: 110,
-        options: ["false", "true"] } ] },
+      { name: "high_income_country", label: "High-income country", def: "", width: 110,
+        options: ["", "false", "true"] } ] },
 
 ];
 
