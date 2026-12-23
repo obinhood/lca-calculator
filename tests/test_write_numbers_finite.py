@@ -195,3 +195,84 @@ def test_a_bill_with_finite_numbers_reconciles_as_before(fenv):
         "subtotal_plus_vat_equals_total": "pass", "period_length_matches_day_count": "pass"}
 
 
+# --- a write whose result holds a figure that is not finite is not a success ------------
+
+def _footprint(n, pcf_excl):
+    """A conforming PACT v3 ProductFootprint (tests/test_pact.py's), 10 kg declared."""
+    import json
+    return json.dumps({
+        "id": f"{n:08d}-da16-4dc1-9185-11d97476c254", "specVersion": "3.0.3",
+        "created": "2027-02-01T10:00:00Z", "status": "Active",
+        "companyName": "Acme Chemicals GmbH",
+        "companyIds": ["urn:pact:company:customcode:buyer-assigned:acme"],
+        "productDescription": "Polypropylene homopolymer",
+        "productIds": [f"urn:pact:product:customcode:buyer-assigned:PP-{n}"],
+        "productNameCompany": "AcmePP",
+        "pcf": {"declaredUnitOfMeasurement": "kilogram", "declaredUnitAmount": "10",
+                "productMassPerDeclaredUnit": "10",
+                "referencePeriodStart": "2026-01-01T00:00:00Z",
+                "referencePeriodEnd": "2027-01-01T00:00:00Z",
+                "pcfExcludingBiogenicUptake": pcf_excl, "pcfIncludingBiogenicUptake": "40.5",
+                "fossilCarbonContent": "8.5", "fossilGhgEmissions": "41.2",
+                "packagingEmissionsIncluded": False, "exemptedEmissionsPercent": "1.5",
+                "ipccCharacterizationFactors": ["AR6"],
+                "crossSectoralStandards": ["ISO14067"], "primaryDataShare": "62.5",
+                "geographyCountry": "DE",
+                "dqi": {"technologicalDQR": "2.0", "geographicalDQR": "1.5",
+                        "temporalDQR": "2.5"}}}).encode()
+
+
+def _import(e, doc):
+    return e.c.post("/pact/footprints/import", content=doc,
+                    headers={**e.hdr, "Content-Type": "application/json"})
+
+
+def test_an_import_whose_figure_is_not_finite_is_not_reported_stored(fenv):
+    """The decimal string "1e400" is float inf. The import answered 500 with the row
+    stored; the response net then served it as 200 'stored: true' with the figure null.
+    However the import is refused, it is never reported as a success."""
+    r = _import(fenv, _footprint(2, "1e400"))
+    assert r.status_code >= 400, r.text
+    assert (body(r) or {}).get("stored") is not True, r.text
+
+
+def test_an_import_whose_figure_is_finite_is_stored(fenv):
+    """The control: 42.0 kg over the declared 10 kg is 4.2 kgCO2e per kg."""
+    r = _import(fenv, _footprint(1, "42.0"))
+    assert r.status_code == 200, r.text
+    assert (r.json()["stored"], r.json()["kg_co2e_per_unit"]) == (True, 4.2)
+
+
+def test_the_response_net_serves_a_read_and_refuses_a_success_over_inf():
+    """The mechanism the app uses for every body (default_response_class): a READ (GET)
+    holding inf is served with it null and why; any other method's 2xx is refused, as
+    no figure that is not finite can be reported as a write's or a check's result; a
+    refusal that already says why keeps its status."""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from app.services.finite import JSONResponse
+    probe = FastAPI(default_response_class=JSONResponse)
+
+    @probe.get("/thing")
+    @probe.post("/thing")
+    def thing():
+        return {"stored": True, "figure": float("inf"), "other": 2.0}
+
+    @probe.post("/refused")
+    def refused():
+        return JSONResponse({"detail": "no", "figure": float("nan")}, status_code=409)
+
+    c = TestClient(probe)
+    read = c.get("/thing")
+    assert read.status_code == 200
+    assert (read.json()["figure"], read.json()["other"]) == (None, 2.0)
+    assert read.json()["non_finite_figures"]["paths"] == ["figure"]
+    wrote = c.post("/thing")
+    assert wrote.status_code == 422, wrote.text
+    said = wrote.json()
+    assert "stored" not in said and said["error"]["context"]["non_finite_figures"][
+        "paths"] == ["figure"]
+    assert said["detail"].startswith("not a success: the result of this POST holds 1 "
+                                     "figure(s) that are not finite numbers"), said
+    kept = c.post("/refused")
+    assert (kept.status_code, kept.json()["figure"]) == (409, None)

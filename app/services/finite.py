@@ -101,7 +101,15 @@ def sanitise(payload: Any, *, document: bool = False) -> Any:
 class JSONResponse(_StarletteJSON):
     """Starlette's JSONResponse, except that a body holding a non-finite float is served
     with it as null and the reason (`sanitise`) instead of failing as a 500; a body with a
-    top-level `blockers` list is a gated document, and carries the reason there too."""
+    top-level `blockers` list is a gated document, and carries the reason there too.
+
+    That is for a READ (GET, HEAD): what is stored is shown, and what is not finite says
+    so. Any other method's success is refused instead (422): its result is what the
+    request did, a write's 'stored: true' or a check's 'reconciles: true', and none can be
+    reported over a figure that is not finite. A response that is already a refusal keeps
+    its status, sanitised."""
+
+    _lost = None
 
     def render(self, content: Any) -> bytes:
         try:
@@ -110,7 +118,32 @@ class JSONResponse(_StarletteJSON):
             if "Out of range float" not in str(exc):
                 raise
             gated = isinstance(content, dict) and isinstance(content.get("blockers"), list)
-            return super().render(sanitise(content, document=gated))
+            clean = sanitise(content, document=gated)
+            self._lost = (clean.get("non_finite_figures") if isinstance(clean, dict)
+                          else None) or {"count": 1, "paths": ["$"]}
+            return super().render(clean)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if self._lost and self.status_code < 400 and scope.get("method") not in ("GET",
+                                                                                 "HEAD"):
+            await _not_a_success(scope.get("method"), self._lost)(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
+def _not_a_success(method, lost: dict) -> _StarletteJSON:
+    paths = lost["paths"]
+    said = ", ".join(paths[:10]) + (" ..." if len(paths) > 10 else "")
+    message = (f"not a success: the result of this {method} holds {lost['count']} "
+               f"figure(s) that are not finite numbers (infinite, or not a number): {said}. "
+               f"No such figure can be stated or filed (RFC 8259 numbers are finite), so the "
+               f"result is not reported. Correct the input it is computed from; a request "
+               f"that writes may already have stored the figure, and a read (GET) shows it "
+               f"as null, with the reason.")
+    context = {"non_finite_figures": {"count": lost["count"], "paths": paths[:100]}}
+    return _StarletteJSON({"detail": message, "error": {
+        "status": 422, "code": "validation_error", "message": message, "context": context}},
+        status_code=422)
 
 
 def shown(value, unit: str, spec: str = "") -> str:
