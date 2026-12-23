@@ -43,8 +43,16 @@ than buried here:
    whole, ``coverage`` states the propagated amount, the excluded pools by name and
    amount, and ``covers_full_inventory``.
 
-Determinism: the seed is derived by SHA-256 from the frozen inputs (run, method,
-mode, iterations, and the sorted per-line median/sigma/group triples) — never from
+4. A BAND IS DRAWN ON THE PEDIGREE COMPILATION ITS RUN USED. Each scored line froze
+   its sigma under the compilation its run was computed with (run.pedigree_method;
+   none is the superseded compilation, which omitted ecoinvent's factor of a half).
+   Those sigmas are sampled as frozen and never rescaled, a line with no score takes
+   that same compilation's all-indicators-poor sigma, and the payload names the
+   compilation and warns when it is the superseded one.
+
+Determinism: the seed is derived by SHA-256 from the propagation version and the
+frozen inputs (run, method, mode, iterations, confidence, include_crosswalk, the run's
+pedigree compilation, and the sorted per-line median/sigma/group triples) — never from
 the clock and never from dict ordering. Re-running returns identical numbers, and
 ``input_fingerprint`` proves which inputs produced them.
 """
@@ -63,7 +71,12 @@ from ..models import (
 
 # Bumped whenever the sampling model changes in a way that alters results for
 # unchanged inputs. Frozen into every payload so an old figure stays attributable.
-PROPAGATION_VERSION = "mc-v1"
+# mc-v2: a line with no pedigree score is sampled at the all-indicators-poor sigma of the
+# compilation its run used (0.4621 on the current one; mc-v1 used the superseded 0.9241
+# on every run), and the fingerprint covers that compilation. Every seed therefore moves
+# once, here; no frozen sigma moves, and a run on the superseded compilation keeps its
+# own scale. Payloads drawn before keep mc-v1.
+PROPAGATION_VERSION = "mc-v2"
 
 CORRELATION_MODES = ("independent", "by_factor", "perfect")
 DEFAULT_CORRELATION = "by_factor"
@@ -72,26 +85,106 @@ MIN_ITERATIONS = 1_000
 MAX_ITERATIONS = 200_000
 
 # Sigma for a line whose frozen details carry no pedigree score at all (a run
-# computed before dq.py existed, or a line whose factor was never scored). The
-# module's own conservative-by-default rule applies: an unscorable line takes the
-# ALL-INDICATORS-POOR sigma, never a flattering mid value. Derived from dq's
-# published tables rather than hard-coded, so the two can never drift apart.
-def _all_poor_sigma() -> float:
+# computed before dq.py existed, or a line whose stored score is unreadable). dq's
+# conservative-by-default rule applies: such a line is sampled as dq scores one about
+# which nothing is known, every indicator at its poorest (5) with the default basic
+# uncertainty, never at a flattering mid value. It is dq's own figure, not a copy of its
+# arithmetic: a copy made before dq's SDg95 halving was corrected kept the unhalved
+# value, twice the sigma dq gives the same line.
+def _all_poor_sigma(category: Optional[str] = None) -> float:
+    from .dq import _UF, score
+    return score({k: 5 for k in _UF}, category=category)["sigma_log"]
+
+
+SIGMA_UNSCORED = _all_poor_sigma()          # 0.4621
+
+
+# The same line on the superseded compilation, which summed the contributions without
+# the half: sqrt(SUM (ln U5)^2 + (ln Ub)^2), rounded as that compilation froze sigma_log.
+# A run with no compilation marker is on it (comparability.pedigree_comparable reads
+# NULL the same way). Its scored lines froze their sigmas on that scale and are never
+# rescaled, so its unscored lines are sampled on that scale too.
+def _superseded_all_poor_sigma() -> float:
     from .dq import _UF, _BASIC_UNCERTAINTY_DEFAULT
-    logvar = sum(math.log(_UF[k][4]) ** 2 for k in _UF) \
-        + math.log(_BASIC_UNCERTAINTY_DEFAULT) ** 2
-    return math.sqrt(logvar)
+    return round(math.sqrt(sum(math.log(_UF[k][4]) ** 2 for k in _UF)
+                           + math.log(_BASIC_UNCERTAINTY_DEFAULT) ** 2), 4)
 
 
-SIGMA_UNSCORED = _all_poor_sigma()
+SIGMA_UNSCORED_SUPERSEDED = _superseded_all_poor_sigma()   # 0.9241
+
+
+def _pedigree_max_sigma() -> float:
+    """The widest sigma dq gives any line: every indicator poor, in the category with
+    the largest basic uncertainty (the transport categories, 2.00)."""
+    from .dq import _BASIC_UNCERTAINTY_BY_CATEGORY
+    return max(_all_poor_sigma(c) for c in (None, *_BASIC_UNCERTAINTY_BY_CATEGORY))
+
+
+SIGMA_PEDIGREE_MAX = _pedigree_max_sigma()  # 0.5771
 
 # Hard ceiling on any sigma read out of a frozen details blob. The pedigree matrix
-# cannot produce more than SIGMA_UNSCORED (~0.92), so anything approaching this is
-# corrupt rather than merely poor — and exp(sigma * z) overflows to inf around
+# gives at most SIGMA_PEDIGREE_MAX (0.5771) on the current compilation and twice that
+# on the superseded one, so a value approaching this is corrupt rather than merely
+# poor; with include_crosswalk a declared chain's measured variance is added first, and
+# a very wide chain can reach it too. exp(sigma * z) overflows to inf around
 # sigma ~ 140, which would silently turn the whole interval into nan. Clamping and
 # COUNTING is the fail-closed answer: the number stays finite and the payload says
 # the value was not trusted as given.
 SIGMA_CEILING = 5.0
+
+
+def _sigma_compilation(pedigree_method: Optional[str]) -> str:
+    """The compilation whose all-poor sigma _unscored_sigma applies."""
+    from .dq import PEDIGREE_METHOD
+    return (PEDIGREE_METHOD if pedigree_method == PEDIGREE_METHOD
+            else "the superseded pedigree compilation")
+
+
+def _unscored_sigma(pedigree_method: Optional[str]) -> float:
+    """The all-poor sigma on the compilation the run used. A marker this module does
+    not know takes the wider of the two it knows: it cannot tell which scale that run's
+    scored lines froze on, and an unscored line must not read narrower than they do."""
+    from .dq import PEDIGREE_METHOD
+    if pedigree_method == PEDIGREE_METHOD:
+        return SIGMA_UNSCORED
+    return SIGMA_UNSCORED_SUPERSEDED
+
+
+def _compilation(pedigree_method: Optional[str], lines: list) -> dict:
+    """The compilation a band rests on, and a warning when it is not the current one."""
+    from .dq import PEDIGREE_METHOD
+    out = {"pedigree_method": pedigree_method, "pedigree_method_warning": None}
+    if pedigree_method == PEDIGREE_METHOD:
+        return out
+    if pedigree_method is None:
+        head = ("This run carries no pedigree compilation marker: it was computed on the "
+                "superseded pedigree compilation, which summed the pedigree contributions "
+                "without ecoinvent's factor of a half, so each sigma it froze is twice the "
+                f"shape parameter {PEDIGREE_METHOD} gives the same line and this band is "
+                "about twice as wide in log space. ")
+    else:
+        head = (f"This run names pedigree compilation '{pedigree_method}', which this "
+                "service does not know, so the scale of the sigmas it froze cannot be "
+                "confirmed; it is read as the superseded pedigree compilation, the wider "
+                "of the two known. ")
+    unscored = sum(1 for ln in lines if ln["unscored"])
+    out["pedigree_method_warning"] = head + (
+        f"Its {len(lines) - unscored} scored line(s) are sampled at the sigmas they froze, "
+        f"not rescaled, and its {unscored} unscored line(s) at the superseded "
+        f"compilation's all-indicators-poor sigma ({SIGMA_UNSCORED_SUPERSEDED:.4f}). The "
+        "shared comparability gates (comparability.pedigree_comparable) refuse to compare "
+        "this run with one on another compilation. A new run (POST /calculate/run) is "
+        f"scored on {PEDIGREE_METHOD}; it prices the activities as they stand now, so it "
+        "is a new inventory, not this one restated.")
+    return out
+
+
+def pedigree_compilation(db: Session, run: CalculationRun, method: str = "location") -> dict:
+    """Which pedigree compilation a band on this run rests on, with the warning when it is
+    not the current one: the statement propagate() serves beside its band, for a caller
+    (the evidence pack) that must state it whether or not a band could be drawn."""
+    return _compilation(run.pedigree_method, _load_lines(
+        db, run.id, method, unscored_sigma=_unscored_sigma(run.pedigree_method)))
 
 # Sampling is chunked over lines so peak memory stays O(chunk x iterations)
 # instead of O(lines x iterations) — a 50k-line inventory at 10k iterations would
@@ -137,13 +230,15 @@ def _basis_rows(db: Session, run_id: int, method: str) -> list:
 
 
 def _load_lines(db: Session, run_id: int, method: str,
-                include_crosswalk: bool = False) -> list:
+                include_crosswalk: bool = False,
+                unscored_sigma: float = SIGMA_UNSCORED) -> list:
     """Frozen (median, sigma, group_key, unscored, basis) per line of one basis.
 
     ``median`` keeps its sign. Multiplying by a strictly positive lognormal
     multiplier preserves it, so a negative line is sampled on its magnitude with
     the sign carried through, and the lognormal is never asked to describe a
-    negative quantity.
+    negative quantity. A line with no usable score takes ``unscored_sigma``, the
+    all-poor sigma of the compilation its run used (``_unscored_sigma``).
     """
     out = []
     for r, basis in _basis_rows(db, run_id, method):
@@ -153,7 +248,7 @@ def _load_lines(db: Session, run_id: int, method: str,
         unscored = not isinstance(sigma, (int, float)) or not math.isfinite(sigma) \
             or sigma < 0
         if unscored:
-            sigma = SIGMA_UNSCORED
+            sigma = unscored_sigma
 
         # The declared classification chain's own contribution, frozen at compute
         # time. Variances add on the log scale, so the chain widens the line's
@@ -282,17 +377,20 @@ def crosswalk_coverage(db: Session, run_id: int, method: str = "location") -> di
 
 def _fingerprint(run_id: int, method: str, correlation: str, iterations: int,
                  confidence: float, lines: list,
-                 include_crosswalk: bool = False) -> str:
+                 include_crosswalk: bool = False,
+                 pedigree_method: Optional[str] = None) -> str:
     """SHA-256 over the exact inputs the simulation consumes.
 
     Sorted and rounded so neither row order nor float repr can move the seed;
-    identical inputs therefore produce an identical stream on any machine.
+    identical inputs therefore produce an identical stream on any machine. The run's
+    pedigree compilation is an input: it says what scale every frozen sigma is on.
     """
     payload = {
         "v": PROPAGATION_VERSION,
         "run": run_id, "method": method, "correlation": correlation,
         "iterations": iterations, "confidence": round(confidence, 6),
         "include_crosswalk": bool(include_crosswalk),
+        "pedigree_method": pedigree_method,
         "lines": sorted(
             [f"{ln['group']}|{ln['median']:.10g}|{ln['sigma']:.10g}" for ln in lines]
         ),
@@ -528,7 +626,9 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
     if run is None:
         return {"available": False, "reason": f"run {run_id} not found"}
 
-    lines = _load_lines(db, run_id, method, include_crosswalk)
+    unscored_sigma = _unscored_sigma(run.pedigree_method)
+    lines = _load_lines(db, run_id, method, include_crosswalk,
+                        unscored_sigma=unscored_sigma)
     if not lines:
         return {"available": False, "run_id": run_id, "method": method,
                 "reason": f"run {run_id} has no emission lines on the {method} "
@@ -540,7 +640,8 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
     zero_sigma = all(ln["sigma"] == 0.0 for ln in lines)
 
     fingerprint = _fingerprint(run_id, method, correlation, iterations,
-                               confidence, lines, include_crosswalk)
+                               confidence, lines, include_crosswalk,
+                               pedigree_method=run.pedigree_method)
     seed = _seed_from(fingerprint)
 
     if zero_sigma:
@@ -567,7 +668,7 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
             bounds[mode] = headline
             continue
         fp_m = _fingerprint(run_id, method, mode, iterations, confidence, lines,
-                            include_crosswalk)
+                            include_crosswalk, pedigree_method=run.pedigree_method)
         t_m, _, _ = _simulate(lines, mode, iterations, _seed_from(fp_m))
         bounds[mode] = _interval(t_m, deterministic, confidence)
 
@@ -576,6 +677,7 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
         "run_id": run_id,
         "method": method,
         "propagation_version": PROPAGATION_VERSION,
+        **_compilation(run.pedigree_method, lines),
         "deterministic_total_co2e_kg": round(deterministic, 3),
         "confidence": confidence,
         "correlation": correlation,
@@ -620,28 +722,40 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
             "count": len(lines),
             "distinct_groups": len({ln["group"] for ln in lines}),
             "unscored": unscored,
-            "unscored_sigma_applied": round(SIGMA_UNSCORED, 4) if unscored else None,
+            "unscored_sigma_applied": round(unscored_sigma, 4) if unscored else None,
             "unscored_note": (
                 f"{unscored} line(s) carried no pedigree score and were sampled at "
-                f"the all-indicators-poor sigma ({SIGMA_UNSCORED:.4f}), per the "
-                f"conservative-by-default rule in services/dq.py — a missing score "
-                f"widens the band, never narrows it.") if unscored else None,
+                f"the all-indicators-poor sigma of "
+                f"{_sigma_compilation(run.pedigree_method)} ({unscored_sigma:.4f}): "
+                f"every indicator at its poorest with the default basic uncertainty, "
+                f"as services/dq.py scores a line about which nothing is known. That "
+                f"compilation scores no line of a default category wider, so for "
+                f"those a missing score widens the band, never narrows it. A transport "
+                f"or waste line could score wider (its category's basic uncertainty is "
+                f"larger), and the frozen line does not record its category."
+            ) if unscored else None,
             "sigma_clamped": clamped,
             "sigma_clamped_note": (
                 f"{clamped} line(s) carried a sigma above the {SIGMA_CEILING} "
-                f"ceiling and were clamped to it. The pedigree matrix cannot "
-                f"produce more than {SIGMA_UNSCORED:.4f}, so such a value is "
-                f"corrupt rather than merely poor; it is clamped and counted "
-                f"instead of being sampled into an infinite interval."
+                f"ceiling and were clamped to it. The pedigree matrix gives at most "
+                f"{SIGMA_PEDIGREE_MAX:.4f} ({2 * SIGMA_PEDIGREE_MAX:.4f} on the "
+                f"superseded compilation), so such a value is corrupt rather than "
+                f"merely poor, unless a declared classification chain's measured "
+                f"variance was added to it (include_crosswalk). Either way it is "
+                f"clamped and counted rather than sampled as given: a large enough "
+                f"sigma overflows the interval to infinity."
             ) if clamped else None,
         },
         "reproducibility": {
             "iterations": iterations,
             "seed": seed,
             "input_fingerprint": fingerprint,
-            "contract": "Seed is SHA-256 over the frozen inputs (run, method, mode, "
-                        "iterations, confidence, and every line's median/sigma/group). "
-                        "Identical inputs return bit-identical numbers; a changed "
-                        "fingerprint proves the inputs moved, not the sampler.",
+            "propagation_version": PROPAGATION_VERSION,
+            "contract": "Seed is SHA-256 over the propagation version and the frozen "
+                        "inputs (run, method, mode, iterations, confidence, "
+                        "include_crosswalk, the run's pedigree compilation, and every "
+                        "line's median/sigma/group). Identical inputs return "
+                        "bit-identical numbers; a changed fingerprint proves the "
+                        "inputs or the propagation version moved, not the sampler.",
         },
     }

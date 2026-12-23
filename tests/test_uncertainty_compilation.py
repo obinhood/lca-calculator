@@ -1,0 +1,224 @@
+"""An uncertainty band rests on the pedigree compilation its run used, and says which.
+
+Driven through the real app (TestClient over app.main) on a schema the real migrations
+built, with factors loaded the way the operator loads them (the ef_catalog loaders that
+scripts/load_factors.py calls). Every expected figure is derived by hand below from the
+published pedigree factors, never read back from the code under test.
+
+A line computed before services/dq.py existed carries no pedigree score, and a run
+computed before ecoinvent's SDg95 halving was corrected carries no compilation marker.
+Neither can be produced by today's engine, so each test writes that state onto a run the
+engine froze, exactly as the migration that added the marker describes it.
+"""
+import math
+
+import pytest
+
+from tests.migrated_api_util import api_on, migrated_schema
+
+CURRENT = "ecoinvent_sdg95_v2"
+Z975 = 1.959964          # the standard normal's 97.5th percentile
+
+# The all-indicators-poor cells of the pedigree table (each indicator at score 5):
+# reliability 1.50, completeness 1.20, temporal 1.50, geographical 1.10, technological 2.00,
+# with the default basic uncertainty 1.05 (a line that names no transport category).
+SUM_POOR = sum(math.log(u) ** 2 for u in (1.50, 1.20, 1.50, 1.10, 2.00, 1.05))  # 0.853963
+# ecoinvent: SDg95 = exp(sqrt(SUM (ln Ui)^2)) = exp(2 sigma), so sigma = 0.5 * sqrt(SUM).
+ALL_POOR = round(0.5 * math.sqrt(SUM_POOR), 4)                # 0.4621
+# The superseded compilation summed the same contributions without the half.
+ALL_POOR_SUPERSEDED = round(math.sqrt(SUM_POOR), 4)           # 0.9241
+# A GB grid line on a GB 2024 factor, bound exact: reliability 3 (average data, 1.10),
+# completeness 2 (no per-gas breakdown, 1.02), temporal 1, geographical 1,
+# technological 1, basic uncertainty 1.05.
+SCORED = round(0.5 * math.sqrt(math.log(1.10) ** 2 + math.log(1.02) ** 2
+                               + math.log(1.05) ** 2), 4)     # 0.0544
+
+
+def test_the_hand_derivations_are_what_the_tests_say():
+    assert (round(SUM_POOR, 6), ALL_POOR, ALL_POOR_SUPERSEDED, SCORED) == \
+        (0.853963, 0.4621, 0.9241, 0.0544)
+
+
+@pytest.fixture(scope="module")
+def migrated_head(tmp_path_factory):
+    return migrated_schema(tmp_path_factory.mktemp("uncertainty_compilation"))
+
+
+@pytest.fixture
+def api(migrated_head, tmp_path):
+    yield from api_on(migrated_head, tmp_path)
+
+
+GB_GRID = ("electricity", "grid", "kWh", 0.2, "GB", 2024, "AR6", "average_data", "generation")
+
+
+def _grid_run(api, name, *kwh):
+    """A run of GB grid lines, each 0.2 kg/kWh, bound exact and scored by the engine."""
+    api.load_factors([GB_GRID])
+    hdr = api.org(name)
+    api.upload(hdr, *(f"2024-06-01,electricity,grid,GB office {i},{q},kWh,GB\n"
+                      for i, q in enumerate(kwh)))
+    return hdr, api.run(hdr)
+
+
+def _strip_score(co2e):
+    """A line computed before services/dq.py existed: no pedigree score frozen on it."""
+    def edit(li, d):
+        if li.method == "location" and li.co2e == pytest.approx(co2e):
+            d.pop("data_quality", None)
+    return edit
+
+
+def _as_superseded(li, d):
+    """What a line froze before the correction: no marker, sigma twice the shape."""
+    dq = d.get("data_quality")
+    if dq:
+        dq.pop("method", None)
+        dq["sigma_log"] = round(2 * dq["sigma_log"], 4)
+
+
+def _perfect_band(*pairs):
+    """Under one shared draw the total is monotone in it, so its percentiles are the
+    lines' own: SUM median * exp(+-z sigma)."""
+    return (sum(m * math.exp(-Z975 * s) for m, s in pairs),
+            sum(m * math.exp(Z975 * s) for m, s in pairs))
+
+
+# --- UNC-01: an unscored line is sampled at dq's all-poor sigma ------------------------
+
+def test_an_unscored_line_is_sampled_at_dqs_all_poor_sigma(api):
+    hdr, run_id = _grid_run(api, "Unscored", 1000)
+    (line,) = api.lines(hdr, run_id)
+    assert line["co2e"] == pytest.approx(200.0)               # 1000 kWh * 0.2 kg/kWh
+    assert line["detail"]["data_quality"]["sigma_log"] == SCORED
+    api.edit_frozen(run_id, _strip_score(200.0))
+
+    r = api.band(hdr, run_id, correlation="perfect", iterations=50000)
+    assert r["lines"]["unscored"] == 1
+    assert r["lines"]["unscored_sigma_applied"] == ALL_POOR
+    low, high = _perfect_band((200.0, ALL_POOR))              # 80.85 .. 494.73
+    assert r["interval"]["low"] == pytest.approx(low, rel=0.03)
+    assert r["interval"]["high"] == pytest.approx(high, rel=0.03)
+    assert f"{ALL_POOR:.4f}" in r["lines"]["unscored_note"]
+    assert CURRENT in r["lines"]["unscored_note"]
+
+
+def test_an_unscored_line_draws_exactly_as_an_all_poor_scored_one(api):
+    """The control varies the cause: the same line, scored by dq with every indicator
+    poor. Identical inputs, so an identical fingerprint and a bit-identical band."""
+    from app.services.dq import _UF, score
+    hdr, run_id = _grid_run(api, "Equivalent", 1000, 500)
+    api.edit_frozen(run_id, _strip_score(100.0))
+    unscored = api.band(hdr, run_id, correlation="perfect")
+
+    def all_poor(li, d):
+        if li.method == "location" and "data_quality" not in d:
+            d["data_quality"] = score({k: 5 for k in _UF}, category="electricity")
+    api.edit_frozen(run_id, all_poor)
+    scored = api.band(hdr, run_id, correlation="perfect")
+    assert (unscored["lines"]["unscored"], scored["lines"]["unscored"]) == (1, 0)
+    assert unscored["reproducibility"]["input_fingerprint"] == \
+        scored["reproducibility"]["input_fingerprint"]
+    assert unscored["interval"] == scored["interval"]
+
+
+def test_the_propagation_version_moved_with_the_figures(api):
+    hdr, run_id = _grid_run(api, "Stamp", 1000)
+    assert api.band(hdr, run_id)["propagation_version"] not in (None, "mc-v1")
+
+
+# --- a run frozen before the bump keeps its figures ------------------------------------
+
+@pytest.mark.parametrize("compilation", [CURRENT, None])
+def test_a_run_frozen_before_the_bump_keeps_its_figures(api, compilation):
+    """Nothing is rescaled: not the frozen rows, and not the band, which is drawn from
+    the sigmas the run froze, with an unscored line at its own compilation's all-poor
+    sigma. A superseded run's scored line froze 2 x 0.0544; its unscored line takes
+    0.9241, never the current 0.4621, which would sample it narrower than its own
+    compilation scores an all-poor line."""
+    hdr, run_id = _grid_run(api, f"Frozen{compilation}", 1000, 500)
+    assert sorted(li["co2e"] for li in api.lines(hdr, run_id)) == \
+        pytest.approx([100.0, 200.0])                         # 500 and 1000 kWh * 0.2
+    api.edit_frozen(run_id, _strip_score(100.0))
+    if compilation is None:
+        api.edit_frozen(run_id, _as_superseded, pedigree_method=None)
+    before = api.frozen_rows(run_id)
+
+    r = api.band(hdr, run_id, correlation="perfect", iterations=50000)
+    assert api.c.get("/assurance/evidence_pack", headers=hdr, params={
+        "run_id": run_id, "uncertainty_iterations": 2000}).status_code == 200
+    assert api.frozen_rows(run_id) == before
+
+    scored, unscored = ((SCORED, ALL_POOR) if compilation else
+                        (round(2 * SCORED, 4), ALL_POOR_SUPERSEDED))
+    assert r["lines"]["unscored_sigma_applied"] == unscored
+    low, high = _perfect_band((200.0, scored), (100.0, unscored))
+    assert r["interval"]["low"] == pytest.approx(low, rel=0.03)
+    assert r["interval"]["high"] == pytest.approx(high, rel=0.03)
+
+
+# --- UNC-12: the payload says which compilation the band rests on ----------------------
+
+def test_a_band_on_the_current_compilation_names_it(api):
+    hdr, run_id = _grid_run(api, "Current", 1000)
+    for path in (None, "/reports/uncertainty"):
+        r = api.band(hdr, run_id, path=path)
+        assert "pedigree_method" in r, sorted(r)
+        assert r["pedigree_method"] == CURRENT
+        assert r["pedigree_method_warning"] is None
+
+
+def test_a_band_on_the_superseded_compilation_is_flagged_and_not_rescaled(api):
+    hdr, run_id = _grid_run(api, "Superseded", 1000, 500)
+    api.edit_frozen(run_id, _strip_score(100.0))
+    api.edit_frozen(run_id, _as_superseded, pedigree_method=None)
+    for path in (None, "/reports/uncertainty"):
+        r = api.band(hdr, run_id, path=path)
+        assert "pedigree_method" in r, sorted(r)
+        assert r["pedigree_method"] is None
+        warning = r["pedigree_method_warning"] or ""
+        assert "superseded pedigree compilation" in warning
+        # Counted from the frozen lines: one scored on that compilation, one unscored,
+        # sampled at that compilation's all-poor sigma.
+        assert "1 scored line(s)" in warning and "1 unscored line(s)" in warning
+        assert f"{ALL_POOR_SUPERSEDED:.4f}" in warning
+        assert "not rescaled" in warning and CURRENT in warning
+
+
+def test_an_unknown_compilation_is_named_and_read_as_the_wider_one(api):
+    """A marker this service does not know: the scale its lines froze on cannot be
+    confirmed, so an unscored line takes the wider of the two known all-poor sigmas,
+    and the warning names the marker instead of calling it the superseded one."""
+    hdr, run_id = _grid_run(api, "Unknown", 1000, 500)
+    api.edit_frozen(run_id, _strip_score(100.0), pedigree_method="ecoinvent_sdg95_v3")
+    r = api.band(hdr, run_id)
+    assert r.get("pedigree_method") == "ecoinvent_sdg95_v3"
+    assert r["lines"]["unscored_sigma_applied"] == ALL_POOR_SUPERSEDED
+    assert "'ecoinvent_sdg95_v3', which this service does not know" in \
+        (r.get("pedigree_method_warning") or "")
+
+
+def test_the_fingerprint_covers_the_compilation(api):
+    """The control varies the cause alone: the same frozen lines, every one scored, and
+    only the run's compilation marker changed."""
+    hdr, run_id = _grid_run(api, "Fingerprint", 1000, 500)
+    current = api.band(hdr, run_id)["reproducibility"]
+    api.edit_frozen(run_id, pedigree_method=None)
+    superseded = api.band(hdr, run_id)["reproducibility"]
+    assert current["input_fingerprint"] != superseded["input_fingerprint"]
+    assert current["seed"] != superseded["seed"]
+    assert "pedigree compilation" in current["contract"]
+
+
+def test_the_evidence_pack_names_the_compilation_of_its_band(api):
+    hdr, run_id = _grid_run(api, "Pack", 1000, 500)
+    api.edit_frozen(run_id, _strip_score(100.0))
+    api.edit_frozen(run_id, _as_superseded, pedigree_method=None)
+    pack = api.c.get("/assurance/evidence_pack", headers=hdr, params={
+        "run_id": run_id, "uncertainty_iterations": 2000}).json()
+    s8 = pack["sections"]["8_data_quality_and_uncertainty"]
+    assert "pedigree_method" in s8, sorted(s8)
+    assert s8["pedigree_method"] is None
+    assert "superseded pedigree compilation" in (s8["pedigree_method_warning"] or "")
+    # Section 8 is inside content_hash, so the stamp moved with it.
+    assert pack["pack"]["pack_version"] != "evp-v10"
