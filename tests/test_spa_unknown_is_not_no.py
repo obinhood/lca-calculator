@@ -15,11 +15,13 @@ read as it took the next write to ask again, those resets read as facts:
   whenever the periods had not been read, or their read failed.
 * The sector card showed an empty, editable profile form when its read of the stored
   profile failed: every field "unanswered", with values stored behind them.
+* Get started passed over a step it had not read when it chose the step marked next.
 
 Each fact is now null until its own read answers, every page gives unknown wording of its
 own, a failed read is asked again when a page opens, and a run's period is named from what
 was read. These pins read the sources (comments stripped); one runs the run-label rule
-under node, and one asks the real API what the activity count says.
+under node, one renders Get started for each state of its reads, and one asks the real API
+what the activity count says.
 """
 import json
 import os
@@ -27,6 +29,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+from html.parser import HTMLParser
 
 import pytest
 from fastapi.testclient import TestClient
@@ -218,20 +221,109 @@ def test_footprint_says_there_is_no_inventory_only_once_a_read_said_so():
     assert "setSummary(null); setSummaryError(e.message);" in effect[0], effect[0]
 
 
-# --- a run's period is named from what was read -----------------------------------------
 
-def _call(module, fn, args):
+# --- Get started: the step marked next --------------------------------------------------
+
+def _node(script, plan, needs):
     node = shutil.which("node")
-    if not (node and (ROOT / "frontend" / "node_modules" / "typescript").exists()):
+    if not (node and all((ROOT / "frontend" / "node_modules" / n).exists() for n in needs)):
         why = "needs node, and the SPA's toolchain installed (npm ci in frontend/)"
         if os.environ.get("CI"):
             pytest.fail(f"{why}: a skipped pin is no pin")
         pytest.skip(why)
-    done = subprocess.run([node, str(ROOT / "tests" / "spa_call.mjs"),
-                           json.dumps({"module": module, "fn": fn, "calls": args})],
+    done = subprocess.run([node, str(ROOT / "tests" / script), json.dumps(plan)],
                           cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, done.stderr[-3000:]
     return json.loads(done.stdout)
+
+
+def _render(component, renders):
+    """The component's first render for each set of props, as HTML (tests/spa_render.mjs)."""
+    return _node("spa_render.mjs", {"component": component, "renders": renders},
+                 ["esbuild", "react", "react-dom"])
+
+
+class _Steps(HTMLParser):
+    """Get started's checklist as rendered: each step's state ("done", "next" or "") and
+    its text, the action it offers included."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.steps, self._open = [], 0
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        if self._open:
+            self._open += tag == "div"
+        elif tag == "div" and (dict(attrs).get("class") or "").split()[:1] == ["check"]:
+            self.steps.append({"state": dict(attrs)["class"][len("check"):].strip(), "text": ""})
+            self._open = 1
+
+    def handle_endtag(self, tag):
+        if self._open and tag == "div":
+            self._open -= 1
+
+    def handle_data(self, data):
+        if self._open:
+            self.steps[-1]["text"] += data
+
+
+_HOME = {"settings": {"baseUrl": "http://api.test", "apiKey": "key"}, "version": 0,
+         "go": "<fn>", "onChanged": "<fn>", "onSelectRun": "<fn>", "claimRun": "<fn>",
+         "reviewCount": None, "readErrors": {}, "meError": None}
+_READER = {"mayWrite": False, "mayAdminister": False, "kind": "token", "tokenId": 1,
+           "role": "auditor", "scopes": "read", "actor": "user:aud@x.test"}
+
+
+def test_get_started_marks_no_step_next_past_one_it_has_not_read():
+    """'Next' was the first step not done that offered an action, and a step whose read had
+    not answered offers none, so it was passed over. With the activity count and /runs
+    unanswered (or failing), Get started marked "Generate a disclosure" next over a
+    workspace with no data and no run, and with only the count unread it sent an empty
+    workspace to "Go to footprint" (reproduced in jsdom, reads held or at 503). A step not
+    read may be the next one: the step marked next is the first one not done, once a read
+    says it is not done. Step 1 is a fact, never next and never in the way. Rendered from
+    the real component, once per state."""
+    cases = [  # (reached, hasData, hasRun, access): the step marked next, the count line
+        ((True, None, None, None), (None, "1 of 4 complete · 2 not known yet")),
+        ((True, True, None, None), (None, "2 of 4 complete · 1 not known yet")),
+        ((True, None, False, None), (None, "1 of 4 complete · 1 not known yet")),
+        ((True, None, True, None), (None, "2 of 4 complete · 1 not known yet")),
+        ((False, None, None, None), (None, "0 of 4 complete · 3 not known yet")),
+        ((True, None, None, _READER), (None, "1 of 4 complete · 2 not known yet")),
+        # Known: the first step not done is next, and only it offers what to do.
+        ((True, False, None, None), (2, "1 of 4 complete · 1 not known yet")),
+        ((True, False, False, None), (2, "1 of 4 complete")),
+        ((True, False, True, None), (2, "2 of 4 complete")),
+        ((True, True, False, None), (3, "2 of 4 complete")),
+        ((True, True, True, None), (4, "3 of 4 complete")),
+        ((True, False, False, _READER), (2, "1 of 4 complete")),
+        # Step 1 unknown does not hide the step there is something to do about.
+        ((False, False, None, None), (2, "0 of 4 complete · 2 not known yet")),
+    ]
+    pages = _render("components/Home", [
+        {**_HOME, "reached": r, "hasData": d, "hasRun": n, "access": a}
+        for (r, d, n, a), _ in cases])
+    assert len(pages) == len(cases)
+    for ((r, d, n, a), (nxt, count)), page in zip(cases, pages):
+        state = (r, d, n, "reader" if a else "writer")
+        steps = _Steps(page).steps
+        assert len(steps) == 4, (state, page)
+        assert steps[0]["text"].startswith(("✓" if r else "1") + "Create your workspace"), steps
+        marked = [i + 1 for i, s in enumerate(steps) if s["state"] == "next"]
+        assert marked == ([nxt] if nxt else []), (state, [s["state"] for s in steps])
+        offers = [i + 1 for i, s in enumerate(steps)
+                  if "→" in s["text"] or "Needs a credential with write access" in s["text"]]
+        assert offers == marked, (state, offers)
+        said = re.search(r"<h2>Your setup</h2><div class=\"spacer\"></div>"
+                         r"<span class=\"muted\">([^<]*)</span>", page)
+        assert said and said.group(1) == count, (state, said and said.group(1))
+
+
+# --- a run's period is named from what was read -----------------------------------------
+
+def _call(module, fn, args):
+    return _node("spa_call.mjs", {"module": module, "fn": fn, "calls": args}, ["typescript"])
 
 
 def test_a_run_with_a_period_is_never_called_whole_history():

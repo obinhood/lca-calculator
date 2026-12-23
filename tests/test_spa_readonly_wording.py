@@ -91,9 +91,10 @@ def test_get_started_reads_an_unanswered_check_as_unknown_not_as_no_workspace():
                      r"`Could not confirm this credential with the server: \$\{meError\}` : "
                      r"\"Checking this credential with the server…\", action: null as any \},",
                      home), home
-    # Marked next: the first incomplete step there is something to do about. Step 1 is the
-    # only one with nothing to do.
-    assert "const nextIdx = steps.findIndex((s) => !s.done && s.action !== null);" in home, home
+    # Marked next: the first step not done after step 1, which is never next and never in
+    # its way (rendered state by state in test_spa_unknown_is_not_no). Step 1 is the only
+    # step with nothing to do.
+    assert "const first = steps.findIndex((s, i) => i > 0 && !s.done);" in home, home
     steps = flat(definition(source("components/Home.tsx"), "steps"))
     assert len(re.findall(r"\baction: ", steps)) == 4 and steps.count("action: null") == 1, steps
     # `reached` is set by each read App makes with the credential, only for an answer that

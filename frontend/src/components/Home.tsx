@@ -49,7 +49,7 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
   // A read-only credential can see where setup stands but cannot do the next step, so
   // the steps that WRITE say so instead of offering a button that would be refused.
   const needsWrite = <span className="muted">Needs a credential with write access</span>;
-  // step state: done | next (the first incomplete one there is something to do about) | todo
+  // step state: done | next (the first step not done, once that is known) | todo
   // Step 1 is a fact, not a task: nothing here creates a workspace. It is done, and says
   // the credential is active, once a read made with it has answered (`reached`). Before
   // that it is unknown, not undone: a /me that failed or has not answered yet is not a
@@ -76,7 +76,12 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
       body: "Pick a framework — SECR, CSRD, ISSB, CDP and 23 more — and generate the report.",
       action: <button className="primary" onClick={() => go("reports")}>Browse reports →</button> },
   ];
-  const nextIdx = steps.findIndex((s) => !s.done && s.action !== null);
+  // Next is the first task (step 2 on) not done, and only once a read says it is not done
+  // (an unread step has no action). An unread step may be the next one, so no later step
+  // is marked in its place: passing over it marked "Generate a disclosure" next while the
+  // activity count and /runs were unanswered, over a workspace with no data and no run.
+  const first = steps.findIndex((s, i) => i > 0 && !s.done);
+  const nextIdx = first !== -1 && steps[first].action !== null ? first : -1;
   // Steps not known to be done or not: an unknown step is not an incomplete one.
   const unread = steps.filter((s) => !s.done && s.action === null).length;
 
