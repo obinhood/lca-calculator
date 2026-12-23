@@ -269,6 +269,35 @@ def test_the_pcaf_report_and_the_run_count_the_same_positions(env):
     assert not [x for x in inv["blockers"] if "changed since it was filed" in x], b
 
 
+def test_a_position_with_no_date_is_named_undated_not_unreadable(env):
+    """A position may be added with no as_of_date (stored NULL). Under a cutoff it cannot
+    be placed at or before it, so it is not counted; but it was named among the dates that
+    'cannot be read', with the remedy 'correct its date', and no route edits a position.
+    A date never given and a date given that names no day stay apart, and neither warning
+    prints a remedy the API cannot carry out. Counted: only 'Dated', 0.5 x 100 t = 50 t.
+    Without a cutoff every position counts (50 + 50 = 100 t) and none is named."""
+    u = _position(env, None, name="Undated").json()["id"]
+    assert _position(env, "2025-06-30", name="Dated").status_code == 200
+    bad = _plant(env, FinancedPosition(
+        organisation_id=env.org, investee_name="Bad", asset_class="listed_equity",
+        currency="EUR", outstanding_amount=50, attribution_denominator=100,
+        investee_scope1_tco2e=100.0, investee_scope2_tco2e=0.0, data_quality_score=5,
+        as_of_date="2025-02-30"))
+    pf = env.c.get("/reports/pcaf", headers=env.h, params={"as_of": "2025-12-31"}).json()
+    assert pf["financed_emissions_tco2e"]["total"] == pytest.approx(50)
+    assert (pf.get("as_of_undated_position_ids"), pf.get("as_of_unreadable_position_ids")
+            ) == ([u], [bad]), pf
+    [wu] = [w for w in pf["warnings"] if f"position {u} " in w]
+    [wb] = [w for w in pf["warnings"] if f"position {bad} " in w]
+    assert "has no as_of_date" in wu and "cannot be read" not in wu, wu
+    assert "'2025-02-30'" in wb and "cannot be read" in wb, wb
+    assert not [w for w in (wu, wb) if "correct" in w]
+    whole = env.c.get("/reports/pcaf", headers=env.h).json()
+    assert whole["financed_emissions_tco2e"]["total"] == pytest.approx(150)
+    assert (whole["as_of_undated_position_ids"], whole["as_of_unreadable_position_ids"]
+            ) == ([], [])
+
+
 # --- a run's cutoffs, read from a period whose text a filed run kept -------------------
 
 def _removal(e, pid, as_of_date, tonnes):

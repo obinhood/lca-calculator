@@ -61,18 +61,24 @@ def portfolio_financed(db: Session, organisation_id: int, include_scope3: bool =
     # DATES by the rule the run's staleness gate uses (calc.financed_included_positions):
     # as text, "20250630" fell after "2025-12-31" and "2025-02-30" before it.
     positions = financed_included_positions(held, as_of)
-    # A position whose date cannot be read cannot be placed against a cutoff: it is not
-    # counted, and it is named, never silently dropped.
-    unreadable = ([p.id for p in held if _parse_iso_date(p.as_of_date) is None]
-                  if _parse_iso_date(as_of) is not None else [])
+    # A position with no date, or with one that names no day, cannot be placed against a
+    # cutoff: it is not counted, and it is named, never silently dropped. The two stay
+    # apart (a date never given is not a date given wrongly). No route edits a position,
+    # so neither warning tells the reader to correct one.
+    placeable = _parse_iso_date(as_of) is not None
+    undated = [p.id for p in held if placeable and not (p.as_of_date or "").strip()]
+    unreadable = [p for p in held if placeable and p.id not in undated
+                  and _parse_iso_date(p.as_of_date) is None]
 
     lines = [position_financed(p, include_scope3) for p in positions]
     by_asset: dict = {}
     total = {"scope1": 0.0, "scope2": 0.0, "scope3": 0.0, "total": 0.0}
     dq_weighted = 0.0
-    warnings = [f"position {pid} has an as_of_date that cannot be read as a date, so it "
-                f"is not counted under the as_of cutoff {as_of}; correct its date"
-                for pid in unreadable]
+    warnings = ([f"position {pid} has no as_of_date, so it cannot be placed at or before "
+                 f"the as_of cutoff {as_of} and is not counted under it" for pid in undated]
+                + [f"position {p.id} has an as_of_date ({p.as_of_date!r}) that cannot be "
+                   f"read as a date, so it is not counted under the as_of cutoff {as_of}"
+                   for p in unreadable])
     for ln in lines:
         by_asset.setdefault(ln["asset_class"], 0.0)
         by_asset[ln["asset_class"]] += ln["financed_total_tco2e"]
@@ -96,7 +102,8 @@ def portfolio_financed(db: Session, organisation_id: int, include_scope3: bool =
         # True when an as_of cutoff excluded EVERY position although the org holds
         # some — the caller must treat this as an error, not a zero footprint.
         "as_of_filtered_empty": bool(as_of is not None and n_available > 0 and not positions),
-        "as_of_unreadable_position_ids": unreadable,
+        "as_of_undated_position_ids": undated,
+        "as_of_unreadable_position_ids": [p.id for p in unreadable],
         "include_scope3": include_scope3,
         "financed_emissions_tco2e": {k: round(v, 6) for k, v in total.items()},
         "by_asset_class_tco2e": {k: round(v, 6) for k, v in by_asset.items()},
