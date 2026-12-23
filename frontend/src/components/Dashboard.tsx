@@ -49,12 +49,25 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   };
 
   useEffect(() => {
+    let live = true;
     api.runs(settings).then((r) => setRuns(r.runs))
       .catch((e) => { if (isAuthError(e)) onAuthError(SESSION_GONE); else setError(e.message); });
-    api.summary(settings, runId).then(setSummary)
-      .catch((e) => { if (!isAuthError(e)) setError(e.message); });
+    api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
+      .catch((e) => {
+        if (!live || isAuthError(e)) return;
+        // The picked run is not this organisation's (a run chosen under another key, say):
+        // a 404 now, where it used to be an empty summary shown as "No emissions inventory
+        // yet". Drop the pick and show the latest run, saying so.
+        if (e?.status === 404 && runId !== undefined) {
+          setError(`${e.message} — showing the latest run instead.`);
+          onSelectRun(undefined);
+          return;
+        }
+        setError(e.message);
+      });
     api.reportingPeriods(settings).then((r) => setPeriods(r.items))
       .catch((e) => { if (!isAuthError(e)) setError(e.message); });
+    return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
   const compute = async () => {
