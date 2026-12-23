@@ -74,8 +74,21 @@ _PER_GAS_RE = re.compile(r"\bof\s+([a-z0-9]+)\b")
 _UOM = {
     "litres": "L", "litre": "L", "tonnes": "tonne", "tonne": "tonne",
     "kwh": "kWh", "km": "km", "kg": "kg", "miles": "mile",
-    "passenger.km": "pkm", "tonne.km": "tkm", "m3": "m**3", "kwh (net cv)": "kWh",
+    "passenger.km": "pkm", "tonne.km": "tkm", "m3": "m**3",
 }
+
+# DESNZ publishes fuel factors per energy unit on BOTH calorific-value bases:
+# "kWh (Gross CV)" and "kWh (Net CV)" (likewise for any other energy unit). The two
+# differ by ~10% for natural gas, so the basis is part of the unit:
+#   * GROSS -> the plain unit ("kWh"). UK bills and the Government factors meant for
+#     them are both gross-CV (services/bill_extraction.gas_volume_to_kwh), so a plain
+#     kWh line is a gross-CV quantity and binds this row.
+#   * NET   -> "<unit>_net_CV" ("kWh_net_CV"). No plain energy unit converts to it, so a
+#     plain kWh line can never be priced with the net figure (bound by hand it is
+#     excluded, with the reason); a line declared in "kWh_net_CV" is priced by identity.
+_CV_QUALIFIED = re.compile(r"^(?P<unit>.+?)\s*\(\s*(?P<basis>gross|net|gcv|ncv)(?:\s*cv)?\s*\)$",
+                           re.IGNORECASE)
+NET_CV_SUFFIX = "_net_CV"
 
 
 def _slug(*parts) -> str:
@@ -85,6 +98,10 @@ def _slug(*parts) -> str:
 
 def _norm_uom(uom: str) -> str:
     u = (uom or "").strip()
+    m = _CV_QUALIFIED.match(u)
+    if m:
+        base = _norm_uom(m.group("unit"))
+        return base if m.group("basis").lower() in ("gross", "gcv") else base + NET_CV_SUFFIX
     return _UOM.get(u.lower(), u)
 
 
