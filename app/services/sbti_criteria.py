@@ -411,7 +411,7 @@ def assess_criteria(target_reduction_pct: float, base_year: int, target_year: in
     return out
 
 
-def _screen_blockers(db: Session, run) -> tuple:
+def screen_blockers(db: Session, run) -> tuple:
     """(the product's Scope 3 completeness blockers over `run` less B5, whether B5 fired).
 
     Under 40%, C4's share stands only if the base run's Scope 3 figure is complete, which
@@ -422,7 +422,9 @@ def _screen_blockers(db: Session, run) -> tuple:
     /reports/scope3_inventory refuses. The gate also covers what the count did: a category
     undeclared or not measured (B3, B4) and a run with no category dimension (B1).
     B5 alone is left out. Scope 3 lines with no GHGP category are in the Scope 3 total
-    (run_scoped_emissions_kg sums every Scope 3 line), so they cannot move the share."""
+    (run_scoped_emissions_kg sums every Scope 3 line), so they cannot move the share.
+    SBTi V2 significance reads the same rule (reports.sbti_v2._run_significance), where
+    the unassigned bucket answers B5 on its own terms."""
     gate = scope3_completeness(db, run)
     unattributed = bool(gate.get("unassigned_sources"))
     kept = [b for b in gate.get("blockers", [])
@@ -460,7 +462,7 @@ def scope3_evidence(db: Session, organisation_id: int, target, base_run) -> dict
         EmissionsTarget.organisation_id == organisation_id,
         EmissionsTarget.id != target.id,
         EmissionsTarget.target_type.in_(horizon)).order_by(EmissionsTarget.id).all()
-    screen, unattributed = _screen_blockers(db, base_run)
+    screen, unattributed = screen_blockers(db, base_run)
     return {
         "base_run_currency": _base_run_currency(db, base_run),
         "scope12_kg": run_scoped_emissions_kg(db, base_run.id, "1+2"),

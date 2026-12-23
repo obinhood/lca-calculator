@@ -84,10 +84,31 @@ def _decided_categories(db: Session, run: CalculationRun) -> Optional[set]:
 
 
 def _run_significance(db: Session, run: CalculationRun) -> tuple:
-    """(significance over the run's frozen lines and screen, the decided set or None)."""
+    """(significance over the run's frozen lines and screen, the decided set or None).
+
+    A status is a decision only where the product's own completeness gate accepts the
+    screen, the rule C4 reads (sbti_criteria.screen_blockers, less B5, which the
+    unassigned bucket answers). A category declared INCLUDED with no line under it, or
+    excluded on an estimate above its own threshold, counted as decided and so as
+    measured at zero: it took a 0% share and left the C14.1 boundary over a run GET
+    /reports/scope3_inventory refuses. A run that froze no screen keeps the legacy
+    reading (the anti-cliff in sbti_v2_report)."""
+    from ..services.sbti_criteria import screen_blockers
     by_cat, unassigned = _scope3_by_category(db, run)
     decided = _decided_categories(db, run)
-    return significance(by_cat, inventoried=decided, unassigned=unassigned), decided
+    sig = significance(by_cat, inventoried=decided, unassigned=unassigned)
+    screen = screen_blockers(db, run)[0] if decided is not None else []
+    if screen and (sig.get("determinable") or sig.get("denominator_tco2e") == 0.0):
+        sig = {
+            "determinable": False,
+            "reason": "the run's Scope 3 screen is refused by the product's own "
+                      "completeness gate (GET /reports/scope3_inventory): "
+                      + "; ".join(screen) + ". A category the screen got wrong cannot be "
+                      "given a share, so no 5% test stands on it",
+            "denominator_tco2e": None, "significant": [], "shares": {},
+            "categories_not_inventoried": [], "scope3_screen_blockers": screen,
+        }
+    return sig, decided
 
 
 def sbti_v2_report(db: Session, run: CalculationRun, *,
