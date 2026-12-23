@@ -172,6 +172,31 @@ def test_an_unscored_line_takes_the_all_poor_sigma_of_the_category_it_records(ap
         r["reproducibility"]["input_fingerprint"]
 
 
+def test_an_unscored_line_that_records_no_category_is_named_as_such(api):
+    """A line frozen before calc recorded the activity's category (2026-07-15) cannot say
+    which category it is, so it takes the default category's basic uncertainty (1.05) and
+    the note says so: a car line among them scores wider than it was sampled. The control
+    varies the cause alone: the same unscored car line with its category kept."""
+    api.load_factors([CAR])
+    hdr = api.org("NoCategory")
+    api.upload(hdr, "2024-06-01,car,average,Fleet,1000,km,GB\n")
+    run_id = api.run(hdr)
+    api.edit_frozen(run_id, _strip_score(170.0))
+    kept = api.band(hdr, run_id, correlation="perfect")
+    assert kept["lines"]["unscored_sigma_applied"] == ALL_POOR_CAR
+    assert "record no activity category" not in kept["lines"]["unscored_note"]
+
+    def forget_category(li, d):
+        d.pop("activity_category", None)
+    api.edit_frozen(run_id, forget_category)
+    r = api.band(hdr, run_id, correlation="perfect")
+    assert r["lines"]["unscored_sigma_applied"] == ALL_POOR     # the default category's
+    note = r["lines"]["unscored_note"]
+    assert f"1 at {ALL_POOR:.4f}" in note
+    assert "1 of them record no activity category" in note
+    assert "default category's basic uncertainty (1.05)" in note
+
+
 # --- a run frozen before the bump keeps its figures ------------------------------------
 
 @pytest.mark.parametrize("compilation", [CURRENT, "superseded"])
