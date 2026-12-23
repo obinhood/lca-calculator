@@ -21,6 +21,7 @@ import json
 from contextlib import contextmanager
 
 from sqlalchemy import event, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -210,9 +211,11 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
     The release runs first, uncommitted: it commits with the run, or not at all. The run
     is computed under the last look; a run that priced a figure withdrawn meanwhile is
     discarded whole by compute_co2e's rollback, release included, and both are done again.
-    After ATTEMPTS such runs it raises WithdrawnMeanwhile, and nothing has been written.
-    Anything else compute_co2e raises (a ReportingPeriodError) reaches the caller as before,
-    with the release uncommitted for the caller to roll back.
+    After ATTEMPTS such runs it raises WithdrawnMeanwhile, and nothing has been written. A
+    run that wrote a line on an activity erased since it read it (the foreign key's
+    IntegrityError) is discarded and done again the same way; if the last attempt meets one
+    too, that error is raised. Anything else compute_co2e raises (a ReportingPeriodError)
+    reaches the caller as before, with the release uncommitted for the caller to roll back.
     """
     from .calc import compute_co2e
     for _ in range(ATTEMPTS):
@@ -222,4 +225,12 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
                 return compute_co2e(db, organisation_id, **kwargs)
         except WithdrawnMeanwhile as exc:
             found = exc.withdrawn
+        except IntegrityError as exc:
+            # An activity the run read was erased (DELETE /activities/{id}) before it wrote
+            # the activity's line: the foreign key refused the line, and the request
+            # answered 500. compute_co2e rolled the attempt back whole; it is computed again
+            # from what is committed now.
+            found = exc
+    if isinstance(found, IntegrityError):    # the last attempt met one as well
+        raise found
     raise WithdrawnMeanwhile(found)

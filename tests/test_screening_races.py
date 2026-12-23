@@ -1,10 +1,12 @@
-"""A screen while an activity it read is erased (DELETE /activities/{id}).
+"""A screen, and a run, while an activity they read is erased (DELETE /activities/{id}).
 
-It answered 500 when a hard delete committed between its read of the activities and its
-write: its new finding referenced a row no longer there (a foreign-key violation), and a
-finding it re-opened had been deleted with its row. A screen now takes the organisation's
-write lock before it reads (as an upload does, and so does the erasure), so the erasure
-waits for it, then deletes the findings with the row.
+Each answered 500 when a hard delete committed between its read of the activities and
+its write: the screen's new finding, and the run's line, referenced a row no longer there
+(a foreign-key violation), and a finding the screen re-opened had been deleted with its
+row. A screen now takes the organisation's write lock before it reads (as an upload does,
+and so does the erasure), so the erasure waits for it, then deletes the findings with the
+row; a run that meets an erasure is computed again from what is committed now
+(pact_withdrawal.compute_current).
 
 The real app over the real migration, on SQLite and, where TEST_POSTGRES_URL names a
 server whose user may create databases, on PostgreSQL. A statement hook starts the
@@ -219,3 +221,17 @@ def test_a_screen_never_fails_on_an_erasure_meanwhile(live, finding, starts, has
         assert (erasure.meanwhile, erasure.answer.status_code) == ("waited", 200), \
             erasure.answer.text
     assert _left(live) == ([site, other], [], 0)
+
+
+@pytest.mark.parametrize("raced", [True, False])
+def test_a_run_that_meets_an_erasure_is_computed_again(live, raced):
+    """A Feb copy is erased as the run is about to write: (8000 + 100) x 0.2 = 1620 kg is
+    what remains, and what the run reports; the control erases it before the run."""
+    site, copy, other = live["ids"]
+    erasure = _Erasure(live, copy, "INSERT INTO CALCULATION_RUNS")
+    r = erasure.send("/calculate/run", raced)
+    assert r.status_code == 200, (erasure.meanwhile, r.text[:300])
+    assert r.json()["total_co2e"] == pytest.approx(8100 * 0.2)
+    if raced:
+        assert (erasure.meanwhile, erasure.answer.status_code) == ("committed", 200)
+    assert _left(live) == ([site, other], [], 1)
