@@ -102,7 +102,8 @@ def _b_ecovadis(db, org, a):
 
 def _b_pcaf(db, org, a):
     from ..services.pcaf import portfolio_financed
-    return portfolio_financed(db, org, **a)
+    from ..services.dates import canonical_day
+    return portfolio_financed(db, org, **{**a, "as_of": canonical_day(a["as_of"], "as_of")})
 
 def _b_sfdr(db, org, a):
     from .sfdr_pai import sfdr_pai_report

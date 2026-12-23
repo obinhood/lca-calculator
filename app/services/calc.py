@@ -612,10 +612,10 @@ def _removals_fingerprint(records) -> str:
 
 
 def financed_included_positions(positions, financed_as_of: Optional[str]):
-    """The positions that actually feed a run's Cat 15 figure — those at/before the
-    as_of cutoff (matching pcaf.portfolio_financed's `<= as_of`). This is the set the
-    staleness fingerprint must cover: a position dated AFTER the cutoff is not in the
-    filed figure, so adding/editing it must NOT mark the run stale."""
+    """The positions that actually feed a run's Cat 15 figure — those dated at/before the
+    as_of cutoff, compared as dates; pcaf.portfolio_financed selects with this, so the
+    figure and the staleness fingerprint cover one set. A position dated AFTER the cutoff
+    is not in the filed figure, so adding/editing it must NOT mark the run stale."""
     if not financed_as_of:
         return list(positions)
     cutoff = _parse_iso_date(financed_as_of)

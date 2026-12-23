@@ -70,7 +70,7 @@ _VALUES = {
     "year": "2027", "ets_price_eur_per_t": "80", "denominator_unit": "FTE",
     "has_environmental_policy": "true", "iso_14001_certified": "true",
     "published_sustainability_report": "true", "include_scope3": "false",
-    "as_of": "2025-12-31T00:00:00+00:00", "portfolio_value_millions": "50",
+    "as_of": "2025-12-31", "portfolio_value_millions": "50",
     "portfolio_value_currency": "USD", "fx_year": "2025", "leakage_tco2e": "0.05",
     "pcr_reference": "PCR 2019:14 v1.3", "programme_operator": "EPD International",
     "gia_unit": "m2 GIA",

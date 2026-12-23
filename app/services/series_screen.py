@@ -135,14 +135,19 @@ def _series_quantities(db: Session, organisation_id: int,
     rows = db.query(ActivityRecord).filter(
         ActivityRecord.organisation_id == organisation_id,
         ActivityRecord.series_key.isnot(None)).all()
+    from .calc import _parse_iso_date
     out = defaultdict(float)
-    start, end = period.start_date, period.end_date
+    # Compared as dates: as text, a period stored as "20250101".."20251231" held no
+    # "2025-03-01" row at all.
+    start, end = _parse_iso_date(period.start_date), _parse_iso_date(period.end_date)
     for a in rows:
         if a.quantity is None or not isinstance(a.quantity, (int, float)):
             continue
         if not math.isfinite(a.quantity) or a.quantity <= 0:
             continue
-        d = a.date or ""
+        d = _parse_iso_date(a.date)
+        if d is None:                         # an undated row cannot be placed in it
+            continue
         if start and d < start:
             continue
         if end and d > end:
@@ -196,10 +201,12 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
     if cur.id == base.id:
         return {"available": False, "status": "same_period",
                 "reason": "a period cannot be screened against itself"}
-    if not (cur.start_date and cur.end_date and base.start_date and base.end_date):
+    from .calc import _parse_iso_date
+    if None in [_parse_iso_date(d) for d in (cur.start_date, cur.end_date,
+                                             base.start_date, base.end_date)]:
         return {"available": False, "status": "period_not_dated",
-                "reason": "both periods need a start and end date; a comparison "
-                          "cannot be scoped without one"}
+                "reason": "both periods need a start and end date that can be read as "
+                          "dates; a comparison cannot be scoped without one"}
 
     # Period LENGTH comparability is a prior question, and the platform already has
     # exactly one detector for it. Do not write a second — services/comparability.py
@@ -312,12 +319,11 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
 
 
 def _days(start: Optional[str], end: Optional[str]) -> Optional[int]:
-    """Inclusive day count between two ISO dates, or None."""
-    from datetime import datetime
-    try:
-        a = datetime.strptime((start or "")[:10], "%Y-%m-%d")
-        b = datetime.strptime((end or "")[:10], "%Y-%m-%d")
-    except ValueError:
+    """Inclusive day count between two ISO dates, or None: read by the rule every other
+    reader of a period uses (calc._parse_iso_date)."""
+    from .calc import _parse_iso_date
+    a, b = _parse_iso_date(start), _parse_iso_date(end)
+    if a is None or b is None:
         return None
     return (b - a).days + 1 if b >= a else None
 
