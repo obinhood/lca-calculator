@@ -23,7 +23,9 @@ Criteria V5.3.1, "NT", and SBTi Corporate Net-Zero Standard Criteria V1.3.1, "NZ
                          must be in near-term targets, and NZ C4 puts all relevant Scope 3
                          in long-term targets. NT fn 27: boundary coverage is met
                          company-wide, not target by target, so another target of the
-                         same horizon that covers Scope 3 discharges it.
+                         same horizon that covers Scope 3 discharges it. Under 40% (or no
+                         Scope 3 at all, long-term) is met only over a base-run Scope 3
+                         screen the product's own gate (ghgp.scope3_completeness) passes.
 
 The criteria print no annual rate. The 4.2%/yr (1.5°C) and 2.5%/yr (well-below 2°C)
 linear floors, and the 90% depth for a long-term target (the NZ fn 26 worked example),
@@ -39,7 +41,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from .ghgp import PASSING_STATUSES
+from .ghgp import scope3_completeness
 from .sbti import (
     NET_ZERO_MIN_REDUCTION, SBTI_MIN_ANNUAL_RATE, _cat15_double_declared,
     implied_annual_rate, run_scoped_emissions_kg, scopes_from_coverage,
@@ -54,6 +56,11 @@ LONG_TERM_LATEST_YEAR = 2050
 SCOPE3_TRIGGER_SHARE = 0.40
 LONG_TERM_TYPES = ("long_term", "net_zero")
 _TOL = 1e-9
+# The opening words of ghgp.scope3_completeness's B5 blocker (Scope 3 lines with no GHGP
+# category). If that text changes the filter stops matching and B5 leaves C4 open: the
+# failure is a refusal, never a pass, and test_sbti_c4_screen pins it.
+_B5_PREFIX = "Scope 3 lines carry no GHGP category"
+
 
 
 def _c(cid: str, name: str, clause: str, met: Optional[bool], reason: str, **extra) -> dict:
@@ -198,11 +205,6 @@ def _long_term_ambition(pct: float) -> dict:
               minimum_reduction_pct=NET_ZERO_MIN_REDUCTION)
 
 
-def _undecided(ev: dict) -> list:
-    statuses = ev.get("screen_statuses") or {}
-    return [c for c in range(1, 16) if statuses.get(c) not in PASSING_STATUSES]
-
-
 def _covers_scope3(coverage: Optional[str]) -> bool:
     try:
         return "3" in scopes_from_coverage(coverage)
@@ -216,7 +218,10 @@ def _scope3_coverage(scopes: Optional[set], ev: Optional[dict], long_term: bool)
               f"{NT} C4 (coverage is company-wide, fn 27); {NZ} C4")
     horizon = "long-term" if long_term else "near-term"
     others = list((ev or {}).get("other_targets_covering_scope3") or [])
-    extra = {"covered_by_targets": others, "scope3_share_pct": None}
+    # None, not []: a screen nobody checked is not a screen with nothing against it.
+    screen = (ev or {}).get("screen_blockers")
+    extra = {"covered_by_targets": others, "scope3_share_pct": None,
+             "scope3_screen_blockers": screen}
     if ev is not None and not ev.get("scope_split_blockers"):
         s12, s3 = float(ev.get("scope12_kg") or 0.0), float(ev.get("scope3_kg") or 0.0)
         if s12 + s3 > 0:
@@ -237,15 +242,21 @@ def _scope3_coverage(scopes: Optional[set], ev: Optional[dict], long_term: bool)
                   + "; ".join(ev["scope_split_blockers"]) + "), so its Scope 3 figure "
                   "cannot be read", **extra)
     s12, s3 = float(ev.get("scope12_kg") or 0.0), float(ev.get("scope3_kg") or 0.0)
-    undecided = _undecided(ev)
     open_bits = []
-    if undecided:
-        open_bits.append(f"Scope 3 categories {undecided} were not screened in the base "
-                         f"run (no frozen decision, or declared not measured)")
+    if screen is None:
+        open_bits.append("the base run's Scope 3 screen was not checked")
+    elif screen:
+        open_bits.append("the base run's Scope 3 inventory is refused by the product's own "
+                         "completeness gate (GET /reports/scope3_inventory): "
+                         + "; ".join(screen))
     if ev.get("financed_double_declared"):
         open_bits.append("Category 15 is declared both through activity lines and a PCAF "
                          "portfolio, so the financed figure is left out of the Scope 3 "
                          "total")
+    passed = "over a Scope 3 screen the completeness gate passes" + (
+        ". Its lines with no GHGP category are refused for disclosure, but they are in "
+        "this Scope 3 total and cannot move the share" if ev.get("screen_unattributed")
+        else "")
     if long_term:
         if s3 > 0:
             return _c(cid, name, clause, False,
@@ -254,9 +265,10 @@ def _scope3_coverage(scopes: Optional[set], ev: Optional[dict], long_term: bool)
         if open_bits:
             return _c(cid, name, clause, None,
                       "the base run measures no Scope 3, but " + "; ".join(open_bits)
-                      + ", so relevant Scope 3 cannot be ruled out", **extra)
-        return _c(cid, name, clause, True, "the base run's Scope 3 screen decided every "
-                  "category and measured no Scope 3", **extra)
+                      + ". Over a screen that is not shown complete, relevant Scope 3 "
+                        "cannot be ruled out", **extra)
+        return _c(cid, name, clause, True,
+                  f"the base run measures no Scope 3, {passed}", **extra)
     if s12 + s3 <= 0:
         return _c(cid, name, clause, None, "the base run holds no Scope 1, 2 or 3 "
                   "emissions to take a share of", **extra)
@@ -270,11 +282,11 @@ def _scope3_coverage(scopes: Optional[set], ev: Optional[dict], long_term: bool)
     if open_bits:
         return _c(cid, name, clause, None,
                   f"Scope 3 measures {share:.2%} of Scope 1+2+3, under C4's 40%, but "
-                  + "; ".join(open_bits) + ". What was never measured could carry it "
-                  "over 40%", **extra)
+                  + "; ".join(open_bits) + ". Over a Scope 3 figure that is not shown "
+                    "complete, the share may be higher", **extra)
     return _c(cid, name, clause, True,
               f"Scope 3 is {share:.2%} of Scope 1+2+3 in the base run, under C4's 40%, "
-              f"over a Scope 3 screen that decided every category", **extra)
+              f"{passed}", **extra)
 
 
 def assess_criteria(target_reduction_pct: float, base_year: int, target_year: int,
@@ -334,21 +346,40 @@ def assess_criteria(target_reduction_pct: float, base_year: int, target_year: in
     return out
 
 
+def _screen_blockers(db: Session, run) -> tuple:
+    """(the product's Scope 3 completeness blockers over `run` less B5, whether B5 fired).
+
+    Under 40%, C4's share stands only if the base run's Scope 3 figure is complete, which
+    is what ghgp.scope3_completeness answers for every disclosure. Counting the screen's
+    frozen statuses re-derived part of that gate and skipped the rest: a category declared
+    INCLUDED with no lines (B8), or excluded as not material on an estimate above its own
+    threshold (B6b), counted as decided, and C4 was met over a run GET
+    /reports/scope3_inventory refuses. The gate also covers what the count did: a category
+    undeclared or not measured (B3, B4) and a run with no category dimension (B1).
+    B5 alone is left out. Scope 3 lines with no GHGP category are in the Scope 3 total
+    (run_scoped_emissions_kg sums every Scope 3 line), so they cannot move the share."""
+    gate = scope3_completeness(db, run)
+    unattributed = bool(gate.get("unassigned_sources"))
+    kept = [b for b in gate.get("blockers", [])
+            if not (unattributed and b.startswith(_B5_PREFIX))]
+    return kept, unattributed
+
+
 def scope3_evidence(db: Session, organisation_id: int, target, base_run) -> dict:
     """What the scope3_coverage criterion reads from the base run and the other targets."""
-    from ..models import EmissionsTarget, RunScope3Declaration
+    from ..models import EmissionsTarget
     from .calc import scope_declaration_completeness
     horizon = LONG_TERM_TYPES if target.target_type in LONG_TERM_TYPES else ("near_term",)
     others = db.query(EmissionsTarget).filter(
         EmissionsTarget.organisation_id == organisation_id,
         EmissionsTarget.id != target.id,
         EmissionsTarget.target_type.in_(horizon)).order_by(EmissionsTarget.id).all()
-    rows = db.query(RunScope3Declaration.category, RunScope3Declaration.status).filter(
-        RunScope3Declaration.run_id == base_run.id).all()
+    screen, unattributed = _screen_blockers(db, base_run)
     return {
         "scope12_kg": run_scoped_emissions_kg(db, base_run.id, "1+2"),
         "scope3_kg": run_scoped_emissions_kg(db, base_run.id, "3"),
-        "screen_statuses": {c: s for c, s in rows},
+        "screen_blockers": screen,
+        "screen_unattributed": unattributed,
         "scope_split_blockers": scope_declaration_completeness(db, base_run).get(
             "blockers", []),
         "financed_double_declared": (base_run.financed_co2e is not None

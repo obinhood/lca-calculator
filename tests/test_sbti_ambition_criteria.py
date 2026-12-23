@@ -63,14 +63,20 @@ def app_db():
         main_mod.app.dependency_overrides.clear()
 
 
-def _org(app_db, name, waste_kg, year=2025, screened=True):
-    """(headers, base_run_id): gas 1,840 kg S1 plus `waste_kg` x 0.5 kg S3 in `year`."""
+def _org(app_db, name, waste_kg, year=2025, screened=True, lines=(), assign=None,
+         overrides=None):
+    """(headers, base_run_id): gas 1,840 kg S1 plus `waste_kg` x 0.5 kg S3 in `year`.
+
+    `lines` adds (category, unit, factor, quantity) activities, `assign` maps an activity
+    category to the GHGP category set through the API, and `overrides` replaces one
+    category's declaration: {category: (params, body)}."""
     c, Session = app_db
     r = c.post("/organisations", params={"name": name})
     assert r.status_code == 200, r.text
     hdr, org_id = {"X-API-Key": r.json()["api_key"]}, r.json()["id"]
     s = Session()
-    for cat, unit, value, qty in (("gas", "kWh", 0.184, 10_000), ("waste", "kg", 0.5, waste_kg)):
+    for cat, unit, value, qty in (("gas", "kWh", 0.184, 10_000), ("waste", "kg", 0.5, waste_kg),
+                                  *lines):
         f = EmissionFactor(source="T", version="1", geography="GB", year=2024, category=cat,
                            subcategory="", unit=unit, gwp_set="AR6", value=value)
         s.add(f); s.commit(); s.refresh(f)
@@ -78,8 +84,9 @@ def _org(app_db, name, waste_kg, year=2025, screened=True):
                              subcategory="", description="", quantity=qty, unit=unit,
                              geo="GB", factor_id=f.id))
     s.commit(); s.close()
-    assert c.post("/activities/ghgp-categories", headers=hdr,
-                  params={"category": "waste", "ghgp_category": 5}).status_code == 200
+    for cat, ghgp in {"waste": 5, **(assign or {})}.items():
+        assert c.post("/activities/ghgp-categories", headers=hdr,
+                      params={"category": cat, "ghgp_category": ghgp}).status_code == 200
     fy = c.post("/reporting_periods", headers=hdr, params={
         "label": f"FY{year}", "start_date": f"{year}-01-01",
         "end_date": f"{year}-12-31"}).json()["id"]
@@ -92,6 +99,7 @@ def _org(app_db, name, waste_kg, year=2025, screened=True):
                  "materiality_threshold_pct": 1.0,
                  "criteria_json": json.dumps({k: {"met": False, "note": "low"}
                                               for k in SEVEN})}
+        p, body = (overrides or {}).get(cat, (p, body))
         r = c.post("/scope3/declarations", headers=hdr,
                    params={"reporting_period_id": fy, "category": cat, **p}, json=body)
         assert r.status_code == 200, (cat, r.text)
@@ -278,3 +286,29 @@ def test_the_submission_year_reaches_the_checklist(app_db):
     assert row()["status"] == "not_assessable", row()        # C13 counts from submission
     late = row(submission_year=2026)                         # 2045 - 2026 = 19 years
     assert late["status"] == "short" and "C13" in late["explanation"], late
+
+
+def test_a_guessed_base_run_split_leaves_c4_open(db):
+    """The scope split defines both halves of C4's share. On a run whose every category
+    missed SCOPE_RULES, the whole inventory sits in Scope 3 by assumption: the share would
+    read 100% and fail C4 on a guess. Control: the same sources under recognised names."""
+    from app.models import EmissionsTarget
+    from app.reports.sbti import sbti_report
+    from tests.scope3_util import assumed_scope_run, declared_scope_run
+
+    def c4(maker, name):
+        org, run = maker(db, name=name)
+        t = EmissionsTarget(organisation_id=org.id, name="NT", target_type="near_term",
+                            base_run_id=run.id, base_year=2025, target_year=2030,
+                            target_reduction_pct=0.21, scope_coverage="1+2", ambition="1.5C")
+        db.add(t); db.commit(); db.refresh(t)
+        aa = sbti_report(db, org.id, t.id)["ambition_assessment"]
+        return aa, next(c for c in aa["criteria"] if c["id"] == "scope3_coverage")
+
+    aa, guessed = c4(assumed_scope_run, "Guessed")
+    assert guessed["met"] is None and "scope split" in guessed["reason"], guessed
+    assert guessed["scope3_share_pct"] is None and aa["meets_minimum"] is None, aa
+    aa2, declared = c4(declared_scope_run, "Declared")
+    assert declared["met"] is True, declared
+    assert aa2["meets_minimum"] is True, aa2
+
