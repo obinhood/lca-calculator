@@ -76,7 +76,7 @@ from .hourly_inputs import meter_of, unplaced_meters
 from .hourly_load_store import point_refusal
 from .hourly_meter_wording import (
     NO_METER_IN_PERIOD, NOT_VERIFIED, READ_NOTE, REGISTER_INCOMPLETE, SET_NOTE, VERIFIED,
-    _name, _outside_text, _silent_text, _unplaced_text, block_note,
+    _name, _outside_text, _silent_text, _unplaced_text, block_note, dates_remedy,
 )
 
 log = logging.getLogger("app.hourly_meters")
@@ -355,16 +355,26 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
     unregistered = listed(outside, lambda p, e: standing[(p, e)])
     unplaced_out = listed(doubtful, lambda p, e: OTHER_DATES if (p, e) in registered
                           else NOT_REGISTERED)
+    # A meter registered for other dates cannot be registered again: its remedy is the
+    # end of its active days the period falls past.
+    calls = {}
+    for u in unregistered:
+        if u["register"] == OTHER_DATES:
+            m = registered[(u["metering_point"], u["entity_id"])]
+            first, last = _parse_stored(m.active_from), _parse_stored(m.active_to)
+            calls[(u["metering_point"], u["entity_id"])] = dates_remedy(
+                u["registered_as"], first is not None and start < first,
+                last is not None and end > last + timedelta(days=1))
     # Nothing expected and nothing outside is no check at all, not a verified one.
     status = (REGISTER_INCOMPLETE if outside or doubtful
               else VERIFIED if expected else NO_METER_IN_PERIOD)
     reason = _silent_text(silent, len(expected), unread) if silent else None
     return {"held": held, "status": status, "standing": standing,
             "block": _block(status, rows, expected, silent, unregistered, unplaced_out,
-                            changed),
+                            changed, calls),
             "reason": reason,
             "warning": " ".join(filter(None, (
-                reason, _outside_text(unregistered), _unplaced_text(unplaced_out))))
+                reason, _outside_text(unregistered, calls), _unplaced_text(unplaced_out))))
             or None}
 
 
@@ -403,8 +413,8 @@ def annotate(meters: list, reg: dict) -> None:
         m["register"] = reg["standing"][(m["metering_point"], m["entity_id"])]
 
 
-def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> dict:
-    refused = sum(1 for u in unregistered + unplaced if "metering_point_refused" in u)
+def _block(status, rows, expected, silent, unregistered, unplaced, changed,
+           calls=None) -> dict:
     return {
         "status": status,
         "registered_meters": len(rows),
@@ -415,7 +425,7 @@ def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> d
         "with_load_not_in_register": unregistered[:_LISTED],
         "unreadable_load_not_in_register_count": len(unplaced),
         "unreadable_load_not_in_register": unplaced[:_LISTED],
-        "note": block_note(status, len(unregistered), len(unplaced), refused),
+        "note": block_note(status, unregistered, unplaced, calls),
         # The report is live: say which register it read, and when that last changed.
         "register_read_as": "as_it_stands_now",
         "register_last_changed_at": changed,
