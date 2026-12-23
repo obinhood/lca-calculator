@@ -205,6 +205,12 @@ def is_date_time(value) -> bool:
     return bool(match) and _real(*(int(g) for g in match.groups()[:6]))
 
 
+def stored_instant(value) -> Optional[Instant]:
+    """The instant a stored date-time names, or None when it names none (see above)."""
+    fields = _fields(value, _STORED)
+    return None if fields is None else _instant(fields)
+
+
 def undetermined_bound_warnings(doc: dict) -> list:
     """A warning for each date-time a published footprint's validity period is read from
     that names no instant: /3 then matches the footprint against no date filter needing

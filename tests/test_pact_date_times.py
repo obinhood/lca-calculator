@@ -215,3 +215,40 @@ def test_a_received_footprint_is_not_warned_of_a_filter_it_is_never_served_to(
     imported = client.post("/pact/footprints/import", headers=hdr, json=doc)
     assert imported.status_code == 200 and imported.json()["stored"], imported.text
     assert _date_filter_warnings(imported.json()) == []
+
+
+# --- the reference period's order, compared as instants -------------------------------------
+
+# referencePeriodEnd must be after referencePeriodStart. It was compared as TEXT, so an
+# offset reversed the answer. Each case names two instants; its control writes the same two
+# instants in UTC, so the cause that varies is how they are written.
+ORDER = [
+    # (id, start, end, refused?)
+    ("end-an-hour-after-written-with-an-offset",       # 2025-12-31T19:00Z .. 20:00Z
+     "2026-01-01T00:00:00+05:00", "2025-12-31T20:00:00Z", False),
+    ("end-an-hour-after-in-utc", "2025-12-31T19:00:00Z", "2025-12-31T20:00:00Z", False),
+    ("end-four-hours-before-written-with-an-offset",   # 2026-01-01T00:00Z .. 2025-12-31T20:00Z
+     "2026-01-01T00:00:00Z", "2026-01-01T01:00:00+05:00", True),
+    ("end-four-hours-before-in-utc", "2026-01-01T00:00:00Z", "2025-12-31T20:00:00Z", True),
+    ("end-at-start-written-two-ways",                  # one instant: not after it
+     "2026-01-01T00:00:00Z", "2026-01-01T02:00:00+02:00", True),
+]
+
+
+@pytest.mark.parametrize("start,end,refused", [c[1:] for c in ORDER],
+                         ids=[c[0] for c in ORDER])
+def test_the_reference_period_is_ordered_by_the_instants_it_names(shared, start, end,
+                                                                  refused):
+    client, path = shared
+    _, hdr = _org(client, "Buyer")
+    doc = _doc()
+    doc["pcf"].update(referencePeriodStart=start, referencePeriodEnd=end)
+    verdict = client.post("/pact/validate", headers=hdr, json=doc).json()
+    imported = client.post("/pact/footprints/import", headers=hdr, json=doc)
+    if refused:
+        assert verdict["valid"] is False and [e["field"] for e in verdict["errors"]] == [
+            "pcf.referencePeriodEnd"], verdict
+        assert imported.status_code == 422 and _stored(path, doc["id"]) == 0, imported.text
+    else:
+        assert verdict["valid"] is True, verdict
+        assert imported.status_code == 200 and _stored(path, doc["id"]) == 1, imported.text

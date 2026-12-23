@@ -40,7 +40,7 @@ from typing import Optional
 from .pact_schema import (  # noqa: F401  (parse_decimal: imported from here too)
     _is_decimal_string, _nonempty_str_list, check_quantities, check_types,
     parse_decimal)
-from .pact_validity import is_date_time, undetermined_bound_warnings
+from .pact_validity import is_date_time, stored_instant, undetermined_bound_warnings
 
 PACT_SPEC_MAJOR = 3
 SUPPORTED_SPEC_VERSIONS = ("3.0.0", "3.0.1", "3.0.2", "3.0.3")
@@ -307,7 +307,11 @@ def validate(doc: dict, *, direction: str = "received") -> dict:
                 errors.append({"field": f"pcf.{f}", "severity": "error",
                                "message": f"{f} must be an ISO-8601 date-time"})
         s, e = cf.get("referencePeriodStart"), cf.get("referencePeriodEnd")
-        if is_date_time(s) and is_date_time(e) and e <= s:
+        si, ei = stored_instant(s), stored_instant(e)
+        # As the instants they name, which text compares wrongly across offsets; as text
+        # only when one names none (a date alone, or no zone: one unnamed zone for both).
+        if (ei <= si) if si is not None and ei is not None else (
+                is_date_time(s) and is_date_time(e) and e <= s):
             errors.append({"field": "pcf.referencePeriodEnd", "severity": "error",
                            "message": "referencePeriodEnd must be after "
                                       "referencePeriodStart"})
