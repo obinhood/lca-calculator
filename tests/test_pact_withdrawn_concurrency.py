@@ -1,10 +1,11 @@
 """A withdrawn PACT figure under concurrency and failure: what sequential tests cannot reach.
 
 tests/test_pact_withdrawn_footprint.py pins every path one request at a time. These run
-the real app on a FILE database, where every session is its own connection, and force
-the interleavings the review found: a statement hook runs a competing request at the
-moment one is about to write, and that request commits as a concurrent client's would.
-The same hook fails a chosen statement, for an import whose post-commit pass failed.
+the real app on a SQLite FILE and on PostgreSQL (tests/postgres_util.py), where every
+session is its own connection, and force the interleavings the review found: a statement
+hook runs a competing request at the moment one is about to write, and that request
+commits as a concurrent client's would. The same hook fails a chosen statement, for an
+import whose post-commit pass failed.
 
 Each case is paired with its control, which differs in the CAUSE alone.
 """
@@ -18,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from app import main as main_mod
 from app.database import Base, SessionLocal
 from app.models import ActivityRecord, CalculationRun, MappingAuditEvent, Organisation
+from tests.postgres_util import BACKENDS
 from tests.test_pact_factor import _activity, _doc
 
 UNHELD = "ffffffff-0000-4000-8000-000000000000"     # a footprint this tenant never held
@@ -29,11 +31,14 @@ FIRST_WRITE = ("UPDATE ACTIVITIES", "INSERT INTO MAPPING_AUDIT_EVENTS",
                "UPDATE ORGANISATIONS")
 
 
-@pytest.fixture
-def live(tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}",
-                           connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
+@pytest.fixture(params=BACKENDS)
+def live(request, tmp_path):
+    if request.param == "postgresql":
+        engine = request.getfixturevalue("postgres_engine")
+    else:
+        engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}",
+                               connect_args={"check_same_thread": False, "timeout": 60})
+        Base.metadata.create_all(engine)
     # Configured as the application's own sessions are (autoflush OFF): a path that must
     # flush before it looks has to do so itself, as it does in production.
     Session = sessionmaker(**{**SessionLocal.kw, "bind": engine})

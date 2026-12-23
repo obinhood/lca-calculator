@@ -13,16 +13,15 @@ Now the database refuses the second row (uq_hourly_load_point_hour_no_entity, pa
 entity_id IS NULL), and the upload that meets the refusal reports that hour as already
 stored, stores its other hours, and the next upload replaces the hour as any upload does.
 
-Each race test runs on the app's own engine over a SQLite FILE, and on PostgreSQL when
-TEST_POSTGRES_URL names a server whose user may create databases. The migration tests run
-the real chain with `alembic` in a subprocess.
+Each race test runs on the app's own engine over a SQLite FILE, and on PostgreSQL over a
+database of its own that alembic migrated to head (tests/postgres_util.py). The migration
+tests run the real chain with `alembic` in a subprocess, on an empty database of each.
 """
 import io
 import os
 import sqlite3
 import subprocess
 import sys
-import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -36,7 +35,7 @@ from app import main as main_mod
 from app.database import Base, _make_engine
 from app.models import HourlyLoad, ReportingEntity
 from tests.green_button_util import URL, feed
-from tests.test_demo_seed_concurrency import _PG, _pg_admin, _pg_url
+from tests.postgres_util import BACKENDS
 from tests.test_green_button_meter_register import _day
 from tests.test_hourly_meter_register_race import POINT, ROOT, _ddl
 
@@ -48,22 +47,16 @@ H0, H1 = "2027-01-01T00:00:00", "2027-01-01T01:00:00"
 DAY = [f"2027-01-01T{h:02d}:00:00" for h in range(24)]
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
+@pytest.fixture(params=BACKENDS)
 def api(request, tmp_path):
     """The API over a database of its own, behind the engine the app builds with the
     arguments app/database.py gives that engine, and SessionLocal's settings."""
-    dropped = None
     if request.param == "sqlite":
-        url, kwargs = (f"sqlite:///{tmp_path / 'app.db'}",
-                       {"connect_args": {"check_same_thread": False}})
+        engine = _make_engine(f"sqlite:///{tmp_path / 'app.db'}",
+                              connect_args={"check_same_thread": False})
+        Base.metadata.create_all(engine)
     else:
-        if not _PG:
-            pytest.skip("TEST_POSTGRES_URL names no PostgreSQL server")
-        dropped = f"hourly_load_{uuid.uuid4().hex[:8]}"
-        _pg_admin(f'CREATE DATABASE "{dropped}"')
-        url, kwargs = _pg_url(dropped), {"pool_pre_ping": True}
-    engine = _make_engine(url, **kwargs)
-    Base.metadata.create_all(engine)
+        engine = request.getfixturevalue("postgres_engine")     # alembic, to head
     Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     def override():
@@ -86,8 +79,6 @@ def api(request, tmp_path):
         else:
             main_mod.app.dependency_overrides[main_mod.get_db] = saved
         engine.dispose()
-        if dropped:
-            _pg_admin(f'DROP DATABASE IF EXISTS "{dropped}" WITH (FORCE)')
 
 
 def _csv(env, rows, name="l.csv"):
@@ -280,19 +271,13 @@ def _ids_and_index(url):
         engine.dispose()
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
+@pytest.fixture(params=BACKENDS)
 def database_url(request, tmp_path):
+    """An empty database for the chain to migrate: a SQLite file, or a database of this
+    test's own on the PostgreSQL server."""
     if request.param == "sqlite":
-        yield f"sqlite:///{tmp_path / 'dups.db'}"
-        return
-    if not _PG:
-        pytest.skip("TEST_POSTGRES_URL names no PostgreSQL server")
-    name = f"hourly_load_mig_{uuid.uuid4().hex[:8]}"
-    _pg_admin(f'CREATE DATABASE "{name}"')
-    try:
-        yield _pg_url(name)
-    finally:
-        _pg_admin(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        return f"sqlite:///{tmp_path / 'dups.db'}"
+    return request.getfixturevalue("empty_postgres_url")
 
 
 def test_the_migration_stops_on_conflicting_figures_then_deletes_only_exact_copies(
