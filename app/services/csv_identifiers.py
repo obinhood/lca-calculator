@@ -38,7 +38,7 @@ from typing import Iterable, Mapping, Optional
 
 import pandas as pd
 
-from .csv_lines import BOM as _BOM, lone_crs_as_lf
+from .csv_lines import BOM as _BOM, leading_records, lone_crs_as_lf
 
 DEFAULT_METER = "default"
 
@@ -98,6 +98,8 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
       * a NUL byte anywhere, naming the first row that holds one. pandas' C parser ends
         a cell at one: the quantity "1<NUL>000" was stored as 1.0, and the meter
         "M1<NUL>-spare" read as "M1" and replaced M1's stored hour.
+      * a header of more than _WIDEST cells, more than any spreadsheet saves: refused
+        before pandas reads it, which took 34 s and 3 GB for a 5 MB header of 1.7M cells.
       * a header without every `required` column. A semicolon- or tab-delimited file
         reads as ONE column, and stored a blank activity for each of its rows. Checked
         first: a file that is not this CSV at all (a JSON export) lacks them too.
@@ -105,7 +107,9 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
         second "quantity" to "quantity.1" and the upload kept the first figure.
       * a first row with more cells than the header has columns. pandas reads its
         leading cells as an index and every other cell under the wrong column:
-        "2025-05-01,diesel,5,L," under four columns was stored as category "5".
+        "2025-05-01,diesel,5,L," under four columns was stored as category "5". Refused
+        before pandas reads the file: reading one whose first row has 16,384 cells, over
+        49,000 rows, took 93 s and 1.6 GB.
     A refusal says its remedy first, then quotes at most _SHOWN names of the header,
     each cut to _CUT characters, with how many there are: the header of a file that is
     not a CSV is as long as its first line, and was echoed back several times over.
@@ -116,6 +120,7 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
     """
     raw = lone_crs_as_lf(raw)
     _refuse_nul(raw)
+    _refuse_wide_lines(raw)
     renames = renames or {}
     first = pd.read_csv(io.BytesIO(raw), header=None, nrows=1, dtype=str,
                         keep_default_na=False)
@@ -155,17 +160,48 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
     df = pd.read_csv(io.BytesIO(raw), header=0, names=names,
                      dtype={c: str for c in text}, keep_default_na=False,
                      na_values={c: blank for c in names if c not in text})
-    if not isinstance(df.index, pd.RangeIndex):
+    if not isinstance(df.index, pd.RangeIndex):    # refused above, as the csv module reads
         wide = _first_record(raw, lambda record: len(record) > len(names))
         row, line, cells = (wide[0], wide[1], len(wide[2])) if wide else (0, None, None)
-        at = f" (line {line} of the file)" if line else ""
-        raise UploadRefused(
-            f"row {row}{at} has {cells or 'more'} cells where the header names "
-            f"{len(names)} columns, so its cells would be read under the wrong columns: "
-            f"nothing in this file was stored. Give every row the header's columns (a "
-            f"trailing comma on a row is a cell), or name the extra column in the header.",
-            row=row, line=line, cells=cells, columns=len(names))
+        raise _wider_than_its_header(row, line, cells, len(names))
     return df
+
+
+def _wider_than_its_header(row: int, line: Optional[int], cells: Optional[int],
+                           columns: int) -> UploadRefused:
+    at = f" (line {line} of the file)" if line else ""
+    # Naming the extra columns is a remedy only while the header stays one a sheet saves.
+    name = ", or name the extra column in the header" if (cells or 0) <= _WIDEST else ""
+    return UploadRefused(
+        f"row {row}{at} has {f'{cells:,}' if cells else 'more'} cells where the header "
+        f"names {columns:,} columns, so its cells would be read under the wrong columns: "
+        f"nothing in this file was stored. Give every row the header's columns (a "
+        f"trailing comma on a row is a cell){name}.",
+        row=row, line=line, cells=cells, columns=columns)
+
+
+# The most columns a spreadsheet saves: Google Sheets' 18,278 (column ZZZ). Excel's and
+# LibreOffice's rows hold 16,384.
+_WIDEST = 18_278
+
+
+def _refuse_wide_lines(raw: bytes) -> None:
+    """Refuse `raw` before pandas reads it if its header has more than _WIDEST cells, or
+    its first row more cells than the header has columns, as the csv module reads them
+    (and, for a first row, as pandas does: the two agreed on 19,490 seeded files)."""
+    records = leading_records(raw, 2)
+    if records and len(records[0][0]) > _WIDEST:
+        header = records[0][0]
+        raise UploadRefused(
+            f"the header names {len(header):,} columns, more than the {_WIDEST:,} of any "
+            f"spreadsheet, so the file is not a sheet saved as CSV: nothing in this file "
+            f"was stored. Save the sheet as a comma-separated CSV whose first line names "
+            f"its columns. Its header reads as {_columns(len(header))}: "
+            f"{_quoted(header)}.", columns=len(header), most=_WIDEST,
+            header=[cut_text(w) for w in header[:_SHOWN]])
+    if len(records) == 2 and len(records[1][0]) > len(records[0][0]):
+        (header, _line), (row, line) = records
+        raise _wider_than_its_header(0, line, len(row), len(header))
 
 
 # How much of a header a refusal quotes back: names, characters of each, and spellings of

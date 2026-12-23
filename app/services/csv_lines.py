@@ -1,9 +1,11 @@
 """How the lines of an uploaded CSV are read before pandas reads the file.
 
-pandas' C parser misreads a CR that ends a line on its own, so csv_identifiers reads
-line ends first, as the csv module reads them, at about the cost of a copy of the file
-whatever the file holds.
+pandas' C parser misreads a CR that ends a line on its own, and its cost on a file
+grows with every cell of the header and of the first row. So csv_identifiers reads the
+line ends, the header and the first row first, as the csv module reads them; each
+helper here costs about a copy of the file, whatever the file holds.
 """
+import csv
 import re
 
 BOM = b"\xef\xbb\xbf"
@@ -34,3 +36,53 @@ def lone_crs_as_lf(raw: bytes) -> bytes:
 def _line_ends_as_lf(match) -> bytes:
     run = match.group("lead") or match.group("run") or b""
     return (match.group("cell") or b"") + run.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+# From the start of a record, the lines csv_identifiers' row count skips: spaces and tabs
+# only. After lone_crs_as_lf a CR outside a quoted cell ends a CRLF, so such a run of
+# lines is the run of these characters up to its last LF, or to the end of the file. (A
+# character class, not a repeated group: the re module keeps state for each repetition
+# of a group, a gigabyte for 5M lines.)
+_BLANKS = re.compile(r"[ \t\r\n]*")
+
+
+def leading_records(raw: bytes, count: int) -> list:
+    """[(record, line)] for the first `count` records of `raw` as lone_crs_as_lf leaves
+    it, read and skipped as csv_identifiers' row count reads and skips them, with the
+    file line each ends on: without reading past them, so a file of millions of blank
+    lines costs what pandas' own skip does. Each run of skipped lines is passed at C
+    speed; only a record's own lines reach the csv module."""
+    text = (raw[len(BOM):] if raw.startswith(BOM) else raw).decode("latin-1")
+    allow_cells_as_long_as(text)
+    out, pos, end = [], 0, 0
+
+    def lines_from(at):
+        nonlocal end
+        while at < len(text):
+            stop = text.find("\n", at)
+            end = len(text) if stop < 0 else stop + 1
+            yield text[at:end]
+            at = end
+    while len(out) < count:
+        blank = _BLANKS.match(text, pos).end()
+        if blank == len(text):
+            break
+        last = text.rfind("\n", pos, blank)
+        pos = last + 1 if last >= 0 else pos
+        try:
+            record = next(csv.reader(lines_from(pos)))
+        except (csv.Error, StopIteration):
+            break
+        pos = end
+        # the line ends before it, CRLF, CR or LF, counted as the row count counts them
+        ends = text.count("\n", 0, pos) + text.count("\r", 0, pos) - text.count("\r\n", 0, pos)
+        out.append((record, ends if text.endswith(("\n", "\r"), 0, pos) else ends + 1))
+    return out
+
+
+def allow_cells_as_long_as(text) -> None:
+    """Let the csv module read a cell as long as `text`: a header cell may be as long as
+    the file. Its limit is the process's, and only ever raised here, to the length of an
+    upload in hand (at most 5 MiB)."""
+    if csv.field_size_limit() < len(text):
+        csv.field_size_limit(len(text))
