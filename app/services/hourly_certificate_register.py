@@ -381,8 +381,8 @@ def valid_reason(reason: Optional[str]) -> str:
 def withdraw(db: Session, organisation_id: int, certificate_id: int, *,
              reason: Optional[str], actor: str, actor_user_id: Optional[int],
              now: str) -> dict:
-    """Withdraw an unretired certificate registered in error: delete its row and keep
-    the record of what it was, in one transaction."""
+    """Withdraw a certificate registered in error, unretired or retired for nothing:
+    delete its row and keep the record of what it was, in one transaction."""
     why = valid_reason(reason)
     c = own_certificate(db, organisation_id, certificate_id)
     held_for = c.retired_for_period_id

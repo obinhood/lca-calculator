@@ -5,7 +5,8 @@ every hourly write refuses what the report could not use.
 Reproduced on main (a0c23bb) through the API:
   * 'EnergyTagCo '/'GC-0001', 'energytagco'/'GC-0001' and the reference with a space
     around it were each a second certificate (200), every copy matched: the CFE score and
-    the market-based figure moved with every spelling;
+    the market-based figure moved with every spelling, and so did an accent sent
+    decomposed (NFD), on this branch too until it composed identities;
   * a grid rate published again as 'gb' or ' GB' (same hour, source and version) was 200
     and replaced the rate in force for every tenant;
   * a deliverability pair declared twice was a 500, and again as 'fr'->'gb' a second row;
