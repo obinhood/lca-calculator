@@ -298,7 +298,7 @@ export default function App() {
             <Review settings={settings} version={version} onChanged={changed} access={access} />
           )}
           {page === "crosswalks" && (
-            <Crosswalks settings={settings} version={version} />
+            <Crosswalks settings={settings} version={version} access={access} />
           )}
           {page === "footprint" && (
             <Dashboard settings={settings} runId={runId} onSelectRun={selectRun} version={version}

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
-import { Access, accessFrom, api, OwnCrosswalk, RegisterCrosswalkResult, Settings } from "../api";
+import { Access, api, OwnCrosswalk, readOnly, RegisterCrosswalkResult, Settings } from "../api";
 import CrosswalkRegister, { FROM_SCHEME } from "./CrosswalkRegister";
 import CrosswalkTable, { Actor, Retirement, When } from "./CrosswalkTable";
 import RefusalNotice, { ReadOnlyNote } from "./RefusalNotice";
@@ -22,31 +22,28 @@ export function answering(tables: OwnCrosswalk[]): Map<string, OwnCrosswalk | nu
 // mapped to UNSPSC, CPC, NAICS and the rest. Versions are add-only: this page registers
 // them, adds rows and retires them, and never offers an edit or a delete.
 //
-// Write controls are shown only when GET /me says the credential may write. Should a
-// write be refused 403 anyway, the page turns read-only then; a 401 is App's, and signs
-// out.
-export default function Crosswalks({ settings, version }:
-    { settings: Settings; version: number }) {
+// Write controls are shown only when GET /me said the credential may write: App asks it
+// once per credential and passes the answer down, so this page and the top bar's
+// 'Read-only' badge cannot disagree. `null` (not answered yet, or /me failed) is not a
+// yes: no write control, and no claim either way. Should a write be refused 403 anyway,
+// the page turns read-only then; a 401 is App's, and signs out.
+export default function Crosswalks({ settings, version, access }:
+    { settings: Settings; version: number; access: Access | null }) {
   const [tables, setTables] = useState<OwnCrosswalk[] | null>(null);
   const [err, setErr] = useState<any>(null);
-  const [access, setAccess] = useState<Access | null>(null);   // null: still asking
+  const [refused, setRefused] = useState<string | null>(null);   // a 403's reason
   const [open, setOpen] = useState<{ id: number; flash?: string } | null>(null);
   const [reload, setReload] = useState(0);
-
-  useEffect(() => {
-    setAccess(null);
-    // Not known: show the controls and let the API's write gate decide.
-    api.me(settings).then((me) => setAccess(accessFrom(me)))
-      .catch(() => setAccess({ mayWrite: true }));
-  }, [settings.apiKey, settings.baseUrl]);
 
   useEffect(() => {
     setErr(null);
     api.allOwnCrosswalks(settings).then(setTables).catch((e) => setErr(e));
   }, [settings.apiKey, settings.baseUrl, version, reload]);
 
-  const readOnly = (why: string) => setAccess({ mayWrite: false, why });
-  const canWrite = access?.mayWrite === true;
+  const shown: Access | null = refused && access ? { ...access, mayWrite: false, why: refused }
+    : access;
+  const ro = readOnly(shown);
+  const canWrite = shown?.mayWrite === true;
 
   const registered = (t: RegisterCrosswalkResult) => {
     setReload((r) => r + 1);
@@ -58,9 +55,12 @@ export default function Crosswalks({ settings, version }:
         `mapping, register a new version.` });
   };
 
-  const readOnlyNotice = access && !access.mayWrite && (
-    <ReadOnlyNote access={access} cannot={"You can view these tables, but registering, " +
+  const readOnlyNotice = ro ? (
+    <ReadOnlyNote access={ro} cannot={"You can view these tables, but registering, " +
       "adding rows and retiring need a credential with write access."} />
+  ) : shown === null && (
+    <p className="muted">Registering, adding rows and retiring are offered once the server
+      has said this credential may write.</p>
   );
 
   if (open) {
@@ -69,7 +69,7 @@ export default function Crosswalks({ settings, version }:
         {readOnlyNotice}
         <CrosswalkTable settings={settings} id={open.id} canWrite={canWrite} flash={open.flash}
                         onBack={() => { setOpen(null); setReload((r) => r + 1); }}
-                        onReadOnly={readOnly} />
+                        onReadOnly={setRefused} />
       </>
     );
   }
@@ -159,7 +159,7 @@ export default function Crosswalks({ settings, version }:
 
       {canWrite && (
         <CrosswalkRegister settings={settings} onRegistered={registered}
-                           onReadOnly={readOnly} />
+                           onReadOnly={setRefused} />
       )}
     </>
   );

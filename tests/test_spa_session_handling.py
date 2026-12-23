@@ -202,3 +202,11 @@ def test_a_new_key_is_a_new_session():
     update = flat(definition(source("App.tsx"), "update"))
     assert re.search(r"if \(s\.apiKey && s\.apiKey !== liveCred\.current\.apiKey\) "
                      r"\{ setNotice\(null\); setPage\(\"home\"\); \}", update), update
+
+
+def test_crosswalks_uses_apps_access_and_unknown_is_not_a_yes():
+    xw = source("components/Crosswalks.tsx")
+    assert "api.me(" not in xw and "mayWrite: true" not in xw
+    assert re.search(r"const canWrite = shown\?\.mayWrite === true;", xw), xw
+    assert re.search(r"<Crosswalks settings=\{settings\} version=\{version\} access=\{access\} />",
+                     source("App.tsx"))
