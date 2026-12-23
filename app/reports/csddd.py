@@ -29,7 +29,8 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import EmissionsTarget
-from ..services.sbti import SBTI_MIN_ANNUAL_RATE
+from ..services.sbti import SBTI_MIN_ANNUAL_RATE, implied_annual_rate
+from ..services.sbti_criteria import clears_rate_floor
 from .issb_s2 import issb_s2_report
 from .sbti import sbti_report
 
@@ -91,30 +92,49 @@ def csddd_report(db: Session, organisation_id: int, run_id: Optional[int] = None
         found = "target" in sb
         aa = sb.get("ambition_assessment") or {}
 
-        # Art 22 requires alignment with 1.5°C SPECIFICALLY. SBTi's meets_minimum is
-        # ambition-RELATIVE — a WB2C target clears its own 2.5%/yr floor — so it does NOT prove
-        # 1.5°C alignment. Gate on the ACTUAL 1.5°C criterion: a near-term target's implied
-        # linear rate must clear the 1.5°C floor (4.2%/yr) regardless of the declared ambition
-        # label; a net-zero/long-term target (>=90% absolute) is 1.5°C-aligned by SBTi.
+        # Art 22 requires alignment with 1.5°C SPECIFICALLY, and that is a question about the
+        # target's OWN figures. SBTi's meets_minimum is not it: it is the verdict over every
+        # SBTi criterion, base year, timeframe from submission and the base run's Scope 3
+        # coverage included, and it is None where one of those cannot be read. Read as a
+        # bool, that None became "not aligned", and a Scope 3 coverage failure became a
+        # 1.5°C failure. So: a near-term target's implied linear rate must clear the 1.5°C
+        # floor (4.2%/yr) whatever its declared label or scopes; a long-term or net-zero
+        # target must meet SBTi's depth (~90% absolute) and target-year (no later than 2050,
+        # NZ C17) criteria, both read from its own percentage and year. Three-valued: an
+        # undetermined criterion is not readiness, and not a "no" either.
         ttype = aa.get("target_type")
         if ttype in ("long_term", "net_zero"):
-            meets_1p5c = bool(aa.get("meets_minimum"))
-        else:
-            _rate = aa.get("implied_annual_linear_rate")
-            meets_1p5c = (_rate is not None
-                          and _rate + 1e-9 >= SBTI_MIN_ANNUAL_RATE["1.5C"])
-        meets_1p5c = bool(found and meets_1p5c)
+            _by_id = {c.get("id"): c for c in aa.get("criteria") or []}
+            _met = [(_by_id.get(k) or {}).get("met")
+                    for k in ("ambition", "long_term_target_year")]
+            meets_1p5c = (False if any(m is False for m in _met)
+                          else None if any(m is None for m in _met) else True)
+        elif found:
+            # The UNROUNDED rate, through the comparison SBTi's own criteria make. The
+            # published implied_annual_linear_rate is rounded to 4 dp: 20.99% over
+            # 2025-2030 (4.198%/yr) read as 4.2% and cleared the floor here while SBTi's
+            # ambition criterion failed the same target.
+            _t = sb["target"]
+            meets_1p5c = clears_rate_floor(
+                implied_annual_rate(_t["target_reduction_pct"], _t["base_year"],
+                                    _t["target_year"]), SBTI_MIN_ANNUAL_RATE["1.5C"])
+        # A target that was not read was not judged: unknown, never "not aligned". A
+        # missing id and another tenant's answer alike (SBTi's own not-found reason).
+        meets_1p5c = meets_1p5c if found else None
 
         # Target-INPUT readiness = the target is sound (found) AND 1.5°C-aligned. It must NOT
         # depend on whether a supplementary TRAJECTORY can be placed against a particular
         # current run — those blockers (year < base year, GWP mismatch vs the base run, a
         # base-year recalculation) are surfaced for transparency but do not drag readiness.
-        target_ready = meets_1p5c
+        target_ready = meets_1p5c is True
         _sb_blockers = list(sb.get("blockers", []))
         targets.update({
             "present": found,
             "ready": target_ready,
             "meets_1p5c_minimum": meets_1p5c,
+            "meets_1p5c_reason": (None if found else
+                                  "no target was read, so its alignment is not known: "
+                                  + "; ".join(sb.get("blockers") or ["not found"])),
             "blockers": _sb_blockers,
             # When the target resolved, SBTi's blockers do NOT affect target-input
             # readiness, which is the target's OWN declared ambition (meets_1p5c reads

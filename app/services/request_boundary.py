@@ -60,6 +60,7 @@ from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Match, Mount
 
 from .crosswalk_chain import named_text, unstorable, unstorable_problem
 
@@ -445,3 +446,32 @@ def boundary_route(*, raw_body: Callable, form_body: Callable, refuses_own_body:
             return checked_raw
 
     return BoundaryRoute
+
+
+# --- the SPA mount -------------------------------------------------------------------------
+
+class SpaMount(Mount):
+    """The built frontend's catch-all at "/", answering only what is the SPA's to answer.
+
+    Mounted plainly, StaticFiles took every request no API route matched in full: a method
+    an API path does not offer was its 405 with no Allow header (RFC 9110 section 15.5.6
+    requires one), on /3 without the methods PACT's NotImplemented names; and a GET on a
+    POST-only path (/3/events) was its 404, as if nothing were there. Only the image, which
+    builds the frontend, met it: the suite and dev run without one. It now takes GET and
+    HEAD only, on no path an API route serves, and the router's own 405 answers the rest."""
+
+    def matches(self, scope):
+        if scope["type"] == "http" and (scope["method"] not in ("GET", "HEAD")
+                                        or self._served_by_the_api(scope)):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+    def _served_by_the_api(self, scope) -> bool:
+        """A route ahead of this mount matches the path, for another method: a route
+        matching it in full has answered before the router asks this mount."""
+        for route in scope["app"].router.routes:
+            if route is self:
+                return False
+            if route.matches(scope)[0] is not Match.NONE:
+                return True
+        return False

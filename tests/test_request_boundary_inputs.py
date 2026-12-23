@@ -369,3 +369,44 @@ def test_nul_in_an_uploads_file_name_is_refused_and_nothing_is_stored(env):
     # of the sample (8 lines: a header and 7 activities).
     ok = _upload(env, "/activities/upload_csv", b"ok.csv")
     assert ok.status_code == 200 and ok.json()["records_ingested"] == 7, ok.text[:300]
+
+
+# --- the built frontend's mount ------------------------------------------------------------
+
+def test_with_the_frontend_built_the_api_still_answers_its_own_methods(tmp_path):
+    """The image builds the frontend, and the suite runs without it. Mounted as the app
+    mounts it, a method an API path does not offer is the router's 405 naming the methods
+    it does, a GET on a POST-only path is no 404, and the SPA is still served at /. CONTROL,
+    the cause varied: StaticFiles mounted plainly answers the same requests itself."""
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.testclient import TestClient
+    from starlette.routing import Mount
+
+    from app.services.request_boundary import SpaMount
+    (tmp_path / "index.html").write_text("<!doctype html><title>the spa</title>")
+    asked = (("DELETE", "/healthz"), ("POST", "/3/footprints"), ("GET", "/3/events"))
+    said, routes = {}, main_mod.app.router.routes
+    built = [r for r in routes if getattr(r, "name", None) == "frontend"]   # a build present
+    for r in built:
+        routes.remove(r)
+    try:
+        for kind in (SpaMount, Mount):
+            mount = kind("/", app=StaticFiles(directory=tmp_path, html=True), name="frontend")
+            routes.append(mount)
+            try:
+                client = TestClient(main_mod.app)
+                said[kind] = {(m, p): client.request(m, p) for m, p in asked}
+                index = client.get("/")
+            finally:
+                routes.remove(mount)
+            assert index.status_code == 200 and "the spa" in index.text, (kind, index.text)
+    finally:
+        routes.extend(built)
+    allow = {k: (r.status_code, set((r.headers.get("allow") or "").split(", ")) - {""})
+             for k, r in said[SpaMount].items()}
+    assert allow[("DELETE", "/healthz")][0] == 405 and "GET" in allow[("DELETE", "/healthz")][1]
+    assert allow[("POST", "/3/footprints")][0] == 405 and "GET" in allow[("POST", "/3/footprints")][1]
+    assert allow[("GET", "/3/events")] == (405, {"POST"}), allow
+    assert {k: (r.status_code, r.headers.get("allow")) for k, r in said[Mount].items()} == {
+        ("DELETE", "/healthz"): (405, None), ("POST", "/3/footprints"): (405, None),
+        ("GET", "/3/events"): (404, None)}

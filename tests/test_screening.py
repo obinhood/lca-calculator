@@ -205,6 +205,23 @@ def test_all_declared_signatures_are_distinct_enough_to_be_diagnostic():
         assert (b - a) > a * 0.02 * 2, (a, b)
 
 
+# Each unit's published size in its quantity's base unit: joules, cubic metres, grams.
+_SIZE = {"kJ": 1e3, "MJ": 1e6, "GJ": 1e9, "kWh": 3.6e6, "MWh": 3.6e9, "GWh": 3.6e12,
+         "therm": 1.055056e8, "MMBtu": 1.055056e9, "m3": 1.0, "ft3": 0.0283168,
+         "L": 1e-3, "litre": 1e-3, "US gallon": 0.00378541, "g": 1.0, "kg": 1e3,
+         "tonne": 1e6}
+
+
+def test_every_signature_label_names_units_its_constant_converts():
+    """A finding cites the label as the likely mix-up, so it must be one: 3600 was
+    labelled kWh<->GJ, and a GJ is 277.8 kWh. Each pair is checked against the units'
+    sizes, never against the table itself."""
+    for const, label in UNIT_SIGNATURES.items():
+        for pair in label.split(" (")[0].split(", "):
+            big, small = sorted((_SIZE[u] for u in pair.split("<->")), reverse=True)
+            assert big / small == pytest.approx(const, rel=0.02), (const, pair)
+
+
 def test_no_signature_constant_sits_in_the_ordinary_operational_range():
     """REGRESSION, and the important one. A first cut included 1.10231
     (tonne<->US short ton), so a perfectly ordinary month-on-month move from 1,000
@@ -386,6 +403,13 @@ def test_accumulated_total_counts_open_and_accepted_but_not_corrected(db):
     dispose(db, org.id, rows[0].id, status="corrected",
             reason_code="corrected_at_source",
             note="Duplicate invoice removed from the source ledger and re-uploaded.")
+    # Marked corrected while the data is still the data the screen found it in, it is
+    # counted as uncorrected (tests/test_screening_costs.py). Once the copy is gone it is
+    # not, before any re-screen.
+    still = summary(db, org.id)["misstatement_ledger"]
+    assert still["accumulated_uncorrected_effect_kg"] == pytest.approx(before)
+    db.delete(db.get(ActivityRecord, json.loads(rows[0].related_activity_ids)[1]))
+    db.commit()
     after_corrected = summary(db, org.id)["misstatement_ledger"]
     assert after_corrected["accumulated_uncorrected_effect_kg"] < before
 
