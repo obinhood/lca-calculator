@@ -3867,6 +3867,13 @@ async def pact_events(request: Request, db: Session = Depends(get_db)):
     * Authentication is the PACT bearer token from `/auth/token`. Anything invalid —
       credentials, media type, JSON, envelope, event data — is a 4xx with the spec's
       Error object `{code, message}`.
+    * A `RequestCreatedEvent`'s filters are checked as section 5.8.1 types them before
+      anything is queued: `productId`, `companyId`, `geography` and `classification` are
+      arrays of strings; `validOn`, `validAfter` and `validBefore` date-times in ISO 8601
+      extended format to the second (`2027-01-01T00:00:00Z`); `status` the string
+      `Active` or `Deprecated`, in any case — a non-empty array of those is accepted too,
+      and matches either. A filter that is absent or null filters nothing. Any other value
+      is answered `400` `BadRequest` naming the field, and nothing is queued.
     * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
       body is returned at all; a client that read the former `callback` description will
       find nothing, and must wait for the event instead.

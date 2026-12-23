@@ -240,8 +240,14 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
         return _tell_current(db, organisation_id, client.id, _answered_ids(prior),
                              source) or out
 
+    try:
+        # validate_event has refused a malformed filter already; this keeps the refusal
+        # (nothing written) true for whatever this is handed.
+        filters = request_filters(event.get("data") or {})
+    except ValueError as exc:
+        return _refuse("BadRequest", str(exc))
     page = list_footprints(db, organisation_id, limit=MAX_CALLBACK_FOOTPRINTS, offset=0,
-                           **request_filters(event.get("data") or {}))
+                           **filters)
     if page["total_matched"] > MAX_CALLBACK_FOOTPRINTS:
         return _refuse(
             "BadRequest",
