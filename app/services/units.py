@@ -47,6 +47,11 @@ def _build_registry() -> pint.UnitRegistry:
     ureg.define("passenger = [passenger]")
     ureg.define("pkm = passenger * kilometer = passenger_kilometer")
     ureg.define("tkm = metric_ton * kilometer = tonne_kilometer")
+    # Energy on a NET calorific-value basis (NET_CV_SUFFIX below): a dimension of its own,
+    # so "MWh_net_CV" and "GJ_net_CV" convert to "kWh_net_CV" by their prefixes, and never
+    # to a plain (gross) energy unit.
+    ureg.define("joule_net_CV = [energy_net_CV] = J_net_CV")
+    ureg.define("watt_hour_net_CV = 3600 * joule_net_CV = Wh_net_CV")
     return ureg
 
 
@@ -94,23 +99,32 @@ NET_CV_SUFFIX = "_net_CV"
 
 
 def _calorific_basis_gap(from_unit: str, to_unit: str) -> Optional[str]:
-    """Why two energy units on different calorific-value bases do not convert, or None."""
+    """Why two energy units on different calorific-value bases do not convert, or None.
+
+    The way out it gives for the quantity is a spelling on the other basis that convert()
+    takes to ``to_unit``, checked here: the quantity's own unit on that basis, or else the
+    target unit itself, with the plain unit to convert the quantity to first ("therm" has
+    no net-CV spelling). A '<unit>_net_CV' template held for kWh alone.
+    """
     units = [(u or "").strip() for u in (from_unit, to_unit)]
     net = [u.endswith(NET_CV_SUFFIX) for u in units]
     if net[0] == net[1]:
         return None
+    plain = [_normalise(u[:-len(NET_CV_SUFFIX)] if n else u) for u, n in zip(units, net)]
     try:
-        if not all(_UREG.Quantity(1.0, _normalise(u[:-len(NET_CV_SUFFIX)] if n else u))
-                   .check("[energy]") for u, n in zip(units, net)):
+        if not all(_UREG.Quantity(1.0, u).check("[energy]") for u in plain):
             return None
     except Exception:  # noqa: BLE001 - an unknown unit: the generic refusal says so
         return None
+    respelt = plain[0] + (NET_CV_SUFFIX if net[1] else "")
+    how = (f"record it in {respelt!r}" if are_compatible(respelt, units[1])
+           else f"record it, converted to {plain[1]}, in {units[1]!r}")
     return (f"cannot convert {from_unit!r} -> {to_unit!r}: one is on a NET calorific-value "
             f"basis ({NET_CV_SUFFIX}) and the other on a GROSS one (a plain energy unit, as "
             f"UK bills and the Government's gross-CV factors are). They differ by the fuel's "
             f"own gross:net ratio (about 10% for natural gas), which no unit conversion "
-            f"supplies: bind the fuel's factor on the quantity's basis, or record a net-CV "
-            f"quantity in '<unit>{NET_CV_SUFFIX}'")
+            f"supplies: bind the fuel's factor on the quantity's basis, or, if the quantity "
+            f"is in fact on a {'NET' if net[1] else 'GROSS'} basis, {how}")
 
 
 def convert(quantity: Optional[float], from_unit: str, to_unit: str) -> float:

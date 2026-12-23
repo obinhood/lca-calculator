@@ -10,6 +10,7 @@ The plain unit is the gross basis, which is what UK bills and DESNZ's own guidan
 A net-CV factor keeps its basis IN its unit ("kWh_net_CV"), which no plain energy unit
 converts to: such a line is excluded with a reason, never priced at the net figure.
 """
+import re
 import sys
 
 import pytest
@@ -78,18 +79,18 @@ def _factors(Session):
         s.close()
 
 
-def _gas_line_after_binding(env, factor_id, unit="kWh", category="Fuels"):
+def _gas_line_after_binding(env, factor_id, unit="kWh", category="Fuels", tag="gas bill"):
     """Upload a 10,000 <unit> gas bill, bind it to `factor_id` by hand, run under AR5
     (the set DESNZ publishes in), and return (the gas line's co2e or None, exclusions)."""
     client, Session, hdr = env
     csv = ("date,category,subcategory,description,quantity,unit,geo\n"
-           f"2024-03-01,{category},Gaseous fuels / Natural gas,gas bill,10000,{unit},GB\n")
+           f"2024-03-01,{category},Gaseous fuels / Natural gas,{tag},10000,{unit},GB\n")
     r = client.post("/activities/upload_csv", headers=hdr,
                     files={"file": ("gas.csv", csv.encode(), "text/csv")})
     assert r.status_code == 200, r.text
     s = Session()
     try:
-        gas_id = s.query(ActivityRecord).filter(ActivityRecord.description == "gas bill").one().id
+        gas_id = s.query(ActivityRecord).filter(ActivityRecord.description == tag).one().id
     finally:
         s.close()
     assert client.post(f"/mappings/{gas_id}/override", headers=hdr,
@@ -161,18 +162,73 @@ def test_every_cv_qualified_uom_is_mapped_by_its_basis(uom, unit):
     assert row.unit == unit
 
 
-@pytest.mark.parametrize("a, b", [("kWh", "kWh_net_CV"), ("kWh_net_CV", "kWh"),
-                                  ("MWh", "GJ_net_CV"), (" kwh ", "kWh_net_CV")])
-def test_a_refusal_between_calorific_bases_names_them_and_the_ways_out(a, b):
+# A refusal's way out for the quantity: the spelling to record it in, and the unit to
+# convert it to first when the quantity's own unit has no spelling on the other basis.
+_RESPELL = re.compile(r"record it(?:, converted to ([^,]+),)? in '([^']+)'")
+
+
+def _respelling(why):
+    """(the unit to convert the quantity to first, or '', the spelling to record it in)."""
+    found = _RESPELL.findall(why)
+    assert len(found) == 1, why
+    return found[0]
+
+
+def _exactly(x):
+    return pytest.approx(x, rel=1e-9)
+
+
+@pytest.mark.parametrize("a, b, one_a_in_b", [
+    ("kWh", "kWh_net_CV", _exactly(1.0)), ("kWh_net_CV", "kWh", _exactly(1.0)),
+    (" kwh ", "kWh_net_CV", _exactly(1.0)),
+    ("MWh", "kWh_net_CV", _exactly(1000.0)),        # 1 MWh = 1,000 kWh
+    ("MWh", "GJ_net_CV", _exactly(3.6)),            # 1 MWh = 3.6 GJ
+    ("GJ_net_CV", "kWh", _exactly(1e9 / 3.6e6)),    # 1 GJ = 277.78 kWh
+    # 1 therm = 29.3071 kWh, as DESNZ publishes it: to its fourth decimal place.
+    ("therm", "kWh_net_CV", pytest.approx(29.3071, abs=5e-5)),
+], ids=["kWh", "kWh_net_CV", "kwh", "MWh-kWh", "MWh-GJ", "GJ", "therm"])
+def test_a_refusal_between_calorific_bases_names_a_spelling_that_converts(a, b, one_a_in_b):
+    """The refusal names the two bases and the ways out, and the spelling it gives for the
+    quantity, followed as written, is one convert() takes to the factor's unit at the
+    quantity's own magnitude. '<unit>_net_CV' was a template that held for kWh alone."""
     with pytest.raises(UnitConversionError) as refused:
         convert(1.0, a, b)
     why = str(refused.value)
     assert "one is on a NET calorific-value basis (_net_CV) and the other on a GROSS one" in why
     assert "bind the fuel's factor on the quantity's basis" in why
-    assert "record a net-CV quantity in '<unit>_net_CV'" in why
+    basis = "NET" if b.endswith("_net_CV") else "GROSS"
+    assert f"if the quantity is in fact on a {basis} basis" in why
+    first, respelt = _respelling(why)
+    quantity = convert(1.0, a.strip(), first) if first else 1.0
+    assert are_compatible(respelt, b), why
+    assert convert(quantity, respelt, b) == one_a_in_b
 
 
-@pytest.mark.parametrize("a, b", [("tonne", "kWh_net_CV"), ("kWh_net_CV", "MWh_net_CV"),
+def test_net_cv_quantities_convert_between_net_units_and_never_to_a_gross_one():
+    assert are_compatible("MWh_net_CV", "kWh_net_CV")
+    assert are_compatible("GJ_net_CV", "kWh_net_CV")
+    assert convert(1.0, "MWh_net_CV", "kWh_net_CV") == pytest.approx(1000.0)
+    assert convert(1.0, "GJ_net_CV", "kWh_net_CV") == pytest.approx(1e9 / 3.6e6)
+    assert not are_compatible("MWh_net_CV", "kWh") and not are_compatible("MWh", "kWh_net_CV")
+
+
+def test_the_basis_remedy_followed_as_written_prices_the_line(env):
+    """A 10,000 MWh gas line bound by hand to the net-CV row is excluded, and the reason
+    names how to record a net quantity in MWh. Recorded so, the same line is priced."""
+    _, by_unit = _factors(env[1])
+    co2e, exclusions = _gas_line_after_binding(env, by_unit["kWh_net_CV"], unit="MWh",
+                                               tag="as billed")
+    assert co2e is None
+    (why,) = [str(x) for x in exclusions if "calorific" in str(x)]
+    first, respelt = _respelling(why)
+    assert (first, respelt) == ("", "MWh_net_CV")
+    co2e, _ = _gas_line_after_binding(env, by_unit["kWh_net_CV"], unit=respelt,
+                                      tag="recorded as the refusal says")
+    # 10,000 MWh (net CV) = 10,000,000 kWh (net CV) x 0.20265 kg/kWh = 2,026,500 kg.
+    assert co2e == pytest.approx(10000 * 1000 * 0.20265)
+
+
+@pytest.mark.parametrize("a, b", [("tonne", "kWh_net_CV"), ("kWh_net_CV", "kg"),
                                   ("kWh", "kg")])
 def test_a_refusal_that_is_not_about_the_basis_is_not_called_one(a, b):
     with pytest.raises(UnitConversionError) as refused:
