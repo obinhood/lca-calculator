@@ -1066,7 +1066,8 @@ def upload_activities(file: UploadFile = File(...),
     breaks them is never stored without its window: the file is refused (400), nothing
     in it is stored, and `error.context.refusals` names each such row and why.
 
-    The same file uploaded twice is refused (409). Rows uploaded before windows were
+    The same file uploaded twice is refused (409), also when the two are in flight at
+    once: one stores the file and the other is refused. Rows uploaded before windows were
     read were stored without theirs; declare one with POST /activities/coverage_window,
     which takes `activity_ids` to give each row its own.
 
@@ -1074,6 +1075,7 @@ def upload_activities(file: UploadFile = File(...),
     the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
     exactly as POST /activities/coverage_window would.
     """
+    from .database import lock_organisation
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
@@ -1093,11 +1095,16 @@ def upload_activities(file: UploadFile = File(...),
     # Idempotency: an identical file already ingested for this org would silently
     # double-count every activity in it on a retry/double-click.
     upload_hash = hashlib.sha256(content).hexdigest()
-    if db.query(ActivityRecord).filter(
-            ActivityRecord.organisation_id == org.id,
-            ActivityRecord.upload_hash == upload_hash).first():
-        raise HTTPException(status_code=409,
-                            detail="this exact file was already uploaded for this organisation")
+
+    def _refuse_if_already_uploaded():
+        if db.query(ActivityRecord).filter(
+                ActivityRecord.organisation_id == org.id,
+                ActivityRecord.upload_hash == upload_hash).first():
+            db.rollback()
+            raise HTTPException(status_code=409,
+                                detail="this exact file was already uploaded for this organisation")
+
+    _refuse_if_already_uploaded()      # a plain retry is refused before any row is built
 
     recs = []
     who, now = actor_fields(principal), _utcnow_iso()
@@ -1122,6 +1129,13 @@ def upload_activities(file: UploadFile = File(...),
         ))
         if recs[-1].coverage_start and recs[-1].coverage_end:
             stamp_declaration(recs[-1], "coverage_window", who, now)
+    # The check and the insert are one step only under the organisation's lock. A
+    # double-click or a client retry has two identical uploads in flight at once, and
+    # each passed the check before either committed: the file was stored twice, on two
+    # workers and, once this handler left the event loop, on one. The second to take the
+    # lock waits for the first to commit, then finds its rows.
+    lock_organisation(db, org.id)
+    _refuse_if_already_uploaded()
     db.add_all(recs); db.commit()
 
     # Mapping policy (Gap 6): exact matches bind automatically; coarser matches
