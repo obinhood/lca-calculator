@@ -32,6 +32,8 @@ import re
 from decimal import Decimal
 from typing import Optional
 
+from .pact_validity import is_date_time
+
 _DECIMAL_RE = re.compile(r"^-?(?:\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 # Section 4.7.2: every CarbonFootprint property typed `decimal`.
@@ -100,15 +102,6 @@ def _nonempty_str_list(v) -> bool:
         isinstance(x, str) and x.strip() for x in v)
 
 
-def _iso_datetime(v) -> bool:
-    """A permissive ISO-8601 instant check — enough to reject prose, not a parser."""
-    if not isinstance(v, str) or len(v) < 10:
-        return False
-    head = v[:10]
-    return (head[4:5] == "-" and head[7:8] == "-"
-            and head.replace("-", "").isdigit())
-
-
 def decimal_text(value) -> Optional[str]:
     """A JSON number as the decimal string it is: the shortest digits that read back as the
     same double (`repr`), written out without an exponent. None for what is no finite
@@ -151,7 +144,8 @@ def _enum(values):
 
 
 _STR = (lambda v: isinstance(v, str)), "a string"
-_DATE_TIME = _iso_datetime, "a date-time, such as 2027-01-01T00:00:00Z"
+# A real date, at a real time of day, by the rule /3's date filters read it by.
+_DATE_TIME = is_date_time, "a date-time, such as 2027-01-01T00:00:00Z"
 _BOOL = (lambda v: isinstance(v, bool)), "true or false"
 _OBJECT = (lambda v: isinstance(v, dict)), "an object"
 _STRINGS = ((lambda v: isinstance(v, list) and all(isinstance(x, str) and x.strip()

@@ -38,8 +38,9 @@ import re
 from typing import Optional
 
 from .pact_schema import (  # noqa: F401  (parse_decimal: imported from here too)
-    _is_decimal_string, _iso_datetime, _nonempty_str_list, check_quantities, check_types,
+    _is_decimal_string, _nonempty_str_list, check_quantities, check_types,
     parse_decimal)
+from .pact_validity import is_date_time, undetermined_bound_warnings
 
 PACT_SPEC_MAJOR = 3
 SUPPORTED_SPEC_VERSIONS = ("3.0.0", "3.0.1", "3.0.2", "3.0.3")
@@ -204,7 +205,7 @@ def validate(doc: dict, *, direction: str = "received") -> dict:
     if doc.get("status") is not None and doc.get("status") not in PF_STATUSES:
         errors.append({"field": "status", "severity": "error",
                        "message": f"status must be one of {list(PF_STATUSES)}"})
-    if doc.get("created") is not None and not _iso_datetime(doc.get("created")):
+    if doc.get("created") is not None and not is_date_time(doc.get("created")):
         errors.append({"field": "created", "severity": "error",
                        "message": "created must be an ISO-8601 date-time"})
 
@@ -302,11 +303,11 @@ def validate(doc: dict, *, direction: str = "received") -> dict:
                            "caps what may be excluded from a conforming PCF"})
 
         for f in ("referencePeriodStart", "referencePeriodEnd"):
-            if cf.get(f) is not None and not _iso_datetime(cf.get(f)):
+            if cf.get(f) is not None and not is_date_time(cf.get(f)):
                 errors.append({"field": f"pcf.{f}", "severity": "error",
                                "message": f"{f} must be an ISO-8601 date-time"})
         s, e = cf.get("referencePeriodStart"), cf.get("referencePeriodEnd")
-        if _iso_datetime(s) and _iso_datetime(e) and e <= s:
+        if is_date_time(s) and is_date_time(e) and e <= s:
             errors.append({"field": "pcf.referencePeriodEnd", "severity": "error",
                            "message": "referencePeriodEnd must be after "
                                       "referencePeriodStart"})
@@ -333,6 +334,8 @@ def validate(doc: dict, *, direction: str = "received") -> dict:
 
         geography_level = _validate_geography(cf, errors)
         _validate_dqi(cf, errors, warnings)
+        if direction == "published":     # only a published footprint is served on /3
+            warnings.extend(undetermined_bound_warnings(doc))
 
     return {
         "valid": not errors,
