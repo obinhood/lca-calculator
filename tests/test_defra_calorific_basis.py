@@ -78,12 +78,12 @@ def _factors(Session):
         s.close()
 
 
-def _gas_line_after_binding(env, factor_id, unit="kWh"):
+def _gas_line_after_binding(env, factor_id, unit="kWh", category="Fuels"):
     """Upload a 10,000 <unit> gas bill, bind it to `factor_id` by hand, run under AR5
     (the set DESNZ publishes in), and return (the gas line's co2e or None, exclusions)."""
     client, Session, hdr = env
     csv = ("date,category,subcategory,description,quantity,unit,geo\n"
-           f"2024-03-01,Fuels,Gaseous fuels / Natural gas,gas bill,10000,{unit},GB\n")
+           f"2024-03-01,{category},Gaseous fuels / Natural gas,gas bill,10000,{unit},GB\n")
     r = client.post("/activities/upload_csv", headers=hdr,
                     files={"file": ("gas.csv", csv.encode(), "text/csv")})
     assert r.status_code == 200, r.text
@@ -178,3 +178,52 @@ def test_a_refusal_that_is_not_about_the_basis_is_not_called_one(a, b):
     with pytest.raises(UnitConversionError) as refused:
         convert(1.0, a, b)
     assert "calorific" not in str(refused.value)
+
+
+# --- the energy figure beside a net-CV line ------------------------------------------------
+
+def _energy_after_binding(env, factor_unit, unit, category):
+    """One 10,000 <unit> gas line in <category>, bound by hand to the <factor_unit> row and
+    run; then (its co2e, SECR's energy_use_kwh, the ESOS report)."""
+    client, Session, hdr = env
+    _, by_unit = _factors(Session)
+    co2e, exclusions = _gas_line_after_binding(env, by_unit[factor_unit], unit=unit,
+                                               category=category)
+    assert exclusions == []
+    secr = client.get("/reports/secr", headers=hdr)
+    esos = client.get("/reports/esos", headers=hdr)
+    assert secr.status_code == 200 and esos.status_code == 200, (secr.text, esos.text)
+    return co2e, secr.json()["energy_use_kwh"], esos.json()
+
+
+@pytest.mark.parametrize("category, why", [
+    ("gas", "NET calorific-value basis"),                     # the reason it has no kWh here
+    ("Fuels", "energy-denominated activities outside the reported carriers (fuels)")])
+def test_a_priced_net_cv_line_is_never_certified_into_the_gross_energy_figure(env, category,
+                                                                             why):
+    """SECR and ESOS state energy on the GROSS basis, the plain kWh of UK bills. A line
+    recorded in kWh_net_CV and priced with the net factor cannot be added to that without
+    the fuel's gross:net ratio, which nothing here holds: it was dropped from the kWh total
+    while the figure still said complete (as a reported carrier, 'gas', with a note; as an
+    unreported one, 'Fuels', with no word at all, since no list knew the unit for energy)."""
+    co2e, energy, esos = _energy_after_binding(env, "kWh_net_CV", "kWh_net_CV", category)
+    # Priced: 10,000 kWh (net CV) x 0.20265 kg/kWh = 2,026.5 kg, inside Scope 1.
+    assert co2e == pytest.approx(10000 * 0.20265)
+    # Its energy is in no carrier of the kWh total, so the total is not the whole: refused.
+    assert energy["total_kwh"] == 0.0
+    assert energy["complete"] is False, energy
+    stored = category.lower()       # the upload stores a category lowercased
+    assert energy.get("carriers_omitted") == {stored: 1}, energy
+    assert any(why in n for n in energy["notes"]), energy["notes"]
+    assert esos["report_ready"] is False and esos["carriers_omitted"] == [stored], esos
+
+
+def test_a_gross_line_of_a_reported_carrier_is_counted_and_certified(env):
+    """The control, varying only the line's basis: 10,000 kWh of gas on the gross row is
+    10,000 kWh of energy use, and nothing is left out."""
+    co2e, energy, esos = _energy_after_binding(env, "kWh", "kWh", "gas")
+    # 10,000 kWh x 0.18293 kg/kWh (gross CV) = 1,829.3 kg.
+    assert co2e == pytest.approx(10000 * 0.18293)
+    assert energy["gas"] == pytest.approx(10000.0) and energy["total_kwh"] == pytest.approx(10000.0)
+    assert energy["complete"] is True and "carriers_omitted" not in energy, energy
+    assert esos["report_ready"] is True and esos["carriers_omitted"] == [], esos
