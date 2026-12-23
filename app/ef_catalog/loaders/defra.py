@@ -58,8 +58,10 @@ scopes and never netted into them. That row is a figure OF its fuel, so it becom
 Text and UOM) that prices burning it: a Scope 1 row, or a tank-to-wheel row. It never
 lands on an upstream row (WTT, T&D, materials): their figures stop before the burn. And it
 is never loaded as a factor of its own, which a line could be bound to and priced INSIDE
-the scopes. An outside-of-scopes row matching no such in-scope row is not loaded at all;
-its fuel's rows then carry no biogenic figure and leave a run's pool NOT DETERMINED.
+the scopes. An outside-of-scopes figure that matches no such in-scope row, or that
+differs from another one's for the same fuel and unit, is returned as a row load_factors
+skips, with the reason, so the load summary names every figure it could not place. A fuel
+whose rows carry no biogenic figure leaves a run's pool NOT DETERMINED.
 """
 import csv
 import io
@@ -364,15 +366,25 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
             g["gases"].setdefault(kind, (value, _decimals(raw)))
 
     # The biogenic CO2 each 'Outside of scopes' row publishes, by fuel and unit. CO2 has a
-    # GWP of 1 in every set, so its kg CO2e IS the kg of biogenic CO2.
+    # GWP of 1 in every set, so its kg CO2e IS the kg of biogenic CO2. A figure that cannot
+    # be placed is returned as a skipped row with its reason, never dropped unseen.
     biogenic: Dict[tuple, float] = {}
+    published_by: Dict[tuple, tuple] = {}           # fuel -> the group its figure came from
+    unplaced: List[Tuple[tuple, float, str]] = []
     for key, g in groups.items():
         if not _outside_of_scopes(key[0], key[1]):
             continue
         co2_line = g["gases"].get("CO2")
         figure = g["total"] if g["total"] is not None else (co2_line[0] if co2_line else None)
-        if figure is not None:
-            biogenic.setdefault(_fuel_key(key), figure)
+        if figure is None:
+            continue
+        fuel = _fuel_key(key)
+        if fuel not in biogenic:
+            biogenic[fuel], published_by[fuel] = figure, key
+        elif figure != biogenic[fuel]:
+            unplaced.append((key, figure, f"another 'Outside of scopes' row of the same fuel "
+                                          f"and unit publishes {biogenic[fuel]}, which is used"))
+    placed = set()
 
     rows: List[FactorRow] = []
     for key, g in groups.items():
@@ -401,12 +413,14 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
                 gas_masses = _refrigerant_mass(g["total"], g["total_dp"], rgas) or {}
 
         boundary = _derive_boundary(r.get("Scope"), r.get("Level 1"), r.get("Level 2"))
+        burns = _burns_the_fuel(r.get("Scope"), boundary)
+        if burns and _fuel_key(key) in biogenic:
+            placed.add(_fuel_key(key))
         rows.append(FactorRow(
             category=category or "uncategorised", subcategory=subcategory,
             unit=unit, value=g["total"], geography=geography,
             year=year, gas_masses=gas_masses,
-            kg_co2_biogenic=(biogenic.get(_fuel_key(key))
-                             if _burns_the_fuel(r.get("Scope"), boundary) else None),
+            kg_co2_biogenic=biogenic.get(_fuel_key(key)) if burns else None,
             # The aggregate `value` remains the AR5-weighted published total, so a
             # row that could NOT be decomposed is still vintage-checked honestly.
             # Where masses were recovered, calc applies the requested set to them and
@@ -416,4 +430,19 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
             kg_ch4=(masses or {}).get("CH4"),
             kg_n2o=(masses or {}).get("N2O"),
             lca_boundary=boundary))
+
+    unplaced += [(published_by[fuel], figure, "no in-scope factor of the same fuel and unit "
+                                              "prices burning it, so no factor carries it")
+                 for fuel, figure in biogenic.items() if fuel not in placed]
+    for key, figure, why in unplaced:
+        r = groups[key]["row"]
+        subcategory = _slug(r.get("Level 2"), r.get("Level 3"), r.get("Level 4"),
+                            r.get("Column Text"))
+        unit = _norm_uom(r.get("UOM"))
+        rows.append(FactorRow(
+            category=_slug(r.get("Level 1")) or "Outside of scopes", subcategory=subcategory,
+            unit=unit, value=figure, geography=geography, year=year,
+            gwp_set=DEFRA_GWP_SET,
+            skip_reason=(f"'Outside of scopes' {subcategory or '-'} ({unit}): biogenic CO2 "
+                         f"{figure} kg per {unit} was not loaded: {why}")))
     return rows

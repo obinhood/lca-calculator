@@ -43,8 +43,20 @@ _BIOGENIC_FUEL = re.compile(
 # Boundaries that price a fuel's supply chain and stop before it is burned.
 UPSTREAM_ONLY_BOUNDARIES = frozenset({"well_to_tank", "wtt", "td_loss", "cradle_to_gate"})
 
-REMEDY = ("Load the factor's biogenic CO2 (the generic CSV column kg_co2_biogenic, or the "
-          "DESNZ 'Outside of scopes' row of the same fuel and unit) and recompute.")
+# What closes the gap, step by step. A load never rewrites a factor: the figure arrives
+# on a NEW version that supersedes the old one, and a line or item keeps the factor it was
+# bound to, so each must be moved onto the new factor before the pool can be stated. The
+# text is part of the reason the evidence pack hashes (section 1), so changing it changes
+# the content_hash of every run whose pool is not determined: bump PACK_VERSION with it.
+_LOAD_STEP = ("Load the factor's biogenic CO2 as a new version of it (the generic CSV column "
+              "kg_co2_biogenic, or the DESNZ 'Outside of scopes' row of the same fuel and "
+              "unit), which supersedes the old one")
+REMEDY = (f"{_LOAD_STEP}. A line keeps the factor it is bound to, so bind each line to the "
+          f"new factor (POST /mappings/{{activity_id}}/override?factor_id=<new factor id>), "
+          f"then recompute (POST /calculate/run).")
+LCA_REMEDY = (f"{_LOAD_STEP}. An item keeps the factor it was added with, so add the items "
+              f"to a new assessment on the new factor (POST /lca/assessments, then POST "
+              f"/lca/assessments/{{assessment_id}}/items?factor_id=<new factor id>).")
 
 
 def is_biogenic_fuel(factor) -> bool:
@@ -90,7 +102,7 @@ def pool_reason(reasons: List[str], noun: str = "line") -> str:
                                        if len(distinct) > 3 else "")
     return (f"not determined: the biogenic CO2 of {len(reasons)} {noun}(s) is unknown, so the "
             f"separately reported pool cannot be stated, and 0 would say none was released "
-            f"({shown}). {REMEDY}")
+            f"({shown}). {LCA_REMEDY if noun == 'item' else REMEDY}")
 
 
 def carry(payload: dict, key: str) -> dict:
