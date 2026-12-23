@@ -42,6 +42,13 @@ def _rec(live, hdr, kwh, year, gwp_set="AR6"):
                      start_date=f"{year}-01-01", end_date=f"{year}-12-31")["id"]
 
 
+def _residual_mix(live):
+    """GB's 2025 residual mix, published at 0.45 kg CO2e/kWh."""
+    live.add(ResidualMixRate(market="GB", year=2025, kg_co2e_per_kwh=0.45, gwp_set="AR6",
+                             status="published", gas_basis="co2e",
+                             publisher="AIB_RESIDUAL_MIX"))
+
+
 # --- CC-08: DESNZ's Level-1 names carry the scope DESNZ publishes them under ---------------
 
 def test_desnz_level1_names_carry_their_published_scope(live):
@@ -91,9 +98,7 @@ def test_electricity_under_another_name_takes_its_certificate(live):
 
 def test_grid_electricity_is_priced_at_the_residual_mix(live):
     """The verifier's case: 'grid' is in the resolver's own geo-sensitive list."""
-    live.add(ResidualMixRate(market="GB", year=2025, kg_co2e_per_kwh=0.45, gwp_set="AR6",
-                             status="published", gas_basis="co2e",
-                             publisher="AIB_RESIDUAL_MIX"))
+    _residual_mix(live)
     grid = live.factor("grid", 0.21)
     heat = live.factor("heat", 0.21)
     totals = {}
@@ -108,6 +113,26 @@ def test_grid_electricity_is_priced_at_the_residual_mix(live):
         pytest.approx((5000 * 0.21, 5000 * 0.45))
     # CONTROL, the cause varied: heat is not electricity, and keeps the location figure.
     assert totals["Heat"]["market_based"] == pytest.approx(5000 * 0.21)
+
+
+def test_power_and_grid_power_are_electricity_and_take_the_residual_mix(live):
+    """The second verifier's case: 'power', 'purchased_power' and 'grid power' were not
+    electricity, so the published residual mix never priced them, and nothing said so."""
+    _residual_mix(live)
+    got = {}
+    for cat in ("power", "purchased_power", "grid power", "heat grid"):
+        hdr, _ = live.org(f"{cat} org")
+        live.upload(hdr, f"2025-06-01,{cat},,{cat} line,5000,kWh,GB")
+        _bind(live, hdr, f"{cat} line", live.factor(cat, 0.21))
+        _declare(live, hdr, f"{cat} line", "2")      # the carrier is tested, not the scope
+        s2 = live.run(hdr)["scope2"]
+        got[cat] = (s2["market_based"], s2["declared_volume"]["blockers"])
+    # Uncovered electricity takes the residual mix: 5000 kWh x 0.45 = 2250, not x 0.21.
+    for cat in ("power", "purchased_power", "grid power"):
+        assert got[cat] == (pytest.approx(5000 * 0.45), []), (cat, got[cat])
+    # CONTROL, the cause varied: 'grid' beside another carrier's name is that carrier's
+    # network (a heat grid), so the line keeps the location figure and nothing blocks.
+    assert got["heat grid"] == (pytest.approx(5000 * 0.21), []), got["heat grid"]
 
 
 # --- CC-05: an instrument no recognised load could use is a blocker, not a silence -------
@@ -180,3 +205,73 @@ def test_an_instrument_left_unused_by_an_unidentified_carrier_blocks_the_market_
     assert s2["market_based"] == pytest.approx(10000 * 0.2)
     assert s2["declared_volume"]["blockers"] == []
     assert _coverage_check(live, hdr, body["run"]["id"])["pass"] is True
+
+
+def test_an_unidentified_carrier_beside_a_residual_mix_blocks_the_market_figure(live):
+    """No instrument is held, and GB publishes a residual mix for 2025: whether it prices
+    the line turns on a carrier nothing names, so the market figure is not known. Nothing
+    said so; the line repeated its location figure and readiness passed."""
+    _residual_mix(live)
+    energy = live.factor("purchased_energy", 0.21)
+    hdr, _ = live.org("Unidentified")
+    live.upload(hdr, "2025-06-01,purchased_energy,,energy bill,5000,kWh,GB",
+                # Heat and power both: the name says what was generated, not what was bought.
+                "2025-06-01,combined heat and power,,chp bill,5000,kWh,GB",
+                # A date nothing parses: no year, so a residual mix cannot be ruled out.
+                "not-a-date,purchased_energy,,undated bill,5000,kWh,GB",
+                # CONTROL, the cause varied: nothing is published for FR's 2025 grid, so
+                # electricity and heat alike would be priced at the grid average.
+                "2025-06-01,purchased_energy,,french bill,5000,kWh,FR")
+    bills = ("energy bill", "chp bill", "undated bill", "french bill")
+    ids = {d: live.row(d)["id"] for d in bills}
+    for d in bills:
+        _bind(live, hdr, d, energy)
+        _declare(live, hdr, d, "2")
+    body = live.run(hdr)
+    s2, first = body["scope2"], body["run"]["id"]
+    # Priced at the grid average, as before: 4 lines x 5000 kWh x 0.21.
+    assert s2["market_based"] == pytest.approx(4 * 5000 * 0.21)
+    blockers = s2["declared_volume"]["blockers"]
+    assert len(blockers) == 1, blockers
+    blocker = blockers[0]
+    named = sorted(ids[d] for d in ("energy bill", "chp bill", "undated bill"))
+    assert f"line(s) {named}" in blocker and "residual mix" in blocker, blocker
+    for d in ("energy bill", "chp bill", "undated bill"):
+        assert f"/mappings/{ids[d]}/override" in blocker, (d, blocker)
+    assert f"/mappings/{ids['french bill']}/override" not in blocker, blocker
+    assert "instrument(s)" not in blocker, blocker       # none is held
+    check = _coverage_check(live, hdr, first)
+    assert (check["pass"], check["detail"]) == (False, blocker), check
+    # The run's own frozen verdict: a run frozen before the check renders as it always did.
+    _as_frozen_before_the_carrier_check(live, first)
+    r = live.client.get("/results/summary", headers=hdr, params={"run_id": first})
+    assert r.json()["scope2"]["declared_volume"]["blockers"] == []
+    assert _coverage_check(live, hdr, first)["pass"] is True
+    # The printed remedy clears it: bound to electricity, two dated GB bills take the mix.
+    electricity = live.factor("electricity", 0.21)
+    for d in ("energy bill", "chp bill", "undated bill"):
+        _bind(live, hdr, d, electricity)
+    body = live.run(hdr)
+    # 2 x 5000 x 0.45 (GB 2025), and 5000 x 0.21 each for the undated and the French bill.
+    assert body["scope2"]["market_based"] == pytest.approx(2 * 5000 * 0.45 + 2 * 5000 * 0.21)
+    assert body["scope2"]["declared_volume"]["blockers"] == []
+
+
+def test_an_unidentified_carrier_beside_the_orgs_own_residual_rate_blocks_too(live):
+    """Where nothing is published, the residual mix a line would take as electricity may be
+    the organisation's own, declared as a residual_mix instrument."""
+    hdr, _ = live.org("Own residual")
+    live.upload(hdr, "2025-06-01,purchased_energy,,fr bill,5000,kWh,FR")
+    _bind(live, hdr, "fr bill", live.factor("purchased_energy", 0.21, geography="FR"))
+    _declare(live, hdr, "fr bill", "2")
+    # CONTROL, the cause varied: before the rate is declared, nothing could price it otherwise.
+    assert live.run(hdr)["scope2"]["declared_volume"]["blockers"] == []
+    live.post(hdr, "/market_instruments", instrument_type="residual_mix",
+              kg_co2e_per_kwh=0.5, market="FR")
+    s2 = live.run(hdr)["scope2"]
+    assert s2["market_based"] == pytest.approx(5000 * 0.21)     # the grid average, as before
+    blockers = s2["declared_volume"]["blockers"]
+    assert len(blockers) == 1, blockers
+    bill = live.row("fr bill")["id"]
+    assert f"line(s) [{bill}]" in blockers[0] and "residual mix" in blockers[0], blockers
+    assert "instrument(s)" not in blockers[0], blockers   # not a contractual claim

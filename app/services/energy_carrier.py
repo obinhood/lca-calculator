@@ -10,7 +10,8 @@ no residual mix priced them, and nothing said so.
 There is no energy-carrier column to declare (adding one is a migration), so the carrier
 is read from two places:
 
-* the activity's category, as the preparer wrote it; and
+* the activity's category, as the preparer wrote it ('power', 'grid power' and
+  'UK electricity' are electricity; `_says` gives the vocabulary); and
 * the bound factor's category and subcategory: the catalogue's identity for the figure
   that prices the line's location-based emissions. If a grid electricity factor prices
   the location figure, the line IS electricity for the market figure too. Reading the
@@ -19,8 +20,8 @@ is read from two places:
 
 A line neither name identifies has carrier None, which is not "not electricity". The
 market basis still prices it at the grid average, as before, but its lineage says the
-carrier is unknown, and an instrument that would have covered it is reported
-(services/instruments.py) rather than silently left over.
+carrier is unknown, and an instrument or a residual mix that would have priced it as
+electricity is reported (services/instruments.py) rather than silently left over.
 """
 import re
 from typing import Optional
@@ -28,7 +29,7 @@ from typing import Optional
 ELECTRICITY = "electricity"
 OTHER = "other"     # heat, steam, cooling or a fuel: electricity instruments do not apply
 
-_ELECTRIC = frozenset({"electricity", "electric"})
+_ELECTRIC = frozenset({"electricity", "electric", "electrical"})
 # The other Scope 2 carriers, and the fuels a preparer may have declared Scope 2.
 _NOT_ELECTRIC = frozenset({
     "heat", "heating", "steam", "cooling", "chilled",
@@ -41,17 +42,32 @@ def _words(text: Optional[str]) -> set:
     return set(re.findall(r"[a-z0-9]+", (text or "").lower()))
 
 
-def names_electricity(*names: Optional[str]) -> bool:
-    """True when a name says electricity: the word 'electricity' (or 'electric'), or the
-    whole name 'grid', a category the resolver already treats as grid energy."""
-    return any(w & _ELECTRIC or w == {"grid"} for w in map(_words, names))
+def _says(name: Optional[str]) -> Optional[str]:
+    """What one name says the carrier is.
+
+    'electricity', 'electric' and 'electrical' always mean electricity ('electric
+    heating' is electricity bought to heat with). 'power' means electricity unless the
+    name also names another carrier: 'combined heat and power' says what a plant made,
+    not what was bought, so it says nothing. 'grid' is a network word: alone, or with no
+    other carrier, it is the electricity grid; 'heat grid' is a heat network."""
+    w = _words(name)
+    if w & _ELECTRIC:
+        return ELECTRICITY
+    other = bool(w & _NOT_ELECTRIC)
+    if "power" in w:
+        return None if other else ELECTRICITY
+    if other:
+        return OTHER
+    return ELECTRICITY if "grid" in w else None
 
 
 def carrier(*names: Optional[str]) -> Optional[str]:
     """ELECTRICITY when any name says electricity; OTHER when none does and one names
-    heat, steam, cooling or a fuel; None when the names identify no carrier at all."""
-    if names_electricity(*names):
+    heat, steam, cooling or a fuel; None when the names identify no carrier at all.
+
+    An electricity name wins over another name's carrier: when a grid electricity factor
+    prices a line's location figure, the line is electricity for the market figure too."""
+    said = [_says(n) for n in names]
+    if ELECTRICITY in said:
         return ELECTRICITY
-    if any(_words(n) & _NOT_ELECTRIC for n in names):
-        return OTHER
-    return None
+    return OTHER if OTHER in said else None

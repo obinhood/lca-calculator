@@ -372,6 +372,7 @@ class _InstrumentPool:
         # instruments eligible for them (note_unidentified).
         self.unidentified = set()
         self.unidentified_eligible = set()
+        self.unidentified_residual = set()
         self.skipped_vintage = sorted({
             i.id for i in self.instruments
             if i.gwp_set and run_gwp_set and i.gwp_set != run_gwp_set})
@@ -402,18 +403,23 @@ class _InstrumentPool:
         return True
 
     def note_unidentified(self, activity_id: int, activity_date: Optional[str],
-                          activity_market: Optional[str]) -> None:
+                          activity_market: Optional[str], residual_mix: bool) -> None:
         """A Scope 2 line no name identifies as electricity (energy_carrier.carrier None).
 
         It is never offered to the pool, so an instrument that would have covered it was
         absent from the statement below: a certificate for the whole load, held against
         'UK electricity', surfaced nowhere and the market figure repeated the location
-        one (CC-05). Recorded by the same eligibility test allocation uses."""
+        one (CC-05). Recorded by the same eligibility test allocation uses. So is a
+        residual mix that would price it as electricity (`residual_mix`, the caller's
+        reference-table verdict, or the org's own residual_mix instrument): with no
+        instrument held, its market figure was the location one all the same."""
         self.unidentified.add(activity_id)
+        eligible = [i for i in self.instruments
+                    if self._applies(i, activity_date, activity_market)]
         self.unidentified_eligible.update(
-            i.id for i in self.instruments
-            if i.instrument_type != "residual_mix"
-            and self._applies(i, activity_date, activity_market))
+            i.id for i in eligible if i.instrument_type != "residual_mix")
+        if residual_mix or any(i.instrument_type == "residual_mix" for i in eligible):
+            self.unidentified_residual.add(activity_id)
 
     def coverage_statement(self) -> dict:
         """Declared contractual volume against the load it was offered.
@@ -486,6 +492,8 @@ class _InstrumentPool:
                 "activity_ids": sorted(self.unidentified),
                 "instruments_not_applied": sorted(
                     self.unidentified_eligible - self.applicable_ids),
+                # ...and those a residual mix would have priced, as electricity.
+                "residual_mix_not_applied": sorted(self.unidentified_residual),
             },
             "reason": (
                 "a contractual instrument declares no coverage_kwh, so the volume "
@@ -1155,7 +1163,12 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                         "scope 2 energy carrier not identified: neither the activity "
                         "category nor the bound factor names electricity, heat, steam, "
                         "cooling or a fuel, so no electricity instrument was applied")
-                    pool.note_unidentified(a.id, _eff_date, a.geo)
+                    # As electricity it would take the residual mix where one is published,
+                    # and where its market or year is unknown that cannot be ruled out.
+                    _adate = _parse_iso_date(_eff_date)
+                    _mk, _yr = market_key(a.geo), (_adate.year if _adate else None)
+                    pool.note_unidentified(a.id, _eff_date, a.geo, not (_mk and _yr) or (
+                        _residual_for(_mk, _yr).get("rate") is not None))
                 else:
                     market_detail["method_basis"] = "grid_average_fallback"
                     market_detail["fallback_reason"] = \
