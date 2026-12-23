@@ -192,13 +192,15 @@ def test_a_load_that_starts_while_another_is_unfinished_gets_what_it_would_after
     seen = f"while A was held, B {meanwhile} {waited_on}"
     # What made B answer as if it came later: on SQLite, its writer's BEGIN, whatever the
     # organisation; on PostgreSQL, its organisation's row lock, which another
-    # organisation's load does not wait for.
+    # organisation's load does not wait for. Either strength that makes one load wait for
+    # another: FOR UPDATE, which holds off the organisation's own inserts too, or FOR NO
+    # KEY UPDATE. A weaker one (FOR SHARE, FOR KEY SHARE) lets B through.
     if engine.dialect.name == "sqlite":
         assert (meanwhile, waited_on) == ("waited for A", ["BEGIN IMMEDIATE"]), seen
     elif second == "the same organisation":
         assert meanwhile == "waited for A" and waited_on and all(
-            q.startswith("SELECT ORGANISATIONS.ID ") and q.endswith(" FOR NO KEY UPDATE")
-            for q in waited_on), seen
+            q.startswith("SELECT ORGANISATIONS.ID ")
+            and q.endswith((" FOR UPDATE", " FOR NO KEY UPDATE")) for q in waited_on), seen
     else:
         assert meanwhile == "read the organisation", seen
     assert [answers["A"].status_code, answers["B"].status_code] == [200, 200], (
