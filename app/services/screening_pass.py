@@ -154,10 +154,13 @@ def freeze_fields(p: Optional[ScreeningPass], count: Optional[int],
 
 def _remedy(period_id: Optional[int]) -> str:
     """What closes the gap, in requests the API accepts. A frozen statement never changes,
-    so the remedy is a new run; and the evidence pack hashes this text, so it says what a
-    frozen period does rather than reading whether the run's period is frozen now."""
-    text = ("Screen with POST /activities/screen, then compute a new run with POST "
-            "/calculate/run; this run's statement stays as it was frozen")
+    so the remedy is a new run, in the run's own period: one computed as a remedy without
+    reporting_period_id said is in no period. The evidence pack hashes this text, so it says
+    what a frozen period does rather than reading whether the run's period is frozen now."""
+    run = "POST /calculate/run" + (f"?reporting_period_id={period_id}"
+                                   if period_id is not None else "")
+    text = ("Screen with POST /activities/screen, then compute a new run with "
+            f"{run}; this run's statement stays as it was frozen")
     if period_id is not None:
         text += (f". A frozen reporting period accepts no new run: once period {period_id} "
                  f"is frozen, this statement is the final record for it")

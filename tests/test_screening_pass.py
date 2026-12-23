@@ -5,6 +5,8 @@ frozen statement use. UNC-09: a run never screened, or computed after its data c
 says so, where it used to freeze the statement of a clean screen. Driven through the real
 routes over the real migration (tests/screening_env.py), with electricity at 0.2 kg/kWh.
 """
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -276,7 +278,9 @@ def test_a_run_in_a_period_is_told_what_a_frozen_period_refuses(client, migrated
     """A run in a reporting period, computed after its data changed. Its warning ended
     'then recompute', and once the period is frozen the API refuses a new run in it. The
     warning now says so, in a text that reads the same before and after the freeze (the
-    evidence pack hashes it). Followed while the period is open, its remedy gives a run
+    evidence pack hashes it), and names the period the new run is computed in: a run
+    computed as the remedy said, with no reporting_period_id, was not in the period. The
+    remedy is followed below as it is printed, while the period is open, and gives a run
     screened against its data; after the freeze, the API refuses one, as it says."""
     hdr, _ = org(client, "N4 frozen period")
     r = client.post("/reporting_periods", headers=hdr, params={
@@ -290,15 +294,22 @@ def test_a_run_in_a_period_is_told_what_a_frozen_period_refuses(client, migrated
     before = statement(client, hdr, stale)
     (warned,) = [w for w in before["warnings"] if "after the screening pass of" in w]
     assert "recompute" not in warned
-    assert warned.endswith(
-        f"Screen with POST /activities/screen, then compute a new run with POST "
-        f"/calculate/run; this run's statement stays as it was frozen. A frozen reporting "
-        f"period accepts no new run: once period {pid} is frozen, this statement is the "
-        f"final record for it"), warned
+    remedy = (f"Screen with POST /activities/screen, then compute a new run with POST "
+              f"/calculate/run?reporting_period_id={pid}; this run's statement stays as it "
+              f"was frozen. A frozen reporting period accepts no new run: once period {pid} "
+              f"is frozen, this statement is the final record for it")
+    assert warned.endswith(remedy), warned
 
-    screen(client, hdr)
-    again = run(client, hdr, reporting_period_id=pid)["run"]["id"]
-    assert statement(client, hdr, again)["statement"]["screened_against_run_data"] is True
+    followed = [p.split(" ", 1) for p in re.findall(r"POST /[^\s;,]+", remedy)]
+    assert followed == [["POST", "/activities/screen"],
+                        ["POST", f"/calculate/run?reporting_period_id={pid}"]]
+    answers = [client.post(path, headers=hdr) for _, path in followed]
+    assert [a.status_code for a in answers] == [200, 200], answers[-1].text
+    newest = client.get("/runs", headers=hdr).json()["runs"][0]
+    assert (newest["id"], newest["reporting_period_id"]) == \
+        (answers[1].json()["run"]["id"], pid)
+    again = statement(client, hdr, newest["id"])
+    assert again["statement"]["screened_against_run_data"] is True
 
     assert client.post(f"/reporting_periods/{pid}/freeze", headers=hdr).status_code == 200
     assert statement(client, hdr, stale) == before
