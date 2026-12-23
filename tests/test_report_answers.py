@@ -234,3 +234,75 @@ def test_a_long_unbroken_input_files_as_the_route_answers_it(w):  # noqa: F811
         r = c.get("/export/tcfd", params={**q, "format": "pdf"}, headers=H)
         assert r.status_code == 200, (n, r.status_code)
         assert "q" * n in _pdf_text(r)
+
+
+def _run_of(w, key, category, stale=False):
+    """A new organisation (API key `key`) with one activity of `category` and a run over
+    it, then, if `stale`, a second activity the run does not include.
+    (headers, run id, (total kg, unmapped, mapped))"""
+    from app import main as main_mod
+    from app.models import ActivityRecord, EmissionFactor, Organisation
+    from app.services.calc import compute_co2e
+    session = main_mod.app.dependency_overrides[main_mod.get_db]()
+    db = next(session)
+    try:
+        org = Organisation(name=key, api_key_hash=main_mod._hash_key(key))
+        db.add(org); db.commit(); db.refresh(org)
+        factor = db.query(EmissionFactor).filter(EmissionFactor.category == category).first()
+        row = dict(organisation_id=org.id, date="2025-03-01", category=category,
+                   subcategory="", description="", quantity=5000.0, unit="kWh", geo="GB",
+                   factor_id=factor.id if factor else None)
+        db.add(ActivityRecord(**row)); db.commit()
+        run = compute_co2e(db, org.id)
+        made = run.id, (run.total_co2e, run.unmapped, run.mapped)
+        if stale:
+            db.add(ActivityRecord(**{**row, "date": "2025-04-01"})); db.commit()
+        return ({"X-API-Key": key}, *made)
+    finally:
+        session.close()
+
+
+def test_no_neutrality_is_claimed_over_an_incomplete_figure(w):  # noqa: F811
+    """Neutrality is the gross figure covered by retired credits, so it can be no more
+    complete than that figure. Measured before: a run whose one activity no factor
+    matched totalled 0.0 tCO2e at 0% coverage, and neutrality called it neutral, the
+    claim supportable, with no blocker, on its route, its export and its checklist,
+    where SECR and ISSB S2 block the same run as PARTIAL. Whether credits cover a figure
+    that leaves activities out is not known: neutral is null, with the reason."""
+    from tests.test_exports_agree_with_reports import _ask
+    partial, run, made = _run_of(w, "kp", "unobtainium")  # no factor has the category
+    assert made == (0.0, 1, 0)
+    stale, then, made = _run_of(w, "ks", "electricity", stale=True)
+    assert made[1:] == (0, 1)
+    failures = []
+    for case, hdr, run_id, basis, why in (
+            ("partial", partial, run, "location", ("run is PARTIAL", "coverage is 0.0%")),
+            ("partial", partial, run, "market", ("run is PARTIAL", "coverage is 0.0%")),
+            ("stale", stale, then, "location", ("run is STALE",))):
+        query, case = {"run_id": run_id, "basis": basis}, f"{case} {basis}"
+        route, export, check = _ask(w, "neutrality", query, None, hdr=hdr)
+        if not route.status_code == export.status_code == check.status_code == 200:
+            failures.append(f"{case}: {route.status_code} {export.status_code} "
+                            f"{check.status_code}")
+            continue
+        said = route.json()
+        verdicts = {k: said.get(k) for k in ("neutral", "neutral_within_tolerance_only",
+                                             "claim_supportable", "iso14068_conformant_claim")}
+        if verdicts != {"neutral": None, "neutral_within_tolerance_only": None,
+                        "claim_supportable": False, "iso14068_conformant_claim": False}:
+            failures.append(f"{case}: {verdicts}")
+        blockers = said.get("blockers") or []
+        for reason in why:
+            if not any(reason in b for b in blockers):
+                failures.append(f"{case}: no blocker says {reason!r}: {blockers}")
+        if any("NOT neutral" in x for x in said.get("claim_warnings") or []):
+            failures.append(f"{case}: called NOT neutral over a figure it cannot judge")
+        text = _pdf(w, "neutrality", query, hdr=hdr)
+        if "draft—notdisclosure-ready" not in text or "claimsupportableyes" in text:
+            failures.append(f"{case}: the PDF files the claim: {text[150:400]}")
+    # The control: over a complete run the gate is silent and neutrality is decided.
+    complete = _ask(w, "neutrality", {"run_id": w.r25}, None)[0].json()
+    if complete.get("blockers") or not isinstance(complete.get("neutral"), bool):
+        failures.append(f"the complete run: {complete.get('blockers')} "
+                        f"neutral={complete.get('neutral')!r}")
+    assert failures == [], "\n".join(failures)
