@@ -18,10 +18,12 @@ PostgreSQL's half of each rule is in tests/test_request_boundary_postgres.py.
 """
 import json
 import pathlib
-from typing import Annotated, Optional
+from types import UnionType
+from typing import Annotated, Optional, Union, get_args, get_origin
 
 import pytest
 from fastapi import Query
+from fastapi.dependencies.utils import get_dependant
 from fastapi.routing import APIRoute
 
 from app import main as main_mod
@@ -96,19 +98,49 @@ def test_every_integer_parameter_past_its_column_is_refused_naming_it(env):
     assert failures == [], f"{len(failures)} of {asked}:\n" + "\n".join(failures)
 
 
-def _range_refusal(r, op, name, lo, hi) -> bool:
-    """The answer refuses `name` for the column's range itself: a validation message of
-    its that names an end of the range (a handler's own sentence may echo the value)."""
+_RANGE = {"less_than_equal", "greater_than_equal", "less_than", "greater_than"}
+
+
+def _declared_ranges(op) -> dict:
+    """{name: (lowest, highest)} each integer parameter may hold: its column's range met
+    with what the route declares, read from the endpoint as written (a fresh dependant),
+    not from the bounds the boundary put on the route's own."""
+    out, stack = {}, [get_dependant(path=op.route.path_format, call=op.route.endpoint)]
+    while stack:
+        d = stack.pop()
+        stack.extend(d.dependencies)
+        for f in d.path_params + d.query_params:
+            metas, ann = list(f.field_info.metadata), f.field_info.annotation
+            while get_origin(ann) in (Annotated, Union, UnionType):
+                args = get_args(ann)
+                if get_origin(ann) is Annotated:
+                    ann, metas = args[0], metas + list(args[1:])
+                else:
+                    ann = next(a for a in args if a is not type(None))
+            lo, hi = _bound(op, f.alias)
+            for m in metas:
+                lo = max([lo] + [v for v in (getattr(m, "ge", None),) if v is not None]
+                         + [v + 1 for v in (getattr(m, "gt", None),) if v is not None])
+                hi = min([hi] + [v for v in (getattr(m, "le", None),) if v is not None]
+                         + [v - 1 for v in (getattr(m, "lt", None),) if v is not None])
+            out[f.alias] = (lo, hi)
+    return out
+
+
+def _range_refusal(r, op, name) -> bool:
+    """The answer refuses `name` for a range, as validation refuses one: whatever range,
+    so one narrower than the parameter may hold is caught, not only the column's own."""
     try:
         body = r.json()
     except ValueError:
         return False
+    if not isinstance(body, dict):
+        return False
     if op.pact_host:
-        said = [body.get("message", "")] if isinstance(body, dict) else []
-    else:
-        said = [f.get("message", "") for f in (body.get("error") or {}).get("fields") or []
-                if f.get("name") == name] if isinstance(body, dict) else []
-    return any(str(hi) in m or str(lo) in m for m in said)
+        said = body.get("message", "")
+        return said.startswith(f"{name}: Input should be ") and " than " in said
+    return any(f.get("name") == name and f.get("type") in _RANGE
+               for f in (body.get("error") or {}).get("fields") or [])
 
 
 # A value the column holds that the route's own arithmetic cannot: 2**31 - 1 days before
@@ -118,18 +150,19 @@ _ITS_OWN_ARITHMETIC_OVERFLOWS = {("POST", "/retention/preview", "retention_days"
 
 
 def test_the_widest_value_a_column_holds_is_still_answered(env):
-    """The control: the edge of the range itself is no refusal for range, and the widest
-    offset is a page, empty, not an error."""
+    """The control: each end of what a parameter may hold is no refusal for range, and
+    the widest offset is a page, empty, not an error."""
     failures = []
     for op in operations():
+        declared = _declared_ranges(op)
         for where in ("path", "query"):
             for name in op.params(where, "integer"):
-                lo, hi = _bound(op, name)
+                lo, hi = declared.get(name, _bound(op, name))
                 for value in (hi, lo):
                     r = _ask(env, op, where, name, value)
                     if (r.status_code == 500 and (op.method, op.path, name)
                             not in _ITS_OWN_ARITHMETIC_OVERFLOWS) or _range_refusal(
-                                r, op, name, lo, hi):
+                                r, op, name):
                         failures.append(f"{op.method} {op.path} [{name}={value}]: "
                                         f"{r.status_code} {r.text[:120]}")
     assert failures == [], "\n".join(failures)
