@@ -1,9 +1,34 @@
 import { Access, Settings } from "../api";
 import SectorCard from "./SectorCard";
 
-export default function SettingsPage({ settings, onChange, onSaved, access }:
+/** What this credential may do, in words, from GET /me's own answer. With no answer
+ *  (`null`: not asked yet, or /me failed) it says nothing about capability at all: a
+ *  sentence has no write gate behind it to catch a wrong claim. */
+export const credentialPowers = (a: Access | null) =>
+  a === null ? "This credential is your login. Keep it secret."
+  : a.mayAdminister
+    ? "This credential is your login and has full access to your organisation's data, "
+      + "users, tokens and keys. Keep it secret; anyone with it can administer your "
+      + "organisation."
+  : a.mayWrite
+    ? "This credential is your login. It can read and change your organisation's "
+      + "inventory data and reports, but not manage users, tokens, keys or partners. Keep "
+      + "it secret; anyone with it can change your inventory."
+  : "This credential is your login. It can read your organisation's inventory and every "
+    + "report, but not change them. Keep it secret; anyone with it can read your inventory.";
+
+/** Which credential the API resolved: its kind, the person it belongs to and their role
+ *  (if any), and its scope. */
+const credentialKind = (a: Access) =>
+  (a.kind === "org_key" ? "Organisation key"
+    : `API token${a.tokenId !== null ? ` #${a.tokenId}` : ""}`)
+  + (a.actor.startsWith("user:") ? ` of ${a.actor.slice("user:".length)}` : "")
+  + (a.role ? `, role '${a.role}'` : "")
+  + `, scope '${a.scopes}'`;
+
+export default function SettingsPage({ settings, onChange, onSaved, access, meError }:
     { settings: Settings; onChange: (s: Settings) => void; onSaved?: () => void;
-      access: Access | null }) {
+      access: Access | null; meError: string | null }) {
   return (
     <>
       <SectorCard settings={settings} onSaved={onSaved} access={access} />
@@ -15,20 +40,24 @@ export default function SettingsPage({ settings, onChange, onSaved, access }:
             <tr>
               <td style={{ width: 200 }}><b>API key</b></td>
               <td><code>••••••••{settings.apiKey.slice(-6)}</code>
-                <div className="muted" style={{ marginTop: 4 }}>
-                  {access && !access.mayWrite
-                    ? <>This credential is your login. It can read your organisation's data
-                        and every report, but not change them. {access.why} Keep it secret;
-                        anyone with it can read your inventory.</>
-                    : <>This key is your login and grants full access to your organisation's
-                        data and every report. Keep it secret; anyone with it can read your
-                        inventory.</>}
-                </div>
+                <div className="muted" style={{ marginTop: 4 }}>{credentialPowers(access)}</div>
               </td>
             </tr>
+            {access && (
+              <tr>
+                <td><b>Credential</b></td>
+                <td>{credentialKind(access)}</td>
+              </tr>
+            )}
             <tr>
               <td><b>Status</b></td>
-              <td><span className="badge ok">Connected</span></td>
+              {/* 'Connected' only once GET /me has answered for this credential. */}
+              <td>{access ? <span className="badge ok">Connected</span>
+                : meError ? <><span className="badge warn">Not confirmed</span>{" "}
+                    <span className="muted">Could not confirm this credential with the
+                      server: {meError}</span></>
+                : <span className="muted">Checking this credential with the server…</span>}
+              </td>
             </tr>
           </tbody>
         </table>

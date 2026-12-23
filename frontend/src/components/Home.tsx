@@ -9,11 +9,11 @@ const fmt = (v: number | null | undefined, d = 1) =>
 // The guided landing INSIDE the app: a 4-step checklist that always says what to do next,
 // plus a snapshot once there is a footprint.
 export default function Home({ settings, go, version, hasData, hasRun, reviewCount,
-                              onChanged, onSelectRun, access }: {
+                              onChanged, onSelectRun, access, meError }: {
   settings: Settings; go: (p: Page) => void; version: number;
   hasData: boolean; hasRun: boolean; reviewCount: number;
   onChanged: () => void; onSelectRun: (id?: number) => void;
-  access: Access | null;
+  access: Access | null; meError: string | null;
 }) {
   const ro = readOnly(access);
   const [summary, setSummary] = useState<any>(null);
@@ -40,9 +40,12 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
   // the steps that WRITE say so instead of offering a button that would be refused.
   const needsWrite = <span className="muted">Needs a credential with write access</span>;
   // step state: done | next (the first incomplete one) | todo
+  // Step 1 says the credential is active only once GET /me has answered for it.
   const steps = [
-    { done: true, title: "Create your workspace",
-      body: "Your organisation is set up and your API key is active.", action: null as any },
+    { done: access !== null, title: "Create your workspace",
+      body: access ? "Your organisation is set up and this credential is active."
+        : meError ? `Could not confirm this credential with the server: ${meError}`
+        : "Checking this credential with the server…", action: null as any },
     { done: hasData, title: "Add your activity data",
       body: "Upload a CSV of energy, travel, fuel and waste — or load our sample dataset.",
       action: ro ? needsWrite

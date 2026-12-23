@@ -56,13 +56,24 @@ export type Me = {
  *  credential the API resolved. Decided HERE and nowhere else, so every page tells a
  *  read-only user the same thing. A page given `null` (not asked yet, or /me could not be
  *  read) shows its controls and lets the API's write gate decide: a refused write is a
- *  403 that says why and leaves the user signed in. */
-export type Access = { mayWrite: boolean; why?: string };
-export const accessFrom = (me: Me): Access => me.may_write ? { mayWrite: true } : {
-  mayWrite: false,
-  why: `Signed in as ${me.actor} (scope '${me.scopes}'` +
-       (me.user ? `, role '${me.user.role}'` : "") + ").",
+ *  403 that says why and leaves the user signed in. What `null` must never do is put a
+ *  claim about the credential into words: nothing has said what it may do.
+ *  `mayAdminister`, `kind`, `role` and `scopes` are /me's own, for Settings to say what
+ *  this credential is. */
+export type Access = {
+  mayWrite: boolean; mayAdminister: boolean;
+  kind: string; tokenId: number | null; role: string | null; scopes: string; actor: string;
+  why?: string;
 };
+export const accessFrom = (me: Me): Access => ({
+  mayWrite: me.may_write, mayAdminister: me.may_administer,
+  kind: me.credential.kind, tokenId: me.credential.token_id ?? null,
+  role: me.user ? me.user.role : null, scopes: me.scopes, actor: me.actor,
+  ...(me.may_write ? {} : {
+    why: `Signed in as ${me.actor} (scope '${me.scopes}'` +
+         (me.user ? `, role '${me.user.role}'` : "") + ").",
+  }),
+});
 /** The access to act on when it is read-only, else null: `if (ro)` reads as intended. */
 export const readOnly = (a: Access | null): Access | null => (a && !a.mayWrite ? a : null);
 

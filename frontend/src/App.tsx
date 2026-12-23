@@ -78,8 +78,10 @@ export default function App() {
   const [reviewCount, setReviewCount] = useState(0);
   const [hasData, setHasData] = useState(false);
   // What this credential may do, from GET /me. null until asked, and when /me cannot be
-  // read: pages then show their controls and the API's write gate decides.
+  // read: pages then show their controls and the API's write gate decides. `meError` is
+  // why /me could not be read, so Settings can say so instead of claiming anything.
   const [access, setAccess] = useState<Access | null>(null);
+  const [meError, setMeError] = useState<string | null>(null);
   const [hasRun, setHasRun] = useState(false);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -167,6 +169,7 @@ export default function App() {
   // as done after signing in over one that had data.
   useEffect(() => {
     setAccess(null);
+    setMeError(null);
     setRunId(undefined);
     setHasData(false);
     setHasRun(false);
@@ -177,7 +180,8 @@ export default function App() {
     // answered after switching to a write key marked the new session read-only, under the
     // old credential's name. (A 401 is onSessionGone's, which applies the same rule.)
     let live = true;
-    api.me(settings).then((me) => { if (live) setAccess(accessFrom(me)); }).catch(() => {});
+    api.me(settings).then((me) => { if (live) setAccess(accessFrom(me)); })
+      .catch((e) => { if (live) setMeError(e?.message || String(e)); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl]);
 
@@ -288,7 +292,7 @@ export default function App() {
             <Home settings={settings} go={go} version={version}
                   hasData={hasData} hasRun={hasRun} reviewCount={reviewCount}
                   onChanged={scoped(() => { setHasData(true); setHasRun(true); bump(); })}
-                  onSelectRun={selectRun} access={access} />
+                  onSelectRun={selectRun} access={access} meError={meError} />
           )}
           {page === "data" && (
             <Upload settings={settings} go={go} access={access}
@@ -310,7 +314,7 @@ export default function App() {
           {page === "reports" && <Reports settings={settings} runId={runId} go={go} hasRun={hasRun} />}
           {page === "settings" && (
             <SettingsPage settings={settings} onChange={scoped(update)} onSaved={changed}
-                          access={access} />
+                          access={access} meError={meError} />
           )}
         </div>
       </div>
