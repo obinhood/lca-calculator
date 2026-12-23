@@ -13,7 +13,7 @@ that renders a report. The GET forms refuse those keys, naming the POST that tak
 and refuse a body they would ignore; POST forms of /export and /compliance take them in
 a JSON body, which the OpenAPI document states per report. The SPA marks the same keys
 narrative in frameworks.ts and sends them in that body, which the last test holds to the
-API's own answers.
+API's own answers (tests/test_spa_report_requests.py runs the code that sends them).
 """
 import csv
 import io

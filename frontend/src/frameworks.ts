@@ -345,3 +345,35 @@ export const FRAMEWORKS: Framework[] = [
 
 export const byCategory = (cat: string) => FRAMEWORKS.filter((f) => f.category === cat);
 export const findFramework = (key: string) => FRAMEWORKS.find((f) => f.key === key);
+
+export type Query = Record<string, string | number | undefined>;
+
+/** What the report runner sends for one report, from its form's values: the query string
+ *  of the report's own endpoint (`path`), of /compliance/<key> and of /export/<key>
+ *  (`format` aside), and `json`, the report's NARRATIVE inputs, which go in none of them.
+ *  With a narrative input (even an empty one, as `{}`) the three are POSTed with `json`
+ *  as the body; for every other report `json` is undefined and they stay GETs.
+ *  tests/test_spa_report_requests.py runs this and api.ts under node and judges what
+ *  they send against the API. */
+export function reportRequests(fw: Framework, vals: Record<string, string>,
+                               runId: number | undefined, assessmentId: string) {
+  const query: Query = {};
+  const body: Record<string, string> = {};
+  for (const p of fw.params) {
+    const v = vals[p.name];
+    if (v !== undefined && v !== "") {
+      if (p.narrative) body[p.name] = v;
+      else query[p.name] = v;
+    }
+  }
+  const id = assessmentId.trim();
+  const scope: Query = fw.assessmentScoped ? { assessment_id: id }
+    : fw.runScoped !== false ? { run_id: runId } : {};
+  return {
+    path: fw.assessmentScoped ? `${fw.path}/${id}` : fw.path,
+    report: fw.assessmentScoped ? { ...query } : { ...scope, ...query },
+    compliance: { ...scope, ...query },
+    export: { ...scope, ...query },
+    json: fw.params.some((p) => p.narrative) ? body : undefined,
+  };
+}

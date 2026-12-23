@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import Derivations from "./Derivations";
 import { api, ReportingPeriod, Settings } from "../api";
-import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL } from "../frameworks";
+import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests } from "../frameworks";
 import type { Page } from "../App";
 
 // Two views: a BROWSABLE CATALOGUE of every framework (searchable, grouped by category), and
@@ -113,20 +113,6 @@ function Runner({ fw, settings, runId, back }:
     return `#${r.id} · ${where} · ${r.gwp_set} · ${r.created_at?.slice(0, 10)}`;
   };
 
-  // A narrative input (a person's or firm's name, prose) never goes in a URL: the API
-  // refuses it there, because the production access log keeps URLs verbatim. A report
-  // with one sends its narrative as the JSON body of a POST, the rest as query params;
-  // `body` is undefined for every other report, which keeps its GET.
-  const inputs = () => {
-    const query: Record<string, string | number | undefined> = {};
-    const body: Record<string, string> = {};
-    for (const p of fw.params) {
-      const v = vals[p.name];
-      if (v !== undefined && v !== "") (p.narrative ? body : query)[p.name] = v;
-    }
-    return { query, body: fw.params.some((p) => p.narrative) ? body : undefined };
-  };
-
   const generate = async () => {
     setError(null); setReport(null); setCheck(null); setCheckError(null);
     if (fw.assessmentScoped && !assessmentId.trim()) {
@@ -134,20 +120,17 @@ function Runner({ fw, settings, runId, back }:
     }
     setLoading(true);
     try {
-      const { query, body } = inputs();
-      const params: Record<string, string | number | undefined> = {};
-      if (!fw.assessmentScoped && fw.runScoped !== false) params.run_id = runId;
-      Object.assign(params, query);
-      const path = fw.assessmentScoped ? `${fw.path}/${assessmentId.trim()}` : fw.path;
-      setReport(await api.report(settings, path, params, body));
-      const cparams = { ...params };
-      if (fw.assessmentScoped) cparams.assessment_id = assessmentId.trim();
+      // A narrative input (a person's or firm's name, prose) never goes in a URL: the API
+      // refuses it there, as the production access log keeps URLs verbatim. `rq.json`
+      // carries it, in the body of a POST; every other report's is undefined: a GET.
+      const rq = reportRequests(fw, vals, runId, assessmentId);
+      setReport(await api.report(settings, rq.path, rq.report, rq.json));
       // Awaited, with its own error state: a silently-swallowed failure would just hide the
       // checklist and read as "this framework has no requirements".
       // A report with no required-data checklist has nothing to show here, and
       // asking for one would render an empty "not assessable" panel.
       if (fw.hasChecklist === false) { setCheck(null); }
-      else try { setCheck(await api.compliance(settings, fw.key, cparams, body)); }
+      else try { setCheck(await api.compliance(settings, fw.key, rq.compliance, rq.json)); }
       catch (e: any) { setCheck(null); setCheckError(e.message); }
     } catch (e: any) { setError(e.message); }
     finally { setLoading(false); }
@@ -182,12 +165,8 @@ function Runner({ fw, settings, runId, back }:
   const downloadServer = async (format: "csv" | "pdf") => {
     setExporting(format); setError(null);
     try {
-      const { query, body } = inputs();
-      const params: Record<string, string | number | undefined> = { format };
-      if (fw.assessmentScoped) params.assessment_id = assessmentId.trim();
-      else if (fw.runScoped !== false) params.run_id = runId;
-      Object.assign(params, query);
-      const blob = await api.exportReport(settings, fw.key, params, body);
+      const rq = reportRequests(fw, vals, runId, assessmentId);
+      const blob = await api.exportReport(settings, fw.key, { format, ...rq.export }, rq.json);
       saveBlob(blob, `${fw.key}_report.${format}`);
     } catch (e: any) { setError(e.message); }
     finally { setExporting(null); }

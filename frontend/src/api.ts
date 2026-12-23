@@ -217,13 +217,15 @@ export const api = {
   // Generic disclosure-report fetch: the report registry in Reports.tsx supplies the
   // endpoint path and its query params, so a new framework is one registry entry, not a
   // new client method. Every report endpoint is org-scoped by the API key. `json` carries
-  // a report's NARRATIVE inputs (frameworks.ts `narrative`), which the API refuses in the
-  // URL; given, the same path is POSTed with them in the body. Without it, a GET.
+  // a report's NARRATIVE inputs (frameworks.ts `narrative`, `reportRequests`), which the
+  // API refuses in the URL; given, the same path is POSTed with them in the body. Passed
+  // undefined, a GET. Required, so a caller cannot drop the narrative by leaving it off.
   report: (s: Settings, path: string,
-           params: Record<string, string | number | undefined>, json?: object) =>
+           params: Record<string, string | number | undefined>, json: object | undefined) =>
     request(s, json ? "POST" : "GET", path, { params, json }),
   compliance: (s: Settings, key: string,
-               params: Record<string, string | number | undefined>, json?: object) =>
+               params: Record<string, string | number | undefined>,
+               json: object | undefined) =>
     request(s, json ? "POST" : "GET", `/compliance/${key}`, { params, json }),
   // This organisation's OWN chart-of-accounts crosswalks: EVERY version, following
   // next_offset through the generic `items` envelope (newest first by id, at most 500 a
@@ -263,7 +265,7 @@ export const api = {
   // `json`, as for `report`: a report's narrative inputs, POSTed in the body.
   exportReport: async (s: Settings, key: string,
                        params: Record<string, string | number | undefined>,
-                       json?: object): Promise<Blob> => {
+                       json: object | undefined): Promise<Blob> => {
     const url = new URL(`${s.baseUrl}/export/${key}`);
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
