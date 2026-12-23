@@ -52,6 +52,7 @@ from app.models import (ActivityRecord, EmissionFactor, LcaAssessment, LcaItem,
 from app.reports.compliance import evaluate
 from app.reports.export import BUILDERS, _flatten
 from app.services.calc import compute_co2e
+from app.services.csv_cells import cell
 from app.services.report_narrative import REPORT_NARRATIVE_BODIES, narrative_keys
 from tests.scope3_util import make_period, screen_complete
 
@@ -168,11 +169,13 @@ def _declared(key):
 
 
 def _rows(payload):
-    """A payload as the CSV writes it: (section, field, value), in order."""
+    """A payload as the CSV writes it: (section, field, value), in order, each cell as
+    csv_cells.cell writes it (text a spreadsheet would evaluate, such as a "==" comparator,
+    starts with a quote)."""
     out = []
     for path, value in _flatten(payload):
         head, _, tail = path.partition(".")
-        out.append([head, tail or head, "" if value is None else str(value)])
+        out.append([cell(head), cell(tail or head), "" if value is None else str(cell(value))])
     return out
 
 

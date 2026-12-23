@@ -21,6 +21,7 @@ from xml.sax.saxutils import escape as _escape
 
 from sqlalchemy.orm import Session
 
+from ..services.csv_cells import cell as _cell
 from ..services.report_inputs import (ReportInputError, owned, read_inputs,
                                       require_finite_positive, require_one_of)
 
@@ -267,14 +268,15 @@ def to_csv(payload: dict) -> str:
     """Report as CSV: section, field, value — one leaf per row, stable order.
 
     A flat long format (rather than a guessed wide table) because report payloads are deeply
-    nested and differ per framework; this keeps every field addressable in a spreadsheet.
+    nested and differ per framework; this keeps every field addressable in a spreadsheet,
+    and every column goes through `csv_cells.cell` so none is a formula it would execute.
     """
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
     w.writerow(["section", "field", "value"])
     for path, value in _flatten(payload):
         head, _, tail = path.partition(".")
-        w.writerow([head, tail or head, value])
+        w.writerow([_cell(head), _cell(tail or head), _cell(value)])
     return buf.getvalue()
 
 
