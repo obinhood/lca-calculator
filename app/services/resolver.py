@@ -22,7 +22,7 @@ from ..models import EmissionFactor, ActivityRecord, FactorGasMass, factor_visib
 from .pact_factor import usable_factor_clause
 from .resolver_rules import (activity_year as _activity_year, is_currency, method_sql,
                              not_contractual, not_superseded, pact_only, supplier_footprints,
-                             year_first)
+                             vintage_order)
 from .units import are_compatible
 
 # GHG Protocol Scope 3 calculation-method hierarchy (lower = preferred).
@@ -104,9 +104,9 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     Order: preferred calculation method first (GHG Protocol Scope 3 hierarchy —
     supplier-specific beats average-data beats spend-based, however the method is cased),
     then the vintage of `activity_year` (the year the activity was consumed in, when
-    known), then newest year, then newest id. Never insertion order. `year` is a filter;
-    `activity_year` only a preference, so a missing vintage falls back to the newest
-    (CC-04 part B).
+    known), then newest year, then newest id (resolver_rules.vintage_order). Never
+    insertion order. `year` is a filter; `activity_year` only a preference, so a missing
+    vintage falls back to the newest (CC-04 part B).
 
     `contractual=False` leaves out supplier-specific and hybrid factors: Scope 2 energy
     is priced location-based from the grid (resolver_rules.not_contractual).
@@ -124,8 +124,7 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
         .filter(usable_factor_clause())\
         .filter(factor_visible_to(org_id))\
         .filter(pact_only(footprints))\
-        .order_by(method_rank.asc(), year_first(activity_year),
-                  EmissionFactor.year.desc(), EmissionFactor.id.desc())
+        .order_by(method_rank.asc(), *vintage_order(activity_year))
     if not contractual:
         q = q.filter(not_contractual())
     if gwp_set:

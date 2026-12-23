@@ -79,6 +79,19 @@ def test_an_activity_with_no_usable_year_is_not_called_a_year_fallback(live):
         h24, "exact")
 
 
+def test_an_undated_activity_binds_the_newest_vintage_not_a_factor_with_no_year(live):
+    """With no activity year there is no vintage to prefer. The preference was still
+    applied, as `year IS NULL`, so a factor with no year outranked every dated one."""
+    hdr, _ = live.org("No year either")
+    live.factor("cooling", 0.50, year=None)
+    newest = live.factor("cooling", 0.10, year=2024)
+    live.upload(hdr, "not-a-date,cooling,,undated cooling,1000,kWh,GB,,",
+                # CONTROL, the cause varied: the same line, dated, binds the same vintage.
+                "2024-06-01,cooling,,dated cooling,1000,kWh,GB,,", header=WINDOWED)
+    for d in ("undated cooling", "dated cooling"):
+        assert (live.row(d)["factor_id"], live.row(d)["basis"]) == (newest, "exact"), d
+
+
 # --- CC-08: a DESNZ category binds however it is cased ----------------------------------------
 
 def test_a_desnz_category_maps_however_the_upload_cases_it(live):

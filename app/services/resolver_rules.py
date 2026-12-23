@@ -106,9 +106,17 @@ def not_contractual():
                method_sql().notin_(CONTRACTUAL_METHODS))
 
 
-def year_first(activity_year: Optional[int]):
-    """ORDER BY term: the vintage of the activity's own year before any other."""
-    return case((EmissionFactor.year == activity_year, 0), else_=1)
+def vintage_order(activity_year: Optional[int]) -> list:
+    """ORDER BY terms after the method: the vintage of the activity's own year first,
+    then the newest year, then the newest id.
+
+    With no activity year there is no vintage to prefer, and the preference is left out:
+    applied as `year = NULL`, it ranked a factor with no year ahead of every dated one. A
+    factor with no year is not the newest either, on any dialect (PostgreSQL sorts NULL
+    first in a descending order, SQLite last)."""
+    own = [] if activity_year is None else [
+        case((EmissionFactor.year == activity_year, 0), else_=1)]
+    return [*own, EmissionFactor.year.desc().nulls_last(), EmissionFactor.id.desc()]
 
 
 def supplier_footprints(q, org_id: int, category: str, subcategory: str):
