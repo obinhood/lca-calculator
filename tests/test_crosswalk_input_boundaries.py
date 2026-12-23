@@ -10,6 +10,7 @@ An adversarial verifier reproduced, by execution:
     it, could no longer be pinned at all.
   * Notes and retirement reasons in Persian, Hindi, Hebrew or Arabic, or holding a soft
     hyphen or an emoji sequence, were refused; so were names written that way.
+  * POST /crosswalks/own answered a malformed body before the credential: 422, not 401.
 
 Each test drives the real app over HTTP and FAILS by assertion on the tree before these
 fixes. Hop text the database cannot store is sent as JSON's own escapes, so no client
@@ -305,3 +306,22 @@ def test_the_control_a_label_is_one_line_and_a_code_prints_as_itself(env, field,
     assert env.c.get("/crosswalks/own", headers=env.hdr_a).json().get("items") == []
 
 
+# --- the credential is checked before the body ------------------------------------------
+
+def _routes(e):
+    xw = _table(e)
+    return [("/crosswalks/own", CODES), (f"/crosswalks/own/{xw}/retire", {})]
+
+
+@pytest.mark.parametrize("who,status", [(None, 401), ("wrong", 401), ("reader", 403),
+                                        ("auditor", 403), ("preparer", 422)])
+def test_a_malformed_body_is_answered_after_the_credential(env, who, status):
+    """Every credential failure is 401, and a credential that may not write is 403,
+    whatever else is wrong. Only a writer learns the body is malformed."""
+    hdr = {None: {}, "wrong": {"X-API-Key": "nope"}, "reader": env.reader,
+           "auditor": env.auditor, "preparer": env.preparer}[who]
+    for path, params in _routes(env):
+        r = env.c.post(path, headers={**hdr, **JSON}, params=params, content=b"{")
+        assert r.status_code == status, (path, who, r.status_code, r.text[:200])
+    listed = env.c.get("/crosswalks/own", headers=env.hdr_a).json()["items"]
+    assert [t.get("retired_at") for t in listed] == [None]

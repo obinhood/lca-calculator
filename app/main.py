@@ -124,6 +124,14 @@ def get_db():
         db.close()
 
 
+async def _request_body(request: Request) -> bytes:
+    """The raw request body, awaited as a dependency so a plain `def` handler can read it.
+
+    Listed AFTER the credential in a handler's signature, it is read only once the
+    credential has been checked (`_narrative_body`)."""
+    return await request.body()
+
+
 def _hash_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -140,6 +148,44 @@ def _require_body(body, *fields: str):
             status_code=422,
             detail="a JSON request body is required, carrying: " + ", ".join(fields))
     return body
+
+
+def _narrative_body(request: Request, raw: bytes, model):
+    """`raw` (from `_request_body`) validated as `model`, or None when no body was sent.
+
+    A body FastAPI parses itself is decoded before any dependency runs, so a malformed
+    one was a 422 to a caller with no credential, or one that may not write, instead of
+    401 or 403. A handler that takes its body this way checks the credential first.
+    Refusals keep FastAPI's: 422 naming the body, and the same content types."""
+    from pydantic import ValidationError
+    if not raw:
+        return None
+    ctype = (request.headers.get("content-type") or "application/json").split(";")[0]
+    ctype, problem = ctype.strip().lower(), None
+    if ctype != "application/json" and not (ctype.startswith("application/")
+                                            and ctype.endswith("+json")):
+        problem = "the body must be JSON, sent as Content-Type: application/json"
+    else:
+        try:
+            data = _json.loads(raw)
+        except ValueError as exc:
+            problem = f"JSON decode error: {exc}"
+    if problem:
+        raise RequestValidationError([{"type": "json_invalid", "loc": ("body",),
+                                       "msg": problem}])
+    if data is None:
+        return None
+    try:
+        return model.model_validate(data)
+    except ValidationError as exc:
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])}
+                                      for e in exc.errors(include_url=False)])
+
+
+def _documented_body(model) -> dict:
+    """`openapi_extra` for a route that reads `model` through `_narrative_body`."""
+    return {"requestBody": {"content": {"application/json": {
+        "schema": model.model_json_schema()}}}}
 
 
 def _reject_narrative_query_params(request: Request, *names: str) -> None:
@@ -3443,14 +3489,14 @@ async def _json_body(request: Request):
         raise HTTPException(status_code=400, detail="body must be a JSON array")
 
 
-@app.post("/crosswalks/own")
+@app.post("/crosswalks/own", openapi_extra=_documented_body(CrosswalkRegistrationBody))
 def register_own_crosswalk(request: Request,
                            from_scheme: Optional[str] = Query(None),
                            to_scheme: Optional[str] = Query(None),
                            table_version: Optional[str] = Query(None),
-                           body: Optional[CrosswalkRegistrationBody] = None,
                            principal: "Principal" = Depends(current_principal),
-                           db: Session = Depends(get_db)):
+                           db: Session = Depends(get_db),
+                           raw: bytes = Depends(_request_body)):
     """Register a version of this organisation's OWN chart of accounts mapped to another
     scheme (GL 6100 -> UNSPSC 44121600): the first hop of a spend line's chain.
 
@@ -3464,13 +3510,15 @@ def register_own_crosswalk(request: Request,
 
     The schemes and `table_version` are codes and stay in the query. `source` (who
     prepared the mapping, REQUIRED), `licence` and `url` travel in the JSON body: the
-    access log keeps URLs verbatim, so any of them in the query string is refused.
+    access log keeps URLs verbatim, so any of them in the query string is refused. The
+    body is read after the credential is checked (`_narrative_body`).
     """
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, register_own
     _reject_narrative_query_params(request, "source", "licence", "url")
-    body = _require_body(body, "source", "licence (optional)", "url (optional)")
+    body = _require_body(_narrative_body(request, raw, CrosswalkRegistrationBody),
+                         "source", "licence (optional)", "url (optional)")
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(register_own(
@@ -3506,11 +3554,12 @@ async def add_own_crosswalk_mappings(crosswalk_id: int, request: Request,
         _refuse(exc.status, exc.message, **exc.context)
 
 
-@app.post("/crosswalks/own/{crosswalk_id}/retire")
+@app.post("/crosswalks/own/{crosswalk_id}/retire",
+          openapi_extra=_documented_body(CrosswalkRetirementBody))
 def retire_own_crosswalk(crosswalk_id: int, request: Request,
-                         body: Optional[CrosswalkRetirementBody] = None,
                          principal: "Principal" = Depends(current_principal),
-                         db: Session = Depends(get_db)):
+                         db: Session = Depends(get_db),
+                         raw: bytes = Depends(_request_body)):
     """Withdraw one of this organisation's own tables from resolution. JSON body: a
     REQUIRED non-blank `reason`, recorded with who retired it and when. It is narrative,
     so a `reason` in the query string is refused rather than read (the access log keeps
@@ -3523,12 +3572,13 @@ def retire_own_crosswalk(crosswalk_id: int, request: Request,
     rows, because frozen lines name it, so no frozen run changes; it takes no more rows
     and is not reinstated (register a new version). Retiring it again changes nothing.
     Another organisation's table, or a platform table, is 404. Same write gate as every
-    POST.
+    POST, checked before the body is read (`_narrative_body`).
     """
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.crosswalk_tenant import CrosswalkRefused, retire_own
     _reject_narrative_query_params(request, "reason")
+    body = _narrative_body(request, raw, CrosswalkRetirementBody)
     actor, actor_user_id = actor_fields(principal)
     try:
         return JSONResponse(retire_own(db, principal.org.id, crosswalk_id,
