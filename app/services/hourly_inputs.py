@@ -284,6 +284,8 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                 "certificate_ref": c.certificate_ref,
                 "issuer": c.issuer,
                 "technology": c.technology,
+                # Spread over more than one hour: its production in this one is assumed.
+                "apportioned": len(full) > 1,
             })
     sums = {k: math.fsum(unplaced[k]) for k in (
         "retired_for_another_period_kwh", "unparseable_window_kwh",
