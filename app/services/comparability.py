@@ -344,7 +344,9 @@ def scope_basis_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: 
 
 def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
                     quantity: str, measures: str, prefix: str = "",
-                    market_based: bool = True) -> list:
+                    market_based: bool = True, live: bool = True,
+                    select_a: Optional[str] = None,
+                    select_b: Optional[str] = None) -> list:
     """EVERY reason two runs cannot be subtracted, in one call.
 
     THE POINT OF THIS FUNCTION IS THAT THERE IS ONLY ONE OF IT.
@@ -369,16 +371,29 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
     exactly one gate, the residual-mix one — the only gate whose subject is the market-
     based total alone — so a Scope 2 pricing change cannot refuse a figure it cannot
     move. Every other answer is unchanged.
+
+    `live` asks each run's CURRENCY as well as its frozen integrity: a run whose activity
+    data changed after it was computed is subtracted as superseded figures, so a stale
+    base or prior run cannot be differenced any more than a partial one. It is True for
+    every difference published as a change today. `live=False` is for a frozen
+    counterfactual (an ISO 14064-2 scenario), and for a caller that asks a stale run's
+    currency in its own terms — the SBTi base year (`base_year_recalculation`) and the
+    C8.3 test, which MEASURES a stale base year against its recomputation. `select_a`
+    and `select_b` name the request parameters each run was chosen through, so a
+    currency refusal says where to pass its recomputation.
     """
     reasons = [
         # Each run's own total must be a sound measurement of its own period before the
         # two can be subtracted: a run that EXCLUDED activities, or covered none at all,
         # reports the missing lines as a change. Asked of BOTH runs — a partial base run
-        # reached a GRI 305-5 reduction when this list asked it of neither. Frozen
-        # properties only (`live=False`): whether a run is current is a question for the
-        # claim made over it, and a frozen counterfactual is judged as frozen.
-        *run_integrity_gate(db, run_a, label=label_a, quantity=quantity, live=False),
-        *run_integrity_gate(db, run_b, label=label_b, quantity=quantity, live=False),
+        # reached a GRI 305-5 reduction when this list asked it of neither. And, with
+        # `live`, whether each still describes its data: asked of neither, a base run
+        # flagged STALE by the product published a 0.0 reduction where its period's data
+        # now shows a fall, while SBTi refused the same base.
+        *run_integrity_gate(db, run_a, label=label_a, quantity=quantity, live=live,
+                            select=select_a),
+        *run_integrity_gate(db, run_b, label=label_b, quantity=quantity, live=live,
+                            select=select_b),
         # Elapsed time — the dimension the arithmetic is blindest to, since both totals
         # are correct for the span they cover.
         period_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b,

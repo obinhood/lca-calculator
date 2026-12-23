@@ -168,12 +168,12 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # organisational boundary shows up the same way. Each is a blocker, not a note —
     # a non-comparable delta is not a smaller reduction, it is not a reduction at all.
     #
-    # Asked twice, with the market-based total and without: what only the first returns
-    # (a change in how uncovered Scope 2 load was priced) bears on the market-based
-    # reduction alone, which is withheld with the reason. No residual mix moves the
-    # location-based one.
+    # Frozen questions only (`live=False`), for the reason given above. And asked twice,
+    # with the market-based total and without: what only the first returns (a change in
+    # how uncovered Scope 2 load was priced) bears on the market-based reduction alone,
+    # which is withheld with the reason. No residual mix moves the location-based one.
     _ask = dict(label_a="baseline", label_b="project", quantity="the project reduction",
-                measures="a project effect")
+                measures="a project effect", live=False)
     _location = cross_run_gates(db, base, proj, market_based=False, **_ask)
     market_only = [r for r in cross_run_gates(db, base, proj, **_ask)
                    if r not in _location]

@@ -86,7 +86,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     # value was 108.85 t, with category 7 — 94% of it — gone. Stale and empty runs are the
     # same refusal for the same reason; one gate asks all three (services.run_integrity).
     _integrity = run_integrity_gate(db, run, label="current",
-                                    quantity="the 5% significance test")
+                                    quantity="the 5% significance test", select="run_id")
     if _integrity and not _scope_gate["blockers"]:
         sig = {
             "determinable": False,
@@ -138,15 +138,20 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         # categories CROSSED the 5% line; across a boundary change or a GWP vintage the
         # shares moved for reasons that have nothing to do with the company's emissions,
         # so a "crossing" would be an artefact of the comparison.
-        # Without the market-based gate: significance and the per-scope test read
-        # location-based lines, which no Scope 2 pricing change can move.
+        # Without the market-based gate: significance reads Scope 3 lines, which no Scope 2
+        # pricing change can move. (The per-scope test below compares the base run with
+        # its own recomputation, not with the current run, so this pair's pricing does
+        # not enter it; a pricing change between THOSE two runs would show in its
+        # market-based Scope 2 line.) And frozen questions only: a stale base year is
+        # MEASURED below, against its recomputation, rather than refused.
         blockers = cross_run_gates(db, base_run, run, label_a="base", label_b="current",
                                    quantity="the C8.3 recalculation test",
-                                   measures="a change in significance", market_based=False)
+                                   measures="a change in significance", market_based=False,
+                                   live=False)
         # The current run is judged TODAY, so it must also be current against its data.
         blockers += [b for b in run_integrity_gate(
-            db, run, label="current", quantity="the C8.3 recalculation test")
-            if b not in blockers]
+            db, run, label="current", quantity="the C8.3 recalculation test",
+            select="run_id") if b not in blockers]
         # `cross_run_gates` DOES now carry a scope gate (#106's `scope_basis_comparable`),
         # and it is not this one. That one asks whether the two runs share a scope BASIS,
         # so it fires on declared-vs-assumed and is SILENT when both runs are assumed —
@@ -178,10 +183,14 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         if currency_gate(db, base_run, label="base", quantity="C8.3") is not None:
             recomputed = base_period_recomputation(db, base_run)
             if recomputed is None:
+                # The remedy names the base run's period and GWP set: the recomputation
+                # is found by those, so a bare POST /calculate/run (unscoped, AR6) never
+                # becomes one and the refusal would only repeat.
                 blockers.append(currency_gate(
                     db, base_run, label="base",
                     quantity="the C8.3 per-scope test (no recomputation of the base "
-                             "period is on file to measure the change against)"))
+                             "period is on file to measure the change against)")
+                    + " — the test then measures each scope of the base year against it")
             else:
                 variation = scope_variation(db, base_run, recomputed)
         if blockers:

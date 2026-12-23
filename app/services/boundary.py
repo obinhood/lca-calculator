@@ -228,13 +228,18 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
         remedy = (f"run #{fresh.id} is a sound, current recomputation of the same period — "
                   f"re-base the target on it (POST /targets with base_run_id={fresh.id})")
     elif base_run.reporting_period_id:
+        # The period AND the GWP set: the recomputation is found by both, so a call
+        # naming only the period computes an AR6 run that never becomes the recomputation
+        # of an AR5 base, and this refusal would repeat after the remedy was followed.
         remedy = (f"recompute the base period (POST /calculate/run with "
-                  f"reporting_period_id={base_run.reporting_period_id}) and re-base the "
-                  f"target on the new run (POST /targets with its base_run_id)")
+                  f"reporting_period_id={base_run.reporting_period_id} and "
+                  f"gwp_set={base_run.gwp_set}) and re-base the target on the new run "
+                  f"(POST /targets with its base_run_id)")
     else:
-        remedy = ("scope the base year to a reporting period, compute it (POST "
-                  "/calculate/run with reporting_period_id) and re-base the target on that "
-                  "run (POST /targets with its base_run_id)")
+        remedy = (f"scope the base year to a reporting period, compute it (POST "
+                  f"/calculate/run with that reporting_period_id and "
+                  f"gwp_set={base_run.gwp_set}) and re-base the target on that run (POST "
+                  f"/targets with its base_run_id)")
     return (f"the base run #{base_run.id} {what}. GHG Protocol Ch.5 and SBTi C8.3 treat a "
             f"corrected base year as a recalculation trigger: {remedy}")
 

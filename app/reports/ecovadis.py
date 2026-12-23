@@ -171,8 +171,8 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # Measured reduction vs a baseline run (the strongest Actions evidence) — and the
     # single figure in this pack most likely to be quoted back as an achievement. It is
     # the same two-immutable-runs subtraction GRI 305-5 makes, so it carries the same
-    # comparability gates: a "reduction" that spans a GWP vintage, a boundary change or a
-    # shorter reporting period is an artefact of the method, and
+    # comparability gates: a "reduction" that spans a GWP vintage, a boundary change, a
+    # stale baseline or a shorter reporting period is an artefact of the method, and
     # submitting it as evidence of action is a misrepresentation, not a weak KPI. Each is
     # a blocker on the pack, not a gap in a pillar. The trend is built from the
     # LOCATION-based totals alone (`total_co2e`), which no residual mix moves, so the
@@ -189,7 +189,8 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             blockers.extend(cross_run_gates(
                 db, base, run, label_a="baseline", label_b="current",
                 quantity="the trend", measures="a measured reduction",
-                prefix="trend_vs_baseline: ", market_based=False))
+                prefix="trend_vs_baseline: ", market_based=False,
+                select_a="baseline_run_id", select_b="run_id"))
             trend_comparability = period_payload(
                 db, base, run, key_a="baseline", key_b="current",
                 note="A trend is only evidence of action if the two runs cover the same "
@@ -206,8 +207,9 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                 "direction": "reduction" if delta < 0 else ("increase" if delta > 0 else "flat"),
                 "baseline_gwp_set": base.gwp_set,
                 "current_gwp_set": run.gwp_set,
-                "comparability_note": "Valid only where the two runs share a GWP set, "
-                                      "an organisational boundary and a comparable period "
+                "comparability_note": "Valid only where the two runs are each sound "
+                                      "and current, and share a GWP set, an "
+                                      "organisational boundary and a comparable period "
                                       "length — each gated as a blocker; read "
                                       "`blockers` before quoting this as evidence. "
                                       "Location-based totals: no residual-mix pricing "

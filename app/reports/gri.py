@@ -133,11 +133,11 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                     round((base.total_co2e_market - run.total_co2e_market) / 1000.0, 6),
                 "market_based_status": "computed",
                 "note": "Exact difference between two immutable calculation runs; "
-                        "positive = reduction. Valid only where the two runs share a GWP "
-                        "set, a consolidation approach and entity population, and a "
-                        "comparable period length — each gated as a blocker above, so "
-                        "read `blockers` before quoting this. A change in how uncovered "
-                        "Scope 2 load was priced "
+                        "positive = reduction. Valid only where the two runs are each "
+                        "sound and current, and share a GWP set, a consolidation "
+                        "approach and entity population, and a comparable period length "
+                        "— each gated as a blocker above, so read `blockers` before "
+                        "quoting this. A change in how uncovered Scope 2 load was priced "
                         "(residual mix) moves the market-based reduction alone, which is "
                         "then withheld with the reason rather than blocking the rest.",
             }
@@ -146,7 +146,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             # the market-based reduction alone — no residual mix moves the location-based
             # one — so it withholds that figure and does not refuse the disclosure.
             _ask = dict(label_a="base", label_b="reporting", quantity="the 305-5 reduction",
-                        measures="abatement", prefix="305-5: ")
+                        measures="abatement", prefix="305-5: ", select_a="base_run_id",
+                        select_b="run_id")
             _location = cross_run_gates(db, base, run, market_based=False, **_ask)
             _market_only = [r for r in cross_run_gates(db, base, run, **_ask)
                             if r not in _location]

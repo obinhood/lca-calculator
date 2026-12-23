@@ -123,7 +123,8 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     claim_period = period_info(db, run)
 
     # What the gross rests on. Each refusal leaves the gross UNKNOWN.
-    blockers = run_integrity_gate(db, run, label="reporting", quantity="the neutrality claim")
+    blockers = run_integrity_gate(db, run, label="reporting", quantity="the neutrality claim",
+                                  select="run_id")
     blockers += period_scope_gate(db, run, framework=FRAMEWORK,
                                   requirement="the neutrality claim")
     # PCAF financed emissions are Scope 3 Category 15 and live outside the line items,

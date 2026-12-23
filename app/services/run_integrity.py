@@ -22,9 +22,13 @@ reason two runs cannot be subtracted — asked none, so a partial base run reach
 305-5 reduction unchallenged.
 
 `live` separates the two kinds of question. Partial and empty are FROZEN properties of a
-run and can never change. Stale is a comparison with today's data, so it is asked only
-where a claim is made now: a frozen counterfactual (an ISO 14064-2 scenario, the earlier
-run of a subtraction) is judged on the frozen questions alone.
+run and can never change. Stale is a comparison with today's data, so it is asked where a
+claim is made now — and a difference published today is one, on BOTH its runs: a stale
+base or prior run is subtracted as superseded figures. Only a frozen counterfactual (an
+ISO 14064-2 scenario) is judged on the frozen questions alone.
+
+A currency refusal names the call that clears it (`recompute_remedy`): the run's period
+and GWP set, or the sound recomputation already on file and where to pass it.
 """
 import math
 from typing import Optional
@@ -51,7 +55,7 @@ def exclusion_summary(run) -> str:
                      if int(getattr(run, b, 0) or 0))
 
 
-def run_staleness(db: Session, run) -> dict:
+def run_staleness(db: Session, run, *, memo: Optional[dict] = None) -> dict:
     """Whether the activity data the run covers still matches what it froze.
 
     The ONE definition: `summary.coverage` publishes it and every gate below asks it, so
@@ -59,15 +63,26 @@ def run_staleness(db: Session, run) -> dict:
     run is compared with the same period-filtered activity set it was computed over. A
     run stamped under an older fingerprint scheme cannot be compared at all, which is
     `assessable: False` — not a pass, and not 'stale' either.
+
+    `memo`, for a caller asking it of many runs at once (a candidate list, a search for
+    a recomputation): every run of one period covers the same activity set, so the set
+    is read and fingerprinted once per period rather than once per run.
     """
     from .calc import FINGERPRINT_VERSION, activities_fingerprint, activities_in_scope
-    period = (db.get(ReportingPeriod, run.reporting_period_id)
-              if run.reporting_period_id else None)
-    acts_now = activities_in_scope(db, run.organisation_id, period)
+    key = (run.organisation_id, run.reporting_period_id)
+    if memo is not None and key in memo:
+        n_now, fp_now = memo[key]
+    else:
+        period = (db.get(ReportingPeriod, run.reporting_period_id)
+                  if run.reporting_period_id else None)
+        acts_now = activities_in_scope(db, run.organisation_id, period)
+        n_now, fp_now = len(acts_now), activities_fingerprint(acts_now)
+        if memo is not None:
+            memo[key] = (n_now, fp_now)
     stored = run.activities_fingerprint or ""
     assessable = stored.startswith(f"{FINGERPRINT_VERSION}:")
-    stale = (activities_fingerprint(acts_now) != stored) if assessable else False
-    return {"assessable": assessable, "stale": stale, "activities_now": len(acts_now)}
+    stale = (fp_now != stored) if assessable else False
+    return {"assessable": assessable, "stale": stale, "activities_now": n_now}
 
 
 def completeness_gate(run, *, label: str, quantity: str) -> Optional[str]:
@@ -102,43 +117,91 @@ def empty_run_gate(run, *, label: str, quantity: str) -> Optional[str]:
     return None
 
 
-def currency_gate(db: Session, run, *, label: str, quantity: str) -> Optional[str]:
-    """Why the run no longer describes the activity data it covers, or None."""
+def recompute_remedy(db: Session, run, *, select: Optional[str] = None) -> str:
+    """The step that replaces `run` with a run describing its data today — as a call a
+    client can make, never "recompute" alone.
+
+    A bare POST /calculate/run computes an UNSCOPED run under the default GWP set. For a
+    run of a reporting period, or one under another GWP set, that is no recomputation of
+    it: `base_period_recomputation` passes it over and the refusal comes straight back.
+    So the call names the run's period and GWP set. `select` is the request parameter the
+    caller chose the run through (base_run_id, comparative_run_id, run_id...). Once a
+    sound, current recomputation is on file the remedy is to pass it there — computing
+    another would change nothing.
+    """
+    fresh = base_period_recomputation(db, run)
+    if fresh is not None:
+        use = f"pass {select}={fresh.id}" if select else f"use it in place of run #{run.id}"
+        return (f"Run #{fresh.id} is a sound, current recomputation of the same period — "
+                f"{use}")
+    params = [p for p in (
+        f"reporting_period_id={run.reporting_period_id}" if run.reporting_period_id else "",
+        f"gwp_set={run.gwp_set}" if run.gwp_set else "") if p]
+    call = "POST /calculate/run" + (f" with {' and '.join(params)}" if params else "")
+    then = f", then pass the new run as {select}" if select else ""
+    return f"Recompute the run ({call}){then}"
+
+
+def currency_gate(db: Session, run, *, label: str, quantity: str,
+                  select: Optional[str] = None) -> Optional[str]:
+    """Why the run no longer describes the activity data it covers, or None.
+
+    `select` names the request parameter the run was chosen through, so the remedy can
+    say where to pass its recomputation (`recompute_remedy`).
+    """
     st = run_staleness(db, run)
     if not st["assessable"]:
         return (f"the {label} run predates the current activity-fingerprint scheme, so "
                 f"whether it still matches the activity data it covers cannot be "
-                f"determined — recompute it (POST /calculate/run) before {quantity} "
-                f"relies on it")
+                f"determined, and {quantity} cannot rely on it until it is. "
+                f"{recompute_remedy(db, run, select=select)}")
     if st["stale"]:
         return (f"the {label} run is STALE — the activity data it covers changed after it "
                 f"was computed (now {st['activities_now']} activities against "
                 f"{int(run.total_activities or 0)} at run time, or one was edited or "
-                f"re-mapped), so {quantity} would rest on superseded figures. Recompute "
-                f"the run (POST /calculate/run)")
+                f"re-mapped), so {quantity} would rest on superseded figures. "
+                f"{recompute_remedy(db, run, select=select)}")
     return None
 
 
 def run_integrity_gate(db: Session, run, *, label: str, quantity: str,
-                       live: bool = True) -> list:
+                       live: bool = True, select: Optional[str] = None) -> list:
     """EVERY reason the run's total is not a sound measurement of its own period, or [].
 
     `label` names the run in the caller's voice ("base", "current", "reporting");
-    `quantity` names what would rest on it ("the trajectory"). With `live=False` only
-    the frozen questions are asked — see the module docstring.
+    `quantity` names what would rest on it ("the trajectory"); `select` the request
+    parameter it was chosen through ("base_run_id"), for the currency remedy. With
+    `live=False` only the frozen questions are asked — see the module docstring.
     """
     reasons = [completeness_gate(run, label=label, quantity=quantity),
                empty_run_gate(run, label=label, quantity=quantity)]
     if live:
-        reasons.append(currency_gate(db, run, label=label, quantity=quantity))
+        reasons.append(currency_gate(db, run, label=label, quantity=quantity,
+                                     select=select))
     return [r for r in reasons if r]
+
+
+def sound_and_current(db: Session, run, *, memo: Optional[dict] = None) -> bool:
+    """`run_integrity_gate(...) == []`, without composing a single refusal.
+
+    For a caller asking it of many runs: `base_period_recomputation` asks it of every
+    later run of a period, and the refusal text of a stale run names ITS recomputation,
+    so asking the gate itself there would recurse over every later run once per stale
+    one — exponentially in their number. `memo` as for `run_staleness`.
+    """
+    if (completeness_gate(run, label="", quantity="")
+            or empty_run_gate(run, label="", quantity="")):
+        return False
+    st = run_staleness(db, run, memo=memo)
+    return st["assessable"] and not st["stale"]
 
 
 # --- The base year, recomputed --------------------------------------------------------
 
 def base_period_recomputation(db: Session, base_run) -> Optional[CalculationRun]:
     """The latest SOUND, CURRENT run of the base run's own reporting period computed after
-    it, under the same GWP vintage — what the base year says today — or None.
+    it, under the same GWP vintage — what the base year says today — or None. Asked of
+    any run whose currency is refused, not only a base year (`recompute_remedy`).
 
     Sound and current by the gates above, so a recomputation that is itself partial or
     stale is never offered as the corrected base year. The same vintage, so the change it
@@ -153,8 +216,9 @@ def base_period_recomputation(db: Session, base_run) -> Optional[CalculationRun]
                      CalculationRun.gwp_set == base_run.gwp_set,
                      CalculationRun.id > base_run.id)
              .order_by(CalculationRun.id.desc()).all())
+    memo = {}
     for r in later:
-        if not run_integrity_gate(db, r, label="recomputed", quantity="the base year"):
+        if sound_and_current(db, r, memo=memo):
             return r
     return None
 

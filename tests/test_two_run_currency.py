@@ -1,0 +1,234 @@
+"""A difference between two runs is made only over two runs that still describe their data.
+
+Round 4 fix-up. `cross_run_gates` asked each run only the FROZEN questions (partial,
+empty), so a base or prior run the product itself flags STALE — a late bill for its period
+uploaded after it was computed — went on being subtracted: GRI 305-5, the ESRS E1-6 and
+SECR comparatives and the EcoVadis trend all published a 0.0 change where the base year's
+data now shows a fall of 1.84 t, while SBTi refused the very same base. A run whose data
+changed after it froze is a different fact from a run that is complete, and the remedy is
+one call: recompute it.
+
+That remedy has to be one the API accepts. The refusals printed "Recompute the run (POST
+/calculate/run)", and that call — with no reporting period and the default GWP set —
+computes a run no gate will ever accept as the recomputation: an unscoped run, or one
+under another GWP vintage. Each refusal now names the period and the GWP set, and once a
+sound recomputation exists, the request parameter that selects it. These tests FOLLOW the
+printed remedy literally and check that it clears the refusal.
+
+Catalogue values (tests/claims_util.py): gas 0.184, electricity 0.170 kgCO2e/kWh.
+"""
+import re
+
+import pytest
+
+from tests.claims_util import (  # noqa: F401  (api, claims_template: fixtures)
+    api, claims_template, ELEC_KG_PER_KWH, GAS_KG_PER_KWH,
+)
+
+GAS_T = 10_000 * GAS_KG_PER_KWH / 1000              # 1.84 t per 10,000 kWh
+ELEC_T = 10_000 * ELEC_KG_PER_KWH / 1000            # 1.70 t per 10,000 kWh
+FY24 = ("FY24", "2024-01-01", "2024-12-31")
+FY25 = ("FY25", "2025-01-01", "2025-12-31")
+FY26 = ("FY26", "2026-01-01", "2026-12-31")
+# The recompute call every currency refusal prints, read back so the test can make it.
+RECOMPUTE = re.compile(r"POST /calculate/run with reporting_period_id=(\d+) and "
+                       r"gwp_set=(AR\d)")
+
+
+def _year(y, gas_kwh=10_000):
+    return [(f"{y}-06-01", "gas", "", gas_kwh, "kWh", "GB"),
+            (f"{y}-06-01", "electricity", "", 10_000, "kWh", "GB")]
+
+
+def _two_years(api, name, *, late_bill):
+    """FY25 and FY26 with identical consumption. With `late_bill`, a second FY25 gas bill
+    (10,000 kWh) arrives AFTER the FY25 run froze: the run says 3.54 t, FY25's data now
+    says 5.38 t, and FY26 is 3.54 t — a true fall of 1.84 t that the stale run reads as 0."""
+    o = api.org(name)
+    o.consolidation()
+    fy25, fy26 = o.period(*FY25), o.period(*FY26)
+    o.upload(_year(2025), "fy25.csv")
+    o.upload(_year(2026), "fy26.csv")
+    o.screen(fy25)
+    o.screen(fy26)
+    base = o.run(fy25)
+    if late_bill:
+        o.upload([("2025-09-01", "gas", "", 10_000, "kWh", "GB")], "late.csv")
+    cur = o.run(fy26)
+    assert o.get("/results/summary", run_id=base)["coverage"]["stale"] is late_bill
+    return o, fy25, base, cur
+
+
+def _follow(o, blocker, gwp="AR6", period=None):
+    """Make the recompute call the refusal printed, exactly as printed."""
+    m = RECOMPUTE.search(blocker)
+    assert m, f"no recompute call a client could make: {blocker}"
+    if period is not None:
+        assert (int(m.group(1)), m.group(2)) == (period, gwp), blocker
+    return o.post("/calculate/run", reporting_period_id=int(m.group(1)),
+                  gwp_set=m.group(2))["run"]["id"]
+
+
+def _gri(o, cur, base):
+    return o.get("/reports/gri", run_id=cur, base_run_id=base, intensity_denominator=1,
+                 intensity_denominator_period_days=365)
+
+
+def _esrs(o, cur, comparative=None):
+    params = dict(run_id=cur, net_revenue_millions=10, revenue_period_days=365)
+    if comparative is not None:
+        params["comparative_run_id"] = comparative
+    return o.get("/reports/esrs_e1", **params)
+
+
+def _secr(o, cur, comparative):
+    return o.get("/reports/secr", run_id=cur, intensity_denominator=10,
+                 intensity_denominator_unit="GBP m", intensity_denominator_period_days=365,
+                 comparative_run_id=comparative)
+
+
+# --- GRI 305-5 ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("late_bill", [True, False], ids=["stale_base", "control"])
+def test_gri_305_5_refuses_a_stale_base_and_its_remedy_clears_it(api, late_bill):
+    o, fy25, base, cur = _two_years(api, f"GriStale{late_bill}", late_bill=late_bill)
+    g = _gri(o, cur, base)
+    stale = [b for b in g["blockers"] if b.startswith("305-5") and "base run is STALE" in b]
+    if not late_bill:
+        assert g["disclosure_ready"] is True, g["blockers"]
+        assert g["gri_305_5_reductions"]["reduction_location_based_tco2e"] == \
+            pytest.approx(0.0)                                   # 3.54 - 3.54
+        return
+    assert g["disclosure_ready"] is False
+    assert stale, f"a reduction against a base the product flags stale: {g['blockers']}"
+    fresh = _follow(o, stale[0], period=fy25)
+    # Once the recomputation exists, the refusal names it and the parameter to pass.
+    named = [b for b in _gri(o, cur, base)["blockers"] if "base run is STALE" in b]
+    assert named and f"base_run_id={fresh}" in named[0], named
+    g = _gri(o, cur, fresh)
+    assert g["disclosure_ready"] is True, g["blockers"]
+    # FY25 as its data now stands: 20,000 kWh gas + 10,000 kWh electricity = 5.38 t;
+    # FY26 3.54 t. The reduction is 1.84 t, not the 0.0 the stale base reported.
+    assert g["gri_305_5_reductions"]["reduction_location_based_tco2e"] == \
+        pytest.approx((2 * GAS_T + ELEC_T) - (GAS_T + ELEC_T))
+
+
+# --- The prior-period comparatives --------------------------------------------------------
+
+@pytest.mark.parametrize("late_bill", [True, False], ids=["stale_prior", "control"])
+def test_esrs_e1_6_refuses_a_stale_prior_run(api, late_bill):
+    o, fy25, prior, cur = _two_years(api, f"EsrsStale{late_bill}", late_bill=late_bill)
+    e = _esrs(o, cur, prior)
+    comp = e["e1_6_comparative"]
+    if not late_bill:
+        assert comp["status"] == "computed", comp
+        assert comp["figures"]["scope1_tco2e"]["change"] == pytest.approx(0.0)
+        return
+    assert comp["status"] == "cannot_determine", (
+        f"a year-on-year change against a prior run the product flags stale: {comp}")
+    stale = [b for b in e["blockers"] if "comparative run is STALE" in b]
+    assert stale, e["blockers"]
+    fresh = _follow(o, stale[0], period=fy25)
+    named = [b for b in _esrs(o, cur, prior)["blockers"] if "comparative run is STALE" in b]
+    assert named and f"comparative_run_id={fresh}" in named[0], named
+    comp = _esrs(o, cur, fresh)["e1_6_comparative"]
+    assert comp["status"] == "computed", comp
+    # Scope 1: FY26 1.84 t against FY25's 3.68 t as its data now stands.
+    assert comp["figures"]["scope1_tco2e"]["change"] == pytest.approx(GAS_T - 2 * GAS_T)
+
+
+def test_secr_refuses_a_stale_prior_run(api):
+    o, fy25, prior, cur = _two_years(api, "SecrStale", late_bill=True)
+    comp = _secr(o, cur, prior)["prior_year_comparative"]
+    assert comp["status"] == "cannot_determine", comp
+    fresh = _follow(o, next(b for b in comp["blockers"] if "STALE" in b), period=fy25)
+    comp = _secr(o, cur, fresh)["prior_year_comparative"]
+    head = comp["figures"]["scope1_and_2_location_tco2e"]
+    assert head["change"] == pytest.approx((GAS_T + ELEC_T) - (2 * GAS_T + ELEC_T))
+
+
+def test_ecovadis_refuses_a_trend_against_a_stale_baseline(api):
+    o, fy25, base, cur = _two_years(api, "EcoStale", late_bill=True)
+    r = o.get("/reports/ecovadis", run_id=cur, baseline_run_id=base)
+    assert any(b.startswith("trend_vs_baseline") and "baseline run is STALE" in b
+               for b in r["blockers"]), r["blockers"]
+
+
+# --- The SBTi remedies, followed ----------------------------------------------------------
+
+def _corrected_base(api, name, gwp):
+    """A Jan 2025 gas bill that really covers December 2024, re-dated after the FY25 base
+    run (tests/test_base_year_stale.py): the base run says 3.68 t of Scope 1, the data
+    now 1.84 t. No recomputation of FY25 is on file yet."""
+    o = api.org(name)
+    fy25, fy26 = o.period(*FY25), o.period(*FY26)
+    o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB")], "fy25.csv")
+    o.upload([("2025-01-05", "gas", "", 10_000, "kWh", "GB")], "jan_bill.csv")
+    o.upload([("2026-06-01", "gas", "", 10_000, "kWh", "GB")], "fy26.csv")
+    stale = o.post("/calculate/run", reporting_period_id=fy25, gwp_set=gwp)["run"]["id"]
+    cur = o.post("/calculate/run", reporting_period_id=fy26, gwp_set=gwp)["run"]["id"]
+    o.post("/activities/coverage_window", coverage_start="2024-12-01",
+           coverage_end="2024-12-31", source_file="jan_bill.csv")
+    return o, fy25, stale, cur
+
+
+@pytest.mark.parametrize("gwp", ["AR6", "AR5"])
+def test_the_printed_c83_remedy_is_a_call_that_clears_it(api, gwp):
+    """V2 said "Recompute the run (POST /calculate/run)". Made literally, that computes
+    an UNSCOPED AR6 run, which is no recomputation of the base period, so the refusal
+    repeated; under an AR5 base even the period alone left it in place."""
+    o, fy25, stale, cur = _corrected_base(api, f"C83Remedy{gwp}", gwp)
+    rc = o.get("/reports/sbti_v2", run_id=cur, base_run_id=stale)["recalculation"]
+    assert rc["determinable"] is False, rc
+    fresh = _follow(o, next(b for b in rc["blockers"] if "STALE" in b), gwp, fy25)
+    rc = o.get("/reports/sbti_v2", run_id=cur, base_run_id=stale)["recalculation"]
+    assert rc["determinable"] is True, rc["blockers"]
+    assert rc["base_year_recomputation"]["run_id"] == fresh
+    sv = [(t["scope"], t["variation_pct"]) for t in rc["triggers"]
+          if t["trigger"] == "scope_variation"]
+    assert sv == [("1", pytest.approx(-50.0))], rc["triggers"]   # 3.68 t -> 1.84 t
+
+
+@pytest.mark.parametrize("gwp", ["AR6", "AR5"])
+def test_the_printed_rebase_remedy_names_the_gwp_set_of_the_base(api, gwp):
+    o, fy25, stale, cur = _corrected_base(api, f"RebaseRemedy{gwp}", gwp)
+    tid = o.target(stale, 2025)
+    r = o.get("/reports/sbti", target_id=tid, current_run_id=cur, current_year=2026)
+    fresh = _follow(o, next(b for b in r["blockers"] if "STALE" in b), gwp, fy25)
+    r = o.get("/reports/sbti", target_id=tid, current_run_id=cur, current_year=2026)
+    assert any(f"base_run_id={fresh}" in b for b in r["blockers"]), r["blockers"]
+
+
+@pytest.mark.parametrize("which", ["base", "current"])
+def test_the_sbti_trajectory_refuses_a_stale_run_once_in_its_own_terms(api, which):
+    """The trajectory asks each run's currency where its remedy is known: the base year's
+    in `base_year_recalculation` (re-base the target), the current run's beside it (pass
+    a recomputation as current_run_id). Asked a second time through `cross_run_gates`,
+    the same staleness was refused twice, with two different remedies."""
+    if which == "base":
+        o, fy, run, cur = _corrected_base(api, "TrajStaleBase", "AR6")
+        tid = o.target(run, 2025)
+    else:
+        o, _, base, cur = _two_years(api, "TrajStaleCurrent", late_bill=False)
+        o.upload([("2026-09-01", "gas", "", 10_000, "kWh", "GB")], "late26.csv")
+        tid = o.target(base, 2025)
+    r = o.get("/reports/sbti", target_id=tid, current_run_id=cur, current_year=2026)
+    stale = [b for b in r["blockers"] if "STALE" in b]
+    assert len(stale) == 1, stale
+    assert ("POST /targets" if which == "base" else "current_run_id") in stale[0], stale
+
+
+def test_iso_14064_2_keeps_a_frozen_scenario_frozen(api):
+    """The exception, on the record: a 14064-2 baseline is a counterfactual fixed when it
+    was quantified, so a baseline run that no longer matches today's activities is noted,
+    not refused — the one subtraction that asks only the frozen questions."""
+    o, fy25, base, cur = _two_years(api, "IsoFrozen", late_bill=True)
+    r = o.c.post("/reports/iso_14064_2", headers=o.h,
+                 params={"baseline_run_id": base, "project_run_id": cur,
+                         "leakage_tco2e": 0},
+                 json={"baseline_justification": "The pre-project boiler plant, run as "
+                                                 "it ran before the retrofit."})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert not any("STALE" in b or "fingerprint" in b for b in j["blockers"]), j["blockers"]
+    assert (j["project"]["scenario_notes"] or {}).get("baseline"), j["project"]

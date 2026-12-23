@@ -322,7 +322,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     # renderer's voice.
     gate_reasons = cross_run_gates(
         db, prior, run, label_a="comparative", label_b="reporting",
-        quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ")
+        quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
+        select_a="comparative_run_id", select_b="run_id")
 
     # The period block is published whether or not the gates passed: a reader of a
     # COMPARABLE delta needs both windows just as much as a reader of a refused one.
@@ -342,7 +343,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         location_reasons = cross_run_gates(
             db, prior, run, label_a="comparative", label_b="reporting",
             quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
-            market_based=False)
+            market_based=False, select_a="comparative_run_id", select_b="run_id")
         if not location_reasons:
             market_only = [r for r in gate_reasons if r not in location_reasons]
 

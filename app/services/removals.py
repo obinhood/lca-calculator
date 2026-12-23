@@ -41,7 +41,7 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
         return g
     from .run_integrity import run_integrity_gate
     integrity = run_integrity_gate(db, run, label="reporting",
-                                   quantity="the removals statement")
+                                   quantity="the removals statement", select="run_id")
     return {**g, "blockers": integrity + list(g.get("blockers", [])),
             "run_integrity_blockers": integrity}
 
