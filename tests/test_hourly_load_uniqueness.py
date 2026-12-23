@@ -41,6 +41,8 @@ from tests.test_green_button_meter_register import _day
 from tests.test_hourly_meter_register_race import POINT, ROOT, _ddl
 
 INDEX = "uq_hourly_load_point_hour_no_entity"
+# Upgraded TO, never to head where a test reads the revision: a later one is head in
+# its turn.
 MIGRATION, PREVIOUS = "d41c7a9e2b10", "c96455801a7e"
 H0, H1 = "2027-01-01T00:00:00", "2027-01-01T01:00:00"
 DAY = [f"2027-01-01T{h:02d}:00:00" for h in range(24)]
@@ -300,7 +302,7 @@ def test_the_migration_stops_on_conflicting_figures_then_deletes_only_exact_copi
 
     # Two figures for one meter-hour: which is right is unknown, so the upgrade stops,
     # before any change, naming each row and the way to resolve it.
-    said = _alembic(database_url, "upgrade", "head", ok=False)
+    said = _alembic(database_url, "upgrade", MIGRATION, ok=False)
     assert "Nothing was changed" in said
     assert "organisation 1, metering point 'A', hour '2027-01-01T01:00:00': rows 7 (1.0 " \
            "kWh), 8 (2.0 kWh)" in said
@@ -314,7 +316,7 @@ def test_the_migration_stops_on_conflicting_figures_then_deletes_only_exact_copi
     with engine.begin() as c:
         c.execute(text("DELETE FROM hourly_loads WHERE id IN (8, 13)"))
     engine.dispose()
-    said = _alembic(database_url, "upgrade", "head")
+    said = _alembic(database_url, "upgrade", MIGRATION)
     assert "deleted 3 exact copies" in said and "ids 2, 3, 11" in said, said
     assert "kept ids 1, 10" in said, said
     assert _ids_and_index(database_url) == ([1, 4, 5, 6, 7, 9, 10, 12], MIGRATION,
@@ -323,7 +325,7 @@ def test_the_migration_stops_on_conflicting_figures_then_deletes_only_exact_copi
     # The downgrade drops the index and restores nothing; the upgrade builds it again.
     _alembic(database_url, "downgrade", PREVIOUS)
     assert _ids_and_index(database_url) == ([1, 4, 5, 6, 7, 9, 10, 12], PREVIOUS, None)
-    _alembic(database_url, "upgrade", "head")
+    _alembic(database_url, "upgrade", MIGRATION)
     assert _ids_and_index(database_url)[1:] == (MIGRATION, "entity_id IS NULL")
 
 
@@ -333,7 +335,7 @@ def test_a_database_with_no_duplicates_upgrades_with_nothing_deleted(tmp_path):
     _seed(f"sqlite:///{db}")
     with sqlite3.connect(db) as c:
         c.execute("DELETE FROM hourly_loads WHERE id IN (2, 3, 8, 11, 13)")
-    said = _alembic(f"sqlite:///{db}", "upgrade", "head")
+    said = _alembic(f"sqlite:///{db}", "upgrade", MIGRATION)
     assert "deleted" not in said
     assert _ids_and_index(f"sqlite:///{db}") == ([1, 4, 5, 6, 7, 9, 10, 12], MIGRATION,
                                                 "entity_id IS NULL")

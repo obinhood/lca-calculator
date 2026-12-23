@@ -34,6 +34,8 @@ from tests.test_pact_factor import _doc
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INDEX = "uq_factor_pact_footprint"
+# Upgraded TO, never to head: a later revision is head in its turn, and these tests read
+# this one's.
 MIGRATION, PREVIOUS = "c96455801a7e", "a3e1c07f5b92"
 WANT_DDL = (f"CREATE UNIQUE INDEX {INDEX} ON emission_factors "
             f"(organisation_id, source, version) WHERE source = 'PACT'")
@@ -212,7 +214,7 @@ def test_the_upgrade_stops_over_stored_duplicates_names_them_and_changes_nothing
                           (6, 1, "DEFRA_DEMO", "2024.1", 2.0),
                           (7, 1, "PACT", "pf-x", 4.2),
                           (8, None, "PACT", "pf-z", 1.0), (9, None, "PACT", "pf-z", 1.0)])
-    run = _alembic_run(db, "upgrade", "head")
+    run = _alembic_run(db, "upgrade", MIGRATION)
     assert run.returncode != 0, "the upgrade built over two factors for one footprint"
     assert "organisation 1, pf_id 'pf-x': factor ids 1, 2, 7" in run.stderr
     assert "1 (organisation, pf_id) pair" in run.stderr
@@ -229,13 +231,13 @@ def test_the_upgrade_stops_over_stored_duplicates_names_them_and_changes_nothing
     # Resolved by hand, it goes through.
     with sqlite3.connect(db) as c:
         c.execute("DELETE FROM emission_factors WHERE id IN (2, 7)")
-    _alembic(db, "upgrade", "head")
+    _alembic(db, "upgrade", MIGRATION)
     assert _current(db) == [MIGRATION] and _ddl(db, INDEX) == WANT_DDL
 
 
 def test_the_migration_downgrades_and_upgrades_again(tmp_path):
     db = tmp_path / "round.db"
-    _alembic(db, "upgrade", "head")
+    _alembic(db, "upgrade", MIGRATION)
     with sqlite3.connect(db) as c:
         c.execute("INSERT INTO organisations (id, name) VALUES (1, 'A')")
         c.execute("INSERT INTO pact_clients (id, organisation_id, client_id, "
@@ -249,7 +251,7 @@ def test_the_migration_downgrades_and_upgrades_again(tmp_path):
     assert _current(db) == [PREVIOUS] and _ddl(db, INDEX) is None
     assert "config_version" not in _columns(db, "pact_recipient_endpoints")
     assert "endpoint_version" not in _columns(db, "pact_outbound_events")
-    _alembic(db, "upgrade", "head")
+    _alembic(db, "upgrade", MIGRATION)
     assert _current(db) == [MIGRATION] and _ddl(db, INDEX) == WANT_DDL
     with sqlite3.connect(db) as c:                 # the endpoint kept is version 1 again
         assert c.execute("SELECT config_version FROM pact_recipient_endpoints").fetchall() \
