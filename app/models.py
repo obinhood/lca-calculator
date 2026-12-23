@@ -1686,11 +1686,11 @@ class GranularCertificateWithdrawal(Base):
 
     The certificate's row is deleted, so no report reads it and its identity is free for
     a correct registration; this record stays. `certificate_id` is the deleted row's id,
-    with no ForeignKey for that reason. A route withdraws only an unretired certificate;
-    migration 9b3e5d7c1a2f withdrew the later copies of certificates registered twice
-    under two spellings, `actor` 'engine', a retired copy among them with its
-    `retired_for_period_id` (no ForeignKey either: it is the record of a claim, read as
-    it was).
+    with no ForeignKey for that reason. A route withdraws only a certificate unretired or
+    retired for nothing (counting in no period). Migration 9b3e5d7c1a2f withdrew the
+    later copies of certificates registered twice under two spellings, `actor` 'engine',
+    a retired copy with its `retired_for_period_id` (no ForeignKey either: it is the
+    record of a claim, read as it was).
     """
     __tablename__ = "granular_certificate_withdrawals"
     id = Column(Integer, primary_key=True)

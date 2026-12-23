@@ -4965,12 +4965,12 @@ def withdraw_granular_certificate(certificate_id: int, request: Request,
                                   body: Optional[CertificateWithdrawalBody] = None,
                                   principal: "Principal" = Depends(current_principal),
                                   db: Session = Depends(get_db)):
-    """Withdraw a certificate registered in error, while it is not retired. JSON body: a
-    REQUIRED non-blank `reason`.
+    """Withdraw a certificate registered in error, while it is not retired or its
+    retirement counts in no period. JSON body: a REQUIRED non-blank `reason`.
 
     Its row is deleted, so no report reads it and the same issuer and reference may be
     registered again; what it was, who withdrew it and why are kept (GET
-    /hourly/certificate_withdrawals). A retired certificate is a claim made in its
+    /hourly/certificate_withdrawals). A retirement that counts is a claim made in its
     period's report: 409, also when it was retired after this request read it.
     """
     from .services import hourly_certificate_register as certificates

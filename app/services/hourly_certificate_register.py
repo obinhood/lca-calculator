@@ -26,16 +26,20 @@ A certificate retired against a period its production falls outside counts in no
 period's report: excluded as "retired for another period" from the one it belongs to,
 and outside the one it was retired against. So a retirement is refused unless the
 period has dates and the certificate's window overlaps the period's hours, as the
-report scopes them (`period_hours`). The retirement itself is one conditional UPDATE,
-matching only while the certificate is unretired or retired against this same period:
-two retirements against two periods at once cannot both succeed.
+report scopes them (`period_hours`, `_counts_nowhere`). The retirement itself is one
+conditional UPDATE, matching only while the certificate is unretired or retired against
+this same period: two retirements against two periods at once cannot both succeed.
+main stored such retirements before this rule. One that counts nowhere is no claim in
+any report, so its certificate may be withdrawn and registered again, and every refusal
+it meets says so.
 
 WITHDRAWN, NEVER EDITED
 A certificate registered in error (a wrong window, a wrong figure) is withdrawn while it
-is unretired: its row is deleted, so its identity is free for the correct registration,
-and a record of what it was, who withdrew it and why is kept in
-granular_certificate_withdrawals (GET /hourly/certificate_withdrawals). A retired
-certificate is a claim made, and is not withdrawn.
+is unretired, or while its retirement counts in no period: its row is deleted, so its
+identity is free for the correct registration, and a record of what it was (its
+retirement included), who withdrew it and why is kept in granular_certificate_withdrawals
+(GET /hourly/certificate_withdrawals). A retirement that counts is a claim made, and its
+certificate is not withdrawn.
 
 ONE LINK PER PAIR
 A deliverability link's regions are stored as the matcher reads them (`_region`), a
@@ -149,15 +153,19 @@ def registered(db: Session, issuer: str, ref: str) -> Optional[GranularCertifica
         GranularCertificate.certificate_ref == ref).order_by(GranularCertificate.id).first()
 
 
-def _already(held: GranularCertificate, organisation_id: int, issuer: str, ref: str,
-             meanwhile: bool) -> Refused:
+def _already(db: Session, held: GranularCertificate, organisation_id: int, issuer: str,
+             ref: str, meanwhile: bool) -> Refused:
     when = (" by another request while this one ran, and the database refuses a second"
             if meanwhile else "")
     if held.organisation_id == organisation_id:
+        void = void_retirement(db, held)
         then = (f"To correct it, withdraw it (POST /hourly/certificates/{held.id}/withdraw) "
-                f"and register it again" if held.retired_for_period_id is None else
+                f"and register it again" if held.retired_for_period_id is None or void else
                 f"It is retired against period {held.retired_for_period_id}: a claim made, "
                 f"which stays as it was registered")
+        if void:
+            then += (f": its retirement against period {held.retired_for_period_id} counts "
+                     f"in no period's report ({void})")
         return Refused(409, (
             f"certificate {issuer}/{ref} is already registered{when} (id {held.id}, "
             f"stored as {held.issuer}/{held.certificate_ref}): one certificate is counted "
@@ -201,7 +209,7 @@ def register(db: Session, organisation_id: int, *, issuer: str, certificate_ref:
             f"window: the output of the largest power station there is over the window"))
     held = registered(db, issuer, ref)
     if held is not None:
-        raise _already(held, organisation_id, issuer, ref, meanwhile=False)
+        raise _already(db, held, organisation_id, issuer, ref, meanwhile=False)
     c = GranularCertificate(
         organisation_id=organisation_id, issuer=issuer, certificate_ref=ref,
         production_start=s.strftime(_STAMP), production_end=e.strftime(_STAMP), kwh=kwh,
@@ -222,7 +230,7 @@ def register(db: Session, organisation_id: int, *, issuer: str, certificate_ref:
                 f"registered it while this one ran, and that registration has been "
                 f"withdrawn since. Nothing was registered: repeat the registration if it "
                 f"still applies")) from None
-        raise _already(held, organisation_id, issuer, ref, meanwhile=True) from None
+        raise _already(db, held, organisation_id, issuer, ref, meanwhile=True) from None
     db.refresh(c)
     return c
 
@@ -241,6 +249,59 @@ def own_certificate(db: Session, organisation_id: int,
     return c
 
 
+def _own_period(db: Session, organisation_id: int,
+                period_id: int) -> Optional[ReportingPeriod]:
+    return db.query(ReportingPeriod).filter(
+        ReportingPeriod.id == period_id,
+        ReportingPeriod.organisation_id == organisation_id).first()
+
+
+def _counts_nowhere(c: GranularCertificate, p: Optional[ReportingPeriod]) -> Optional[tuple]:
+    """(kind, why) when certificate `c`, retired against period `p`, would count in no
+    period's report; None when its production overlaps p's hours. The report counts a
+    retired certificate only in its period's hours, and none whose window it cannot read
+    (hourly_inputs: either end unreadable, or the end not after the start). The one rule
+    retire, withdraw and a duplicate's 409 apply. A period's dates and a certificate's
+    window are never edited, so once true it stays true."""
+    if p is None:
+        return "missing", "the period is not this organisation's"
+    hours = period_hours(p)
+    if hours is None:
+        return "undated", (f"reporting period {p.id} has no usable start_date and end_date "
+                           f"({p.start_date!r} to {p.end_date!r})")
+    made_from, made_to = _parse_hour(c.production_start), _parse_hour(c.production_end)
+    if made_from is None or made_to is None or made_to <= made_from:
+        return "unreadable", (f"its production window cannot be read "
+                              f"({c.production_start!r} to {c.production_end!r})")
+    start, end = hours
+    if not max(made_from, start) < min(made_to, end):
+        return "outside", (f"it was produced from {c.production_start} to "
+                           f"{c.production_end} (UTC), outside reporting period {p.id} "
+                           f"({p.start_date} to {p.end_date})")
+    return None
+
+
+def void_retirement(db: Session, c: GranularCertificate) -> Optional[str]:
+    """Why `c`'s retirement counts in no period's report, or None: unretired, or retired
+    against a period it counts in. Such a retirement is no claim made."""
+    if c.retired_for_period_id is None:
+        return None
+    void = _counts_nowhere(c, _own_period(db, c.organisation_id, c.retired_for_period_id))
+    return void and void[1]
+
+
+_WONT_COUNT = {
+    "undated": ("a certificate is retired against the period its production falls in, and "
+                "an undated period has no hours. Retire it against a dated period (POST "
+                "/reporting_periods with start_date and end_date)"),
+    "unreadable": ("the hourly report places it in no hour, so retired it would count in no "
+                   "period. Withdraw it (POST /hourly/certificates/{id}/withdraw) and "
+                   "register it again with its window"),
+    "outside": ("retired against it, it would count in no period's report, its own "
+                "period's included. Retire it against the period its production falls in"),
+}
+
+
 def _retired_elsewhere(period_id: int, meanwhile: bool) -> Refused:
     return Refused(409, (
         f"certificate already retired against period {period_id}"
@@ -248,42 +309,37 @@ def _retired_elsewhere(period_id: int, meanwhile: bool) -> Refused:
         f"again would be the double count this guard prevents"))
 
 
+def _retired_for_nothing(c: GranularCertificate, why: str) -> Refused:
+    return Refused(409, (
+        f"certificate {c.issuer}/{c.certificate_ref} is already retired against period "
+        f"{c.retired_for_period_id}, and that retirement counts in no period's report: "
+        f"{why}. A retirement that counts nowhere is no claim made, so the certificate may "
+        f"be withdrawn: withdraw it (POST /hourly/certificates/{c.id}/withdraw, with a "
+        f"reason in the JSON body), register it again (POST /hourly/certificates), its "
+        f"window corrected if that was what was wrong, and retire it against the period "
+        f"its production falls in"))
+
+
 def retire(db: Session, organisation_id: int, certificate_id: int, period_id: int, *,
            now: str) -> dict:
     """Retire a certificate against ONE period it belongs to; again against the same
     period is the same answer."""
     c = own_certificate(db, organisation_id, certificate_id)
-    p = db.query(ReportingPeriod).filter(
-        ReportingPeriod.id == period_id,
-        ReportingPeriod.organisation_id == organisation_id).first()
+    p = _own_period(db, organisation_id, period_id)
     if p is None:
         raise Refused(404, "reporting period not found for this organisation")
-    if c.retired_for_period_id is not None and c.retired_for_period_id != period_id:
-        raise _retired_elsewhere(c.retired_for_period_id, meanwhile=False)
-    window = period_hours(p)
-    if window is None:
-        raise Refused(409, (
-            f"reporting period {period_id} has no usable start_date and end_date "
-            f"({p.start_date!r} to {p.end_date!r}): a certificate is retired against the "
-            f"period its production falls in, and an undated period has no hours. Retire "
-            f"it against a dated period (POST /reporting_periods with start_date and "
-            f"end_date)"))
-    start, end = window
-    made_from, made_to = _parse_hour(c.production_start), _parse_hour(c.production_end)
-    if made_from is None or made_to is None:
-        raise Refused(409, (
-            f"certificate {c.issuer}/{c.certificate_ref} has a production window that "
-            f"cannot be read ({c.production_start!r} to {c.production_end!r}): the hourly "
-            f"report places it in no hour, so retired it would count in no period. "
-            f"Withdraw it (POST /hourly/certificates/{c.id}/withdraw) and register it "
-            f"again with its window"))
-    if not max(made_from, start) < min(made_to, end):
-        raise Refused(409, (
-            f"certificate {c.issuer}/{c.certificate_ref} was produced from "
-            f"{c.production_start} to {c.production_end} (UTC), outside reporting period "
-            f"{period_id} ({p.start_date} to {p.end_date}): retired against it, it would "
-            f"count in no period's report, its own period's included. Retire it against "
-            f"the period its production falls in"))
+    if c.retired_for_period_id is not None:
+        void = void_retirement(db, c)
+        if void:
+            raise _retired_for_nothing(c, void)
+        if c.retired_for_period_id != period_id:
+            raise _retired_elsewhere(c.retired_for_period_id, meanwhile=False)
+    misfit = _counts_nowhere(c, p)
+    if misfit is not None:
+        kind, why = misfit
+        raise Refused(409, (f"certificate {c.issuer}/{c.certificate_ref} cannot be "
+                            f"retired against reporting period {period_id}: {why}: "
+                            + _WONT_COUNT[kind].format(id=c.id)))
     done = db.query(GranularCertificate).filter(
         GranularCertificate.id == c.id,
         GranularCertificate.organisation_id == organisation_id,
@@ -329,19 +385,26 @@ def withdraw(db: Session, organisation_id: int, certificate_id: int, *,
     the record of what it was, in one transaction."""
     why = valid_reason(reason)
     c = own_certificate(db, organisation_id, certificate_id)
-    if c.retired_for_period_id is not None:
-        raise _retired_not_withdrawn(c.retired_for_period_id)
+    held_for = c.retired_for_period_id
+    void = void_retirement(db, c)
+    if held_for is not None and not void:
+        raise _retired_not_withdrawn(held_for)
     record = GranularCertificateWithdrawal(
         organisation_id=organisation_id, certificate_id=c.id, issuer=c.issuer,
         certificate_ref=c.certificate_ref, production_start=c.production_start,
         production_end=c.production_end, kwh=c.kwh, technology=c.technology,
         grid_region=c.grid_region, production_device_id=c.production_device_id,
-        kg_co2e_per_kwh=c.kg_co2e_per_kwh, registered_at=c.created_at, reason=why,
+        kg_co2e_per_kwh=c.kg_co2e_per_kwh, registered_at=c.created_at,
+        retired_for_period_id=held_for, retired_at=c.retired_at, reason=why,
         actor=actor, actor_user_id=actor_user_id, withdrawn_at=now)
+    # Unretired, it is deleted only while still unretired: a retirement made meanwhile
+    # stops it. Retired for nothing, it is deleted only while retired against that same
+    # period, which no request can change (retire matches only NULL or the same period).
     gone = db.query(GranularCertificate).filter(
         GranularCertificate.id == c.id,
         GranularCertificate.organisation_id == organisation_id,
-        GranularCertificate.retired_for_period_id.is_(None),
+        GranularCertificate.retired_for_period_id.is_(None) if held_for is None
+        else GranularCertificate.retired_for_period_id == held_for,
     ).delete(synchronize_session=False)
     if gone != 1:
         db.rollback()
@@ -357,13 +420,15 @@ def withdraw(db: Session, organisation_id: int, certificate_id: int, *,
     db.refresh(record)
     log.info("hourly certificate withdrawn", extra={"fields": {
         "organisation_id": organisation_id, "certificate_id": certificate_id,
-        "withdrawal_id": record.id, "actor": actor}})
+        "withdrawal_id": record.id, "actor": actor, "retired_for_period_id": held_for}})
+    voided = (f" Its retirement against period {held_for} counted in no period's report "
+              f"({void}), and is kept in the record." if void else "")
     return {"id": certificate_id, "issuer": record.issuer,
             "certificate_ref": record.certificate_ref, "withdrawn_at": record.withdrawn_at,
             "withdrawal_id": record.id,
             "note": ("Withdrawn: the certificate is in no report, and its issuer and "
-                     "reference may be registered again (POST /hourly/certificates). What "
-                     "it was, who withdrew it and why are kept (GET "
+                     "reference may be registered again (POST /hourly/certificates)."
+                     f"{voided} What it was, who withdrew it and why are kept (GET "
                      "/hourly/certificate_withdrawals).")}
 
 
