@@ -38,6 +38,7 @@ THE RULES, each enforced here or by the schema:
     because frozen lines name it, takes no more rows, and is not reinstated: a mistaken
     retirement is undone by registering a new version.
 """
+import unicodedata
 from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
@@ -120,14 +121,45 @@ def select_table(db: Session, from_scheme: str, to_scheme: str,
 
 # --- rows: validated as a batch, added once ---------------------------------------------
 
+# What PROSE still refuses: control characters other than tab and line breaks (NUL among
+# them), format characters (zero-width spaces and joiners, bidirectional overrides, the
+# byte-order mark), surrogates, and line and paragraph separators.
+_PROSE_REFUSED = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+
+
+def _unprintable(value: str, prose: bool = False) -> Optional[str]:
+    """The first character of `value` that does not print as itself ('U+200B'), or None.
+
+    ONE check for every text a crosswalk stores. A code or a label (from_code, to_code,
+    table_version, source, licence, url) must be wholly `str.isprintable()`: no control
+    or format character, and no space but U+0020. Each such character prints as nothing
+    or as a plain space, so 'fy27' and 'fy27' followed by a zero-width space were listed
+    as the same version while hops resolved against both. PROSE (a row's note, a
+    retirement reason) may also break lines, indent and use any space, and refuses the
+    rest.
+    """
+    for ch in value:
+        if ch.isprintable() or (prose and (ch in "\t\n\r" or
+                                           unicodedata.category(ch) not in _PROSE_REFUSED)):
+            continue
+        return f"U+{ord(ch):04X}"
+    return None
+
+
+def _unprintable_problem(name: str, value: str, prose: bool = False) -> Optional[str]:
+    bad = _unprintable(value, prose)
+    return None if bad is None else (
+        f"{name} contains the character {bad}, which does not print as itself (a control "
+        f"or format character{'' if prose else ', or a space other than U+0020'}): "
+        f"remove it")
+
+
 def _code_problem(key: str, value) -> Optional[str]:
     if not isinstance(value, str) or not value.strip():
         return f"{key} must be a non-empty string"
     if len(value.strip()) > MAX_CODE_LENGTH:
         return f"{key} is longer than {MAX_CODE_LENGTH} characters"
-    if not value.strip().isprintable():
-        return f"{key} contains a control character"
-    return None
+    return _unprintable_problem(key, value.strip())
 
 
 def _note(note) -> tuple:
@@ -137,7 +169,7 @@ def _note(note) -> tuple:
         return None, None
     if not isinstance(note, str) or len(note.strip()) > MAX_NOTE_LENGTH:
         return None, f"note must be a string of at most {MAX_NOTE_LENGTH} characters"
-    return note.strip() or None, None
+    return note.strip() or None, _unprintable_problem("note", note.strip(), prose=True)
 
 
 def _contradictory_repeats(valid: list) -> list:
@@ -254,13 +286,17 @@ def insert_rows(db: Session, xw: Crosswalk, rows: list, *, now: str,
 
 # --- the tenant's own tables ------------------------------------------------------------
 
-def _text(value, name: str, limit: int, required: bool) -> Optional[str]:
+def _text(value, name: str, limit: int, required: bool,
+          prose: bool = False) -> Optional[str]:
     if value is None or (isinstance(value, str) and not value.strip()):
         if required:
             raise CrosswalkRefused(400, f"{name} is required")
         return None
     if not isinstance(value, str) or len(value.strip()) > limit:
         raise CrosswalkRefused(400, f"{name} must be at most {limit} characters")
+    problem = _unprintable_problem(name, value.strip(), prose)
+    if problem:
+        raise CrosswalkRefused(400, problem)
     return value.strip()
 
 
@@ -377,7 +413,7 @@ def retire_own(db: Session, org_id: int, crosswalk_id: int, *, reason, actor: st
     (None: every version is retired, so such a hop is unresolved). Retiring a table
     already retired changes nothing and says when it was."""
     xw = _own(db, org_id, crosswalk_id)
-    reason = _text(reason, "reason", MAX_NOTE_LENGTH, True)
+    reason = _text(reason, "reason", MAX_NOTE_LENGTH, True, prose=True)
     # Conditional, so of two concurrent retirements exactly one is recorded, and the
     # other reports the first's when, who and why rather than overwriting them.
     retired = db.query(Crosswalk).filter(

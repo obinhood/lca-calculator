@@ -102,6 +102,15 @@ def _norm(v: Optional[str]) -> str:
     return (v or "").strip().upper()
 
 
+def pinned_version(table_version: Optional[str]) -> Optional[str]:
+    """A pinned table_version as registration stores it: stripped, and None when blank.
+
+    Registration strips the version, so a hop pinned ' fy27 ' compared raw was unresolved
+    against the table stored as 'fy27'. Pinning, resolution and declaration all read the
+    version through this one function."""
+    return None if table_version is None else (table_version.strip() or None)
+
+
 def hop_family_verdict(from_scheme: str, to_scheme: str) -> dict:
     """Whether a hop crosses the product/industry divide, and is thus uncitable."""
     a, b = _norm(from_scheme), _norm(to_scheme)
@@ -138,6 +147,10 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
                 "reason": f"scheme must be one of {list(SCHEMES)}"}
     if a == b:
         return {"registered": False, "reason": "a crosswalk needs two schemes"}
+    # Stored as a pin is read (pinned_version), or a hop pinning it would be unresolved.
+    table_version = pinned_version(table_version)
+    if table_version is None:
+        return {"registered": False, "reason": "table_version is required"}
     existing = db.query(Crosswalk).filter(
         Crosswalk.organisation_id.is_(None),
         Crosswalk.from_scheme == a, Crosswalk.to_scheme == b,
@@ -201,9 +214,10 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
     """
     from .crosswalk_tenant import OWNER_ORGANISATION, select_table
     a, b, code = _norm(from_scheme), _norm(to_scheme), _norm(from_code)
+    table_version = pinned_version(table_version)
     xw, owner, why = select_table(db, a, b, table_version, org_id)
     head = {"from_scheme": a, "from_code": code, "to_scheme": b,
-            "requested_table_version": table_version or None, "table_owner": owner,
+            "requested_table_version": table_version, "table_owner": owner,
             "table_id": xw.id if xw is not None else None,
             "table_version": xw.table_version if xw is not None else None}
     if xw is None:
@@ -406,8 +420,9 @@ def check_chain(hops: list) -> list:
     Checked here, before any query: on PostgreSQL a failed statement aborts the whole
     transaction, so a bad value cannot be caught once it has reached the database.
 
-    Scheme names are not checked against SCHEMES: a hop through an unknown scheme is
-    unresolved, which the chain reports.
+    A pinned table_version is stripped (pinned_version). Scheme names are not checked
+    against SCHEMES: a hop through an unknown scheme is unresolved, which the chain
+    reports.
     """
     problems, out = [], []
     for i, h in enumerate(hops):
@@ -425,6 +440,8 @@ def check_chain(hops: list) -> list:
             if h.get(k) is not None and not isinstance(h[k], str):
                 problems.append({"index": i, "key": k, "problem":
                                  f"{k} must be a string when given, not {_kind(h[k])}"})
+        if isinstance(h.get("table_version"), str):
+            h = {**h, "table_version": pinned_version(h["table_version"])}
         out.append(h)
     if problems:
         raise MalformedChain(problems)

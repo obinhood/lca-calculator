@@ -9,6 +9,9 @@ A review found, and a second reviewer reproduced by execution:
     from the URL, which the access log keeps verbatim.
   * A batch giving one pair two different qualifiers kept whichever came first, and the
     response called the repeat "already present".
+  * NUL, zero-width and right-to-left characters were stored in versions, sources,
+    licences, urls and reasons, and a pinned version was compared without the strip
+    registration applies.
   * A whitespace-only note counted as a text qualifier.
 
 Each test drives the real app over HTTP and FAILS on a tree without its fix by assertion:
@@ -164,6 +167,39 @@ def test_a_preview_that_cannot_be_built_leaves_nothing_declared(env, monkeypatch
                    params={"activity_ids": str(aid)}, json=[GOOD])
     assert r.status_code == 500
     assert _declared(env) == before
+
+
+def test_a_pinned_version_is_read_as_registration_stores_it(env):
+    xw = _table(env, version=" fy27 ")             # registration strips: stored 'fy27'
+    r = _resolve(env, env.hdr_a, version=" fy27 ")
+    assert r["resolved"] is True and r.get("table_id") == xw, r
+    assert r.get("requested_table_version") == "fy27"
+    pinned = {**GOOD, "table_version": " fy27 "}
+    chain = env.c.post("/crosswalks/chain", headers=env.hdr_a, json=[pinned]).json()
+    assert chain["hops"][0]["resolved"] is True
+    aid = _new_activity(env)
+    r = env.c.post("/activities/crosswalk_chain", headers=env.preparer,
+                   params={"activity_ids": str(aid)}, json=[pinned])
+    assert r.status_code == 200, r.text[:300]
+    stored = json.loads(dict((i, c) for i, c, _ in _declared(env))[aid])
+    assert stored[0].get("table_version") == "fy27"
+    run_id = env.c.post("/calculate/run", headers=env.hdr_a).json()["run"]["id"]
+    hop = _frozen(env, run_id, aid)["hops"][0]
+    assert (hop.get("table_id"), hop.get("unresolved_reason")) == (xw, None)
+
+
+def test_a_platform_version_is_stored_as_a_pin_reads_it(env):
+    """Pins are stripped, so the platform endpoint strips the version it stores too:
+    a platform table stored as ' p9 ' could otherwise be pinned by no hop. A blank
+    version is refused, as the tenant endpoint refuses it."""
+    pid = _platform(env, version=" p9 ")       # organisation A has no table of its own
+    for pin in ("p9", " p9 "):
+        r = _resolve(env, env.hdr_a, version=pin)
+        assert r["resolved"] is True and r.get("table_id") == pid, (pin, r)
+    r = env.c.post("/crosswalks", headers=env.admin, params={
+        "from_scheme": COA, "to_scheme": UNSPSC, "source": "operator",
+        "table_version": "   "})
+    assert r.status_code == 400 and "table_version" in r.json()["detail"], r.text[:300]
 
 
 # --- rows never land in a table retired while they were being added -----------------------
@@ -359,3 +395,54 @@ def test_a_blank_note_is_no_qualifier(env):
     assert _resolve(env, env.hdr_a, code="6200").get("partial_rows") == 0
     # The control: a written note is a qualifier.
     assert _resolve(env, env.hdr_a, code="6300").get("partial_rows") == 1
+
+
+# --- control and format characters --------------------------------------------------------
+
+REFUSED_TEXT = {
+    "a version with a zero-width space": {"version": "fy27\u200b"},
+    "a version with a right-to-left override": {"version": "fy\u202e72"},
+    "a version with a tab": {"version": "fy\t27"},
+    "a version with a no-break space": {"version": "fy\u00a027"},
+    "a source with a NUL": {"source": "our\x00ledger"},
+    "a source over two lines": {"source": "line1\nline2"},
+    "a licence with a bell": {"licence": "int\x07ernal"},
+    "a url with a zero-width space": {"url": "https://x.test/\u200bgl"},
+}
+
+
+@pytest.mark.parametrize("case", list(REFUSED_TEXT))
+def test_a_label_that_does_not_print_as_itself_is_refused(env, case):
+    """'fy27' and 'fy27' + U+200B were listed as one version while hops resolved against
+    both. The control registers the same value with that character removed."""
+    _register(env, env.preparer, expect=400, **REFUSED_TEXT[case])
+    assert env.c.get("/crosswalks/own", headers=env.hdr_a).json().get("items") == []
+    field, value = next(iter(REFUSED_TEXT[case].items()))
+    clean = "".join(ch for ch in value if ch.isprintable())
+    assert _register(env, env.preparer, **{field: clean}).get("registered") is True
+
+
+@pytest.mark.parametrize("reason,status", [
+    ("wrong extract\x00", 400),
+    ("wrong \u202eextract", 400),
+    ("wrong \u200bextract", 400),
+    ("loaded from the wrong extract.\nSee the FY27 close notes.", 200),   # prose: lines
+])
+def test_a_retirement_reason_is_prose_without_control_or_format_characters(env, reason,
+                                                                           status):
+    xw = _table(env)
+    r = env.c.post(f"/crosswalks/own/{xw}/retire", headers=env.preparer,
+                   json={"reason": reason})
+    assert r.status_code == status, r.text[:300]
+    table = env.c.get(f"/crosswalks/own/{xw}", headers=env.hdr_a).json()["crosswalk"]
+    assert (table.get("retired_at") is not None) is (status == 200)
+
+
+def test_a_note_may_span_lines_but_takes_no_control_character(env):
+    xw = _register(env, env.preparer)["id"]
+    r = env.c.post(f"/crosswalks/own/{xw}/mappings", headers=env.preparer,
+                   json=[{"from_code": "6100", "to_code": "U1", "note": "except\x00kale"}])
+    assert r.status_code == 400, r.text[:300]
+    assert [b["index"] for b in _ctx(r).get("bad_rows", [])] == [0]
+    _add(env, env.preparer, xw,
+         [{"from_code": "6100", "to_code": "U1", "note": "except kale,\nmangold wurzel"}])
