@@ -61,9 +61,10 @@ from ..models import ActivityFinding, ActivityRecord, EmissionFactor
 
 # The version of the screening STATEMENT a run freezes, and of the ledger it carries. scr-v2
 # (December 2026): duplicate groups cost every copy but one, one set of rows is accumulated
-# once, a re-detected correction re-opens, and a run freezes the screening pass its ledger
-# was judged against (services/screening_rules.py, screening_pass.py). A run frozen at
-# scr-v1 keeps its statement, and completeness() reads it exactly as before.
+# once, a re-detected correction re-opens and an unmade one is counted, and a run freezes
+# the screening pass its ledger was judged against (services/screening_rules.py,
+# screening_pass.py). A run frozen at scr-v1 keeps its statement, and completeness() reads
+# it exactly as before.
 SCREENING_VERSION = "scr-v2"
 # What a finding's KEY is hashed with. Deliberately not bumped with the statement: every
 # key would change, every finding would be superseded and created again, and each
@@ -352,16 +353,15 @@ def screen(db: Session, organisation_id: int, *,
 
     Every call records a screening pass (services/screening_pass.py): when it ran, the
     thresholds it applied, and a fingerprint of the data it read. A clean screen is
-    thereby a fact, and the ledger is read at this materiality until the next screen.
+    thereby a fact, and the ledger is read at this materiality until the next screen. The
+    data is read once: the rows the checks read are the rows the pass hashes.
     """
     from .calc import _utcnow_iso
     from . import screening_pass
     from .screening_rules import finding_effect, reopen
     now = now or _utcnow_iso()
 
-    acts = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id).order_by(
-        ActivityRecord.id).all()
+    acts = screening_pass.screened_rows(db, organisation_id)
     existing = {f.finding_key: f for f in db.query(ActivityFinding).filter(
         ActivityFinding.organisation_id == organisation_id).all()}
     held = frozenset(k for k, f in existing.items() if f.status != "superseded")
@@ -434,12 +434,14 @@ def screen(db: Session, organisation_id: int, *,
             row.status = "superseded"
             superseded += 1
 
-    screening_pass.record(db, organisation_id, now=now, materiality_pct=materiality_pct,
-                          trivial_floor_pct=trivial_floor_pct)
+    p = screening_pass.record(db, organisation_id, rows=acts, now=now,
+                              materiality_pct=materiality_pct,
+                              trivial_floor_pct=trivial_floor_pct)
     db.commit()
     return summary(db, organisation_id,
                    materiality_pct=materiality_pct,
-                   trivial_floor_pct=trivial_floor_pct) | {
+                   trivial_floor_pct=trivial_floor_pct,
+                   data_digest=p.activities_fingerprint, judged_against=p) | {
         "screened_at": now,
         "activities_screened": len(acts),
         "findings_created": created,
@@ -448,9 +450,13 @@ def screen(db: Session, organisation_id: int, *,
     }
 
 
+_NOW = object()   # summary(): read it from the database as it is now
+
+
 def summary(db: Session, organisation_id: int, *,
             materiality_pct: Optional[float] = None,
-            trivial_floor_pct: Optional[float] = None) -> dict:
+            trivial_floor_pct: Optional[float] = None,
+            data_digest=_NOW, judged_against=_NOW) -> dict:
     """The misstatement ledger: what was found, what was cleared, what remains.
 
     The figure that matters is `accumulated_uncorrected_effect_kg` — ISAE 3410
@@ -460,10 +466,22 @@ def summary(db: Session, organisation_id: int, *,
 
     Evaluated at the thresholds of the latest screening pass, the preparer's own, unless
     the caller names others; the defaults only where no pass was ever recorded.
+
+    A finding MARKED corrected counts as uncorrected while the data the ledger describes is
+    the data that pass read: the pass found every live finding in exactly that data, so no
+    correction has reached it (audit UNC-05). `data_digest` is that data's fingerprint
+    (screening_pass.digest): the stored activities by default, the run's own at a freeze,
+    None where the run's cannot be told, and then the mark is taken as made, as it is once
+    the data has changed. `judged_against` is the pass (default: the latest).
     """
     from . import screening_pass
     from .screening_rules import accumulated_effect
-    last = screening_pass.latest(db, organisation_id)
+    last = (screening_pass.latest(db, organisation_id) if judged_against is _NOW
+            else judged_against)
+    if data_digest is _NOW:
+        data_digest = screening_pass.fingerprint(db, organisation_id)[2]
+    unmade = (last is not None and data_digest is not None
+              and data_digest == last.activities_fingerprint)
     if materiality_pct is None:
         materiality_pct = last.materiality_pct if last else DEFAULT_MATERIALITY_PCT
     if trivial_floor_pct is None:
@@ -479,9 +497,11 @@ def summary(db: Session, organisation_id: int, *,
         by_severity[r.severity] += 1
         by_check[r.check_code] += 1
 
-    # UNCORRECTED = open or explicitly accepted. A corrected finding no longer
-    # contributes: its defect is gone from the figures.
-    uncorrected = [r for r in live if r.status in ("open", "accepted")]
+    # UNCORRECTED = open or explicitly accepted, and corrected where the correction has not
+    # reached the data. A correction that has no longer contributes: its defect is gone
+    # from the figures.
+    uncorrected = [r for r in live if r.status in ("open", "accepted")
+                   or (unmade and r.status == "corrected")]
     quantified = [r for r in uncorrected
                   if r.effect_quantifiable and r.estimated_effect_kg is not None]
     unquantified = [r for r in uncorrected if r not in quantified]
@@ -509,13 +529,18 @@ def summary(db: Session, organisation_id: int, *,
         "misstatement_ledger": {
             "accumulated_uncorrected_effect_kg": round(accumulated, 6),
             "uncorrected_findings": len(uncorrected),
+            "corrected_counted_as_uncorrected": (by_status.get("corrected", 0)
+                                                 if unmade else 0),
             "uncorrected_unquantifiable": len(unquantified),
             "materiality_kg": round(materiality_kg, 6),
             "materiality_pct": materiality_pct,
             "trivial_floor_pct": trivial_floor_pct,
             "exceeds_materiality": (materiality_kg > 0
                                     and accumulated > materiality_kg),
-            "note": "Uncorrected = open OR explicitly accepted. A finding whose "
+            "note": "Uncorrected = open OR explicitly accepted, and marked corrected "
+                    "while the activity data is still the data the latest screening "
+                    "pass found the finding in (corrected_counted_as_uncorrected): the "
+                    "correction has not reached the figures. A finding whose "
                     "effect could not be quantified is counted separately and is "
                     "NEVER treated as nil — an unquantified misstatement is exactly "
                     "the kind an assuror most wants raised. Each defect is accumulated "
@@ -613,7 +638,7 @@ def completeness(db: Session, run) -> dict:
     extra = {}
     if st.screening_version != "scr-v1":
         from .screening_pass import statement_checks
-        more, extra = statement_checks(st)
+        more, extra = statement_checks(st, run.reporting_period_id)
         warnings.extend(more)
 
     return {"assessable": True, "legacy": False, "blockers": blockers,
@@ -648,12 +673,15 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
 
     The ledger is evaluated at the latest screening pass's materiality, and the pass is
     frozen beside a fingerprint of the data the run was computed from
-    (services/screening_pass.py). `screened_at` is the pass's time, NULL when none was
-    ever recorded: it was the newest finding's detection time, so a clean screen had none.
+    (screening_pass.run_data: none where that data changed while the run was computed).
+    `screened_at` is the pass's time, NULL when none was ever recorded: it was the newest
+    finding's detection time, so a clean screen had none.
     """
     from ..models import RunScreeningStatement
     from . import screening_pass
-    s = summary(db, organisation_id)
+    last = screening_pass.latest(db, organisation_id)
+    count, dig = screening_pass.run_data(db, run)
+    s = summary(db, organisation_id, data_digest=dig, judged_against=last)
     led = s["misstatement_ledger"]
     db.add(RunScreeningStatement(
         run_id=run.id,
@@ -670,8 +698,7 @@ def freeze_onto_run(db: Session, run, organisation_id: int, now: str) -> None:
         trivial_floor_pct=led["trivial_floor_pct"],
         exceeds_materiality=bool(led["exceeds_materiality"]),
         frozen_at=now,
-        **screening_pass.freeze_fields(db, organisation_id,
-                                       screening_pass.latest(db, organisation_id))))
+        **screening_pass.freeze_fields(last, count, dig)))
     run.screening_version = SCREENING_VERSION
 
 

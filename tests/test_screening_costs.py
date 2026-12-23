@@ -277,6 +277,49 @@ def test_a_correction_that_removed_the_copy_is_superseded_not_reopened(client, m
     assert row["disposition"]["reason_code"] == "corrected_at_source"
 
 
+def test_a_correction_marked_but_not_made_is_still_counted_on_the_run(client, migrated):
+    """Marked corrected, the data unchanged, and no re-screen before the run: the latest
+    pass found the copy in exactly this data, so the run still counts it (7000 x 0.2 =
+    1400 kg). The statement froze 0.0, no blocker, and screened against its data. The copy
+    is counted, 200 kg against the 70 kg materiality, and the statement says why."""
+    hdr, _, dup = _duplicate_invoice(client, migrated, "U5 marked, not made")
+    dispose(client, hdr, dup["id"], "corrected", "corrected_at_source")
+    led = findings(client, hdr)[0]["misstatement_ledger"]
+    assert led["accumulated_uncorrected_effect_kg"] == pytest.approx(200.0)
+    assert led["corrected_counted_as_uncorrected"] == 1
+    res = run(client, hdr)
+    assert res["total_co2e"] == pytest.approx(7000 * ELEC)
+    st = statement(client, hdr, res["run"]["id"])
+    assert st["statement"]["findings_corrected"] == 1
+    assert st["statement"]["accumulated_uncorrected_effect_kg"] == pytest.approx(200.0)
+    assert st["statement"]["corrected_counted_as_uncorrected"] == 1
+    assert st["statement"]["screened_against_run_data"] is True
+    assert any("misstatement of 200.0 kgCO2e exceeds the 5.0% materiality threshold "
+               "(70.0 kgCO2e)" in b for b in st["blockers"]), st["blockers"]
+    assert any(w.startswith("1 finding(s) marked corrected are counted as uncorrected")
+               for w in st["warnings"]), st["warnings"]
+
+
+def test_a_correction_made_and_not_yet_screened_is_taken_as_made(client, migrated):
+    """The control varies the cause: the copy is deleted, so the data is no longer what the
+    pass read. The correction is taken as made (6000 x 0.2 = 1200 kg, nothing accumulated),
+    and the run says its data was not screened."""
+    hdr, ids, dup = _duplicate_invoice(client, migrated, "U5 made, not screened")
+    dispose(client, hdr, dup["id"], "corrected", "corrected_at_source")
+    assert client.delete(f"/activities/{ids[2]}", headers=hdr).status_code == 200
+    led = findings(client, hdr)[0]["misstatement_ledger"]
+    assert led["accumulated_uncorrected_effect_kg"] == pytest.approx(0.0)
+    assert led["corrected_counted_as_uncorrected"] == 0
+    res = run(client, hdr)
+    assert res["total_co2e"] == pytest.approx(6000 * ELEC)
+    st = statement(client, hdr, res["run"]["id"])
+    assert st["statement"]["accumulated_uncorrected_effect_kg"] == pytest.approx(0.0)
+    assert st["statement"]["corrected_counted_as_uncorrected"] == 0
+    assert st["statement"]["screened_against_run_data"] is False
+    assert not any("marked corrected" in w for w in st["warnings"])
+    assert st["blockers"] == []
+
+
 def test_a_superseded_finding_that_returns_keeps_its_old_disposition(client, migrated):
     """The other re-open path: a defect that went away and came back re-opens, and the
     disposition it carried goes into its history rather than being discarded."""

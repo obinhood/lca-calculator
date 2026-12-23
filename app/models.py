@@ -2067,7 +2067,9 @@ class RunScreeningStatement(Base):
     # was judged against (a plain id: the statement copies what it needs from the pass
     # and never depends on the live row), its trivial floor, and the activity count and
     # fingerprint the pass screened beside those of the data when this run was computed.
-    # screening_pass_id is NULL on a scr-v2 statement when no pass was recorded at all.
+    # screening_pass_id is NULL on a scr-v2 statement when no pass was recorded at all, and
+    # the count and fingerprint at freeze when the data changed while the run was computed,
+    # so which data it read cannot be told (services/screening_pass.run_data).
     screening_pass_id = Column(Integer, nullable=True)
     trivial_floor_pct = Column(Float, nullable=True)
     activities_screened = Column(Integer, nullable=True)

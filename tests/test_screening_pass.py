@@ -11,10 +11,12 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
+from app.models import ActivityRecord
+from app.services import calc, screening
 from app.services.screening import SCREENING_VERSION
 from tests.screening_env import (  # noqa: F401  (fixtures)
-    ELEC, activity_ids, alembic, client, findings, migrated, org, run, screen, statement,
-    upload,
+    ELEC, activity_ids, alembic, client, dispose, findings, migrated, org, org_factor,
+    rebind, run, screen, statement, upload,
 )
 
 SITE_AND_COPIES = [("2025-01-15", "electricity", "Site", 8000),
@@ -162,6 +164,156 @@ def test_a_run_after_its_data_changed_says_it_was_not_screened(client, migrated,
     if stale:
         assert f"({2} activities screened; {count} when this run was computed)" in warned[0]
         assert out["screened_at"] in warned[0]
+
+
+# --- NEW-1: the pass is the rows the screen checked; the freeze, the run's own data -----
+
+def _commit_from_another_request(Session, change):
+    s = Session()
+    try:
+        change(s)
+        s.commit()
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("race", [True, False])
+def test_a_row_committed_while_the_screen_runs_is_not_in_its_pass(client, migrated,
+                                                                 monkeypatch, race):
+    """Another request commits a -400 kWh refund after the screen has read the data and
+    before it records its pass. The pass hashed a second read of the table, so it held a
+    row no check had seen, and the run, computed from all three, read as screened against
+    its data with no blocker. The pass is the two rows the checks read, and the run says
+    its data is not the data screened. The control commits nothing meanwhile."""
+    hdr, oid = org(client, f"N1 screen race {race}")
+    upload(client, hdr, [("2025-01-15", "electricity", "Site", 8000),
+                         ("2025-02-15", "electricity", "Feb bill", 900)])
+    site, feb = activity_ids(migrated, oid)
+    checks = screening._check_coverage_overlap
+
+    def refund(s):
+        s.add(ActivityRecord(organisation_id=oid, date="2025-03-15", category="electricity",
+                             subcategory="", description="Refund", quantity=-400.0,
+                             unit="kWh", geo="GB", factor_id=s.get(ActivityRecord,
+                                                                   site).factor_id))
+
+    def racing(acts):
+        _commit_from_another_request(migrated, refund)
+        return checks(acts)
+
+    if race:
+        monkeypatch.setattr(screening, "_check_coverage_overlap", racing)
+    out = screen(client, hdr)
+    monkeypatch.undo()
+    p = out["screening_pass"]
+    assert (out["activities_screened"], p["activities_screened"], p["max_activity_id"]) \
+        == (2, 2, feb)
+    assert findings(client, hdr)[1] == []
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])
+    assert st["statement"]["screened_against_run_data"] is (not race)
+    assert (st["statement"]["activities_screened"], st["statement"]["activities_at_freeze"]) \
+        == (2, 3 if race else 2)
+    assert any("after the screening pass of" in w for w in st["warnings"]) is race
+
+
+@pytest.mark.parametrize("race", [True, False])
+def test_data_changed_while_the_run_computes_is_not_called_screened(client, migrated,
+                                                                   monkeypatch, race):
+    """Screened with the Feb bill on the 0.2 factor, then re-bound to a 0.3 one: the run
+    reads that, 8000 x 0.2 + 900 x 0.3 + 2 x 100 x 0.2 = 1910 kg. Another request binds Feb
+    back after the run's read and before its freeze, which hashed the data as it stood
+    then, the data screened, so the run read as screened against data it was not computed
+    from. The freeze cannot tell which data the run read, and says so: None, with the
+    warning. The control changes nothing meanwhile, and reads False: the data changed after
+    the screen. Either way the duplicate marked corrected is taken as corrected: nothing
+    says the run's data is the data the screen found it in."""
+    hdr, oid = org(client, f"N1 freeze race {race}")
+    upload(client, hdr, [("2025-01-15", "electricity", "Site", 8000),
+                         ("2025-02-15", "electricity", "Feb bill", 900),
+                         ("2025-03-15", "electricity", "Mar invoice", 100),
+                         ("2025-03-15", "electricity", "Mar invoice", 100)])
+    _, feb, _, _ = activity_ids(migrated, oid)
+    out = screen(client, hdr)
+    (dup,) = findings(client, hdr, "duplicate_row")[1]
+    dispose(client, hdr, dup["id"], "corrected", "corrected_at_source")
+    s = migrated()
+    try:
+        screened = s.get(ActivityRecord, feb).factor_id
+    finally:
+        s.close()
+    rebind(client, hdr, feb, org_factor(migrated, oid, 0.3))
+    read = calc.activities_in_scope
+    fired = []
+
+    def back(s):
+        s.get(ActivityRecord, feb).factor_id = screened
+
+    def racing(db, organisation_id, period):
+        acts = read(db, organisation_id, period)
+        if race and not fired:
+            fired.append(1)
+            _commit_from_another_request(migrated, back)
+        return acts
+
+    monkeypatch.setattr(calc, "activities_in_scope", racing)
+    res = run(client, hdr)
+    monkeypatch.undo()
+    assert res["total_co2e"] == pytest.approx(8200 * ELEC + 900 * 0.3)
+    st = statement(client, hdr, res["run"]["id"])
+    assert st["statement"]["screened_against_run_data"] is (None if race else False)
+    assert st["statement"]["accumulated_uncorrected_effect_kg"] == pytest.approx(0.0)
+    assert st["statement"]["corrected_counted_as_uncorrected"] == 0
+    during = [w for w in st["warnings"] if "while this run was being computed" in w]
+    after = [w for w in st["warnings"] if "after the screening pass of" in w]
+    assert (len(during), len(after)) == ((1, 0) if race else (0, 1)), st["warnings"]
+    assert out["screened_at"] in (during or after)[0]
+    assert st["statement"]["activities_at_freeze"] == (None if race else 4)
+
+
+# --- NEW-4: the remedy a statement prints is one the API accepts ---------------------
+
+def test_a_run_in_a_period_is_told_what_a_frozen_period_refuses(client, migrated):
+    """A run in a reporting period, computed after its data changed. Its warning ended
+    'then recompute', and once the period is frozen the API refuses a new run in it. The
+    warning now says so, in a text that reads the same before and after the freeze (the
+    evidence pack hashes it). Followed while the period is open, its remedy gives a run
+    screened against its data; after the freeze, the API refuses one, as it says."""
+    hdr, _ = org(client, "N4 frozen period")
+    r = client.post("/reporting_periods", headers=hdr, params={
+        "label": "CY2025", "start_date": "2025-01-01", "end_date": "2025-12-31"})
+    assert r.status_code == 200, r.text
+    pid = r.json()["id"]
+    upload(client, hdr, [("2025-01-15", "electricity", "Site", 800)])
+    screen(client, hdr)
+    upload(client, hdr, [("2025-02-15", "electricity", "Feb bill", 800)], fname="later.csv")
+    stale = run(client, hdr, reporting_period_id=pid)["run"]["id"]
+    before = statement(client, hdr, stale)
+    (warned,) = [w for w in before["warnings"] if "after the screening pass of" in w]
+    assert "recompute" not in warned
+    assert warned.endswith(
+        f"Screen with POST /activities/screen, then compute a new run with POST "
+        f"/calculate/run; this run's statement stays as it was frozen. A frozen reporting "
+        f"period accepts no new run: once period {pid} is frozen, this statement is the "
+        f"final record for it"), warned
+
+    screen(client, hdr)
+    again = run(client, hdr, reporting_period_id=pid)["run"]["id"]
+    assert statement(client, hdr, again)["statement"]["screened_against_run_data"] is True
+
+    assert client.post(f"/reporting_periods/{pid}/freeze", headers=hdr).status_code == 200
+    assert statement(client, hdr, stale) == before
+    refused = client.post("/calculate/run", headers=hdr, params={"reporting_period_id": pid})
+    assert refused.status_code == 400 and "frozen" in refused.text
+
+
+def test_a_run_outside_any_period_is_told_to_compute_a_new_run(client, migrated):
+    hdr, _ = org(client, "N4 no period")
+    upload(client, hdr, [("2025-01-15", "electricity", "Site", 800)])
+    st = statement(client, hdr, run(client, hdr)["run"]["id"])
+    (warned,) = [w for w in st["warnings"] if "no screening pass was recorded" in w]
+    assert warned.endswith(
+        "Screen with POST /activities/screen, then compute a new run with POST "
+        "/calculate/run; this run's statement stays as it was frozen"), warned
 
 
 # --- the version stamp: a statement frozen before scr-v2 is read exactly as it was ----

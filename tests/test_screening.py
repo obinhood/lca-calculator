@@ -386,6 +386,13 @@ def test_accumulated_total_counts_open_and_accepted_but_not_corrected(db):
     dispose(db, org.id, rows[0].id, status="corrected",
             reason_code="corrected_at_source",
             note="Duplicate invoice removed from the source ledger and re-uploaded.")
+    # Marked corrected while the data is still the data the screen found it in, it is
+    # counted as uncorrected (tests/test_screening_costs.py). Once the copy is gone it is
+    # not, before any re-screen.
+    still = summary(db, org.id)["misstatement_ledger"]
+    assert still["accumulated_uncorrected_effect_kg"] == pytest.approx(before)
+    db.delete(db.get(ActivityRecord, json.loads(rows[0].related_activity_ids)[1]))
+    db.commit()
     after_corrected = summary(db, org.id)["misstatement_ledger"]
     assert after_corrected["accumulated_uncorrected_effect_kg"] < before
 
