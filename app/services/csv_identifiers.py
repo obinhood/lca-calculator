@@ -197,6 +197,11 @@ def _delimiter_hint(written) -> str:
 
 _LINE_END = re.compile(rb"\r\n|\r|\n")
 _HEADER = -1
+_BOM = b"\xef\xbb\xbf"
+# A line pandas reads as no row (skip_blank_lines): nothing but spaces and tabs. Measured
+# with pandas 2.2.3: a quoted "" or " ", a quoted line break, a form feed, a vertical tab
+# and \x1c-\x1f are each a row, though str.strip() takes the last four for blank.
+_SKIPPED_LINE = re.compile(r"[ \t]*(?:\r\n|\r|\n)?")
 
 
 def _refuse_nul(raw: bytes) -> None:
@@ -235,12 +240,17 @@ def _first_record(raw: bytes, holds):
 
     Read with the csv module, which keeps a NUL inside a cell and a quoted newline inside
     its row, over a latin-1 decoding (one character per byte, so a UTF-8 file splits into
-    the same cells). A blank line, or one of only whitespace, is no row: pandas skips it."""
+    the same cells), and counted as pandas counts: a leading UTF-8 byte-order mark is no
+    text, and a record that is one line of nothing but spaces and tabs is no row. Any
+    other record is one: a quoted "" read as blank put every later row one too low."""
+    text = raw[len(_BOM):] if raw.startswith(_BOM) else raw
+    lines = io.StringIO(text.decode("latin-1"), newline="").readlines()
     try:
-        reader = csv.reader(io.StringIO(raw.decode("latin-1"), newline=""))
-        row = _HEADER - 1
+        reader = csv.reader(lines)
+        row, read = _HEADER - 1, 0
         for record in reader:
-            if not record or (len(record) == 1 and not record[0].strip()):
+            span, read = lines[read:reader.line_num], reader.line_num
+            if len(span) == 1 and _SKIPPED_LINE.fullmatch(span[0]):
                 continue
             row += 1
             if holds(record):

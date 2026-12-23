@@ -114,6 +114,37 @@ def test_a_nul_byte_in_the_header_or_a_utf16_file_is_refused_naming_the_header(a
     assert _stored_activities(path) == []
 
 
+# pandas skips a line of nothing but spaces and tabs, and a leading UTF-8 byte-order mark.
+# Every other line is a row: a quoted "" or " ", a quoted line break, a form feed. The
+# refusal said "row 1" where check_records numbered the same row 2. Expected row and line
+# of the target row, by hand: (bytes before the header, lines between it and row r1).
+@pytest.mark.parametrize("lead,between,row,line", [
+    (b"", b'""\n', 2, 4),               # header line 1; "" row 0; r1 row 1; target row 2, line 4
+    (b"", b'" "\n', 2, 4),              # a quoted space
+    (b"", b'"\n"\n', 2, 5),             # a quoted line break: row 0 spans lines 2 and 3
+    (b"", b"\x0c\n", 2, 4),             # a form feed is not a space or a tab
+    (b"\xef\xbb\xbf\n", b"", 1, 4),     # BOM, blank line 1, header 2; r1 row 0; target row 1
+    # controls, which the refusal always counted as check_records does: pandas skips each
+    (b"", b"   \n", 1, 4), (b"", b"\t\n", 1, 4), (b"", b"\r\n", 1, 4), (b"\xef\xbb\xbf", b"", 1, 3),
+])
+def test_the_nul_refusal_counts_rows_as_the_quantity_check_does(api, lead, between, row, line):
+    client, hdr, path = api
+
+    def body(quantity: bytes) -> bytes:
+        return (lead + ACTS.encode() + between + b"2025-05-01,diesel,,r1,5,L,GB\n"
+                + b"2025-05-02,diesel,,target," + quantity + b",L,GB\n")
+    checked = _acts(client, hdr, body(b"-1"), name="negative.csv")
+    assert checked.status_code == 200, checked.text
+    negative = [i for i in checked.json()["issues"] if i.startswith("Negative quantities")]
+    assert negative and negative[0].startswith(f"Negative quantities in rows: [{row}]"), \
+        checked.json()["issues"]
+    refused = _acts(client, hdr, body(b"1\x00000"), name="nul.csv")
+    assert refused.status_code == 400, refused.text
+    assert (_context(refused).get("row"), _context(refused).get("line")) == (row, line), \
+        refused.json()
+    assert f"row {row} (line {line} of the file" in refused.json()["detail"], refused.json()
+
+
 # --- a refusal quotes back a bounded part of the header -----------------------------------
 # A file that is not the CSV it claims to be has a header as long as its first line. The
 # refusal quoted every cell of it, several times over, with the remedy at the end: a 1 MiB
