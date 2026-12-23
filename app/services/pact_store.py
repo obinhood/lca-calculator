@@ -19,6 +19,7 @@ our own inventory:
 """
 import hashlib
 import json
+import math
 from typing import Optional
 
 from sqlalchemy import func
@@ -341,8 +342,32 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
     return incomplete(out, again["failed"]) if again["failed"] else out
 
 
+# The figures a row holds as floats. One a double cannot hold was stored before validate()
+# refused the documents that make one, and encoding it raised for every list of the
+# tenant's footprints: it is reported as null, with a warning saying why.
+_FIGURES = ("declared_unit_amount", "kg_co2e_per_unit_excl_biogenic",
+            "kg_co2e_per_unit_incl_biogenic", "primary_data_share", "dqi_technological",
+            "dqi_geographical", "dqi_temporal")
+
+
+def _figures(row: ProductFootprint) -> tuple:
+    figures, unheld = {}, []
+    for name in _FIGURES:
+        value = getattr(row, name)
+        if value is not None and not math.isfinite(value):
+            unheld.append({
+                "field": name, "severity": "warning",
+                "message": f"{name} is stored as {value}, which no JSON number can carry: "
+                           f"the footprint was imported before such documents were "
+                           f"refused. It is shown as null."})
+            value = None
+        figures[name] = value
+    return figures, unheld
+
+
 def footprint_view(row: ProductFootprint, *, include_document: bool = False) -> dict:
     """One held footprint, as reported."""
+    fig, unheld = _figures(row)
     out = {
         "id": row.id, "pf_id": row.pf_id, "direction": row.direction,
         "spec_version": row.spec_version, "status": row.status,
@@ -354,21 +379,21 @@ def footprint_view(row: ProductFootprint, *, include_document: bool = False) -> 
         "product_description": row.product_description,
         "product_ids": json.loads(row.product_ids or "[]"),
         "declared_unit": row.declared_unit,
-        "declared_unit_amount": row.declared_unit_amount,
-        "kg_co2e_per_unit_excl_biogenic": row.kg_co2e_per_unit_excl_biogenic,
-        "kg_co2e_per_unit_incl_biogenic": row.kg_co2e_per_unit_incl_biogenic,
+        "declared_unit_amount": fig["declared_unit_amount"],
+        "kg_co2e_per_unit_excl_biogenic": fig["kg_co2e_per_unit_excl_biogenic"],
+        "kg_co2e_per_unit_incl_biogenic": fig["kg_co2e_per_unit_incl_biogenic"],
         "reference_period": {"start": row.reference_period_start,
                              "end": row.reference_period_end},
         "validity_period": {"start": row.validity_period_start,
                             "end": row.validity_period_end},
-        "primary_data_share": row.primary_data_share,
+        "primary_data_share": fig["primary_data_share"],
         "geography": {"level": row.geography_level, "value": row.geography_value},
-        "dqi": {"technological": row.dqi_technological,
-                "geographical": row.dqi_geographical,
-                "temporal": row.dqi_temporal},
+        "dqi": {"technological": fig["dqi_technological"],
+                "geographical": fig["dqi_geographical"],
+                "temporal": fig["dqi_temporal"]},
         "source_url": row.source_url,
         "received_at": row.received_at,
-        "validation_warnings": json.loads(row.validation_warnings or "[]"),
+        "validation_warnings": json.loads(row.validation_warnings or "[]") + unheld,
         "note": "kg_co2e_per_unit_* are per ONE declared unit. The document quotes "
                 "the footprint against declaredUnitAmount, so it was divided at "
                 "import; the undivided figure is in the document.",

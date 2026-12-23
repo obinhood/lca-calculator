@@ -13,9 +13,16 @@ as it defines it: each property it requires is there, and each one present is it
 
 QUANTITIES are decimal strings: "Non-integer numbers in the data model MUST be represented
 as decimal strings" (section 4.3.1), the exponent form among them (its own example is
-"1.2345e+6"). Each CarbonFootprint decimal present is checked as one, not only the eight
-validate() named; a JSON number where one belongs is accepted with a warning.
+"1.2345e+6"). A decimal string can say what a double cannot hold, and '1e309', '-2e308'
+and '1.8e308' were parsed to infinity and stored: the import answered 500 after its commit,
+and every later list, read and materialisation of the tenant's footprints answered 500 too.
+`check_quantities` refuses them (and `pact.validate` the per-unit figure that overflows
+when divided, '3' over a declaredUnitAmount of '1e-308'), as parse_document already refused
+a JSON number that overflows.
+
+A JSON number where a quantity belongs is accepted, with a warning.
 """
+import math
 import re
 from typing import Optional
 
@@ -53,14 +60,19 @@ def parse_decimal(raw) -> Optional[float]:
 
     The spec types every quantity as a STRING. A JSON number is tolerated on read
     (real-world senders emit them) but flagged, because emitting one is a spec
-    violation on our side and would fail a conformance test.
+    violation on our side and would fail a conformance test. One beyond a double is
+    what float() overflows it to, infinity, which `check_quantities` refuses: float() of
+    a JSON integer that large raised, and validation answered 500.
     """
     if raw is None:
         return None
     if isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        try:
+            return float(raw)
+        except OverflowError:
+            return math.inf if raw > 0 else -math.inf
     if not isinstance(raw, str) or not _DECIMAL_RE.match(raw.strip()):
         return None
     try:
@@ -201,8 +213,8 @@ def check_types(doc: dict, errors: list) -> None:
 
 
 def check_quantities(cf: dict, errors: list, warnings: list) -> None:
-    """Every quantity present is a decimal string. A JSON number is accepted, with a
-    warning: real senders emit them."""
+    """Every quantity present is a decimal string a double holds. A JSON number is
+    accepted, with a warning: real senders emit them."""
     numbers = []
     for f in CF_DECIMALS:
         raw = cf.get(f)
@@ -214,6 +226,11 @@ def check_quantities(cf: dict, errors: list, warnings: list) -> None:
             continue
         if not _is_decimal_string(raw):
             numbers.append(f)
+        if not math.isfinite(value):
+            _error(errors, f"pcf.{f}",
+                   f"{f} ({_kind(raw) if isinstance(raw, str) else 'a number'}) is beyond "
+                   f"what a double holds (a magnitude over about 1.8e308): the figure "
+                   f"stored from it could never be served again")
     for f in numbers:
         warnings.append({
             "field": f"pcf.{f}", "severity": "warning",

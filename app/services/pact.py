@@ -269,6 +269,20 @@ def validate(doc: dict) -> dict:
         if amt is not None and amt <= 0:
             errors.append({"field": "pcf.declaredUnitAmount", "severity": "error",
                            "message": "declaredUnitAmount must be > 0"})
+        # Per ONE declared unit, as the import stores it (`kg_co2e_per_declared_unit`): a
+        # quotient a double cannot hold ('3' over '1e-308') is refused as a quantity is.
+        per = {"pcf_excl_biogenic": parse_decimal(cf.get("pcfExcludingBiogenicUptake")),
+               "pcf_incl_biogenic": parse_decimal(cf.get("pcfIncludingBiogenicUptake")),
+               "declared_unit_amount": amt}
+        for f, key, incl in (("pcfExcludingBiogenicUptake", "pcf_excl_biogenic", False),
+                             ("pcfIncludingBiogenicUptake", "pcf_incl_biogenic", True)):
+            q = kg_co2e_per_declared_unit(per, include_biogenic=incl)
+            if q is not None and math.isfinite(per[key]) and math.isfinite(amt) and (
+                    not math.isfinite(q)):
+                errors.append({"field": f"pcf.{f}", "severity": "error",
+                               "message": f"{f} divided by declaredUnitAmount is beyond "
+                                          f"what a double holds: the per-unit figure the "
+                                          f"import stores could never be served again"})
         for f in ("fossilCarbonContent", "fossilGhgEmissions",
                   "productMassPerDeclaredUnit"):
             v = parse_decimal(cf.get(f))
