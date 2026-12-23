@@ -140,16 +140,20 @@ def statement(scale: str, marker: Optional[str], lines: list) -> dict:
     if scale == CURRENT:
         return out
     if scale == PRE_SCORING:
+        # No line on a basis means none on either (a market line has a location line).
         out["pedigree_method_warning"] = (
             "This run carries no pedigree compilation marker, and none of its lines "
             "carries a pedigree score: it predates pedigree scoring and froze no sigma on "
             f"any compilation. A band on this run samples each of its {unscored} line(s) "
             f"at the all-indicators-poor sigma {PEDIGREE_METHOD} gives a line of the "
             f"category it records ({_applied(lines)}), as services/dq.py scores a line "
-            "about which nothing is known. The shared comparability gates "
-            "(comparability.pedigree_comparable) read a missing marker as the superseded "
-            "pedigree compilation, so they refuse to compare this run with one that "
-            "carries a marker. " + _REMEDY)
+            "about which nothing is known. " if lines else
+            "This run carries no pedigree compilation marker and froze no emission line, "
+            "so it carries no pedigree score on any compilation and no band can be drawn "
+            "on it. ") + (
+            "The shared comparability gates (comparability.pedigree_comparable) read a "
+            "missing marker as the superseded pedigree compilation, so they refuse to "
+            "compare this run with one that carries a marker. " + _REMEDY)
         return out
     if scale == SUPERSEDED:
         head = ("This run carries no pedigree compilation marker: it was computed on the "

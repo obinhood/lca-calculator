@@ -286,6 +286,22 @@ def test_a_band_on_a_run_that_predates_pedigree_scoring_says_so(api):
         assert f"{ALL_POOR_SUPERSEDED:.4f}" not in warning, warning
 
 
+def test_an_unmarked_run_with_no_line_says_only_what_it_froze(api):
+    """A run with no line froze nothing a scale could be read from: the pack, which states
+    the compilation even where no band can be drawn, may not say such a run predates
+    pedigree scoring, nor that a band samples 'each of its 0 line(s)'."""
+    hdr = api.org("EmptyUnmarked")
+    run_id = api.run(hdr)
+    assert api.frozen_rows(run_id)[1] == []
+    api.edit_frozen(run_id, pedigree_method=None)
+    pack = api.c.get("/assurance/evidence_pack", headers=hdr, params={
+        "run_id": run_id, "uncertainty_iterations": 2000}).json()
+    warning = pack["sections"]["8_data_quality_and_uncertainty"].get(
+        "pedigree_method_warning") or ""
+    assert "froze no emission line" in warning and "no band can be drawn" in warning, warning
+    assert "predates" not in warning and "0 line(s)" not in warning, warning
+
+
 def test_an_unknown_compilation_is_named_and_read_as_the_wider_one(api):
     """A marker this service does not know: the scale its lines froze on cannot be
     confirmed, so an unscored line takes the wider of the two known all-poor sigmas,
