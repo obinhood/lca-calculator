@@ -404,17 +404,28 @@ def require_tenant_admin(principal: Principal = Depends(current_principal)) -> P
 
 
 def _refuse_unless_owner(principal: Principal, action: str) -> None:
-    """403 unless `principal.may_act_as_owner`, naming the action refused."""
-    if not principal.may_act_as_owner:
-        raise HTTPException(
-            status_code=403,
-            detail=(f"{action} is reserved to the tenant's owner: an owner's admin-scope "
-                    "token, or the organisation key. An admin, or a token with no user, "
-                    "may manage every other user and token."))
+    """403 unless `principal.may_act_as_owner`, naming the action refused.
+
+    The refusal says what THIS credential may still do, and only what it may: a
+    credential that administers the tenant (`may_administer`) is told it can still manage
+    every user and token that is not an owner's. It used to tell every credential it
+    refused that "an admin, or a token with no user, may manage every other user and
+    token", and a user-less write token, or an admin's write token, had its next request
+    to manage anyone refused by `require_tenant_admin`.
+    """
+    if principal.may_act_as_owner:
+        return
+    detail = (f"{action} is reserved to the tenant's owner: an owner's admin-scope token, "
+              "or the organisation key.")
+    if principal.may_administer:
+        detail += (" This credential may still manage every user and token that is not "
+                   "an owner's.")
+    raise HTTPException(status_code=403, detail=detail)
 
 
-def require_tenant_owner(principal: Principal = Depends(current_principal)) -> Principal:
-    """For what only the tenant's OWNER may do (`Principal.may_act_as_owner`).
+def require_tenant_owner(action: str):
+    """The dependency for a route only the tenant's OWNER may call
+    (`Principal.may_act_as_owner`); `action` names what the route does, in its 403.
 
     `models.User` reserves deleting the tenant to the owner, and the route said so, while
     `require_tenant_admin` admitted an admin too: an admin deleted the tenant, and could
@@ -424,10 +435,16 @@ def require_tenant_owner(principal: Principal = Depends(current_principal)) -> P
     hands over or kills the tenant's root credential). The routes that act on one user
     or token stay `require_tenant_admin` and refuse in the handler only when the user,
     or the token's holder, is an owner (`_refuse_unless_owner`).
+
+    A dependency rather than a check in the handler, so the owner is decided before the
+    route validates its own parameters or reads any state. One factory rather than one
+    shared function, so each route's refusal names its own action: the three shared one
+    that named all three, and refused a rotation for "deleting the organisation".
     """
-    _refuse_unless_owner(principal, "deleting the organisation, or rotating or revoking "
-                                    "its key,")
-    return principal
+    def owner_gate(principal: Principal = Depends(current_principal)) -> Principal:
+        _refuse_unless_owner(principal, action)
+        return principal
+    return owner_gate
 
 
 # --- ONE error envelope, for every error this API returns --------------------
@@ -781,7 +798,8 @@ def register_organisation(name: str = Query(...), sector: Optional[str] = None,
 
 
 @app.post("/organisations/rotate_key")
-def rotate_api_key(principal: "Principal" = Depends(require_tenant_owner),
+def rotate_api_key(principal: "Principal" = Depends(
+                       require_tenant_owner("rotating the organisation key")),
                    db: Session = Depends(get_db)):
     """Rotate the calling org's API key. The old key stops working immediately;
     the new key is returned ONCE.
@@ -818,7 +836,8 @@ def rotate_api_key(principal: "Principal" = Depends(require_tenant_owner),
 
 @app.post("/organisations/revoke_key")
 def revoke_api_key(confirm_org_name: str = Query(...),
-                   principal: "Principal" = Depends(require_tenant_owner),
+                   principal: "Principal" = Depends(
+                       require_tenant_owner("revoking the organisation key")),
                    db: Session = Depends(get_db)):
     """Revoke the calling org's API key (self-service kill switch). Requires the
     org name as confirmation; the org's data is retained but its key is disabled
@@ -6262,7 +6281,8 @@ def export_own_data(principal: "Principal" = Depends(current_principal),
 @app.delete("/organisations/self")
 def delete_own_organisation(confirm_org_name: str = Query(...),
                             confirm_irreversible: bool = Query(False),
-                            principal: "Principal" = Depends(require_tenant_owner),
+                            principal: "Principal" = Depends(
+                                require_tenant_owner("deleting the organisation")),
                             db: Session = Depends(get_db)):
     """Delete this organisation and EVERYTHING belonging to it. IRREVERSIBLE.
 

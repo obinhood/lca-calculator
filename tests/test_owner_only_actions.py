@@ -22,6 +22,7 @@ its first owner through the API is pinned on its own. Every refusal is checked a
 the database, not the response, and has a positive control beside it on the same check,
 so a check that could never see the action happen cannot pass.
 """
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -79,7 +80,9 @@ def env():
     for who, holder, scopes in (("owner", "owner", "admin"), ("owner2", "owner2", "admin"),
                                 ("admin", "admin", "admin"), ("member", "member", "write"),
                                 ("owner_write", "owner", "write"),
-                                ("userless_admin", None, "admin")):
+                                ("admin_write", "admin", "write"),
+                                ("userless_admin", None, "admin"),
+                                ("userless_write", None, "write")):
         t = ApiToken(organisation_id=org.id, user_id=e.user_ids.get(holder), label=who,
                      token_hash=main_mod._hash_key(f"secret-{who}"), scopes=scopes,
                      expires_at=expires)
@@ -167,7 +170,8 @@ ADMINISTRATION = {
         lambda e: _tokens_held_by(e, "member") == 2),
     "issue a user-less admin token": (
         lambda e, h: _mint(e, h, "ci", scopes="admin"),
-        lambda e: _db(e).query(ApiToken).filter(ApiToken.user_id.is_(None)).count() == 2),
+        lambda e: _db(e).query(ApiToken).filter(ApiToken.user_id.is_(None),
+                                                ApiToken.label == "ci").count() == 1),
     "revoke a member's token": (
         lambda e, h: e.c.post(f"/tokens/{e.token_ids['member']}/revoke", headers=h),
         lambda e: _db(e).get(ApiToken, e.token_ids["member"]).revoked_at is not None),
@@ -200,10 +204,11 @@ def test_the_owner_and_the_organisation_key_may(env, who, action):
 
 
 @pytest.mark.parametrize("action", list(OWNER_ONLY))
-@pytest.mark.parametrize("who", ["member", "owner_write"])
+@pytest.mark.parametrize("who", ["member", "owner_write", "admin_write", "userless_write"])
 def test_a_credential_that_may_not_administer_is_refused_as_before(env, who, action):
-    """A member's write token, and an OWNER's token with only write scope: the owner gate
-    needs the admin scope as well as the role, as the admin gate always did."""
+    """A member's write token, and an owner's, an admin's or a user-less token with only
+    write scope: the owner gate needs the admin scope as well as the role, as the admin
+    gate always did."""
     do, happened = OWNER_ONLY[action]
     r = do(env, env.hdr[who])
     assert r.status_code == 403, f"{who} may {action}: {r.status_code} {r.text[:200]}"
@@ -252,7 +257,7 @@ def test_a_token_with_no_user_administers_but_is_never_the_owner(env):
 
 
 @pytest.mark.parametrize("who", ["owner", "org_key", "admin", "userless_admin", "member",
-                                 "owner_write"])
+                                 "owner_write", "admin_write", "userless_write"])
 def test_me_says_whether_a_credential_may_act_as_the_owner(env, who):
     """GET /me promises it cannot disagree with what the next request may do, so it says
     whether the owner gate admits this credential. Probed against the real gate with a
@@ -265,3 +270,65 @@ def test_me_says_whether_a_credential_may_act_as_the_owner(env, who):
     assert probe.status_code in (400, 403), probe.text
     assert me.json().get("may_act_as_owner") is (probe.status_code == 400), (who, probe.text)
     assert _db(env).get(Organisation, env.org_id) is not None
+
+
+# Whether a refusal tells the credential it may (still) manage users and tokens.
+_PROMISES_MANAGEMENT = re.compile(r"\bmay (still )?manage\b")
+
+
+@pytest.mark.parametrize("action", list(OWNER_ONLY))
+@pytest.mark.parametrize("who", ["admin", "userless_admin", "member", "owner_write",
+                                 "admin_write", "userless_write"])
+def test_a_refusal_never_promises_what_the_next_request_refuses(env, who, action):
+    """The owner's refusal told EVERY credential it refused that "an admin, or a token with
+    no user, may manage every other user and token". A user-less write token, or an
+    admin's write token, read that and had its next POST /users refused. A refusal may say
+    the credential can still manage users and tokens only when it can, and the API is
+    asked rather than the wording: the same credential then tries to add a member. The
+    two administrators must be told, so a refusal that never says it cannot pass."""
+    r = OWNER_ONLY[action][0](env, env.hdr[who])
+    assert r.status_code == 403, f"{who} may {action}: {r.status_code} {r.text[:200]}"
+    promised = bool(_PROMISES_MANAGEMENT.search(r.json()["detail"]))
+    joiner = env.c.post("/users", headers=env.hdr[who],
+                        json={"email": "joiner@acme.test", "role": "member"})
+    assert joiner.status_code in (200, 403), joiner.text
+    may_manage = joiner.status_code == 200
+    assert env.c.get("/me", headers=env.hdr[who]).json()["may_administer"] is may_manage
+    assert promised is may_manage, (f"{who} refused '{action}' was told it may manage "
+                                    f"users: {promised}; it may: {may_manage}. "
+                                    f"{r.json()['detail']}")
+
+
+# The three tenant-wide owner-only routes, and the stem of the verb each refusal must use.
+_TENANT_WIDE = {"delete the tenant": "delet", "rotate the org key": "rotat",
+                "revoke the org key": "revok"}
+
+
+@pytest.mark.parametrize("who", ["admin", "userless_admin", "member", "userless_write"])
+def test_each_tenant_wide_refusal_names_its_own_action(env, who):
+    """The three shared one refusal, which named all three: a rotation was refused for
+    "deleting the organisation, or rotating or revoking its key". Each names its own
+    action now, and no other."""
+    for action, stem in _TENANT_WIDE.items():
+        r = OWNER_ONLY[action][0](env, env.hdr[who])
+        assert r.status_code == 403, f"{who} may {action}: {r.status_code} {r.text[:200]}"
+        detail = r.json()["detail"].lower()
+        assert stem in detail, (action, detail)
+        named = [s for s in _TENANT_WIDE.values() if s in detail]
+        assert named == [stem], f"refusing '{action}' names {named}: {detail}"
+
+
+@pytest.mark.parametrize("who", ["admin", "userless_admin", "member"])
+def test_a_tenant_wide_refusal_comes_before_the_request_is_validated(env, who):
+    """The tenant-wide owner gate is a dependency, not a check in the handler, so it
+    answers before the route reads its own parameters: sent without its confirmation,
+    the owner's request is a 422, and anyone else's the same 403 as with it."""
+    for action, call in (
+            ("delete the tenant", lambda h: env.c.delete("/organisations/self", headers=h)),
+            ("revoke the org key",
+             lambda h: env.c.post("/organisations/revoke_key", headers=h))):
+        assert call(env.hdr["owner"]).status_code == 422
+        bare = call(env.hdr[who])
+        confirmed = OWNER_ONLY[action][0](env, env.hdr[who])
+        assert bare.status_code == 403, f"{who} {action}: {bare.status_code} {bare.text[:200]}"
+        assert bare.json()["detail"] == confirmed.json()["detail"]
