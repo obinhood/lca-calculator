@@ -2976,7 +2976,8 @@ def get_ecovadis_readiness(run_id: Optional[DbInt] = None,
     """EcoVadis Environment-theme readiness: evidence pack + gap list.
 
     NOT a score or medal (only EcoVadis issues those) and NOT the Labour/Ethics/
-    Procurement themes. Policy/ISO-14001/report flags are self-attested.
+    Procurement themes. Policy/ISO-14001/report flags, and a target's sbti_validated, are
+    self-attested.
 
     `intensity_denominator_period_days` is the span the denominator covers. The intensity
     gate has always required it and this route never took it, so a report given a

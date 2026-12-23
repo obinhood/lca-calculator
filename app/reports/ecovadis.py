@@ -17,7 +17,9 @@ Deliberately NOT produced (fail-closed on honesty, not just on numbers):
   * the non-carbon parts of Environment (water, waste, biodiversity beyond the
     TNFD module, product end-of-life).
 Policy/certification/report-publication inputs are SELF-ATTESTED by the caller
-and labelled as such — the platform cannot verify them.
+and labelled as such — the platform cannot verify them. So is a target's
+SBTi-validation flag: a target records no validation evidence, so the flag is never
+stated as a validation.
 """
 from typing import Optional
 
@@ -236,18 +238,26 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     policies_evidence, policies_gaps = [], []
     targets = db.query(EmissionsTarget).filter(
         EmissionsTarget.organisation_id == organisation_id).order_by(EmissionsTarget.id).all()
+    # `sbti_validated` is whatever POST /targets was sent: no reference and no validation
+    # date is asked for, and a target has no field to hold one. Printed as "SBTi
+    # VALIDATED", it stated a third-party validation as fact and dropped the gap below.
     for t in targets:
         policies_evidence.append(
             f"{t.target_type} target '{t.name}': {round(t.target_reduction_pct * 100, 1)}% "
             f"reduction on scopes {t.scope_coverage} by {t.target_year} vs {t.base_year}"
             + (f" (ambition {t.ambition})" if t.ambition else "")
-            + (" — SBTi VALIDATED" if t.sbti_validated else " — not SBTi-validated"))
+            + (" — SBTi validation SELF-ATTESTED (no validation evidence is recorded on "
+               "the target)" if t.sbti_validated else " — not SBTi-validated"))
     if not targets:
         policies_gaps.append("no quantified emissions-reduction target set — EcoVadis expects "
                              "a public, time-bound, quantified commitment")
-    elif not any(t.sbti_validated for t in targets):
-        policies_gaps.append("no SBTi-validated target — external validation strengthens the "
-                             "Policies pillar")
+    else:
+        # No target can carry validation evidence yet, so none is evidenced as validated.
+        flagged = [t.name for t in targets if t.sbti_validated]
+        policies_gaps.append(
+            "no SBTi-validated target — external validation strengthens the Policies pillar"
+            + (f"; the validation flagged on {flagged} is self-attested, and the platform "
+               f"records no evidence of it" if flagged else ""))
     if has_environmental_policy:
         policies_evidence.append("Formal environmental/climate policy in place (SELF-ATTESTED)")
     else:
@@ -341,5 +351,6 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
         ],
         "note": "Evidence pack for the carbon/energy portion of the EcoVadis Environment "
                 "theme, assembled from the org's immutable inventory. Policy, ISO 14001 and "
-                "report-publication inputs are SELF-ATTESTED and unverifiable by the platform.",
+                "report-publication inputs, and a target's SBTi-validation flag, are "
+                "SELF-ATTESTED and unverifiable by the platform.",
     }

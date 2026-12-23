@@ -106,9 +106,9 @@ def test_full_evidence_pack(db):
     assert "zero-carbon electricity contract" in actions
     assert "reduces market-based Scope 2 by 0.500 tCO2e" in actions
 
-    # Policies: the SBTi-validated target
+    # Policies: the target, its SBTi flag shown as the caller's own statement
     policies = " ".join(r["pillars"]["policies"]["evidence"])
-    assert "SBTi VALIDATED" in policies and "50.0% reduction" in policies
+    assert "SBTi validation SELF-ATTESTED" in policies and "50.0% reduction" in policies
 
     # Reporting & verification: concluded assurance
     rv = " ".join(r["pillars"]["reporting_and_verification"]["evidence"])
