@@ -25,6 +25,7 @@ from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
+from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from ..services.calc import scope_declaration_completeness
 from .comparative import comparative_derivations, prior_period_comparative
@@ -288,7 +289,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     if cov["coverage_pct"] < 100.0:
         blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
                         f"resolve unmapped/errored activities or document exclusions")
@@ -323,7 +324,10 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         extract=_secr_comparative_figures,
         clause="SECR prior-year comparative",
         quantity="the year-on-year change",
-        measures="a real change in emissions")
+        measures="a real change in emissions",
+        # The one figure a Scope 2 pricing change moves; a refusal on that ground alone
+        # withholds it and differences the headline and the rest (comparative.py).
+        market_figures=("scope2_market_based_tco2e",))
     comparative = _comp["comparative"]
     blockers.extend(_comp["blockers"])
 
