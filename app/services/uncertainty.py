@@ -621,6 +621,10 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
                 "reason": f"iterations must be {MIN_ITERATIONS}..{MAX_ITERATIONS}"}
     if not (0.5 <= confidence < 1.0):
         return {"available": False, "reason": "confidence must be in [0.5, 1.0)"}
+    if top_n < 1:
+        # A ranking cut to zero rows served an empty sensitivity table as if nothing
+        # drove the band, and a negative one silently dropped its last contributors.
+        return {"available": False, "reason": "top_n must be >= 1"}
 
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id).first()
     if run is None:

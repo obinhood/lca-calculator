@@ -222,3 +222,35 @@ def test_the_evidence_pack_names_the_compilation_of_its_band(api):
     assert "superseded pedigree compilation" in (s8["pedigree_method_warning"] or "")
     # Section 8 is inside content_hash, so the stamp moved with it.
     assert pack["pack"]["pack_version"] != "evp-v10"
+
+
+# --- UNC-13: top_n is honoured on both routes, and refused below 1 ---------------------
+
+def _three_factor_run(api):
+    api.load_factors([("electricity", "grid", "kWh", 0.2, g, 2024, "AR6", "average_data",
+                       "generation") for g in ("GB", "FR", "DE")])
+    hdr = api.org("TopN")
+    api.upload(hdr, *(f"2024-06-01,electricity,grid,{g} office,{q},kWh,{g}\n"
+                      for g, q in (("GB", 3000), ("FR", 2000), ("DE", 1000))))
+    return hdr, api.run(hdr)
+
+
+def test_the_report_alias_honours_top_n(api):
+    hdr, run_id = _three_factor_run(api)
+    full = api.band(hdr, run_id, path="/reports/uncertainty")
+    assert len(full["sensitivity"]["contributors"]) == 3
+    alias = api.band(hdr, run_id, path="/reports/uncertainty", top_n=1)
+    direct = api.band(hdr, run_id, top_n=1)
+    assert len(alias["sensitivity"]["contributors"]) == 1
+    assert alias == direct           # "Same payload and parameters"
+
+
+@pytest.mark.parametrize("top_n", [0, -1])
+def test_a_top_n_below_one_is_refused_on_both_routes(api, top_n):
+    hdr, run_id = _three_factor_run(api)
+    for path in (f"/runs/{run_id}/uncertainty", "/reports/uncertainty"):
+        ok = api.c.get(path, headers=hdr, params={"run_id": run_id, "top_n": 1})
+        assert ok.status_code == 200, ok.text
+        r = api.c.get(path, headers=hdr, params={"run_id": run_id, "top_n": top_n})
+        assert r.status_code == 400, (path, r.status_code, r.text[:300])
+        assert "top_n must be" in r.text
