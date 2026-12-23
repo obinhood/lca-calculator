@@ -18,12 +18,15 @@ from fastapi.routing import APIRoute
 
 from app import main as main_mod
 
-_ID = re.compile(r"(^|_)ids?$|[a-z0-9]I[Dd]s?$")
+_ID, _CAMEL_ID = re.compile(r"(^|_)ids?$"), re.compile(r"[a-z0-9]I[Dd]s?$")
 
 
 def is_id(name):
-    """Whether an input names a record by id: its last part is id(s), *_id(s) or *Id(s)."""
-    return bool(_ID.search(name.replace("[]", "").replace("{}", "").rsplit(".", 1)[-1]))
+    """Whether an input names a record by id: its last part is id(s), *_id(s) or *Id(s),
+    in any case and with its words joined by _ or by -, as the document writes a header
+    (`entity_id` is `entity-id`) and a query alias may be (`ENTITY_ID`)."""
+    last = name.replace("[]", "").replace("{}", "").rsplit(".", 1)[-1]
+    return bool(_ID.search(last.replace("-", "_").lower()) or _CAMEL_ID.search(last))
 
 
 def _is_write(method, path):

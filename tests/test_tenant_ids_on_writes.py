@@ -12,8 +12,8 @@ POST, PUT, PATCH and DELETE input named as an id, in the path, the query string 
 body at any depth, has a case in `ROUTES` or a reason in `NOT_RECORD_IDS`, and every write
 whose body the OpenAPI document does not describe has a reason in `RAW_BODIES`. A write
 added tomorrow that takes an id fails `test_every_id_a_write_takes_is_walked` until it is
-given one; `test_the_walk_sees_an_id_however_a_write_takes_it` adds such writes to the app
-to show it. The POSTs that only read (`main._READ_ONLY_POST_ROUTES`, which
+given one; tests/test_write_walk_sees_every_input.py adds such writes to the app to
+show it. The POSTs that only read (`main._READ_ONLY_POST_ROUTES`, which
 tests/test_read_only_posts.py checks at the database) are reads, and their run ids are
 tests/test_tenant_id_reads_404.py's.
 
@@ -37,13 +37,10 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Dict, List
 
 import pytest
 from cryptography.fernet import Fernet
-from fastapi import Depends
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
 from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
@@ -52,7 +49,7 @@ from app.models import ActivityRecord, EmissionFactor, PactClient, PactOutboundE
 from app.services.secret_box import KEY_ENV_VAR
 from tests.test_pact_host import _doc
 from tests.write_inputs_util import (body_names, documented_inputs, get, is_id, put,
-                                     temporary_write, unseen_bodies)
+                                     unseen_bodies)
 
 ROOT = Path(__file__).resolve().parents[1]
 MISSING_INT, MISSING_STR = 10 ** 9, "pact-client-that-exists-nowhere"
@@ -387,62 +384,6 @@ def test_every_id_a_write_takes_is_walked():
                  ("DELETE", "/activities/{activity_id}", "activity_id")):
         assert must in found, must
     assert len(found) >= 45, sorted(found)
-
-
-class _Line(BaseModel):
-    activity_id: int
-
-
-class _Lines(BaseModel):
-    lines: List[_Line]
-    by_key: Dict[str, _Line] = {}
-
-
-class _Amounts(BaseModel):                       # the same shape, holding no id
-    lines: List[Dict[str, float]]
-
-
-def _parses(model):
-    def parsed(body: model):                     # pragma: no cover - never called
-        return {}
-    return parsed
-
-
-def _unparsed(raw: bytes = Depends(main_mod._request_body)):    # pragma: no cover
-    return {}
-
-
-def test_the_walk_sees_an_id_however_a_write_takes_it():
-    """The guard on the guard, by the cause itself: a write added to the app with an id one
-    level down its body, in a map's values, in a body documented inline, or in a body the
-    document does not describe at all, fails the walk and is named. Writes holding no id,
-    or describing their body, leave it passing: the walk refuses ids, not new routes."""
-    def said(path, endpoint, **extra):
-        with temporary_write(path, endpoint, **extra):
-            try:
-                test_every_id_a_write_takes_is_walked()
-            except AssertionError as exc:
-                return str(exc)
-        return "the walk passed"
-    inline = {"openapi_extra": main_mod._documented_body(_Lines)}
-    for path, endpoint, extra, named in (
-            ("/_test/nested", _parses(_Lines), {}, "lines[].activity_id"),
-            ("/_test/mapped", _parses(_Lines), {}, "by_key{}.activity_id"),
-            ("/_test/inline", _unparsed, inline, "lines[].activity_id"),
-            ("/_test/inline_map", _unparsed, inline, "by_key{}.activity_id")):
-        assert repr(("POST", path, named)) in said(path, endpoint, **extra), path
-    assert repr(("POST", "/_test/raw")) in said("/_test/raw", _unparsed), "/_test/raw"
-    assert said("/_test/no_id", _parses(_Amounts)) == "the walk passed"
-    assert said("/_test/described", _unparsed, openapi_extra=main_mod._documented_body(
-        _Amounts)) == "the walk passed"
-    # And a case for such an id can be asked: the harness names, reads and sets it.
-    sent = {"lines": [{"activity_id": 1}, {"activity_id": 2}], "note": "n"}
-    assert body_names(sent) == ["lines", "lines[].activity_id", "note"]
-    assert get(sent, "lines[].activity_id") == 1 and get([sent], "[].note") == "n"
-    assert put(sent, "lines[].activity_id", 9)["lines"] == [{"activity_id": 9}] * 2
-    assert put([sent], "[].note", "m") == [{**sent, "note": "m"}]
-    assert [is_id(n) for n in ("lines[].activity_id", "pfIds", "id", "valid", "uuid")] == [
-        True, True, True, False, False]
 
 
 def test_another_tenants_id_is_404_like_a_missing_one_and_nothing_is_written(env):
