@@ -181,8 +181,9 @@ RAW_BODIES = {
     ("POST", "/activities/crosswalk_chain"):
         "hops of scheme, code, table_version and factor_source (crosswalk_chain.HOP_*_KEYS), "
         "the only keys any reader takes: codes, not records, resolved against the tables "
-        "this organisation may read. Any other key, an id included, is stored as sent and "
-        "never read; the activities are the query's activity_ids",
+        "this organisation may read. Any other key, an id included, is refused (400) before "
+        "anything is written, and one stored before that refusal is never read; the "
+        "activities are the query's activity_ids",
     ("POST", "/pact/footprints/import"):
         "a supplier's PACT ProductFootprint: its id, precedingPfIds, companyIds and "
         "productIds are PACT identifiers, and the footprints it supersedes are looked for "

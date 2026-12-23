@@ -3877,8 +3877,8 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
     whose from_scheme, from_code or to_scheme is not a non-empty string, or whose
     table_version or factor_source is not a string, is 400 naming the hop's index and
     the key (`error.context.bad_hops`), and nothing is declared. So is a table_version
-    that is blank (leave it out, or null, for an unpinned hop), and hop text holding a
-    character the database cannot store (NUL, or half of a surrogate pair).
+    that is blank (leave it out, or null, for an unpinned hop), hop text the database
+    cannot store (NUL, half a surrogate pair), and a key a hop lacks (`tableVersion`).
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
@@ -3893,7 +3893,7 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
     try:
-        hops = check_chain(hops)
+        hops = check_chain(hops, refuse_unknown_keys=True)
     except MalformedChain as exc:
         _refuse_malformed_chain(exc, "nothing was declared")
     if not (activity_ids or category or source_file):
@@ -3978,7 +3978,7 @@ def resolve_crosswalk_chain(org: Organisation = Depends(current_org),
         raise HTTPException(status_code=400,
                             detail="body must be a non-empty JSON array of hops")
     try:
-        return JSONResponse(chain_uncertainty(db, hops, org.id))
+        return JSONResponse(chain_uncertainty(db, hops, org.id, refuse_unknown_keys=True))
     except MalformedChain as exc:
         _refuse_malformed_chain(exc, "nothing was resolved")
 
