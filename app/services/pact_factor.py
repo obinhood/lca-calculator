@@ -43,7 +43,7 @@ price every later run with the withdrawn figure as best-pedigree primary data.
 import json
 from typing import Optional
 
-from sqlalchemy import exists, func, literal, or_
+from sqlalchemy import func, literal, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -347,27 +347,33 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
 
 # --- after the supplier supersedes the footprint ----------------------------------------
 
-def _held_and_active():
+def _held_and_active(lock: bool = False):
     """SQL, correlated to the outer EmissionFactor: the received footprint this factor was
-    materialised from is held by the factor's own tenant and is Active."""
+    materialised from is held by the factor's own tenant and is Active. `lock`: as
+    `withdrawn_footprint(lock=True)`, share-locking that footprint (PostgreSQL FOR SHARE)."""
     pf = ProductFootprint
-    return exists().where(pf.organisation_id == EmissionFactor.organisation_id,
-                          pf.direction == "received",
-                          pf.status == "Active",
-                          func.lower(pf.pf_id) == func.lower(EmissionFactor.version))
+    held = select(pf.id).where(pf.organisation_id == EmissionFactor.organisation_id,
+                               pf.direction == "received",
+                               pf.status == "Active",
+                               func.lower(pf.pf_id) == func.lower(EmissionFactor.version))
+    return (held.with_for_update(read=True) if lock else held).exists()
 
 
-def usable_factor_clause():
+def usable_factor_clause(lock: bool = False):
     """SQL: the factor may price a line. Every factor that is not a PACT factor; a PACT
     factor only while `withdrawn_footprint` would answer None for it.
 
     The resolver's candidate query reads this, so a withdrawn footprint is never proposed —
     the treatment a catalogue factor superseded through `supersedes_id` already has.
     tests/test_pact_withdrawn_footprint.py pins it against `withdrawn_footprint`.
+
+    `lock=True` is for a statement that WRITES on this condition (the mapping pass's
+    compare-and-set, services/mapping_pass.py): the footprint it reads Active stays Active
+    until that write commits, as under `withdrawn_footprint(lock=True)`.
     """
     return or_(EmissionFactor.source.is_(None),
                EmissionFactor.source != PACT_FACTOR_SOURCE,
-               _held_and_active())
+               _held_and_active(lock))
 
 
 def _successors(db: Session, organisation_id: int, row: ProductFootprint) -> list:
