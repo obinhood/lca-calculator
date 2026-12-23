@@ -21,7 +21,12 @@ from app.models import ActivityRecord, CalculationRun, MappingAuditEvent, Organi
 from tests.test_pact_factor import _activity, _doc
 
 UNHELD = "ffffffff-0000-4000-8000-000000000000"     # a footprint this tenant never held
-FIRST_WRITE = ("UPDATE ACTIVITIES", "INSERT INTO MAPPING_AUDIT_EVENTS")
+# A path's first write. A person's approve, override or bind now takes the lock its write
+# takes BEFORE it reads the line (services/mapping_pass.read_to_decide), and on SQLite that
+# lock is itself a write, `lock_organisation`'s: the last moment a correction can commit
+# between the path's first look and its write is just before it.
+FIRST_WRITE = ("UPDATE ACTIVITIES", "INSERT INTO MAPPING_AUDIT_EVENTS",
+               "UPDATE ORGANISATIONS")
 
 
 @pytest.fixture

@@ -387,6 +387,12 @@ def _hard_delete_activity(db: Session, activity: ActivityRecord,
     from ..models import ActivityFinding, MappingAuditEvent
     aid = activity.id
     org_id = activity.organisation_id
+    # The row first, on PostgreSQL: a mapping pass or a person's decision that wrote it and
+    # has not committed holds it, and the journal DELETE below would miss the event it is
+    # about to commit, then the row's DELETE wait for it and fail on the foreign key. Locked,
+    # the delete waits, then deletes the journal as committed. SQLite drops the clause and
+    # admits one writer: there the first DELETE below waits for the commit instead.
+    db.query(ActivityRecord.id).filter(ActivityRecord.id == aid).with_for_update().all()
     findings = db.query(ActivityFinding).filter(
         ActivityFinding.activity_id == aid).delete(synchronize_session=False)
     events = db.query(MappingAuditEvent).filter(
@@ -616,8 +622,13 @@ def retention_apply(db: Session, organisation_id: int, retention_days: int,
     Recomputes the candidate set rather than taking it from the caller: a preview the
     client replayed later could act on a row a run has frozen in the meantime.
     """
+    from .mapping_pass import hold_rows
     plan = retention_candidates(db, organisation_id, retention_days, as_of)
     exclusions = exclusion_index(db, organisation_id)
+    # Every row it writes, locked first in id order, as the mapping pass locks its rows.
+    # Locked as each write reached it, a delete's lock on a later row was held while the
+    # redaction of an earlier one waited for a pass holding it: a deadlock on PostgreSQL.
+    hold_rows(db, plan["would_hard_delete"] + plan["would_redact"])
     deleted, redacted = [], []
     for aid in plan["would_hard_delete"]:
         a = _own_activity(db, organisation_id, aid)

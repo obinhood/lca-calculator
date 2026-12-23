@@ -28,19 +28,34 @@ from ..models import (ActivityRecord, CalculationRun, EmissionFactor, EmissionLi
                       factor_visible_to)
 from .pact_factor import PACT_FACTOR_SOURCE, _held_and_active, withdrawn_footprint
 
-# The mapping_basis of an activity released for review, so the queue says why it is there.
+# The mapping_basis of an activity released for review, so the queue says why it is there:
+# a binding a person made (bound, approved or overrode), which waits for a person...
 WITHDRAWN_BASIS = "pact_footprint_withdrawn"
+# ...or one the automatic mapping made, which no person decided.
+WITHDRAWN_AUTO_BASIS = "pact_footprint_withdrawn_auto"
+WITHDRAWN_BASES = (WITHDRAWN_BASIS, WITHDRAWN_AUTO_BASIS)
 
 
 def reproposable():
     """SQL over ActivityRecord: a row the automatic mapping passes may re-propose.
 
-    Not one released by `release_withdrawn_bindings`. The binding it lost was a person's
-    assertion that this purchase IS the supplier's product; the next upload's pass would
-    replace it with whatever happened to match — an industry average, at basis exact — and
-    empty the queue the release put it in. It waits for a person, as the bind did.
+    Not one released by `release_withdrawn_bindings` from a person's binding. That binding
+    was a person's assertion that this purchase IS the supplier's product; the next
+    upload's pass would replace it with whatever happened to match — an industry average,
+    at basis exact — and empty the queue the release put it in. It waits for a person, as
+    the bind did. A binding the pass itself made is released under WITHDRAWN_AUTO_BASIS and
+    IS re-proposed: no person decided it, and the pass may bind the correction's factor in
+    its place as it bound the withdrawn one. Until the pass can bind it, it stays as
+    released (resolver.proposed_state).
     """
     return ActivityRecord.mapping_basis.is_distinct_from(WITHDRAWN_BASIS)
+
+
+def _released_basis(status) -> str:
+    """The basis a line bound under `status` is released with. Only "auto" is the pass's own
+    binding. "approved" and "overridden" are a person's, and any other status (a row
+    written before statuses said who bound it) is not known to be the pass's: it waits."""
+    return WITHDRAWN_AUTO_BASIS if status == "auto" else WITHDRAWN_BASIS
 
 
 def nothing_to_approve(activity: ActivityRecord) -> str:
@@ -48,13 +63,16 @@ def nothing_to_approve(activity: ActivityRecord) -> str:
     and what to do instead. The release leaves exactly that state, and the refusal used to
     say "not awaiting review" of a line sitting in the review queue."""
     aid = activity.id
-    if activity.mapping_basis == WITHDRAWN_BASIS:
+    if activity.mapping_basis in WITHDRAWN_BASES:
+        again = (" It was bound automatically, so the next upload's mapping pass binds it "
+                 "again on an exact match, such as the current footprint's factor once it is "
+                 "materialised." if activity.mapping_basis == WITHDRAWN_AUTO_BASIS else "")
         return (f"activity {aid} is awaiting review with no suggestion to approve: its "
                 f"binding was released because the PACT footprint it rested on was "
                 f"withdrawn by its supplier (GET /mappings/audit?activity_id={aid} names the "
                 f"footprint and what replaced it). Bind it to the current footprint's factor "
                 f"(POST /pact/factors/{{factor_id}}/bind) or choose a factor "
-                f"(POST /mappings/{aid}/override).")
+                f"(POST /mappings/{aid}/override).{again}")
     return (f"activity {aid} is awaiting review with no suggestion to approve: choose a "
             f"factor (POST /mappings/{aid}/override).")
 
@@ -67,19 +85,20 @@ def _withdrawn_factors(organisation_id: int):
         factor_visible_to(organisation_id), ~_held_and_active())
 
 
-# What a released line becomes: written by the release's conditional UPDATE, then set on
-# the loaded object as committed state, so the journal and a run in the same session read
-# what was written without reading it back.
+# What a released line becomes, with its basis (`_released_basis`): written by the
+# release's conditional UPDATE, then set on the loaded object as committed state, so the
+# journal and a run in the same session read what was written without reading it back.
 _RELEASED = {"factor_id": None, "suggested_factor_id": None, "mapping_status": "needs_review",
-             "mapping_basis": WITHDRAWN_BASIS, "mapping_confidence": None}
+             "mapping_confidence": None}
 
 
 def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
     """Unbind every activity of this tenant that still rests on a withdrawn PACT figure.
 
     Each goes to the review queue — factor and suggestion cleared, `needs_review`, basis
-    WITHDRAWN_BASIS — and the journal records it: action `unmapped`, actor `engine`, the
-    footprint and its successor in the note. Returns
+    WITHDRAWN_BASIS, or WITHDRAWN_AUTO_BASIS for a binding the automatic mapping made — and
+    the journal records it: action `unmapped`, actor `engine`, the footprint and its
+    successor in the note. Returns
     ``[{activity_id, factor_id, pf_id}]``. Idempotent. Does NOT commit: the caller commits
     it with what it rests on — the supersession that caused it, or the run it precedes —
     so a refused run releases nothing.
@@ -113,26 +132,28 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
         if fid not in why:
             why[fid] = withdrawn_footprint(db, db.get(EmissionFactor, fid))
         w = why[fid]
-        took = 0
+        took, values = 0, {**_RELEASED, "mapping_basis": _released_basis(before)}
         if w is not None:             # the two forms of the rule agree; never unbind on doubt
             took = db.execute(
                 update(ActivityRecord)
                 .where(ActivityRecord.id == a.id, ActivityRecord.factor_id == fid,
                        ActivityRecord.mapping_status.is_not_distinct_from(before))
-                .values(**_RELEASED)
+                .values(**values)
                 .execution_options(synchronize_session=False)).rowcount
         if took != 1:
             # Not released here, or it moved since it was read: whoever reads it next in
             # this session (the run this release precedes) reads it as it is now.
             db.expire(a)
             continue
-        for column, value in _RELEASED.items():
+        for column, value in values.items():
             set_committed_value(a, column, value)
         # The FK columns are cleared; a relationship loaded earlier in this session would
         # still hand the run the withdrawn factor object.
         db.expire(a, ["factor", "suggested_factor"])
+        again = (" Bound automatically, so the next mapping pass binds it again on an exact "
+                 "match." if values["mapping_basis"] == WITHDRAWN_AUTO_BASIS else "")
         _audit(db, a, "unmapped", from_factor_id=fid, from_status=before, actor="engine",
-               note=f"binding released for review: {w['reason']}", commit=False)
+               note=f"binding released for review: {w['reason']}{again}", commit=False)
         released.append({"activity_id": a.id, "factor_id": fid, "pf_id": w["pf_id"]})
     return released
 

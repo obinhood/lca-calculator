@@ -35,7 +35,6 @@ from .services.report_inputs import (DbInt, ReportInputError as _ReportInputErro
                                      ReportObjectNotFound as _ReportObjectNotFound)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
-from .services.resolver import auto_map_activity
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
@@ -1328,6 +1327,10 @@ def upload_activities(file: UploadFile = File(...),
     A window in the file is the uploader's declaration, so a row that carries one records
     the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
     exactly as POST /activities/coverage_window would.
+
+    `mapping` counts the rows of this organisation this upload's mapping pass decided, by
+    the status it left them in. A row another writer changed while the pass ran is theirs,
+    not counted, and `issues` says how many.
     """
     from .database import lock_organisation
     from .services.attribution import actor_fields, stamp_declaration
@@ -1395,16 +1398,11 @@ def upload_activities(file: UploadFile = File(...),
     # Mapping policy (Gap 6): exact matches bind automatically; coarser matches
     # become suggestions in the review queue; nothing coarse binds silently.
     # needs_review rows are RE-proposed so a later, better catalog entry (e.g. a
-    # new exact factor) upgrades or refreshes stale suggestions.
-    statuses = {"auto": 0, "needs_review": 0, "unmapped": 0}
-    from .services.pact_withdrawal import reproposable
+    # new exact factor) upgrades or refreshes stale suggestions. Org-wide, so another
+    # upload in flight maps the same rows: each is written by compare-and-set.
+    from .services.mapping_pass import map_pending, skipped_note
     try:
-        for a in db.query(ActivityRecord).filter(
-                ActivityRecord.organisation_id == org.id,
-                ActivityRecord.factor_id.is_(None),
-                ActivityRecord.mapping_status.in_(["unmapped", "needs_review", None]),
-                reproposable()).all():
-            statuses[auto_map_activity(db, a)] += 1
+        done = map_pending(db, org.id)
         db.commit()
     except Exception:
         db.rollback()   # activities stay ingested (unmapped); mapping can be retried
@@ -1414,8 +1412,10 @@ def upload_activities(file: UploadFile = File(...),
                 "automatic mapping failed; activities are ingested but unmapped — retry upload or map via review queue"],
         })
 
+    if done["skipped"]:
+        issues = issues + [skipped_note(done["skipped"])]
     return JSONResponse({"records_ingested": len(recs), "organisation_id": org.id,
-                         "mapping": statuses, "issues": issues})
+                         "mapping": done["mapping"], "issues": issues})
 
 
 # A realistic FULL-YEAR demo dataset for a mid-sized UK company across two sites — inlined so
@@ -1528,8 +1528,12 @@ def list_review_queue(request: Request, limit: Optional[int] = None,
                         headers=next_link_headers(request, page))
 
 
-def _get_own_activity(db: Session, org: Organisation, activity_id: int) -> ActivityRecord:
-    a = db.get(ActivityRecord, activity_id)
+def _get_own_activity(db: Session, org: Organisation, activity_id: int,
+                      to_decide: bool = False) -> ActivityRecord:
+    # to_decide: read under the lock the decision's write takes (mapping_pass.read_to_decide)
+    from .services.mapping_pass import read_to_decide
+    a = (read_to_decide(db, org.id, [activity_id]).get(activity_id) if to_decide
+         else db.get(ActivityRecord, activity_id))
     if a is None or a.organisation_id != org.id:
         raise HTTPException(status_code=404, detail="activity not found for this organisation")
     return a
@@ -1581,7 +1585,7 @@ def approve_mapping(activity_id: int,
     the gap `mapping_audit` used to declare.
     """
     org = principal.org
-    a = _get_own_activity(db, org, activity_id)
+    a = _get_own_activity(db, org, activity_id, to_decide=True)
     if a.mapping_status != "needs_review":
         raise HTTPException(status_code=400, detail="activity is not awaiting review")
     if a.suggested_factor_id is None:        # in the queue, with nothing to approve
@@ -1608,15 +1612,15 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
                      db: Session = Depends(get_db)):
     """Bind a factor by hand. The reviewer decision the override log exists for."""
     org = principal.org
-    a = _get_own_activity(db, org, activity_id)
+    a = _get_own_activity(db, org, activity_id, to_decide=True)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
-    from .services.pact_withdrawal import WITHDRAWN_BASIS
+    from .services.pact_withdrawal import WITHDRAWN_BASES
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
-    if a.mapping_basis == WITHDRAWN_BASIS:  # why it was queued, not how this factor matched
+    if a.mapping_basis in WITHDRAWN_BASES:  # why it was queued, not how this factor matched
         a.mapping_basis = None
     _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
