@@ -31,6 +31,7 @@ from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
 from .energy_carrier import ELECTRICITY, carrier as energy_carrier
+from .resolver_rules import location_refusal
 
 # GHG Protocol scope by activity category. Purchased energy carriers (electricity,
 # heat, steam, cooling) are Scope 2; on-site fuel combustion and fugitive/process
@@ -41,6 +42,9 @@ SCOPE_RULES = {
     # Scope 2 — purchased/network-supplied energy
     "electricity": "2", "heat": "2", "steam": "2", "cooling": "2",
     "district_heat": "2", "district_heating": "2", "purchased_heat": "2",
+    # Purchased electricity by its other names, and the grid the resolver already treats
+    # as grid energy: Scope 3 by default left each one's supplier rate free to bind it.
+    "grid": "2", "power": "2", "purchased_electricity": "2", "purchased_power": "2",
     # Scope 1 — direct combustion + fugitive/process
     "gas": "1", "natural_gas": "1", "diesel": "1", "petrol": "1", "gasoline": "1",
     "lpg": "1", "fuel_oil": "1", "oil": "1", "coal": "1",
@@ -786,6 +790,12 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             if a.quantity is not None and a.quantity < 0:
                 run.data_errors += 1
                 errors.append({"activity_id": a.id, "error": "negative quantity"})
+                continue
+            # Location-based Scope 2 is the grid average, however the line was bound (CC-06).
+            _refused = location_refusal(a, scope_of(a.scope, a.category)[0])
+            if _refused:
+                run.data_errors += 1
+                errors.append({"activity_id": a.id, "error": _refused})
                 continue
 
             _pdate = _parse_iso_date(_eff_date)

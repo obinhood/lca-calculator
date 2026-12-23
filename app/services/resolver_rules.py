@@ -6,7 +6,8 @@ each one a way an upload used to bind the wrong factor:
 * a supersession is an owner's statement about its own rows (JT-3);
 * a tenant's PACT footprint prices what its buyer binds, never what a match finds
   (pact-numbers-02);
-* Scope 2 energy is priced from the grid, never from a contractual factor (CC-06);
+* Scope 2 energy is priced from the grid, never from a contractual factor (CC-06). The
+  run applies the same rule (`location_refusal`) to a line bound any other way;
 * the activity's own year picks the vintage (CC-04);
 * a spend factor serves spend in any currency the engine can convert (CC-09).
 """
@@ -22,6 +23,36 @@ from .units import _CURRENCIES
 
 # Methods that state one supplier's or one contract's rate rather than the grid's.
 CONTRACTUAL_METHODS = ("supplier_specific", "hybrid")
+
+
+def method_sql():
+    """SQL: a factor's method as the rules read it. A loader stores the method as given
+    ('Supplier_Specific'), and a rule comparing it as stored let that one through."""
+    return func.lower(func.trim(EmissionFactor.method_type))
+
+
+def is_contractual(method_type: Optional[str]) -> bool:
+    return (method_type or "").strip().lower() in CONTRACTUAL_METHODS
+
+
+def location_refusal(activity, scope: str) -> Optional[str]:
+    """Why the run cannot price `activity` location-based, or None when it can.
+
+    The resolver never offers a contractual factor to Scope 2 energy, but a line reaches a
+    factor other ways: an override, an approved suggestion, a PACT bind, or a binding made
+    while the line was Scope 3 and declared Scope 2 later. Each priced the LOCATION figure
+    from a supplier's rate (CC-06). The line is refused with the remedy instead: no other
+    factor is picked for it, since binding is the preparer's decision.
+    """
+    f = activity.factor
+    if scope != "2" or f is None or not is_contractual(f.method_type):
+        return None
+    return (f"location-based Scope 2 is the grid average, and factor {f.id} states a "
+            f"{f.method_type.strip()} rate (one supplier's or one contract's), so it cannot "
+            f"price this line. Bind a grid-average factor "
+            f"(POST /mappings/{activity.id}/override?factor_id=), and give the supplier's rate "
+            "to the market-based figure as an instrument (POST /market_instruments?"
+            "instrument_type=supplier_specific). Then recompute.")
 
 
 def not_superseded(org_id: Optional[int]):
@@ -72,7 +103,7 @@ def not_contractual():
     tariff. A supplier's rate reaches Scope 2 as what it is: a market instrument.
     """
     return or_(EmissionFactor.method_type.is_(None),
-               EmissionFactor.method_type.notin_(CONTRACTUAL_METHODS))
+               method_sql().notin_(CONTRACTUAL_METHODS))
 
 
 def year_first(activity_year: Optional[int]):

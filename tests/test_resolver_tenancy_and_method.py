@@ -54,6 +54,117 @@ def test_location_based_scope2_is_never_priced_from_a_supplier_rate(live):
     assert s2["market_based"] == pytest.approx(10000 * 0.02)
 
 
+def _supplier_rate(live, hdr, kwh):
+    live.post(hdr, "/market_instruments", instrument_type="supplier_specific",
+              kg_co2e_per_kwh=0.02, coverage_kwh=kwh, market="GB",
+              start_date="2025-01-01", end_date="2025-12-31")
+
+
+def test_a_contractual_factor_never_prices_location_based_scope2_however_it_was_bound(live):
+    """The second verifier's cases: bound by hand, and bound at upload as Scope 3 and
+    declared Scope 2 afterwards. The run refuses the line and says how to price it."""
+    hdr, _ = live.org("Bound by hand")
+    grid = live.factor("electricity", 0.17)
+    utility = live.factor("electricity", 0.02, method="supplier_specific", source="UTILITY_X")
+    supply = live.factor("utility_supply", 0.02, method="supplier_specific", source="UTILITY_X")
+    power = live.factor("power", 0.17)
+    live.factor("power", 0.02, method="supplier_specific", source="UTILITY_X")
+    live.upload(hdr, "2025-06-01,electricity,,overridden,10000,kWh,GB",
+                # No scope rule names it: Scope 3 at upload, Scope 2 once declared so.
+                "2025-06-01,utility_supply,,declared later,10000,kWh,GB",
+                # CONTROL, the cause varied: the same supplier rate on a Scope 3 line.
+                "2025-06-01,utility_supply,,scope 3 supply,10000,kWh,GB",
+                "2025-06-01,power,,power bill,10000,kWh,GB")
+    # 'power' is purchased electricity by the scope rules, so no supplier rate binds it.
+    assert live.row("power bill")["factor_id"] == power
+    assert live.row("declared later")["factor_id"] == supply
+    live.post(hdr, f"/mappings/{live.row('overridden')['id']}/override", factor_id=utility)
+    live.post(hdr, "/activities/scope", scope="2",
+              activity_ids=str(live.row("declared later")["id"]))
+    body = live.run(hdr)
+    # 10,000 kWh 'power' at the 0.17 grid average; neither refused line is in Scope 2.
+    assert body["scope2"]["location_based"] == pytest.approx(10000 * 0.17)
+    reasons = {e["activity_id"]: e["error"] for e in body["exclusions"]}
+    for d in ("overridden", "declared later"):
+        aid = live.row(d)["id"]
+        assert "location-based Scope 2" in reasons[aid], (d, reasons)
+        assert f"/mappings/{aid}/override" in reasons[aid], reasons[aid]
+        assert "/market_instruments" in reasons[aid], reasons[aid]
+    assert body["partial_reasons"] == {"data_errors": 2}, body["partial_reasons"]
+    # CONTROL: on Scope 3 the supplier's rate prices the line: 10,000 x 0.02.
+    assert {r["scope"]: r["co2e"] for r in body["by_scope"]} == pytest.approx(
+        {"2": 10000 * 0.17, "3": 10000 * 0.02})
+    # The printed remedy is one the API accepts: the grid factor, the rate as an instrument.
+    for d in ("overridden", "declared later"):
+        live.post(hdr, f"/mappings/{live.row(d)['id']}/override", factor_id=grid)
+    _supplier_rate(live, hdr, 20000)
+    body = live.run(hdr)
+    assert body["exclusions"] == [], body["exclusions"]
+    # Location: 30,000 kWh x 0.17. Market: 20,000 kWh at the supplier's 0.02, and the
+    # 'power' bill's 10,000 kWh at its grid average (no residual mix is published).
+    assert (body["scope2"]["location_based"], body["scope2"]["market_based"]) == \
+        pytest.approx((30000 * 0.17, 20000 * 0.02 + 10000 * 0.17))
+
+
+def test_a_contractual_method_is_recognised_however_it_is_cased(live):
+    """The generic loader stores a method as given, so 'Supplier_Specific' is a supplier's
+    rate too: never bound to Scope 2, never pricing it, and ranked first on Scope 3."""
+    hdr, _ = live.org("Cased")
+    grid = live.factor("electricity", 0.17)
+    cased = live.factor("electricity", 0.02, method="Supplier_Specific", source="UTILITY_X")
+    # Written before the average, so only its method can rank it first on Scope 3.
+    carrier = live.factor("freight", 0.05, unit="tkm", method="Supplier_Specific")
+    live.factor("freight", 0.1, unit="tkm")
+    live.upload(hdr, "2025-06-01,electricity,,auto line,10000,kWh,GB",
+                "2025-06-01,electricity,,hand line,10000,kWh,GB",
+                "2025-06-01,freight,,haulage,1000,tkm,GB")
+    assert live.row("auto line")["factor_id"] == grid
+    assert live.row("haulage")["factor_id"] == carrier
+    hand = live.row("hand line")["id"]
+    live.post(hdr, f"/mappings/{hand}/override", factor_id=cased)
+    body = live.run(hdr)
+    assert body["scope2"]["location_based"] == pytest.approx(10000 * 0.17)
+    assert [e["activity_id"] for e in body["exclusions"]] == [hand], body["exclusions"]
+
+
+# --- the resolver reads Scope 2 as the run will ------------------------------------------------
+
+def test_a_scope3_category_naming_electricity_keeps_its_supplier_data(live):
+    """'electric_car' (no scope rule: assumed Scope 3) and DESNZ's 'managed assets-
+    electricity' (Scope 3 by rule) are not Scope 2 energy. Read as such, they lost their
+    supplier-specific factor, and the Global fallback sent the GB one to review."""
+    hdr, _ = live.org("Electric Scope 3")
+    lease = live.factor("electric_car", 0.08, unit="km", method="supplier_specific")
+    live.factor("electric_car", 0.12, unit="km")
+    lessor = live.factor("managed assets- electricity", 0.05, method="supplier_specific")
+    live.factor("managed assets- electricity", 0.30, geography="Global")
+    live.upload(hdr, "2025-06-01,electric_car,,pool car,1000,km,GB",
+                "2025-06-01,managed assets- electricity,,leased site,1000,kWh,GB")
+    for d, fid in (("pool car", lease), ("leased site", lessor)):
+        row = live.row(d)
+        assert (row["factor_id"], row["basis"], row["status"]) == (fid, "exact", "auto"), row
+    # 1000 km x 0.08 + 1000 kWh x 0.05, all of it Scope 3.
+    by_scope = {r["scope"]: r["co2e"] for r in live.run(hdr)["by_scope"]}
+    assert by_scope == pytest.approx({"3": 1000 * 0.08 + 1000 * 0.05})
+
+
+def test_scope2_energy_never_auto_binds_a_global_factor_however_it_is_named(live):
+    """A Global grid factor overstates or understates a national grid, so it is only ever
+    suggested: for Scope 2 energy under any name, and for the geo-sensitive categories."""
+    hdr, _ = live.org("Global")
+    uk = live.factor("UK electricity", 0.2, geography="Global")       # Scope 2 by rule
+    gen = live.factor("electricity_generation", 0.3, geography="Global")  # geo-sensitive
+    diesel = live.factor("diesel", 0.25, geography="Global")          # CONTROL: combustion
+    live.upload(hdr, "2025-06-01,UK electricity,,uk power,1000,kWh,GB",
+                "2025-06-01,electricity_generation,,generation,1000,kWh,GB",
+                "2025-06-01,diesel,,generator fuel,1000,kWh,GB")
+    got = {d: (live.row(d)["status"], live.row(d)["factor_id"] or live.row(d)["suggested"],
+               live.row(d)["basis"]) for d in ("uk power", "generation", "generator fuel")}
+    assert got == {"uk power": ("needs_review", uk, "global_geo_sensitive"),
+                   "generation": ("needs_review", gen, "global_geo_sensitive"),
+                   "generator fuel": ("auto", diesel, "exact_global")}, got
+
+
 # --- JT-3: a supersession counts only within one owner's rows ---------------------------------
 
 def _superseding(live, org_id, subcategory):

@@ -20,8 +20,9 @@ from rapidfuzz import process, fuzz
 from typing import Optional, Tuple
 from ..models import EmissionFactor, ActivityRecord, FactorGasMass, factor_visible_to
 from .pact_factor import usable_factor_clause
-from .resolver_rules import (activity_year as _activity_year, is_currency, not_contractual,
-                             not_superseded, pact_only, supplier_footprints, year_first)
+from .resolver_rules import (activity_year as _activity_year, is_currency, method_sql,
+                             not_contractual, not_superseded, pact_only, supplier_footprints,
+                             year_first)
 from .units import are_compatible
 
 # GHG Protocol Scope 3 calculation-method hierarchy (lower = preferred).
@@ -78,18 +79,15 @@ def _has_gas_breakdown_clause():
 
 
 def scope2_energy(category: Optional[str], declared_scope: Optional[str] = None) -> bool:
-    """Whether the activity is Scope 2 energy, priced location-based from the grid.
+    """Whether the activity is Scope 2 energy, priced location-based from the grid: the
+    classification the run will make (calc.scope_of), and nothing else.
 
-    A declared scope decides. Otherwise the engine's own scope rule for the category
-    (calc.scope_of), the geo-sensitive grid categories above, or a category naming
-    electricity: the classification the run will make, read the same way."""
-    if declared_scope:
-        return declared_scope == "2"
+    A guess of its own, from a category naming electricity, took supplier data off Scope 3
+    lines the run then priced as Scope 3 ('electric_car', DESNZ's 'managed assets-
+    electricity'). A line that is Scope 3 at upload and declared Scope 2 later, bound to a
+    contractual factor meanwhile, is refused by the run (resolver_rules.location_refusal)."""
     from .calc import scope_of
-    from .energy_carrier import names_electricity
-    cat = (category or "").lower()
-    return (scope_of(None, cat)[0] == "2" or cat in GEO_SENSITIVE_CATEGORIES
-            or names_electricity(cat))
+    return scope_of(declared_scope, category)[0] == "2"
 
 
 def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
@@ -104,10 +102,11 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     None sees platform reference data only.
 
     Order: preferred calculation method first (GHG Protocol Scope 3 hierarchy —
-    supplier-specific beats average-data beats spend-based), then the vintage of
-    `activity_year` (the year the activity was consumed in, when known), then newest
-    year, then newest id. Never insertion order. `year` is a filter; `activity_year`
-    only a preference, so a missing vintage falls back to the newest (CC-04 part B).
+    supplier-specific beats average-data beats spend-based, however the method is cased),
+    then the vintage of `activity_year` (the year the activity was consumed in, when
+    known), then newest year, then newest id. Never insertion order. `year` is a filter;
+    `activity_year` only a preference, so a missing vintage falls back to the newest
+    (CC-04 part B).
 
     `contractual=False` leaves out supplier-specific and hybrid factors: Scope 2 energy
     is priced location-based from the grid (resolver_rules.not_contractual).
@@ -119,7 +118,7 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     correction is a new footprint, not a catalogue row — so the first filter alone let an
     upload auto-bind, at basis exact, a figure its supplier had withdrawn.
     """
-    method_rank = case(METHOD_RANK, value=EmissionFactor.method_type, else_=2)
+    method_rank = case(METHOD_RANK, value=method_sql(), else_=2)
     q = db.query(EmissionFactor)\
         .filter(not_superseded(org_id))\
         .filter(usable_factor_clause())\
@@ -266,8 +265,10 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
             # A Global factor is only geography-agnostic for location-insensitive
             # categories (combustion fuels). For grid electricity/heat it must NOT
             # auto-bind (a Global grid factor on a low-carbon grid overstates
-            # Scope 2 ~25x): route to review with category_geo-level confidence.
-            if scope2:
+            # Scope 2 ~25x): route to review with category_geo-level confidence. That
+            # holds for Scope 2 energy under any name ('uk electricity'), and for the
+            # geo-sensitive categories whatever scope the run gives them.
+            if scope2 or (category or "").lower() in GEO_SENSITIVE_CATEGORIES:
                 return ef, "global_geo_sensitive", CONFIDENCE["category_geo"]
             if other_year(ef):
                 return ef, "global_year_fallback", CONFIDENCE["global_year_fallback"]
