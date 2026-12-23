@@ -157,7 +157,11 @@ def issue_token(db: Session, client_id: str, client_secret: str) -> dict:
     bearer tokens after `POST /organisations/revoke_key`.
     """
     from .calc import _utcnow_iso
-    row = db.query(PactClient).filter(PactClient.client_id == client_id).first()
+    from .crosswalk_chain import unstorable
+    # An id the database cannot store names no client, and is refused as one that does
+    # not exist: queried, NUL failed PostgreSQL's statement, a 500 from a credential.
+    row = None if unstorable(client_id) else db.query(PactClient).filter(
+        PactClient.client_id == client_id).first()
     if row is None or row.revoked or row.client_secret_hash != _hash(client_secret) \
             or not organisation_accepts_credentials(
                 db.get(Organisation, row.organisation_id)):

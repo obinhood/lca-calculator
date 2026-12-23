@@ -381,8 +381,11 @@ class EmissionFactor(Base):
     kg_co2 = Column(Float, nullable=True)
     kg_ch4 = Column(Float, nullable=True)
     kg_n2o = Column(Float, nullable=True)
-    # CH4 origin routes the correct GWP variant: "fossil" (combustion sources) or
-    # "biogenic" (landfill/organic). NULL falls back to the blended CH4 GWP.
+    # CH4 origin routes the GWP variant (services/gwp.gas_masses_for_factor). Per the
+    # GHG Protocol's methane instruction: "fossil" ONLY for fossil fugitive sources and
+    # industrial processes; "biogenic" selects the NON-FOSSIL value, which every other
+    # source takes — combustion of fossil fuels included — as do landfill and organic
+    # sources. NULL falls back to the platform-default bare CH4 key (not an IPCC value).
     ch4_origin = Column(String, nullable=True)
     # Biogenic CO2 (kg per unit) — ISO 14067: reported SEPARATELY, never netted
     # into the fossil total. Kept outside total_co2e and surfaced on its own.
@@ -1997,9 +2000,43 @@ class ActivityFinding(Base):
     # See services/attribution.py.
     disposition_actor = Column(String, nullable=True)
     disposition_actor_user_id = Column(Integer, nullable=True)
+    # JSON list of the dispositions a re-opening cleared, oldest first, each with when and
+    # why (services/screening_rules.reopen). "[]" on every finding created since scr-v2;
+    # NULL on one created before, whose earlier clearings were discarded unrecorded.
+    disposition_history = Column(Text, nullable=True)
     screening_version = Column(String, nullable=False)
     detected_at = Column(String, nullable=True)
     created_at = Column(String)
+
+
+class ScreeningPass(Base):
+    """One run of POST /activities/screen: when, at what materiality, over which data.
+
+    The register used to remember only its findings, so a clean screen left no trace and
+    "screened, clean" read the same as "never screened"; and the materiality the
+    preparer screened at was used for that one response, then replaced by the default
+    everywhere else. A pass records both. `activities_fingerprint` hashes, in id order,
+    every activity column the screen reads (services/screening_pass.SCREENED_COLUMNS),
+    so a run computed after any of them changed, or after a row was added or deleted,
+    can say its data was not the data screened.
+    """
+    __tablename__ = "screening_passes"
+    __table_args__ = (
+        CheckConstraint("materiality_pct > 0 AND materiality_pct <= 100",
+                        name="ck_screening_pass_materiality"),
+        CheckConstraint("trivial_floor_pct >= 0", name="ck_screening_pass_trivial"),
+        CheckConstraint("activities_screened >= 0", name="ck_screening_pass_count"),
+    )
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    screened_at = Column(String, nullable=False)
+    screening_version = Column(String, nullable=False)
+    materiality_pct = Column(Float, nullable=False)
+    trivial_floor_pct = Column(Float, nullable=False)
+    activities_screened = Column(Integer, nullable=False)
+    max_activity_id = Column(Integer, nullable=True)     # NULL: no activities at all
+    activities_fingerprint = Column(String, nullable=False)
 
 
 class RunScreeningStatement(Base):
@@ -2034,6 +2071,19 @@ class RunScreeningStatement(Base):
     materiality_pct = Column(Float, nullable=False, default=5.0)
     exceeds_materiality = Column(Boolean, nullable=False, default=False)
     frozen_at = Column(String, nullable=False)
+    # Written from scr-v2 on, NULL on every statement frozen before. The pass the ledger
+    # was judged against (a plain id: the statement copies what it needs from the pass
+    # and never depends on the live row), its trivial floor, and the activity count and
+    # fingerprint the pass screened beside those of the data when this run was computed.
+    # screening_pass_id is NULL on a scr-v2 statement when no pass was recorded at all, and
+    # the count and fingerprint at freeze when the data changed while the run was computed,
+    # so which data it read cannot be told (services/screening_pass.run_data).
+    screening_pass_id = Column(Integer, nullable=True)
+    trivial_floor_pct = Column(Float, nullable=True)
+    activities_screened = Column(Integer, nullable=True)
+    screened_fingerprint = Column(String, nullable=True)
+    activities_at_freeze = Column(Integer, nullable=True)
+    fingerprint_at_freeze = Column(String, nullable=True)
 
 
 # --- PACT host side: OAuth2 client credentials and issued tokens -------------

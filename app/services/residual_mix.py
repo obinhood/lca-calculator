@@ -319,7 +319,30 @@ def scope2_residual_mix_completeness(db: Session, run) -> dict:
     }
 
 
-def residual_mix_comparable(db: Session, base_run, run) -> Optional[str]:
+def _uncovered_pricing(db: Session, run) -> tuple:
+    """How a run priced its UNCOVERED Scope 2 load: ({market: {method}}, {(market, year):
+    rate} for residual-priced buckets). Contractual kWh is left out on purpose — buying
+    instruments is a real market-based change, not a change of method."""
+    methods, rates = {}, {}
+    for x in db.query(RunResidualMixStatement).filter(
+            RunResidualMixStatement.run_id == run.id).all():
+        if x.kwh_priced_at_grid > _EPS_KWH:
+            methods.setdefault(x.market_key, set()).add(("grid average",))
+        if x.kwh_priced_at_residual > _EPS_KWH:
+            methods.setdefault(x.market_key, set()).add(
+                ("residual mix", x.status, x.publisher, x.gas_basis))
+            rates[(x.market_key, x.year_key)] = x.rate_kg_co2e_per_kwh
+    return methods, rates
+
+
+def _describe(methods: set) -> str:
+    return " + ".join(sorted(
+        m[0] if len(m) == 1 else f"{m[0]} ({m[1]}, {m[2] or 'publisher unstated'}, "
+                                 f"{m[3] or 'gas basis unstated'})" for m in methods))
+
+
+def residual_mix_comparable(db: Session, base_run, run, *, label_a: str = "base",
+                            label_b: str = "current") -> Optional[str]:
     """Why two runs' MARKET-based totals cannot be compared, or None if they can.
 
     A year-on-year 'reduction' spanning a residual-mix methodology change is an artefact,
@@ -328,27 +351,57 @@ def residual_mix_comparable(db: Session, base_run, run) -> Optional[str]:
     It must fire on EVIDENCE, not on the version stamp. Nothing is back-filled, so every
     pre-existing base run carries a NULL stamp: keying on the stamp alone would block the
     305-5 disclosure of every organisation on the platform — including orgs with no
-    electricity at all, and the day-one case where no rate exists so nothing moved. So the
-    test is whether either run ACTUALLY priced load at a residual, or whether a shared
-    (market, year) was priced differently between them. That also catches the case the
-    stamp cannot see: two runs on the SAME version where the reference table gained a rate
-    in between.
-    """
-    def _priced(r):
-        return {(x.market_key, x.year_key): x.rate_kg_co2e_per_kwh
-                for x in db.query(RunResidualMixStatement).filter(
-                    RunResidualMixStatement.run_id == r.id).all()
-                if x.kwh_priced_at_residual > _EPS_KWH}
+    electricity at all, and the day-one case where no rate exists so nothing moved.
 
-    a, b = _priced(base_run), _priced(run)
-    if not a and not b:
+    It compares the PRICING METHOD per market, never the (market, year) keys. Residual
+    mix is published per year, so two annual runs never share a key: a union of the two
+    key sets called every year-on-year pair "priced differently" and refused the second-
+    year filing of every organisation that prices residual mix. Comparing only the keys
+    the runs SHARE is no fix either — a year priced at the grid average has no residual
+    key at all, so grid-to-residual, the methodology change this gate exists for, would
+    pass. A year's published rate is that year's factor, exactly as a location-based grid
+    factor is, so 0.30 one year and 0.35 the next is the grid changing, not the method.
+    What is refused:
+      * a market the two runs both price, priced by a different method (grid average
+        against residual mix, a published mix against the org's own supplier rate, a
+        change of publisher or gas basis);
+      * the SAME (market, year) priced at two different residual rates (the reference
+        table gained a correction between the runs);
+      * uncovered load with NO market, once either run prices at a residual — it was
+        priced at the grid and cannot be paired with any market, so the gate cannot
+        show it was not moved onto a residual between the runs;
+      * a change of residual-mix policy version, once either run prices at a residual — a
+        run from before the requirement left no statement of how it priced its load.
+    Only MARKET-based figures are affected: no residual mix moves a Scope 1 or a
+    location-based total, and the message says so.
+    """
+    (ma, ra), (mb, rb) = _uncovered_pricing(db, base_run), _uncovered_pricing(db, run)
+    priced = lambda m: any(x[0] == "residual mix" for v in m.values() for x in v)  # noqa: E731
+    if not priced(ma) and not priced(mb):
         return None                     # neither run priced anything at a residual
-    moved = [k for k in set(a) | set(b) if a.get(k) != b.get(k)]
-    if not moved:
-        return None                     # same markets, same rates — comparable
-    return (f"market-based totals are not comparable: uncovered Scope 2 load was priced "
-            f"differently between the base run and this one for {sorted(moved)!r} "
-            f"(residual-mix policy {getattr(base_run, 'scope2_residual_mix_version', None) or 'none'} "
-            f"vs {getattr(run, 'scope2_residual_mix_version', None) or 'none'}) — the "
-            f"difference includes a methodology change, not only abatement. Recompute the "
-            f"base run to compare like with like")
+    va = getattr(base_run, "scope2_residual_mix_version", None)
+    vb = getattr(run, "scope2_residual_mix_version", None)
+    why = []
+    if va != vb:
+        why.append(f"the {label_a} run was computed under residual-mix policy "
+                   f"{va or 'none (it predates the requirement)'} and the {label_b} run "
+                   f"under {vb or 'none (it predates the requirement)'}")
+    for m in sorted(set(ma) & set(mb) - {MARKET_UNKNOWN}):
+        if ma[m] != mb[m]:
+            why.append(f"market {m} was priced at {_describe(ma[m])} in the {label_a} run "
+                       f"and at {_describe(mb[m])} in the {label_b} run")
+    for k in sorted(set(ra) & set(rb)):
+        if ra[k] != rb[k]:
+            why.append(f"market {k[0]} / {k[1]} was priced at a residual mix of {ra[k]} "
+                       f"kgCO2e/kWh in the {label_a} run and {rb[k]} in the {label_b} run")
+    if MARKET_UNKNOWN in ma or MARKET_UNKNOWN in mb:
+        why.append("uncovered load with no market (no geo on the activity) was priced at "
+                   "the grid average, and it cannot be paired with a market the other run "
+                   "priced at a residual mix")
+    if not why:
+        return None
+    return (f"market-based totals are not comparable: uncovered Scope 2 load was priced by "
+            f"a different method in the two runs — {'; '.join(why)} — so the difference "
+            f"includes a methodology change, not only abatement. Scope 1 and location-"
+            f"based figures are unaffected. Recompute the {label_a} run (its year's "
+            f"published residual mix, if one is now on file) to compare like with like")

@@ -31,8 +31,11 @@ THREE THINGS THE SOURCES GET WRONG, each of which this module refuses to repeat:
    it. The only coherent route is UNSPSC -> CPC -> ISIC, and the first leg has no
    public table. Every "UNSPSC to NAICS crosswalk" on offer is commercial or
    machine-generated, none is authoritative, and none is auditable in a
-   disclosure. A hop of this shape is therefore flagged `uncitable` and takes the
-   widest uncertainty in the chain.
+   disclosure. A hop of this shape is therefore flagged `uncitable`, and a chain
+   that contains it lists it in `uncitable_hops`. Like any hop it adds only the
+   measured spread of the codes it resolves to, which is zero for one code: the
+   error of the correspondence itself is published by no one, measured by nothing,
+   and in no band.
 
 2. "MARGINS" IN THE EPA SUPPLY CHAIN FACTORS MEANS TRADE AND TRANSPORT MARGINS,
    NOT UNCERTAINTY MARGINS. EPA publishes no uncertainty for those factors at all.
@@ -372,8 +375,10 @@ def hop_uncertainty(db: Session, *, from_scheme: str, from_code: str,
         },
         "uncitable_note": (
             "This hop crosses the product/industry divide with no authoritative "
-            "table. It is recorded as a proprietary internal mapping and should carry "
-            "the widest uncertainty in the chain."
+            "table. It is recorded as a proprietary internal mapping, not a citable "
+            "one. It adds only the measured spread of the codes it resolves to (zero "
+            "for a single code); the error of the correspondence itself is measured by "
+            "nothing and is in no band."
         ) if r.get("uncitable") else None,
     }
 
