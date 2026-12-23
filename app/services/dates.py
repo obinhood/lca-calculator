@@ -1,4 +1,4 @@
-"""Dates: parsed once where they enter, stored canonical, compared as dates.
+"""Dates and instants: parsed once where they enter, stored canonical, compared as dates.
 
 A date a caller sends is read HERE and stored as `date.isoformat()`, never as the text it
 arrived in. Python's `date.fromisoformat` reads "20250101" (ISO 8601 basic format) and
@@ -10,12 +10,18 @@ strptime refused them ("no usable start/end date"), and each string comparison r
 dated June 2024. A writer therefore accepts only the extended calendar form YYYY-MM-DD,
 as `hourly_meter_register.parse_day` already did, and stores the date it read.
 
-Stored rows are READ leniently (`calc._parse_iso_date`): a value written
+An INSTANT (a moment, not a day) is read by `calc.parse_instant`, the rule every
+credential expiry is read by: any ISO 8601 date or date-time, "Z" accepted, a stamp with
+no offset read as UTC, and a date alone read as midnight UTC at its start. It is compared
+as an aware UTC datetime, never as text: "10:00+05:00" is 05:00Z, earlier than "09:00Z",
+which a string comparison placed after it.
+
+Stored rows are READ leniently (`calc._parse_iso_date`, `instant_utc`): a value written
 before this rule is still read as the date it names, and one that cannot be read at all
 is reported by the caller, never treated as an open bound or as "before every cutoff".
 """
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from .report_inputs import ReportInputError
@@ -83,3 +89,25 @@ def reporting_period_bounds(start, end) -> tuple:
                 f"law caps at 18 months; report a longer span as consecutive periods")
     return s, e
 
+
+def instant_utc(value) -> Optional[datetime]:
+    """A stored instant as an aware UTC datetime, or None when it cannot be read (or lies
+    so near the edge of datetime's range that it cannot be moved to UTC)."""
+    from .calc import parse_instant
+    dt = parse_instant(value) if isinstance(value, str) else None
+    if dt is None:
+        return None
+    try:
+        return dt.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        return None
+
+
+def require_instant(value, name: str) -> datetime:
+    """A caller's instant as an aware UTC datetime, or DateRefused naming `name`."""
+    dt = instant_utc(value)
+    if dt is None:
+        raise DateRefused(
+            f"{name} must be an ISO 8601 date or date-time, such as 2026-12-23 or "
+            f"2026-12-23T09:30:00+01:00, not {value!r}")
+    return dt

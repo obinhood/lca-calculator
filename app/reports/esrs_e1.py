@@ -57,15 +57,25 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     The credits ledger is live, so an ``as_of`` cutoff (retirement_date <= as_of)
     makes a filed disclosure reproducible — re-pulling the same run + as_of
     returns the same figures even after later retirements. Stamped in output.
+
+    Both are compared as UTC instants (services/dates.py), never as text. A date alone
+    is midnight UTC at its start, so a credit retired later that day is not counted. A
+    credit whose retirement time cannot be read cannot be placed against the cutoff: it
+    is not counted, and it is named.
     """
     from ..models import CarbonCredit
-    q = db.query(CarbonCredit).filter(
+    from ..services.dates import instant_utc, require_instant
+    applied = db.query(CarbonCredit).filter(
         CarbonCredit.organisation_id == run.organisation_id,
         CarbonCredit.retired.is_(True),
-        CarbonCredit.applied_to_run_id == run.id)
+        CarbonCredit.applied_to_run_id == run.id).order_by(CarbonCredit.id).all()
+    unplaced = []
     if as_of is not None:
-        q = q.filter(CarbonCredit.retirement_date <= as_of)
-    applied = q.all()
+        cutoff = require_instant(as_of, "credits_as_of")
+        as_of = cutoff.isoformat()
+        when = {c.id: instant_utc(c.retirement_date) for c in applied}
+        unplaced = [c.id for c in applied if when[c.id] is None]
+        applied = [c for c in applied if when[c.id] is not None and when[c.id] <= cutoff]
     removals = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
     credits = sum(c.quantity_tco2e for c in applied)
 
@@ -101,6 +111,7 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
             "credits_retired_total_tco2e": round(credits, 6),
             "credit_count": len(applied),
             "as_of": as_of,
+            "retirement_date_unreadable_credit_ids": unplaced,
             "note": "PURCHASED credits retired against this run (ISO 14068). A removal-type "
                     "credit is a market instrument, distinct from an inventory removal above.",
         },

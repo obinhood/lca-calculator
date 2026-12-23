@@ -5751,13 +5751,20 @@ def get_esrs_e1_report(run_id: Optional[DbInt] = None,
                        net_revenue_millions: Optional[float] = None,
                        revenue_period_days: Optional[DbInt] = None,
                        revenue_currency: str = "EUR",
-                       credits_as_of: Optional[str] = None,
+                       credits_as_of: Optional[str] = Query(None, description=(
+                           "ISO 8601 date or date-time: only credits retired at or before "
+                           "this instant are counted in E1-7. No offset means UTC; a date "
+                           "alone is midnight UTC at its start, so 2026-12-23 means "
+                           "2026-12-23T00:00:00Z and a credit retired later that day is "
+                           "not counted. Echoed normalised to UTC. Anything else is a 400.")),
                        comparative_run_id: Optional[DbInt] = None,
                        org: Organisation = Depends(current_org),
                        db: Session = Depends(get_db)):
     """CSRD ESRS E1 quantitative disclosure payload with pre-submission gates.
 
-    credits_as_of (ISO timestamp) freezes the E1-7 credits section for a filing.
+    credits_as_of (an ISO 8601 instant) freezes the E1-7 credits section for a filing;
+    a date alone means midnight UTC at its start, so retirements later that day are
+    excluded.
 
     comparative_run_id names the run holding the PRIOR period's figures (ESRS 1 ¶78).
     The payload's `e1_6_comparative` block is present either way and says which of the
