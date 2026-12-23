@@ -224,7 +224,8 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
         return (f"the consolidation approach changed from {run_a.consolidation_approach!r} "
                 f"({label_a}) to {run_b.consolidation_approach!r} ({label_b}) — a change to "
                 f"the inventory boundary moves the totals on its own, so {quantity} would "
-                f"report a boundary change as abatement")
+                f"report a boundary change as abatement; restate the {label_a} run on one "
+                f"approach first (GHG Protocol Ch.5)")
     if code == "entities":
         return (f"the entity population changed between the {label_a} run and the "
                 f"{label_b} run — an entity was acquired, divested, or its "

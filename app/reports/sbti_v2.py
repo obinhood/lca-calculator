@@ -11,6 +11,7 @@ from ..models import CalculationRun, RunScope3Declaration
 from ..services.frozen import parse_detail
 from ..services.comparability import cross_run_gates
 from ..services.calc import scope_declaration_completeness
+from ..services.run_integrity import run_integrity_gate
 from ..services.sbti_v2 import (
     SBTI_V2_VERSION, HIGH_INCOME_SCOPE12_TCO2E,
     company_category, significance, target_boundary,
@@ -76,7 +77,27 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     # is None, not 0.0: unknown is a different fact from measured-at-zero, which is what the
     # declared-scope run with no value chain legitimately reports.
     _scope_gate = scope_declaration_completeness(db, run)
-    if _scope_gate["blockers"]:
+    # And the run's total must be a sound measurement of its own period. A run that
+    # EXCLUDED a line it could not compute is missing that line's category from both the
+    # numerator and the 5% denominator: 600,000 km of car travel excluded on a unit left
+    # categories 5 and 6 "significant" at 77% and 23% of a 6.25 t denominator whose true
+    # value was 108.85 t, with category 7 — 94% of it — gone. Stale and empty runs are the
+    # same refusal for the same reason; one gate asks all three (services.run_integrity).
+    _integrity = run_integrity_gate(db, run, label="current",
+                                    quantity="the 5% significance test")
+    if _integrity and not _scope_gate["blockers"]:
+        sig = {
+            "determinable": False,
+            "reason": "the run is not a sound measurement of its own period — "
+                      + "; ".join(_integrity)
+                      + ". Every share and the categories 1-14 denominator would be "
+                        "computed over an inventory missing what the run did not cover.",
+            "denominator_tco2e": None,
+            "significant": [], "shares": {},
+            "categories_not_inventoried": [],
+            "run_integrity_blockers": _integrity,
+        }
+    elif _scope_gate["blockers"]:
         sig = {
             "determinable": False,
             "reason": "the scope split this run froze is not a declaration — "
@@ -92,6 +113,9 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             "assumed_scope3_by_category": _scope_gate["assumed_scope3_by_category"],
             "lines_unassessable": _scope_gate["lines_unassessable"],
         }
+        if _integrity:
+            sig["run_integrity_blockers"] = _integrity
+            sig["reason"] += " And: " + "; ".join(_integrity) + "."
     else:
         sig = (significance(by_cat, inventoried=declared) if declared
                else significance(by_cat))
@@ -115,6 +139,10 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         blockers = cross_run_gates(db, base_run, run, label_a="base", label_b="current",
                                    quantity="the C8.3 recalculation test",
                                    measures="a change in significance")
+        # The current run is judged TODAY, so it must also be current against its data.
+        blockers += [b for b in run_integrity_gate(
+            db, run, label="current", quantity="the C8.3 recalculation test")
+            if b not in blockers]
         # `cross_run_gates` DOES now carry a scope gate (#106's `scope_basis_comparable`),
         # and it is not this one. That one asks whether the two runs share a scope BASIS,
         # so it fires on declared-vs-assumed and is SILENT when both runs are assumed —
@@ -178,22 +206,26 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     # nothing in the run can rule that out. `company_category` already refuses an
     # undeclared country where the size tests alone decide it; this covers the case where
     # the emissions route is the decisive one and the emissions are what went missing.
-    if (_scope_gate["blockers"] and high_income_country is not False
+    if ((_scope_gate["blockers"] or _integrity) and high_income_country is not False
             and cat.get("category") == "B"):
         cat = {
             "determinable": False, "category": None,
             "reason": "Category B here rests on a Scope 1 + 2 figure the run never "
-                      "produced: " + "; ".join(_scope_gate["blockers"])
+                      "produced: " + "; ".join(_scope_gate["blockers"] + _integrity)
                       + ". In a high-income country the A.1 test 'scope 1+2 >= "
                         f"{HIGH_INCOME_SCOPE12_TCO2E:,} tCO2e' is what separates A from B "
-                        "at this size, and every tonne that would answer it was assumed "
-                        "into Scope 3, so B cannot be distinguished from an A whose "
-                        "emissions were misfiled"
+                        "at this size, and "
+                      + ("every tonne that would answer it was assumed into Scope 3, so B "
+                         "cannot be distinguished from an A whose emissions were misfiled"
+                         if _scope_gate["blockers"] else
+                         "the run's Scope 1 + 2 total is not the period's, so B cannot be "
+                         "distinguished from an A whose emissions the run did not cover")
                       + ("" if high_income_country else
                          ". high_income_country was not supplied either, so neither half "
                          "of that test is known; pass False to state the group is not in "
                          "a high-income country, or declare the scope and recompute"),
             "scope_declaration_blockers": _scope_gate["blockers"],
+            "run_integrity_blockers": _integrity,
         }
     from ..models import ReportingPeriod
     period_start = None

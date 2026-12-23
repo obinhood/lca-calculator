@@ -50,26 +50,16 @@ from ..models import CalculationRun
 from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
+from ..services.run_integrity import completeness_gate
 
 # How a comparative reports a figure it cannot compute. Mirrors the engine's convention
 # that a missing input yields a cannot-determine and never a silent zero.
 CANNOT_DETERMINE = "cannot_determine"
 
 
-# The four buckets `compute_co2e` drops an activity into when it could not be computed.
-# Every one of them means the run's total covers less than the run's own period.
-_EXCLUSION_BUCKETS = ("unmapped", "unit_errors", "data_errors", "gwp_mismatch")
-
-
-def _excluded_lines(run: CalculationRun) -> int:
-    """How many of a run's activities landed in an exclusion bucket."""
-    return sum(int(getattr(run, b, 0) or 0) for b in _EXCLUSION_BUCKETS)
-
-
-def _exclusion_summary(run: CalculationRun) -> str:
-    """Which buckets, with counts — so a refusal says what to go and fix."""
-    return ", ".join(f"{b}={int(getattr(run, b, 0) or 0)}" for b in _EXCLUSION_BUCKETS
-                     if int(getattr(run, b, 0) or 0))
+# Whether a run's total covers its own period — its status, its exclusion buckets, its
+# mapped count — is decided once, in services.run_integrity.completeness_gate, for every
+# consumer; this module asks it of a prior run and of every candidate it offers.
 
 
 def _run_descriptor(db: Session, run: CalculationRun) -> dict:
@@ -130,7 +120,8 @@ def prior_period_candidates(db: Session, organisation_id: int,
     # an available comparative on the strength of a check that could not read it, which
     # is the same thing as a figure's absence passing a gate.
     return [_run_descriptor(db, r) for r in rows
-            if _pairing_problem(db, r, run) is None and not _excluded_lines(r)
+            if _pairing_problem(db, r, run) is None
+            and completeness_gate(r, label="comparative", quantity="a comparative") is None
             and period_days(run_period(db, r)) is not None]
 
 
@@ -293,31 +284,23 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
             blockers=[f"{prefix}{clause}: comparative_run_id {comparative_run_id} not "
                       f"found for this organisation"])
 
-    _excluded = _excluded_lines(prior)
-    if prior.status != "complete" or _excluded:
-        # TWO conditions, because either alone fails open.
-        #
-        # The status alone is not enough: a run that excluded EVERY line — the real
-        # case is an AR5 factor file computed on the AR6 default, where each line is
-        # dropped on vintage — reports total_co2e 0.0, and has historically called
-        # itself "complete". Subtracting that publishes the whole of the current year
-        # as an increase from nothing, with every comparability gate passing, because
-        # 0.0 is a number like any other.
-        #
-        # The counters alone are not enough either: a 'pending' run has no exclusions
-        # yet because it has not finished computing.
-        _why = (f"has status {prior.status!r}" if prior.status != "complete"
-                else "reports status 'complete'")
-        _detail = (f", and {_excluded} of its {prior.total_activities} activities were "
-                   f"EXCLUDED ({_exclusion_summary(prior)}), so its total is a partial "
-                   f"figure" if _excluded else "")
+    _incomplete = completeness_gate(prior, label="comparative", quantity=quantity)
+    if _incomplete:
+        # Asked here, ahead of the shared gates (which ask it too), for its own
+        # reason_code: a partial prior run is a different fact, with a different remedy,
+        # from two sound runs that cannot be subtracted. The rule itself — the status AND
+        # the exclusion counters, because either alone fails open — is the one in
+        # services.run_integrity. A run that excluded EVERY line (an AR5 factor file
+        # computed on the AR6 default) reports total_co2e 0.0 and has historically called
+        # itself "complete"; a 'pending' run has no exclusions yet because it has not
+        # finished. Subtracting either publishes the missing lines as a change.
         return _cannot(
             "prior_run_incomplete",
-            f"comparative run #{prior.id} {_why}{_detail} — a total that does not cover "
+            f"comparative run #{prior.id}: {_incomplete} — a total that does not cover "
             f"the whole of its own period is not a figure this year's can be subtracted "
-            f"from: the difference would report the missing lines as a change",
+            f"from",
             blockers=[f"{prefix}{clause}: comparative run #{prior.id} is not a complete "
-                      f"inventory ({_why}{_detail})"],
+                      f"inventory — {_incomplete}"],
             prior=_run_descriptor(db, prior))
 
     _pairing = _pairing_problem(db, prior, run)

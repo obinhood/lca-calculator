@@ -5,12 +5,10 @@ from . import derivation as D
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from ..models import (
-    ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor, ReportingPeriod,
-)
-from ..services.calc import (
-    activities_fingerprint, activities_in_scope, FINGERPRINT_VERSION,
+    ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
 from ..services.frozen import parse_detail, parse_list
+from ..services.run_integrity import run_staleness
 
 
 class RunNotFound(LookupError):
@@ -663,17 +661,16 @@ def coverage(db: Session, run: CalculationRun):
     # in-period activities, so it must be re-checked against the same filtered set.
     # (Comparing against the org's whole activity list made every period run — the
     # normal annual-inventory case — perpetually STALE.)
-    period = (db.get(ReportingPeriod, run.reporting_period_id)
-              if run.reporting_period_id else None)
-    acts_now = activities_in_scope(db, run.organisation_id, period)
-    n_activities_now = len(acts_now)
-
+    #
     # Content fingerprint (not just count): catches re-mapping / edits at equal count.
     # A run stamped under an older fingerprint scheme can't be compared, so report
-    # "not assessable" rather than falsely STALE.
-    stored_fp = run.activities_fingerprint or ""
-    staleness_assessable = stored_fp.startswith(f"{FINGERPRINT_VERSION}:")
-    stale = (activities_fingerprint(acts_now) != stored_fp) if staleness_assessable else False
+    # "not assessable" rather than falsely STALE. The ONE definition lives in
+    # services.run_integrity, so the flag published here and the gate that refuses a
+    # claim over a stale run can never disagree.
+    _currency = run_staleness(db, run)
+    n_activities_now = _currency["activities_now"]
+    staleness_assessable = _currency["assessable"]
+    stale = _currency["stale"]
 
     # Factor drift: the run froze each line's factor value, so an IN-PLACE edit to a
     # factor (which should never happen — supersede instead) means the run no longer

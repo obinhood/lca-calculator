@@ -107,10 +107,13 @@ def iso_14064_2_report(db: Session, organisation_id: int,
         return {"framework": "ISO 14064-2 (GHG project quantification)",
                 "disclosure_ready": False, "blockers": blockers}
 
-    # Each scenario run must be a SOUND computation of its own scenario. The gate here is
-    # PARTIAL — did the run silently drop activities it could not compute (unmapped factor,
-    # bad unit)? — which is an IMMUTABLE property of the frozen run and understates that
-    # scenario's total on its side of the delta.
+    # Each scenario run must be a SOUND computation of its own scenario: not PARTIAL (it
+    # silently dropped activities it could not compute, understating its side of the
+    # delta) and not EMPTY (a 0 kg project scenario reads as a 100%-of-baseline reduction).
+    # Both are IMMUTABLE properties of a frozen run, and both are asked by
+    # `cross_run_gates` below, of each scenario, through the one run-integrity gate — this
+    # renderer used to ask them itself, which is how the other subtracting renderers came
+    # to ask neither.
     #
     # Deliberately NOT gated: staleness-vs-current-data. A 14064-2 baseline is a FROZEN
     # counterfactual and the project scenario is equally a frozen snapshot; "this run no
@@ -120,21 +123,6 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     scenario_notes = {}
     for label, run in (("baseline", base), ("project", proj)):
         s = summary(db, organisation_id=organisation_id, run_id=run.id)
-        if s.get("partial"):
-            blockers.append(f"{label} run is PARTIAL — it silently excluded activities and "
-                            f"understates that scenario's total: {s.get('partial_reasons')}")
-        # An EMPTY run (zero activities) is the one incompleteness `partial` cannot see:
-        # partial is mapped < total_activities, i.e. 0 < 0 = False, so a run computed over
-        # NO activities looks complete with a 0 kg total. On the project side that 0 would
-        # be dressed up as a 100%-of-baseline reduction; on the baseline side it makes the
-        # project look catastrophically worse. Gate it explicitly on the FROZEN run count
-        # (never against current data — that would be the staleness gate this renderer
-        # deliberately omits). For any run with total_activities > 0, `partial` already
-        # subsumes coverage < 100%, so this closes the single remaining gap.
-        if (run.total_activities or 0) == 0:
-            blockers.append(f"{label} run computed over ZERO activities — an empty scenario "
-                            f"total (0 kg) is not a substantiated 14064-2 scenario; it would "
-                            f"turn a data gap into a fabricated reduction")
         cov = s.get("coverage") or {}
         if cov.get("stale"):
             scenario_notes[label] = ("run no longer matches the org's current activities — "

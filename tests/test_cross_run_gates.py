@@ -53,12 +53,12 @@ def _called_names(src: str) -> set:
 # payload and never subtracts two runs itself, so it has nothing to gate.
 PASSTHROUGH = {"export.py"}
 
-# sbti.py compares a base run to a current one, but it is tracking a TARGET rather than
-# subtracting two totals, and it says so in a different voice: `base_year_recalculation`
-# tells you to re-base, where `boundary_comparable` tells a renderer to refuse. It calls
-# the same underlying detectors through that wrapper. Listed explicitly so the exemption
-# is a decision on the record rather than an omission nobody noticed.
-DECLARED_EXEMPT = {"sbti.py"}
+# Empty, and kept so an exemption has to be a decision on the record. sbti.py was listed
+# here — "tracking a TARGET rather than subtracting two totals" — and while it was, it
+# hand-picked a GWP comparison and never asked the scope-basis, pedigree or run-integrity
+# questions, so a line re-declared from Scope 2 to Scope 3 was published as a 48%
+# reduction. The trajectory IS a subtraction of two totals; it now asks cross_run_gates.
+DECLARED_EXEMPT: set = set()
 
 
 def _sources():
@@ -163,5 +163,5 @@ def test_the_shared_gate_actually_covers_all_four_dimensions():
     body = src[src.index("def cross_run_gates"):]
     for gate in ("period_comparable", "boundary_comparable", "gwp_comparable",
                  "residual_mix_comparable", "pedigree_comparable",
-                 "scope_basis_comparable"):
+                 "scope_basis_comparable", "run_integrity_gate"):
         assert gate in body, f"cross_run_gates no longer applies {gate}"

@@ -31,6 +31,7 @@ from ..models import ReportingPeriod
 from .calc import _parse_iso_date
 from .boundary import boundary_comparable
 from .residual_mix import residual_mix_comparable
+from .run_integrity import run_integrity_gate
 
 # How far two period lengths may differ before a delta between them is refused. Stated
 # as a constant and echoed in every payload that relies on it, because a silent
@@ -363,6 +364,14 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
     the label, never the set.
     """
     reasons = [
+        # Each run's own total must be a sound measurement of its own period before the
+        # two can be subtracted: a run that EXCLUDED activities, or covered none at all,
+        # reports the missing lines as a change. Asked of BOTH runs — a partial base run
+        # reached a GRI 305-5 reduction when this list asked it of neither. Frozen
+        # properties only (`live=False`): whether a run is current is a question for the
+        # claim made over it, and a frozen counterfactual is judged as frozen.
+        *run_integrity_gate(db, run_a, label=label_a, quantity=quantity, live=False),
+        *run_integrity_gate(db, run_b, label=label_b, quantity=quantity, live=False),
         # Elapsed time — the dimension the arithmetic is blindest to, since both totals
         # are correct for the span they cover.
         period_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b,
