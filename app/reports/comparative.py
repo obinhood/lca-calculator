@@ -50,7 +50,9 @@ from ..models import CalculationRun
 from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
-from ..services.run_integrity import completeness_gate
+from ..services.run_integrity import (FINISHED_STATUSES, completeness_gate,
+                                      empty_run_gate, run_integrity_gate,
+                                      sound_and_current)
 
 # How a comparative reports a figure it cannot compute. Mirrors the engine's convention
 # that a missing input yields a cannot-determine and never a silent zero.
@@ -96,7 +98,18 @@ def prior_period_candidates(db: Session, organisation_id: int,
     PRIOR means prior: a period that ends before this one starts. A later period is a
     pair `_pairing_problem` refuses, so offering one here would name as a remedy
     something the builder goes on to reject.
+
+    And SOUND means the builder's own standard — complete, non-empty and current
+    against its data (`services.run_integrity`, the question `cross_run_gates` asks of
+    each run). A stale or empty run was offered here and then refused by the builder.
     """
+    memo = {}
+    return [_run_descriptor(db, r) for r in _prior_period_runs(db, organisation_id, run)
+            if sound_and_current(db, r, memo=memo)]
+
+
+def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -> list:
+    """Every finished run of a PRIOR reporting period, newest first, sound or not."""
     if run is None or not run.reporting_period_id:
         # Nothing can be "prior" to a run that covers no stated window. The absence of
         # candidates here is a consequence of the current run being unscoped, which is
@@ -105,13 +118,10 @@ def prior_period_candidates(db: Session, organisation_id: int,
     rows = db.query(CalculationRun).filter(
         CalculationRun.organisation_id == organisation_id,
         CalculationRun.id != run.id,
-        CalculationRun.status == "complete",
+        CalculationRun.status.in_(FINISHED_STATUSES),
         CalculationRun.reporting_period_id.isnot(None),
         CalculationRun.reporting_period_id != run.reporting_period_id,
     ).order_by(CalculationRun.id.desc()).all()
-    # The same standard the builder applies below, for the same reason: a candidate it
-    # would go on to refuse is not a remedy, it is a round trip.
-    #
     # The date check is explicit rather than inherited from `_pairing_problem`, which
     # returns None — "no problem" — when it cannot PARSE the two periods, because
     # ordering is then `period_comparable`'s answer to give. That is correct inside the
@@ -119,10 +129,32 @@ def prior_period_candidates(db: Session, organisation_id: int,
     # there is no afterwards: a run whose period dates are not ISO would be published as
     # an available comparative on the strength of a check that could not read it, which
     # is the same thing as a figure's absence passing a gate.
-    return [_run_descriptor(db, r) for r in rows
-            if _pairing_problem(db, r, run) is None
-            and completeness_gate(r, label="comparative", quantity="a comparative") is None
+    return [r for r in rows if _pairing_problem(db, r, run) is None
             and period_days(run_period(db, r)) is not None]
+
+
+def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRun, *,
+                           quantity: str) -> list:
+    """[(label, run, reasons)] for each prior period whose LATEST run cannot be the
+    comparative — asked when no candidate is sound. A prior period whose only run was
+    partial vanished from the candidates, and with it the statement that one is on file:
+    the comparative read as a first year and the statement went ready without it.
+
+    A latest run that is EMPTY and nothing else is not listed: a period with no activity
+    data has no inventory to compare against, which is the first-year case. Empty AND
+    stale (data uploaded since) is listed — recomputing it makes the comparative.
+    """
+    latest = {}
+    for r in _prior_period_runs(db, organisation_id, run):
+        latest.setdefault(r.reporting_period_id, r)
+    out = []
+    for r in latest.values():
+        reasons = run_integrity_gate(db, r, label="comparative", quantity=quantity,
+                                     select="comparative_run_id")
+        empty = empty_run_gate(r, label="comparative", quantity=quantity)
+        if [x for x in reasons if x != empty]:
+            out.append(((period_info(db, r) or {}).get("label"), r, reasons))
+    return out
 
 
 def _pairing_problem(db: Session, prior: CalculationRun,
@@ -274,6 +306,18 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                 blockers=[f"{prefix}{clause}: a prior reporting period is on file "
                           f"({_ids}) but no comparative_run_id was supplied — the "
                           f"comparative this framework requires is absent, not zero"])
+        unsound = _unsound_prior_periods(db, organisation_id, run, quantity=quantity)
+        if unsound:
+            _which = ", ".join(f"{lbl!r} (run #{r.id})" for lbl, r, _ in unsound)
+            return _cannot(
+                "no_prior_run_requested",
+                f"no comparative_run_id was supplied, and a prior reporting period is on "
+                f"file ({_which}) whose latest run is not a sound, current inventory — "
+                f"{clause} requires the prior period's figures. Each blocker says how to "
+                f"replace that run; then supply the new one as comparative_run_id.",
+                blockers=[f"{prefix}{clause}: a prior reporting period is on file "
+                          f"({lbl!r}) but its latest run #{r.id} cannot be the "
+                          f"comparative — {'; '.join(why)}" for lbl, r, why in unsound])
         return _cannot(
             "no_prior_period_on_file",
             f"no comparative_run_id was supplied and this organisation has no completed "

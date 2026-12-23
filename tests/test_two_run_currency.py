@@ -15,6 +15,10 @@ under another GWP vintage. Each refusal now names the period and the GWP set, an
 sound recomputation exists, the request parameter that selects it. These tests FOLLOW the
 printed remedy literally and check that it clears the refusal.
 
+And the list of runs offered as a comparative is held to the same gate as the builder: a
+stale or empty prior run was offered and then refused, and a prior period whose only run
+was partial disappeared from the list and with it the requirement to compare at all.
+
 Catalogue values (tests/claims_util.py): gas 0.184, electricity 0.170 kgCO2e/kWh.
 """
 import re
@@ -152,6 +156,69 @@ def test_ecovadis_refuses_a_trend_against_a_stale_baseline(api):
     r = o.get("/reports/ecovadis", run_id=cur, baseline_run_id=base)
     assert any(b.startswith("trend_vs_baseline") and "baseline run is STALE" in b
                for b in r["blockers"]), r["blockers"]
+
+
+# --- What is offered as a comparative ----------------------------------------------------
+
+def test_a_stale_prior_run_is_not_offered_but_its_recomputation_is(api):
+    o, fy25, prior, cur = _two_years(api, "CandidateStale", late_bill=True)
+    comp = _esrs(o, cur)["e1_6_comparative"]
+    assert comp["reason_code"] == "no_prior_run_requested", comp
+    offered = [c["run_id"] for c in comp["prior_periods_on_file"]]
+    assert prior not in offered, "a run the builder refuses, offered as the remedy"
+    # The requirement does not vanish with the candidate: FY25 is on file and is named.
+    need = [b for b in comp["blockers"] if "STALE" in b]
+    assert need, comp["blockers"]
+    fresh = _follow(o, need[0], period=fy25)
+    comp = _esrs(o, cur)["e1_6_comparative"]
+    assert [c["run_id"] for c in comp["prior_periods_on_file"]] == [fresh]
+    assert _esrs(o, cur, fresh)["e1_6_comparative"]["status"] == "computed"
+
+
+def test_every_sound_prior_period_is_offered(api):
+    """Two prior periods, each with one sound run, and neither is stale: both are offered.
+    Each is judged against its OWN period's activity data — the candidate list reads that
+    data once per period, never one period's for another's."""
+    o = api.org("TwoPriorPeriods")
+    fy24, fy25, fy26 = o.period(*FY24), o.period(*FY25), o.period(*FY26)
+    o.upload(_year(2024) + _year(2025) + _year(2026))
+    r24, r25, r26 = o.run(fy24), o.run(fy25), o.run(fy26)
+    comp = _esrs(o, r26)["e1_6_comparative"]
+    assert [c["run_id"] for c in comp["prior_periods_on_file"]] == [r25, r24], comp
+
+
+def test_an_empty_prior_run_is_not_a_prior_period_on_file(api):
+    """A FY24 period computed with no data at all: there is no prior inventory to compare
+    with. It was offered as the comparative and then refused (ZERO activities)."""
+    o = api.org("EmptyPrior")
+    fy24, fy25 = o.period(*FY24), o.period(*FY25)
+    empty = o.run(fy24)
+    o.upload(_year(2025))
+    cur = o.run(fy25)
+    comp = _esrs(o, cur)["e1_6_comparative"]
+    assert empty not in [c["run_id"] for c in comp["prior_periods_on_file"]], comp
+    assert comp["reason_code"] == "no_prior_period_on_file", comp
+    assert comp["blockers"] == []
+
+
+def test_a_prior_period_whose_only_run_is_partial_still_requires_a_comparative(api):
+    """FY24's only run excluded its electricity (a 'kg' unit). The candidate filter
+    dropped it, and with it the statement that a prior period is on file: SECR and ESRS
+    went ready with no comparative at all. The control is the same FY24 computed whole."""
+    for unit, partial in (("kg", True), ("kWh", False)):
+        o = api.org(f"PartialPrior{unit}")
+        fy24, fy25 = o.period(*FY24), o.period(*FY25)
+        o.upload([("2024-06-01", "gas", "", 10_000, "kWh", "GB"),
+                  ("2024-06-01", "electricity", "", 10_000, unit, "GB")], "fy24.csv")
+        o.upload(_year(2025), "fy25.csv")
+        r24, r25 = o.run(fy24), o.run(fy25)
+        comp = _esrs(o, r25)["e1_6_comparative"]
+        assert comp["reason_code"] == "no_prior_run_requested", (unit, comp)
+        need = " ".join(comp["blockers"])
+        assert f"#{r24}" in need, (unit, comp["blockers"])
+        assert ("PARTIAL" in need) is partial, (unit, comp["blockers"])
+        offered = [c["run_id"] for c in comp["prior_periods_on_file"]]
+        assert offered == ([] if partial else [r24]), (unit, offered)
 
 
 # --- The SBTi remedies, followed ----------------------------------------------------------
