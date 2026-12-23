@@ -33,7 +33,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import main as main_mod
 from app.database import Base
-from tests.spa_source_util import SRC, balanced, calls, definition, flat, source
+from tests.spa_source_util import SRC, balanced, calls, definition, flat, joined, source
 
 COMPONENTS = sorted(p.relative_to(SRC).as_posix() for p in (SRC / "components").glob("*.tsx"))
 
@@ -129,11 +129,36 @@ def test_the_signed_out_notice_never_says_the_workspace_is_gone():
                   "database may have been reset", "Sign in with another key",
                   "create a new workspace"):
         assert words in unknown, (words, unknown)
-    # Any other 401 is a credential the workspace's own administrator can replace.
-    assert "${reason}" in other and "administrator for a new credential" in other, other
-    assert "workspace" not in other, other
+    # Any other 401 quotes the server, with the remedy that fits its reason.
+    assert "${reason}" in other and other.rstrip(";").endswith("+ remedy(reason)"), other
+    assert "workspace" not in other + definition(source("components/SignIn.tsx"), "remedy")
     every = " ".join(source(rel) for rel in COMPONENTS + ["App.tsx", "api.ts"])
     assert "no longer exists" not in every
+
+
+def _remedies():
+    remedy = joined(definition(source("components/SignIn.tsx"), "remedy"))
+    m = re.search(r"reason === ORG_REVOKED \? (\"[^\"]*\") : (\"[^\"]*\");", remedy)
+    assert m, remedy
+    return m.groups()
+
+
+def test_a_revoked_organisation_is_not_sent_to_its_own_administrator():
+    """Revoking an ORGANISATION stops every credential it issued, its administrators'
+    included, and it cannot lift that itself: rotating its key needs a live admin
+    credential. Its token's holder was told to ask that administrator for a new
+    credential, which nobody there can issue."""
+    revoked, other = _remedies()
+    assert "administrators' included" in revoked and "whoever runs this deployment" in revoked
+    assert "Ask your organisation's administrator" not in revoked, revoked
+    # A revoked, expired or suspended token of a live organisation: its administrator can.
+    assert "Ask your organisation's administrator for a new credential" in other, other
+    # Both places that word a 401 give the same remedy: the notice after a sign-out, and
+    # the sign-in screen's own check of a pasted key.
+    sign_in = flat(source("components/SignIn.tsx"))
+    assert "`That key cannot sign in: ${e.message}. ${remedy(e.message)}`" in sign_in, sign_in
+    assert sign_in.count("remedy(") == 2      # the notice and the check
+    assert "import { api, isAuthError, KEY_NOT_ACCEPTED, ORG_REVOKED, Settings } from" in sign_in
 
 
 @pytest.fixture
@@ -179,6 +204,38 @@ def test_the_unknown_key_wording_matches_what_the_api_answers(client):
     dead = client.get("/me", headers={"X-API-Key": tok.json()["api_key"]})
     assert dead.status_code == 401
     assert dead.json().get("detail") != m.group(1)
+
+
+def test_the_revoked_organisation_wording_matches_what_the_api_answers(client):
+    """The SPA singles out the revoked-organisation detail, and tells its holder that no
+    administrator of theirs can help. Ask the real API both: that it words a revoked
+    organisation's token exactly so, and that its administrators are locked out too."""
+    m = re.search(r'export const ORG_REVOKED = "([^"]+)";', source("api.ts"))
+    assert m, "api.ts names no revoked-organisation detail"
+    unknown = re.search(r'export const KEY_NOT_ACCEPTED = "([^"]+)";', source("api.ts")).group(1)
+    key = client.post("/organisations", params={"name": "Halted"}).json()["api_key"]
+    org = {"X-API-Key": key}
+
+    def token(scopes):
+        t = client.post("/tokens", params={"label": scopes, "scopes": scopes}, headers=org)
+        assert t.status_code == 200, t.text
+        return {"X-API-Key": t.json()["api_key"]}
+
+    admin, reader = token("admin"), token("read")
+    revoked = client.post("/organisations/revoke_key", params={"confirm_org_name": "Halted"},
+                          headers=org)
+    assert revoked.status_code == 200, revoked.text
+    for holder in (admin, reader):
+        r = client.get("/me", headers=holder)
+        assert (r.status_code, r.json().get("detail")) == (401, m.group(1))
+    # Its administrator can neither issue a credential that works nor lift the revocation:
+    # the admin token cannot mint one, and the organisation key, refused like an unknown
+    # one, cannot rotate itself back.
+    minted = client.post("/tokens", params={"label": "again", "scopes": "read"}, headers=admin)
+    assert (minted.status_code, minted.json().get("detail")) == (401, m.group(1))
+    for path in ("/organisations/rotate_key", "/tokens"):
+        r = client.post(path, params={"label": "x", "scopes": "read"}, headers=org)
+        assert (r.status_code, r.json().get("detail")) == (401, unknown), path
 
 
 # --- what App hands a page belongs to one credential ------------------------------------

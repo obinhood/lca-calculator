@@ -32,6 +32,11 @@ def flat(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+def joined(text: str) -> str:
+    """Flattened, with string concatenations ("a " + "b") joined back into one string."""
+    return re.sub(r"\"\s*\+\s*\"", "", flat(text))
+
+
 _OPEN, _CLOSE = "([{", ")]}"
 
 

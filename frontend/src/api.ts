@@ -147,6 +147,10 @@ const failed = (s: Settings, e: ApiError, ownAuth = false): ApiError => {
 /** What the API answers, on purpose, for an unknown key, a rotated organisation key and a
  *  revoked one alike. It does not say the workspace is gone. */
 export const KEY_NOT_ACCEPTED = "invalid or revoked API key";
+/** What the API answers for a token whose ORGANISATION was revoked: every credential the
+ *  organisation issued stops, its administrators' included, and only an operator can lift
+ *  it (rotating the key needs a live admin credential). */
+export const ORG_REVOKED = "the organisation this token belongs to is revoked";
 
 async function request<T = any>(s: Settings, method: string, path: string,
                        opts: { params?: Record<string, string | number | undefined>,
