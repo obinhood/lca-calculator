@@ -8,7 +8,7 @@ session settings production uses (`autoflush=False`). The client does not raise 
 exceptions, so a 500 comes back as a status a test asserts on.
 
 Import the fixtures into a test module: `from tests.finite_util import fenv,
-finite_migrated  # noqa: F401`.
+finite_migrated  # noqa: F401`. `fenv_both` runs a test on SQLite and on PostgreSQL.
 """
 import os
 import shutil
@@ -24,6 +24,7 @@ from sqlalchemy.orm import sessionmaker
 from app import main as main_mod
 from app.database import _make_engine
 from app.models import ActivityRecord, EmissionFactor
+from tests.postgres_util import BACKENDS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,7 +44,26 @@ def finite_migrated(tmp_path_factory):
 def fenv(finite_migrated, tmp_path):
     path = tmp_path / "finite.db"
     shutil.copy(finite_migrated, path)
-    engine = _make_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+    yield from _serve(_make_engine(f"sqlite:///{path}",
+                                   connect_args={"check_same_thread": False}), path)
+
+
+@pytest.fixture(params=BACKENDS)
+def fenv_both(request, tmp_path):
+    """`fenv` on SQLite and on a PostgreSQL database alembic migrated: PostgreSQL stores a
+    NaN that SQLite stores as NULL. The test module imports `postgres_engine` and
+    `postgres_templates` from tests.postgres_util; the PostgreSQL case skips without
+    TEST_POSTGRES_URL, and fails under CI, which provides one."""
+    if request.param == "postgresql":
+        yield from _serve(request.getfixturevalue("postgres_engine"), None, dispose=False)
+        return
+    path = tmp_path / "finite.db"
+    shutil.copy(request.getfixturevalue("finite_migrated"), path)
+    yield from _serve(_make_engine(f"sqlite:///{path}",
+                                   connect_args={"check_same_thread": False}), path)
+
+
+def _serve(engine, path, dispose=True):
     Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     def override():
@@ -62,7 +82,8 @@ def fenv(finite_migrated, tmp_path):
                               org_id=made.json()["id"], Session=Session, path=path)
     finally:
         main_mod.app.dependency_overrides.pop(main_mod.get_db, None)
-        engine.dispose()
+        if dispose:
+            engine.dispose()
 
 
 def period(e, start="2025-01-01", end="2025-12-31", label="FY2025") -> int:

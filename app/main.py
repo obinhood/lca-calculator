@@ -28,6 +28,7 @@ from .schemas import (
     PactRecipientBody, ResolveFindingBody, Sb253Body, Scope3DeclarationBody, TokenBody,
 )
 from .services import applicability
+from .services import finite as _finite
 from .services.report_narrative import (ReportNarrativeJSON as _ReportNarrativeJSON,
                                         narrative_keys as _narrative_keys)
 from .services.report_inputs import (DbInt, ReportInputError as _ReportInputError,
@@ -712,6 +713,11 @@ async def _on_report_input_error(request: Request, exc: _ReportInputError):
 async def _on_report_object_not_found(request: Request, exc: _ReportObjectNotFound):
     return await _on_http_exception(
         request, StarletteHTTPException(status_code=404, detail=str(exc)))
+
+
+@app.exception_handler(_finite.NotFinite)     # a write's number out of range, named
+async def _on_not_finite(request: Request, exc: _finite.NotFinite):
+    return await _on_http_exception(request, StarletteHTTPException(400, detail=str(exc)))
 
 
 def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
@@ -2229,6 +2235,7 @@ def add_lca_item(assessment_id: int, request: Request, stage: str = Query(...),
                                    f"(EN standards require a module code like A1-A3, C3, B6)")
     if not (0.0 <= allocation_factor <= 1.0):
         raise HTTPException(status_code=400, detail="allocation_factor must be in [0, 1]")
+    _finite.number("quantity", quantity)      # finite only: Module D recovery is negative
     factor = _visible_factor(db, org, factor_id)
     _refuse_a_withdrawn_footprint(db, factor)
     it = LcaItem(assessment_id=a.id, stage=stage, description=description, quantity=quantity,
@@ -2307,9 +2314,10 @@ def add_financed_position(investee_name: str = Query(...), asset_class: str = Qu
     for name, v in (("outstanding_amount", outstanding_amount),
                     ("attribution_denominator", attribution_denominator),
                     ("investee_scope1_tco2e", investee_scope1_tco2e),
-                    ("investee_scope2_tco2e", investee_scope2_tco2e)):
-        if not math.isfinite(v) or v < 0:
-            raise HTTPException(status_code=400, detail=f"{name} must be a finite number >= 0")
+                    ("investee_scope2_tco2e", investee_scope2_tco2e),
+                    ("investee_scope3_tco2e", investee_scope3_tco2e),
+                    ("investee_revenue_millions", investee_revenue_millions)):
+        _finite.number(name, v, low=0)
     if attribution_denominator <= 0:
         raise HTTPException(status_code=400, detail="attribution_denominator must be > 0")
     p = FinancedPosition(organisation_id=org.id, investee_name=investee_name,
@@ -2835,9 +2843,10 @@ def upsert_scope3_declaration(
         # un-enterable. What the boundary can do is state what the number means, so a
         # preparer screens against the right total instead of guessing at it.
         try:
-            crit = _json.loads(criteria_json or "{}")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="criteria_json must be valid JSON")
+            crit = _finite.loads(criteria_json or "{}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400,
+                                detail=f"criteria_json must be valid JSON: {exc}")
         absent = [k for k in SEVEN_CRITERIA if k not in crit or crit.get(k) is None]
         if absent:
             raise HTTPException(status_code=400,
@@ -2845,9 +2854,15 @@ def upsert_scope3_declaration(
                                        f"criteria; missing/null: {absent}")
     elif criteria_json:
         try:
-            crit = _json.loads(criteria_json)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="criteria_json must be valid JSON")
+            crit = _finite.loads(criteria_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=400,
+                                detail=f"criteria_json must be valid JSON: {exc}")
+    # Every status stores both numbers, so every status checks them as the database's
+    # constraints read them (ck_s3decl_est_nonneg, ck_s3decl_thresh), and finite: an
+    # INCLUDED category's inf estimate was stored and served nowhere again.
+    _finite.number("screening_estimate_tco2e", screening_estimate_tco2e, low=0)
+    _finite.number("materiality_threshold_pct", materiality_threshold_pct, low=0, high=100)
 
     now = _utcnow_iso()
     d = db.query(Scope3CategoryDeclaration).filter(
