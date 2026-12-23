@@ -9,7 +9,9 @@ Fail-closed also means rejecting inputs pint would *accept but mis-handle*:
   * non-finite / non-numeric quantities (``inf``/``NaN``/``None``/"abc") which would
     poison downstream aggregates;
   * ambiguous units whose pint default is a trap — e.g. bare ``ton`` resolves to the
-    US short ton (907 kg), not the metric tonne (1000 kg), a silent ~9% error;
+    US short ton (907 kg), not the metric tonne (1000 kg), a silent ~9% error. Judged on
+    the unit pint RESOLVES a name to, so a plural, a prefix or another alias of the same
+    unit ("tons", "kiloton", "short_ton") is judged like the spelling a list names;
   * unit strings carrying stray punctuation (``"kWh!"``) that pint's tokenizer would
     quietly swallow.
 
@@ -23,9 +25,12 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Optional
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import FrozenSet, Optional, Tuple
 
 import pint
+from pint.util import ParserHelper
 
 
 class UnitConversionError(ValueError):
@@ -62,8 +67,84 @@ _ALIASES = {
     "tonne": "metric_ton", "tonnes": "metric_ton", "t": "metric_ton", "te": "metric_ton",
 }
 
-# Units whose pint default silently disagrees with GHG-accounting convention.
-_AMBIGUOUS = {"ton", "tons", "gal", "gallon", "gallons", "mt"}
+
+@dataclass(frozen=True)
+class _Trap:
+    """A unit whose pint default is not what its spelling commonly means."""
+    reading: str                                # what pint reads it as
+    meant: str                                  # what the spelling commonly means instead
+    accepted: Tuple[str, ...]                   # spellings convert() accepts in its place
+    explicit: FrozenSet[str] = frozenset()      # pint's aliases of it that say which unit
+    prefixes: Optional[FrozenSet[str]] = None   # the prefixes that make it one; None: any
+
+
+# UNITS WHOSE PINT DEFAULT IS A TRAP, keyed by pint's canonical name. pint reads every
+# spelling of each the same way, so each is judged on the unit pint resolves a name to:
+# "gals", "kgal", "liquid_gallon" and "US_liquid_gallon" all reach "gallon". An exact
+# string list refused "gal" and priced "gals" at the US gallon; 100 gals of UK diesel was
+# 1,012.98 kg where the imperial gallon gives 1,216.53. Only an explicit alias, with no
+# prefix, says which unit is meant; an explicit US_*/imperial_* unit of its own
+# ("imperial_gallon", "US_hundredweight") is a different unit and no trap.
+_TRAPS = {
+    # pint's US customary liquid measures, each with an imperial namesake
+    "gallon": _Trap("the US liquid gallon (3.785 L)",
+                    "a UK gallon is the imperial gallon (4.546 L)",
+                    ("US_liquid_gallon", "imperial_gallon", "L"), frozenset({"US_liquid_gallon"})),
+    "quart": _Trap("the US liquid quart (0.946 L)", "a UK quart is the imperial quart (1.137 L)",
+                   ("US_liquid_quart", "imperial_quart", "L"), frozenset({"US_liquid_quart"})),
+    "pint": _Trap("the US pint (0.473 L)", "a UK pint is the imperial pint (0.568 L)",
+                  ("US_pint", "imperial_pint", "L"), frozenset({"US_pint"})),
+    "cup": _Trap("the US cup (0.237 L)", "a UK cup is the imperial cup (0.284 L)",
+                 ("US_liquid_cup", "imperial_cup", "L"), frozenset({"US_liquid_cup"})),
+    "gill": _Trap("the US gill (0.118 L)", "a UK gill is the imperial gill (0.142 L)",
+                  ("US_liquid_gill", "imperial_gill", "L"), frozenset({"US_liquid_gill"})),
+    "fluid_ounce": _Trap("the US fluid ounce (29.57 mL)",
+                         "a UK fluid ounce is the imperial fluid ounce (28.41 mL)",
+                         ("US_fluid_ounce", "imperial_fluid_ounce", "mL"),
+                         frozenset({"US_fluid_ounce", "US_liquid_ounce"})),
+    "fluid_dram": _Trap("the US fluid dram (3.697 mL)",
+                        "a UK fluid drachm is the imperial fluid drachm (3.552 mL)",
+                        ("US_fluid_dram", "imperial_fluid_drachm", "mL"),
+                        frozenset({"US_fluid_dram", "US_liquid_dram"})),
+    "minim": _Trap("the US minim (0.0616 mL)", "a UK minim is the imperial minim (0.0592 mL)",
+                   ("imperial_minim", "mL")),
+    # ... and its US dry measures, likewise
+    "bushel": _Trap("the US bushel (35.24 L)", "a UK bushel is the imperial bushel (36.37 L)",
+                    ("imperial_bushel", "L")),
+    "peck": _Trap("the US peck (8.810 L)", "a UK peck is the imperial peck (9.092 L)",
+                  ("imperial_peck", "L")),
+    "barrel": _Trap("the 31.5 US gallon barrel (119.2 L)",
+                    "a barrel of oil or fuel is 42 US gallons (159.0 L)",
+                    ("oil_barrel", "imperial_barrel", "L")),
+    "ton": _Trap("the US short ton (907.2 kg)", "a ton is commonly the metric tonne (1,000 kg)",
+                 ("tonne", "kilotonne", "short_ton", "long_ton", "kg"), frozenset({"short_ton"})),
+    "hundredweight": _Trap("the US hundredweight (100 lb, 45.36 kg)",
+                           "a UK hundredweight is 112 lb (50.80 kg)",
+                           ("US_hundredweight", "UK_hundredweight", "kg"),
+                           frozenset({"short_hundredweight"})),
+    "meter": _Trap("the metre", "'nm' is commonly written for the nautical mile (1.852 km)",
+                   ("nmi", "nautical_mile", "km"), prefixes=frozenset({"nano"})),
+}
+_PREFIXES = {p.name: p.converter.scale for p in _UREG._prefixes.values()}
+# kBtu is 1,000 Btu in every usage; M is a thousand to the US energy industry and a
+# million to SI, so a Btu with any other prefix is refused.
+_BTU = _Trap("the Btu", "the US energy industry writes M for a thousand (MBtu = 1,000 Btu) "
+             "and MM for a million", ("Btu", "kBtu", "therm", "kWh", "GJ"),
+             prefixes=frozenset(_PREFIXES) - {"", "kilo"})
+for _base in ("british_thermal_unit", "international_british_thermal_unit",
+              "thermochemical_british_thermal_unit"):
+    _TRAPS[_base] = _BTU
+# Every canonical name a trap resolves to, prefixed or not: (prefix, base).
+_TRAP_NAMES = {prefix + base: (prefix, base) for base, trap in _TRAPS.items()
+               for prefix in _PREFIXES if trap.prefixes is None or prefix in trap.prefixes}
+
+# Spellings refused in ANY case, whatever pint makes of them: pint reads "TONS" and
+# "Gallon" as nothing at all, and "mt", "Mt" and "MT" as three different units.
+_MT = _Trap("the millitonne (1 kg), 'Mt' as the megatonne and 'MT' as the megatesla",
+            "each is commonly written for the metric ton (1,000 kg)",
+            ("tonne", "t", "megatonne", "kg"))
+_AMBIGUOUS = {"ton": _TRAPS["ton"], "tons": _TRAPS["ton"], "gal": _TRAPS["gallon"],
+              "gallon": _TRAPS["gallon"], "gallons": _TRAPS["gallon"], "mt": _MT}
 
 # Currency codes (ISO 4217 subset) for spend-based EEIO factors. Currencies must
 # NEVER reach pint's dimensional analysis: mis-cased codes collide with real pint
@@ -86,8 +167,67 @@ def _normalise(unit: str) -> str:
     return _ALIASES.get(u.lower(), u)
 
 
+def _refusal(raw: str, name: str, trap: _Trap, prefix: str = "") -> str:
+    """The refusal: what pint reads, what is meant, and spellings convert() accepts."""
+    scale = _PREFIXES.get(prefix, 1.0)
+    times = f"{scale:,.0f}" if scale >= 1 else f"{scale:g}"
+    prefixed = f" with the {prefix} prefix (x {times})" if prefix else ""
+    *rest, last = (repr(s) for s in trap.accepted)
+    return (f"ambiguous unit {raw!r}: pint reads {name!r} as {trap.reading}{prefixed}, but "
+            f"{trap.meant}. Write {', '.join(rest)} or {last} instead.")
+
+
+@lru_cache(maxsize=4096)
+def _trap_reason(unit: str) -> Optional[str]:
+    """Why ``unit`` is refused as a trap, judged name by name on what pint's own parser
+    resolves each name of the expression to (its canonical unit and prefix), or None.
+
+    A name pint cannot resolve has no pint default, so it is no trap: convert() refuses
+    it, or matches it only to itself, as it always has ("piece").
+    """
+    raw = unit.strip()
+    text = _normalise(raw)
+    for process in _UREG.preprocessors:
+        text = process(text)
+    try:
+        names = ParserHelper.from_string(text.strip(), _UREG.non_int_type)
+    except Exception:
+        return None
+    for name in names:
+        try:
+            resolved = _TRAP_NAMES.get(_UREG.get_name(name))
+        except Exception:
+            continue
+        if resolved is None:
+            continue
+        prefix, base = resolved
+        trap = _TRAPS[base]
+        stem = name[:-1] if name.endswith("s") else name   # pint's plural suffix
+        if not prefix and (name in trap.explicit or stem in trap.explicit):
+            continue
+        return _refusal(raw, name, trap, prefix)
+    return None
+
+
 def convert(quantity: Optional[float], from_unit: str, to_unit: str) -> float:
     """Return ``quantity`` expressed in ``to_unit``. Fail-closed on any incompatibility."""
+    return _convert(quantity, from_unit, to_unit, refuse_traps=True)
+
+
+def convert_frozen(quantity: Optional[float], from_unit: str, to_unit: str) -> float:
+    """``convert`` for a line a run has already computed and frozen, re-read by a renderer.
+
+    A run computed before a spelling was judged on the unit pint resolves it to ("kgal",
+    "bbl", "kiloton", "nm", "MBtu") froze lines in it at pint's reading. Re-converting
+    such a line's frozen quantity the same way keeps the figure filed from it (SECR's
+    energy use) as it was. A new run never freezes a line in such a unit, because
+    convert() refuses it first, so for a new run's lines this IS convert(). Everything
+    else convert() refuses, this refuses too. Never for a new computation.
+    """
+    return _convert(quantity, from_unit, to_unit, refuse_traps=False)
+
+
+def _convert(quantity, from_unit, to_unit, refuse_traps: bool) -> float:
     # 1. The quantity must be a finite number — reject None / "abc" / inf / NaN.
     try:
         q = float(quantity)
@@ -111,13 +251,17 @@ def convert(quantity: Optional[float], from_unit: str, to_unit: str) -> float:
             f"requires an audited FX rate (and currencies never mix with physical units)")
     for raw in (raw_from, raw_to):
         if raw.lower() in _AMBIGUOUS:
-            raise UnitConversionError(
-                f"ambiguous unit {raw!r}; use an explicit unit (e.g. 'tonne', 'kg', 'L')"
-            )
+            raise UnitConversionError(_refusal(raw, raw.lower(), _AMBIGUOUS[raw.lower()]))
     fu, tu = _normalise(raw_from), _normalise(raw_to)
     for raw, norm in ((raw_from, fu), (raw_to, tu)):
         if not _ALLOWED_UNIT_RE.match(norm):
             raise UnitConversionError(f"unit contains invalid characters: {raw!r}")
+    # 2b. Every other spelling of a trap, judged on what pint resolves it to — before the
+    #     fast path, so a trap is refused against itself as "gal" -> "gal" always was.
+    for raw in (raw_from, raw_to) if refuse_traps else ():
+        reason = _trap_reason(raw)
+        if reason:
+            raise UnitConversionError(reason)
 
     # 3. Convert (fast path for identical units — q is already validated as finite).
     if fu == tu:
