@@ -4,6 +4,7 @@ A review found, and a second reviewer reproduced by execution:
   * A declared chain with a hop the resolver could not read (a GL code sent as the JSON
     number 6100, a table_version sent as an array) was STORED behind a 500, and then
     failed every calculation run of the organisation with a 500.
+  * Rows were added, with a 200, to a table retired while they were being added.
 
 Each test drives the real app over HTTP and FAILS on a tree without its fix by assertion:
 new keys are read with `.get()`, and nothing new is imported at the top. A table that is
@@ -156,3 +157,104 @@ def test_a_preview_that_cannot_be_built_leaves_nothing_declared(env, monkeypatch
                    params={"activity_ids": str(aid)}, json=[GOOD])
     assert r.status_code == 500
     assert _declared(env) == before
+
+
+# --- rows never land in a table retired while they were being added -----------------------
+
+@pytest.fixture
+def race(tmp_path):
+    """Two real connections to one SQLite FILE through the product's engine factory, with
+    the sqlite3 module's legacy transaction control, as production SQLite runs. The two
+    tables are setup, so they are inserted directly."""
+    engine = _make_engine(f"sqlite:///{tmp_path / 'race.db'}",
+                          connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def override():
+        s = Session()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    main_mod.app.dependency_overrides[main_mod.get_db] = override
+    s = Session()
+    org = Organisation(name="A", api_key_hash=main_mod._hash_key("key-a"))
+    s.add(org)
+    s.commit()
+    tables = {v: Crosswalk(organisation_id=org.id, from_scheme=COA, to_scheme=UNSPSC,
+                           source="our ledger", table_version=v, uncitable=False)
+              for v in ("fy26", "fy27")}
+    s.add_all(tables.values())
+    s.commit()
+    ids = {v: t.id for v, t in tables.items()}
+    s.close()
+    yield Session, ids
+    main_mod.app.dependency_overrides.clear()
+    engine.dispose()
+
+
+def _rows(Session, xw):
+    s = Session()
+    try:
+        return [(m.from_code, m.to_code) for m in s.query(CrosswalkMapping).filter(
+            CrosswalkMapping.crosswalk_id == xw)]
+    finally:
+        s.close()
+
+
+def _add_while(monkeypatch, xw, meanwhile):
+    """POST a row to `xw` on another thread, paused after the request's retired check
+    (inside validate_rows) until `meanwhile`, sent over HTTP from here, has answered."""
+    hdr = {"X-API-Key": "key-a"}
+    adder = TestClient(main_mod.app, raise_server_exceptions=False)
+    other = TestClient(main_mod.app, raise_server_exceptions=False)
+    in_window, go, result = threading.Event(), threading.Event(), {}
+    real = crosswalk_tenant.validate_rows
+
+    def paused(rows):
+        out = real(rows)
+        in_window.set()
+        assert go.wait(20)
+        return out
+
+    monkeypatch.setattr(crosswalk_tenant, "validate_rows", paused)
+
+    def add():
+        result["r"] = adder.post(f"/crosswalks/own/{xw}/mappings", headers=hdr,
+                                 json=[{"from_code": "6100", "to_code": "U1"}])
+
+    t = threading.Thread(target=add)
+    t.start()
+    try:
+        assert in_window.wait(20)
+        side = meanwhile(other, hdr)
+    finally:
+        go.set()
+        t.join(30)
+    assert not t.is_alive()
+    return result["r"], side
+
+
+def _retire(xw):
+    return lambda c, hdr: c.post(f"/crosswalks/own/{xw}/retire", headers=hdr,
+                                 json={"reason": "loaded from the wrong ledger extract"})
+
+
+def test_rows_never_land_in_a_table_retired_while_they_were_being_added(race, monkeypatch):
+    Session, ids = race
+    r, retired = _add_while(monkeypatch, ids["fy27"], _retire(ids["fy27"]))
+    assert retired.status_code == 200 and retired.json().get("retired") is True
+    assert r.status_code == 409, r.text[:300]
+    assert "nothing was added" in r.json()["detail"]
+    assert _rows(Session, ids["fy27"]) == []
+
+
+def test_the_control_retiring_another_version_meanwhile_lets_the_rows_in(race, monkeypatch):
+    """The same two requests, interleaved the same way; only the retired table differs."""
+    Session, ids = race
+    r, retired = _add_while(monkeypatch, ids["fy27"], _retire(ids["fy26"]))
+    assert retired.status_code == 200 and retired.json().get("retired") is True
+    assert r.status_code == 200 and r.json().get("added") == 1, r.text[:300]
+    assert _rows(Session, ids["fy27"]) == [("6100", "U1")]

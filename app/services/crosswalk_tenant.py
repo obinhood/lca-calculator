@@ -302,13 +302,38 @@ def add_own_mappings(db: Session, org_id: int, crosswalk_id: int, rows, *, actor
     """Add rows to one of this organisation's tables. 404 before any validation, so a
     malformed body cannot be used to probe for another tenant's table id."""
     xw = _own(db, org_id, crosswalk_id)
+    xw_id = xw.id
     if xw.retired_at is not None:
-        raise CrosswalkRefused(
-            409, f"this table was retired at {xw.retired_at} and takes no more rows: "
-                 f"nothing was added. Add them to a live version, or register a new one",
-            crosswalk_id=xw.id, retired_at=xw.retired_at)
-    return insert_rows(db, xw, validate_rows(rows), now=now, actor=actor,
-                       actor_user_id=actor_user_id)
+        raise _takes_no_rows(xw_id, xw.retired_at)
+    batch = validate_rows(rows)
+    # The check above and the insert are separate statements, and a retirement can
+    # commit between them; the rows then landed in a retired table with a 200. This
+    # conditional no-op UPDATE repeats the check in the inserting transaction, right
+    # before the inserts: on SQLite it takes the write lock, and on PostgreSQL it
+    # row-locks against retire_own's conditional UPDATE and re-reads retired_at once a
+    # concurrent retirement commits. Either the rows go in while the table is live, or
+    # the retirement came first and this is the same 409 as above. After validation, so
+    # the lock is not held while a large batch is checked. It assigns retired_at, not
+    # the id, because an UPDATE of the key makes SQLite scan every row of the table for
+    # its foreign key.
+    live = db.query(Crosswalk).filter(
+        Crosswalk.id == xw_id, Crosswalk.organisation_id == org_id,
+        Crosswalk.retired_at.is_(None)).update(
+        {Crosswalk.retired_at: Crosswalk.retired_at}, synchronize_session=False)
+    if live != 1:
+        db.rollback()
+        when = db.query(Crosswalk.retired_at).filter(Crosswalk.id == xw_id).scalar()
+        if when is None:                        # deleted meanwhile, with its organisation
+            raise CrosswalkRefused(404, "crosswalk not found for this organisation")
+        raise _takes_no_rows(xw_id, when)
+    return insert_rows(db, xw, batch, now=now, actor=actor, actor_user_id=actor_user_id)
+
+
+def _takes_no_rows(crosswalk_id: int, retired_at: str) -> CrosswalkRefused:
+    return CrosswalkRefused(
+        409, f"this table was retired at {retired_at} and takes no more rows: nothing "
+             f"was added. Add them to a live version, or register a new one",
+        crosswalk_id=crosswalk_id, retired_at=retired_at)
 
 
 def retire_own(db: Session, org_id: int, crosswalk_id: int, *, reason, actor: str,
