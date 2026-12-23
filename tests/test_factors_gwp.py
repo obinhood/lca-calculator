@@ -305,7 +305,9 @@ def test_all_seven_kyoto_families_are_representable(db):
                         kg_ch4=1.0 if gas == "CH4_fossil" else None,
                         kg_n2o=1.0 if gas == "N2O" else None,
                         gas_masses={} if in_column else {gas: 1.0})
-        load_factors(db, [row], source="K", version=family)
+        # One version for every family: each loads under its own category, and a load
+        # tag needs a defined order (loaders.base.refuse_unorderable_version).
+        load_factors(db, [row], source="K", version="1")
         f = db.query(EmissionFactor).filter(EmissionFactor.category == f"src-{family}").one()
         assert f.has_gas_breakdown, f"{family} factor has no reachable gas mass"
         assert factor_gases(f) == {gas: 1.0}

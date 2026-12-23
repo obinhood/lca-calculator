@@ -178,31 +178,70 @@ def boundary_difference(db: Session, run_a, run_b) -> Optional[str]:
     return None
 
 
-def base_year_recalculation(db: Session, base_run, current_run) -> Optional[str]:
-    """A reason the target must be RE-BASED (GHG Protocol Ch.5), or None if the base
-    and current runs sit on a COMPARABLE organisational boundary.
+def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional[str]:
+    """A reason the target must be RE-BASED (GHG Protocol Ch.5), or None.
 
-    Organic growth (same entities, more activity) is comparable and returns None. A
-    structural change — a change of consolidation approach, or an entity acquired,
-    divested or restated — is NOT comparable: the base year must be recalculated, and
-    a trajectory measured across it is meaningless (the same failure mode as comparing
-    across GWP vintages). Detection only: a filed run is never restated.
+    Two kinds of trigger. STRUCTURAL, between the base and the current run: organic
+    growth (same entities, more activity) is comparable and returns None, but a change of
+    consolidation approach, or an entity acquired, divested or restated, is not — the
+    base year must be recalculated, and a trajectory measured across it is meaningless
+    (the same failure mode as comparing across GWP vintages). Asked only when
+    `current_run` is given.
+
+    And a base year that no longer matches its OWN data: activity data in the base
+    period corrected after the base run was computed (a late or re-dated bill, an edited
+    quantity, a re-mapped line). GHG Protocol ch.5 lists the discovery of a significant
+    error as a recalculation trigger, and SBTi C8.3 tests a >= 5% change in any scope;
+    both start from the base year as the data now stands, which the frozen run does not
+    describe. Asked always — it is the target's own anchor. When the base period has
+    already been recomputed, the refusal names that run so the remedy is one call.
+
+    Detection only: a filed run is never restated.
     """
-    code = boundary_difference(db, base_run, current_run)
-    if code == "legacy":
-        return ("the base run or the current run predates the GHGP organisational-boundary "
-                "dimension — recompute both so the trajectory is measured on the same boundary")
-    if code == "approach":
-        return (f"the consolidation approach changed from {base_run.consolidation_approach} "
-                f"(base year) to {current_run.consolidation_approach} (now) — a change to the "
-                f"inventory boundary. GHG Protocol Ch.5: re-base the target; a trajectory is "
-                f"not comparable across consolidation approaches")
-    if code == "entities":
-        return ("the organisational boundary changed between the base year and now — an entity "
-                "was acquired, divested, or its ownership/control restated. GHG Protocol Ch.5: "
-                "this structural change triggers a base-year recalculation; re-base the target "
-                "rather than comparing a trajectory across boundaries (organic growth would not)")
-    return None
+    if current_run is not None:
+        code = boundary_difference(db, base_run, current_run)
+        if code == "legacy":
+            return ("the base run or the current run predates the GHGP organisational-boundary "
+                    "dimension — recompute both so the trajectory is measured on the same boundary")
+        if code == "approach":
+            return (f"the consolidation approach changed from {base_run.consolidation_approach} "
+                    f"(base year) to {current_run.consolidation_approach} (now) — a change to the "
+                    f"inventory boundary. GHG Protocol Ch.5: re-base the target; a trajectory is "
+                    f"not comparable across consolidation approaches")
+        if code == "entities":
+            return ("the organisational boundary changed between the base year and now — an entity "
+                    "was acquired, divested, or its ownership/control restated. GHG Protocol Ch.5: "
+                    "this structural change triggers a base-year recalculation; re-base the target "
+                    "rather than comparing a trajectory across boundaries (organic growth would not)")
+    # Lazy: run_integrity reads calc, and calc imports this module at load time.
+    from .run_integrity import base_period_recomputation, run_staleness
+    st = run_staleness(db, base_run)
+    if st["assessable"] and not st["stale"]:
+        return None
+    what = ("is STALE — the activity data of its period changed after it was computed, so "
+            "the base year it states is not the base year the data now shows"
+            if st["assessable"] else
+            "predates the current activity-fingerprint scheme, so whether the base year "
+            "still matches its own data cannot be determined")
+    fresh = base_period_recomputation(db, base_run)
+    if fresh is not None:
+        remedy = (f"run #{fresh.id} is a sound, current recomputation of the same period — "
+                  f"re-base the target on it (POST /targets with base_run_id={fresh.id})")
+    elif base_run.reporting_period_id:
+        # The period AND the GWP set: the recomputation is found by both, so a call
+        # naming only the period computes an AR6 run that never becomes the recomputation
+        # of an AR5 base, and this refusal would repeat after the remedy was followed.
+        remedy = (f"recompute the base period (POST /calculate/run with "
+                  f"reporting_period_id={base_run.reporting_period_id} and "
+                  f"gwp_set={base_run.gwp_set}) and re-base the target on the new run "
+                  f"(POST /targets with its base_run_id)")
+    else:
+        remedy = (f"scope the base year to a reporting period, compute it (POST "
+                  f"/calculate/run with that reporting_period_id and "
+                  f"gwp_set={base_run.gwp_set}) and re-base the target on that run (POST "
+                  f"/targets with its base_run_id)")
+    return (f"the base run #{base_run.id} {what}. GHG Protocol Ch.5 and SBTi C8.3 treat a "
+            f"corrected base year as a recalculation trigger: {remedy}")
 
 
 def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str,
@@ -224,7 +263,8 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
         return (f"the consolidation approach changed from {run_a.consolidation_approach!r} "
                 f"({label_a}) to {run_b.consolidation_approach!r} ({label_b}) — a change to "
                 f"the inventory boundary moves the totals on its own, so {quantity} would "
-                f"report a boundary change as abatement")
+                f"report a boundary change as abatement; restate the {label_a} run on one "
+                f"approach first (GHG Protocol Ch.5)")
     if code == "entities":
         return (f"the entity population changed between the {label_a} run and the "
                 f"{label_b} run — an entity was acquired, divested, or its "

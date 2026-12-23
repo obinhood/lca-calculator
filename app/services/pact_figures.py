@@ -80,6 +80,15 @@ def _decimal(raw) -> Optional[Decimal]:
     return d if d.is_finite() else None
 
 
+def _too_large(raw) -> bool:
+    """A decimal that parses, but is infinity once held as a double: '1e999'."""
+    as_float = parse_decimal(raw)
+    return as_float is not None and not math.isfinite(as_float)
+
+
+TOO_LARGE = "is too large for a factor to hold: it is not finite as a double"
+
+
 def _written(raw) -> str:
     return raw.strip() if isinstance(raw, str) else repr(raw)
 
@@ -107,11 +116,15 @@ def factor_figures(pcf: dict) -> dict:
     amount, total = (_decimal(pcf.get(k)) for k in ("declaredUnitAmount",
                                                     "pcfExcludingBiogenicUptake"))
     if amount is None or amount <= 0:
-        problems.append(f"declaredUnitAmount {pcf.get('declaredUnitAmount')!r} is not a "
-                        f"positive decimal, so no per-unit figure could be derived")
+        raw = pcf.get("declaredUnitAmount")
+        problems.append(f"declaredUnitAmount {raw!r} "
+                        f"{TOO_LARGE if _too_large(raw) else 'is not a positive decimal'}, "
+                        f"so no per-unit figure could be derived")
     if total is None:
         problems.append("no per-unit figure could be derived from the footprint: "
-                        "pcfExcludingBiogenicUptake is not a decimal")
+                        "pcfExcludingBiogenicUptake "
+                        + (TOO_LARGE if _too_large(pcf.get("pcfExcludingBiogenicUptake"))
+                           else "is not a decimal"))
     parts = {}
     for field, sign in _SIGNED:
         raw = pcf.get(field)
@@ -119,8 +132,9 @@ def factor_figures(pcf: dict) -> dict:
             continue
         d = _decimal(raw)
         if d is None:
-            problems.append(f"{field} {raw!r} is not a decimal, so the components of the "
-                            f"footprint's figure cannot be read")
+            problems.append(f"{field} {raw!r} "
+                            f"{TOO_LARGE if _too_large(raw) else 'is not a decimal'}, so "
+                            f"the components of the footprint's figure cannot be read")
         elif (d > 0) if sign == "<= 0" else (d < 0):
             problems.append(f"{field} is {_written(raw)}, and section 4.7.2 types it "
                             f"{sign}: read with that sign, the gross figure would be off "
@@ -140,6 +154,14 @@ def factor_figures(pcf: dict) -> dict:
         value = carried / amount
         per_unit_bio = biogenic[0] / amount if biogenic else None
         excluded = -sum((d for _, d, _ in removals), Decimal(0)) / amount
+
+    # Each figure read on its own is finite, but a quotient may not be: 1e308 over 0.5. A
+    # footprint stored before the import refused one is read here from its document.
+    for name, d in (("the per-unit figure", value), ("the per-unit biogenic CO2", per_unit_bio),
+                    ("the removals excluded per unit", excluded)):
+        if d is not None and not math.isfinite(float(d)):
+            problems.append(f"{name}, {d:.3E}, {TOO_LARGE}, and a factor of infinity would "
+                            f"make every total it entered infinite")
 
     if carried < 0:
         problems.append(

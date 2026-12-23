@@ -37,6 +37,11 @@ import math
 import re
 from typing import Optional
 
+from .pact_schema import (  # noqa: F401  (parse_decimal: imported from here too)
+    _is_decimal_string, _nonempty_str_list, check_quantities, check_types,
+    parse_decimal)
+from .pact_validity import is_date_time, stored_instant, undetermined_bound_warnings
+
 PACT_SPEC_MAJOR = 3
 SUPPORTED_SPEC_VERSIONS = ("3.0.0", "3.0.1", "3.0.2", "3.0.3")
 
@@ -90,46 +95,6 @@ GEOGRAPHY_FIELDS = ("geographyRegionOrSubregion", "geographyCountry",
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.I)
 _URN_RE = re.compile(r"^urn:", re.I)
-_DECIMAL_RE = re.compile(r"^-?(?:\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?$")
-
-
-def parse_decimal(raw) -> Optional[float]:
-    """A PACT decimal string to float, or None if it is not one.
-
-    The spec types every quantity as a STRING. A JSON number is tolerated on read
-    (real-world senders emit them) but flagged, because emitting one is a spec
-    violation on our side and would fail a conformance test.
-    """
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    if not isinstance(raw, str) or not _DECIMAL_RE.match(raw.strip()):
-        return None
-    try:
-        return float(raw.strip())
-    except ValueError:
-        return None
-
-
-def _is_decimal_string(raw) -> bool:
-    return isinstance(raw, str) and bool(_DECIMAL_RE.match(raw.strip()))
-
-
-def _nonempty_str_list(v) -> bool:
-    return isinstance(v, list) and len(v) > 0 and all(
-        isinstance(x, str) and x.strip() for x in v)
-
-
-def _iso_datetime(v) -> bool:
-    """A permissive ISO-8601 instant check — enough to reject prose, not a parser."""
-    if not isinstance(v, str) or len(v) < 10:
-        return False
-    head = v[:10]
-    return (head[4:5] == "-" and head[7:8] == "-"
-            and head.replace("-", "").isdigit())
 
 
 def spec_version_verdict(raw) -> dict:
@@ -199,14 +164,16 @@ def _validate_dqi(cf: dict, errors: list, warnings: list) -> None:
                            "message": f"{key} must be in [1, 5]; got {val}"})
 
 
-def validate(doc: dict) -> dict:
+def validate(doc: dict, *, direction: str = "received") -> dict:
     """Validate a PACT v3 ProductFootprint document.
 
     Returns ``{valid, errors, warnings, spec_version, geography_level}``. `valid`
     is False whenever any error was raised — a document that fails is never stored
     as though it had passed. Warnings do not block: a conditional or recommended
     field being absent is information for the reader, not grounds to reject a
-    supplier's data.
+    supplier's data. Each property present is checked against its type too
+    (`pact_schema`); `direction="published"` refuses a JSON-number quantity, which a
+    received footprint is warned of.
     """
     errors, warnings = [], []
 
@@ -238,7 +205,7 @@ def validate(doc: dict) -> dict:
     if doc.get("status") is not None and doc.get("status") not in PF_STATUSES:
         errors.append({"field": "status", "severity": "error",
                        "message": f"status must be one of {list(PF_STATUSES)}"})
-    if doc.get("created") is not None and not _iso_datetime(doc.get("created")):
+    if doc.get("created") is not None and not is_date_time(doc.get("created")):
         errors.append({"field": "created", "severity": "error",
                        "message": "created must be an ISO-8601 date-time"})
 
@@ -250,6 +217,8 @@ def validate(doc: dict) -> dict:
         elif isinstance(v, list) and any(not _URN_RE.match(x) for x in v if isinstance(x, str)):
             warnings.append({"field": f, "severity": "warning",
                              "message": f"{f} entries should be URNs (urn:...)"})
+
+    check_types(doc, errors)
 
     pre = doc.get("precedingPfIds")
     if pre is not None:
@@ -296,28 +265,26 @@ def validate(doc: dict) -> dict:
                            "message": f"declaredUnitOfMeasurement must be one of "
                                       f"{list(DECLARED_UNITS)}; got {unit!r}"})
 
-        for f in ("declaredUnitAmount", "productMassPerDeclaredUnit",
-                  "pcfExcludingBiogenicUptake", "pcfIncludingBiogenicUptake",
-                  "fossilCarbonContent", "fossilGhgEmissions",
-                  "exemptedEmissionsPercent", "primaryDataShare"):
-            raw = cf.get(f)
-            if raw is None:
-                continue
-            if not _is_decimal_string(raw):
-                if parse_decimal(raw) is not None:
-                    warnings.append({
-                        "field": f"pcf.{f}", "severity": "warning",
-                        "message": f"{f} is a JSON number; the spec types every quantity "
-                                   f"as a decimal STRING. Accepted on read, but emitting "
-                                   f"it this way would fail conformance."})
-                else:
-                    errors.append({"field": f"pcf.{f}", "severity": "error",
-                                   "message": f"{f} must be a decimal string"})
+        check_quantities(cf, errors, warnings, published=direction == "published")
 
         amt = parse_decimal(cf.get("declaredUnitAmount"))
         if amt is not None and amt <= 0:
             errors.append({"field": "pcf.declaredUnitAmount", "severity": "error",
                            "message": "declaredUnitAmount must be > 0"})
+        # Per ONE declared unit, as the import stores it (`kg_co2e_per_declared_unit`): a
+        # quotient a double cannot hold ('3' over '1e-308') is refused as a quantity is.
+        per = {"pcf_excl_biogenic": parse_decimal(cf.get("pcfExcludingBiogenicUptake")),
+               "pcf_incl_biogenic": parse_decimal(cf.get("pcfIncludingBiogenicUptake")),
+               "declared_unit_amount": amt}
+        for f, key, incl in (("pcfExcludingBiogenicUptake", "pcf_excl_biogenic", False),
+                             ("pcfIncludingBiogenicUptake", "pcf_incl_biogenic", True)):
+            q = kg_co2e_per_declared_unit(per, include_biogenic=incl)
+            if q is not None and math.isfinite(per[key]) and math.isfinite(amt) and (
+                    not math.isfinite(q)):
+                errors.append({"field": f"pcf.{f}", "severity": "error",
+                               "message": f"{f} divided by declaredUnitAmount is beyond "
+                                          f"what a double holds: the per-unit figure the "
+                                          f"import stores could never be served again"})
         for f in ("fossilCarbonContent", "fossilGhgEmissions",
                   "productMassPerDeclaredUnit"):
             v = parse_decimal(cf.get(f))
@@ -336,11 +303,15 @@ def validate(doc: dict) -> dict:
                            "caps what may be excluded from a conforming PCF"})
 
         for f in ("referencePeriodStart", "referencePeriodEnd"):
-            if cf.get(f) is not None and not _iso_datetime(cf.get(f)):
+            if cf.get(f) is not None and not is_date_time(cf.get(f)):
                 errors.append({"field": f"pcf.{f}", "severity": "error",
                                "message": f"{f} must be an ISO-8601 date-time"})
         s, e = cf.get("referencePeriodStart"), cf.get("referencePeriodEnd")
-        if _iso_datetime(s) and _iso_datetime(e) and e <= s:
+        si, ei = stored_instant(s), stored_instant(e)
+        # As the instants they name, which text compares wrongly across offsets; as text
+        # only when one names none (a date alone, or no zone: one unnamed zone for both).
+        if (ei <= si) if si is not None and ei is not None else (
+                is_date_time(s) and is_date_time(e) and e <= s):
             errors.append({"field": "pcf.referencePeriodEnd", "severity": "error",
                            "message": "referencePeriodEnd must be after "
                                       "referencePeriodStart"})
@@ -367,6 +338,8 @@ def validate(doc: dict) -> dict:
 
         geography_level = _validate_geography(cf, errors)
         _validate_dqi(cf, errors, warnings)
+        if direction == "published":     # only a published footprint is served on /3
+            warnings.extend(undetermined_bound_warnings(doc))
 
     return {
         "valid": not errors,

@@ -24,6 +24,7 @@ import json
 from contextlib import contextmanager
 
 from sqlalchemy import event, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -47,8 +48,9 @@ def reproposable():
     upload's pass would replace it with whatever happened to match — an industry average,
     at basis exact — and empty the queue the release put it in. It waits for a person, as
     the bind did. A binding the pass itself made is released under WITHDRAWN_AUTO_BASIS and
-    IS re-proposed: no person decided it, and the pass may bind the correction's factor in
-    its place as it bound the withdrawn one. Until the pass can bind it, it stays as
+    IS re-proposed: no person decided it, and the pass may bind an exact reference factor in
+    its place. Never the correction's factor: since uploads stopped binding footprints, a
+    footprint prices only what its buyer binds. Until the pass can bind it, it stays as
     released (resolver.proposed_state).
     """
     return ActivityRecord.mapping_basis.is_distinct_from(WITHDRAWN_BASIS)
@@ -68,8 +70,9 @@ def nothing_to_approve(activity: ActivityRecord) -> str:
     aid = activity.id
     if activity.mapping_basis in WITHDRAWN_BASES:
         again = (" It was bound automatically, so the next upload's mapping pass binds it "
-                 "again on an exact match, such as the current footprint's factor once it is "
-                 "materialised." if activity.mapping_basis == WITHDRAWN_AUTO_BASIS else "")
+                 "again on an exact match to a reference factor. It never binds a "
+                 "footprint's factor: the current footprint's is bound only by request."
+                 if activity.mapping_basis == WITHDRAWN_AUTO_BASIS else "")
         return (f"activity {aid} is awaiting review with no suggestion to approve: its "
                 f"binding was released because the PACT footprint it rested on was "
                 f"withdrawn by its supplier, or is not valid for the activity's date "
@@ -167,7 +170,8 @@ def release_binding(db: Session, a: ActivityRecord, fid: int, before, why: str) 
     # still hand the run the released factor object.
     db.expire(a, ["factor", "suggested_factor"])
     again = (" Bound automatically, so the next mapping pass binds it again on an exact "
-             "match." if values["mapping_basis"] == WITHDRAWN_AUTO_BASIS else "")
+             "match to a reference factor; a footprint's factor is bound only by request."
+             if values["mapping_basis"] == WITHDRAWN_AUTO_BASIS else "")
     _audit(db, a, "unmapped", from_factor_id=fid, from_status=before, actor="engine",
            note=f"binding released for review: {why}{again}", commit=False)
     return True
@@ -261,9 +265,11 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
     is computed under the last look; a run that priced a figure withdrawn meanwhile, or one
     a line came to rest outside the validity of, is discarded whole by compute_co2e's
     rollback, release included, and both are done again.
-    After ATTEMPTS such runs it raises WithdrawnMeanwhile, and nothing has been written.
-    Anything else compute_co2e raises (a ReportingPeriodError) reaches the caller as before,
-    with the release uncommitted for the caller to roll back.
+    After ATTEMPTS such runs it raises WithdrawnMeanwhile, and nothing has been written. A
+    run that wrote a line on an activity erased since it read it (the foreign key's
+    IntegrityError) is discarded and done again the same way; if the last attempt meets one
+    too, that error is raised. Anything else compute_co2e raises (a ReportingPeriodError)
+    reaches the caller as before, with the release uncommitted for the caller to roll back.
     """
     from .calc import compute_co2e
     from .demo_sample import wait_for_a_load
@@ -278,4 +284,12 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
                 return compute_co2e(db, organisation_id, **kwargs)
         except WithdrawnMeanwhile as exc:
             last = exc
+        except IntegrityError as exc:
+            # An activity the run read was erased (DELETE /activities/{id}) before it wrote
+            # the activity's line: the foreign key refused the line, and the request
+            # answered 500. compute_co2e rolled the attempt back whole; it is computed again
+            # from what is committed now.
+            last = exc
+    if isinstance(last, IntegrityError):    # the last attempt met one as well
+        raise last
     raise WithdrawnMeanwhile(last.withdrawn, last.outside_validity)

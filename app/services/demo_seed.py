@@ -425,6 +425,7 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
     from .calc import ReportingPeriodError
     from .mapping_pass import map_pending
     from .pact_withdrawal import compute_current
+    from .screening import screen   # screened once before computing, as a preparer would
     with _step("the sample activities"):
         _one_load_at_a_time(db, organisation_id)
         # Before anything is written, and after the lock: what is read is what the
@@ -457,6 +458,9 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
     # last savepoint. Release this one first, so a retry discards that run and its
     # release, not the sample the run prices or the lock above.
     db.commit()
+
+    with _step("screening the sample activities"):   # both runs below freeze this pass
+        screen(db, organisation_id)
 
     # Screen-then-compute (`seed_all`): a first pass shows which Scope 3 categories carry
     # lines, the screen is declared against that, and the final run freezes the screen.

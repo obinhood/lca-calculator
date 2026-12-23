@@ -609,7 +609,8 @@ def test_resolver_gates_coarse_matches(db):
     assert auto_map_activity(db, a1) == "auto"             # exact -> bound
     assert a1.factor_id == f_gb.id
     assert auto_map_activity(db, a2) == "auto"             # Global exact -> bound
-    assert a2.factor_id == f_fl.id and a2.mapping_basis == "exact_global"
+    # ...in the 2024 vintage for a 2025 flight, which the mapping says.
+    assert a2.factor_id == f_fl.id and a2.mapping_basis == "global_year_fallback"
     assert auto_map_activity(db, a3) == "needs_review"     # coarse -> suggested only
     assert a3.factor_id is None and a3.suggested_factor_id == f_gb.id
     db.commit()

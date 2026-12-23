@@ -74,7 +74,8 @@ def test_an_expired_suggestion_is_not_approved(env, valid):
     it would bind a figure no longer valid for the purchase's date."""
     hdr = _org(env)
     m = _factor(env, hdr, _doc(**(VALID_EXPLICIT if valid else EXPIRED_EXPLICIT)))
-    aid = _purchase(env, hdr, date="2027-03-01")
+    # A footprint is offered to a row that names its supplier (resolver_rules).
+    aid = _purchase(env, hdr, date="2027-03-01", sub="Acme Chemicals GmbH")
     assert _activity(env, aid)["suggested"] == m["factor_id"]
     r = env.client.post(f"/mappings/{aid}/approve", headers=hdr)
     if valid:
@@ -98,18 +99,21 @@ def test_an_expired_footprint_is_not_overridden_onto_an_activity(env, valid):
 
 @pytest.mark.parametrize("how", ["automatic", "person", "control_valid"])
 def test_a_line_resting_on_an_expired_footprint_is_not_priced(env, how):
-    """A binding that exists already: made by the mapping pass (an exact match on category,
-    subcategory and geography), or by a person before validity was enforced. The run
-    releases it for review, journalled, as it releases a withdrawn footprint's lines."""
+    """A binding a database already holds: made by the mapping pass (an exact match on
+    category, subcategory and geography) before a footprint's factor was bound only by
+    request (resolver_rules.pact_only), or by a person before validity was enforced. The
+    upload now only suggests the factor, so the binding is planted as either made it. The
+    run releases it for review, journalled, as it releases a withdrawn footprint's lines."""
     hdr = _org(env)
     m = _factor(env, hdr, _doc(**(VALID_EXPLICIT if how == "control_valid"
                                   else EXPIRED_EXPLICIT)))
     aid = _purchase(env, hdr, date="2027-03-01", sub="Acme Chemicals GmbH")
-    assert _activity(env, aid)["factor_id"] == m["factor_id"]      # bound automatically
-    if how == "person":
-        with env.Session() as s:
-            s.get(ActivityRecord, aid).mapping_status = "overridden"
-            s.commit()
+    assert _activity(env, aid)["suggested"] == m["factor_id"]      # offered, not bound
+    with env.Session() as s:
+        a = s.get(ActivityRecord, aid)
+        a.factor_id, a.suggested_factor_id = m["factor_id"], None
+        a.mapping_status = "overridden" if how == "person" else "auto"
+        s.commit()
     run = _run(env, hdr)
     lines = _lines(env, hdr, run["run"]["id"])
     if how == "control_valid":
@@ -140,40 +144,30 @@ def test_a_footprint_whose_validity_cannot_be_read_is_never_used(env):
     assert any("validityPeriodEnd" in p for p in r.json()["problems"]), r.json()
 
 
-@pytest.mark.parametrize("write,outside", [
-    ("coverage_widened", True), ("coverage_widened", False),
-    ("auto_bound", True), ("auto_bound", False)],
-    ids=["coverage_past_the_end", "control_coverage_inside", "auto_bound_past_the_end",
-         "control_auto_bound_inside"])
+@pytest.mark.parametrize("outside", [True, False],
+                         ids=["coverage_past_the_end", "control_coverage_inside"])
 def test_a_line_moved_outside_validity_while_the_run_computes_is_not_priced(
-        env, monkeypatch, write, outside):
+        env, monkeypatch, outside):
     """The release before a run looks once. Another request committing after it looked
     can put a line outside its footprint's validity before the run commits: a coverage
-    window widened past the end (POST /activities/coverage_window rewrites a bound row), or
-    a purchase dated after it that the upload's mapping pass binds to the footprint's factor
-    on an exact match. The run looks again as it commits and computes again, and the second
-    release finds the line. The controls make the same write inside the validity, which
-    ends at 2026-01-01T00:00:00Z: priced once, 100 kg at 2.0 = 200."""
+    window widened past the end (POST /activities/coverage_window rewrites a bound row).
+    An upload's mapping pass binds no footprint's factor (resolver_rules.pact_only), and a
+    bind or an approval checks validity as it writes. The run looks again as it commits
+    and computes again, and the second release finds the line. The control makes the same
+    write inside the validity, which ends at 2026-01-01T00:00:00Z: priced once, 100 kg at
+    2.0 = 200."""
     import app.services.pact_expiry as pact_expiry
     hdr = _org(env)
     m = _factor(env, hdr, _doc(**EXPIRED_EXPLICIT))
-    aid = None
-    if write == "coverage_widened":
-        aid = _purchase(env, hdr, date="2025-06-01")
-        assert _bind(env, hdr, m["factor_id"], aid).status_code == 200
+    aid = _purchase(env, hdr, date="2025-06-01")
+    assert _bind(env, hdr, m["factor_id"], aid).status_code == 200
 
     def competing_write():
         """Another request, with its own session, committing now."""
-        nonlocal aid
-        if write == "coverage_widened":
-            r = env.client.post("/activities/coverage_window", headers=hdr, params={
-                "coverage_start": "2025-06-01", "activity_ids": str(aid),
-                "coverage_end": "2026-03-01" if outside else "2025-12-31"})
-            assert r.status_code == 200, r.text
-        else:
-            aid = _purchase(env, hdr, date="2027-03-01" if outside else "2025-09-01",
-                            sub="Acme Chemicals GmbH")
-            assert _activity(env, aid)["factor_id"] == m["factor_id"]   # bound by the pass
+        r = env.client.post("/activities/coverage_window", headers=hdr, params={
+            "coverage_start": "2025-06-01", "activity_ids": str(aid),
+            "coverage_end": "2026-03-01" if outside else "2025-12-31"})
+        assert r.status_code == 200, r.text
 
     original, releases = pact_expiry.release_expired_bindings, []
 
@@ -194,8 +188,7 @@ def test_a_line_moved_outside_validity_while_the_run_computes_is_not_priced(
     assert len(releases) == 2, releases                           # computed again
     assert _activity(env, aid) == {
         "factor_id": None, "status": "needs_review", "suggested": None,
-        "basis": ("pact_footprint_withdrawn_auto" if write == "auto_bound"
-                  else "pact_footprint_withdrawn")}
+        "basis": "pact_footprint_withdrawn"}
     events = env.client.get("/mappings/audit", headers=hdr,
                             params={"activity_id": aid}).json()["events"]
     assert events[-1]["action"] == "unmapped" and events[-1]["actor"] == "engine", events

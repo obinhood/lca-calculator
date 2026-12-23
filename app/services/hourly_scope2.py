@@ -13,7 +13,10 @@ cancels 100 MWh of grid draw in December, and the resulting figure can read zero
 for an operation that ran on coal every winter night. Hourly matching forbids that
 netting. Surplus in one hour NEVER carries to another — that single rule is the
 entire reform, and it is why the hourly figure is typically far worse than the
-annual one for the same portfolio and the same certificates.
+annual one for the same portfolio and the same certificates. The one exception is a
+certificate whose production window spans several hours: it is spread over them at
+an even rate, so it can serve an hour it produced nothing in, and the report states
+what that buys (certificates.apportioned, hourly_apportionment).
 
 THREE THINGS THIS REFUSES TO DO
 1. Treat an unmetered hour as a zero-load hour. An hour with no meter reading is
@@ -46,7 +49,6 @@ not show the breakdown when they do not (hourly_certificates). A report that is 
 available lists and checks them too: none can be matched with no load to match against.
 """
 import json
-import math
 from datetime import timedelta
 
 from sqlalchemy.orm import Session
@@ -75,16 +77,28 @@ from .hourly_certificates import (
 from .hourly_meter_register import (
     annotate, check as check_register, labels, unavailable_coverage, unscoped_labels,
 )
+# Spending each hour's certificates against its load, in the stated order.
+from .hourly_allocation import (
+    CERTIFICATE_ORDER, NOTE as ALLOCATION_NOTE, REGION_ORDER, _EPS_KWH, allocate,
+)
+# A total too large for a double is published as null, with the reason, never a 500.
+from .hourly_finite import publish
+# What spreading a multi-hour certificate over its window buys, published beside it.
+from .hourly_apportionment import (
+    block as apportioned_block, figures, without as without_apportioned,
+)
 
-HOURLY_SCOPE2_VERSION = "s2h-v1"
+# v2: a multi-hour certificate's apportionment is quantified (certificates.apportioned)
+# instead of counted under `excluded`, and certificates are spent in a stated order.
+HOURLY_SCOPE2_VERSION = "s2h-v2"
 
 # Certificates whose production window spans more than one hour are apportioned at an
 # EVEN RATE over the window: each hour takes the fraction of the window it covers (for
-# an hour-aligned window, an equal share per hour). EnergyTag granular certificates are issued
-# per hour, so this is a tolerance for imperfect inputs rather than the expected
-# case — and it is disclosed per statement, because even apportionment is an
-# assumption about a generation profile nobody measured.
-_EPS_KWH = 1e-9
+# an hour-aligned window, an equal share per hour). EnergyTag granular certificates are
+# issued per hour, so this is a tolerance for imperfect inputs rather than the expected
+# case, and even apportionment is an assumption about a generation profile nobody
+# measured. So it is quantified, not just counted: certificates.apportioned gives the
+# kWh it places and matches, and the CFE score and total with and without it.
 
 
 def match(db: Session, organisation_id: int, period_id: int) -> dict:
@@ -93,8 +107,13 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     Returns the CFE score and the matched/unmatched split over the hours that have
     load data, the hourly market-based emissions total (withheld unless every hour of
     the period has load data and is priced), hour coverage, every reason a certificate
-    did not count, and a checked account of every certificate held.
+    did not count, and a checked account of every certificate held. A figure too large
+    for a double is null, and every report says which (figures_not_finite).
     """
+    return publish(_match(db, organisation_id, period_id))
+
+
+def _match(db: Session, organisation_id: int, period_id: int) -> dict:
     org = db.get(Organisation, organisation_id)
     period = db.query(ReportingPeriod).filter(
         ReportingPeriod.id == period_id,
@@ -155,143 +174,17 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     links = deliverable_regions(db, organisation_id)
     load_regions = {r for (_, r) in loads}
 
-    total_load = 0.0
-    # Certificate energy is summed with fsum: the reconciliation checks these figures
-    # against the certificates held to publication precision, and a running float sum
-    # over a year of hours drifts by more than that on a large holding. Surplus is
-    # supply unused in its own hour, reported because it is exactly what annual
-    # netting would have (wrongly) allowed to offset a deficit in some other hour.
-    matched_parts, surplus_parts, rejected_parts = [], [], []
-    matched_emissions = unmatched_emissions = 0.0
-    unpriced_kwh = 0.0
-    unpriced_hours = set()
-    intensity_in_pieces = []
-    residual_missing_regions = set()
-    cross_region_matched_kwh = 0.0
-    hours_fully_matched = 0
-    per_hour = []
-
-    # ONE LEDGER PER HOUR, DEPLETED AS IT IS DRAWN ON.
-    #
-    # The pool used to be rebuilt independently for every (hour, region) load row and
-    # never depleted, so a certificate deliverable to two regions was counted in full
-    # against BOTH of their loads in the same hour: 100 kWh of certificates matched
-    # 200 kWh of load, and the CFE score read 100% where the honest answer was 50%.
-    # That is annual netting reintroduced across space instead of time, inside the one
-    # method whose entire purpose is to forbid netting.
-    #
-    # ALLOCATION ORDER IS A DISCLOSED ASSUMPTION, not an implementation detail: when two
-    # load regions compete for one certificate, somebody has to lose, and who loses moves
-    # the reported figures. Own-region load is served first (a certificate issued where
-    # the load sits is consumed there before being exported), then deliverable imports in
-    # a deterministic region order. Both passes are stated in the payload.
-    for hour in sorted({h for (h, _) in loads}):
-        ledger = {}
-        for (chour, cregion), items in certs.items():
-            if chour == hour:
-                ledger.setdefault(cregion, []).extend(
-                    {"kwh": i["kwh"], "rate": i["kg_co2e_per_kwh"]} for i in items)
-
-        regions = sorted(r for (h, r) in loads if h == hour)
-        remaining = {r: loads[(hour, r)] for r in regions}
-        matched_by = {r: 0.0 for r in regions}
-        emissions_by = {r: 0.0 for r in regions}
-        cross_by = {r: 0.0 for r in regions}
-        available_by = {r: 0.0 for r in regions}
-        for r in regions:
-            servable = {r} | links.get(r, set())
-            available_by[r] = sum(i["kwh"] for cr, its in ledger.items()
-                                  if cr in servable for i in its)
-            total_load += remaining[r]
-
-        def _draw(region, cert_region):
-            """Move kWh out of one region's remaining supply into one region's load."""
-            need = remaining[region]
-            for item in ledger.get(cert_region, []):
-                if need <= _EPS_KWH:
-                    break
-                take = min(need, item["kwh"])
-                if take <= _EPS_KWH:
-                    continue
-                item["kwh"] -= take
-                need -= take
-                matched_by[region] += take
-                emissions_by[region] += take * item["rate"]
-                if cert_region != region:
-                    cross_by[region] += take
-            remaining[region] = need
-
-        for r in regions:                       # pass 1: own region
-            _draw(r, r)
-        for r in regions:                       # pass 2: deliverable imports
-            for cregion in sorted(links.get(r, set())):
-                if cregion != r:
-                    _draw(r, cregion)
-
-        # Certificates in regions that could not serve ANY load this hour, plus whatever
-        # nobody drew. Surplus never carries to another hour — that restriction is the
-        # reform — and it is reported because it is exactly what annual netting would
-        # have allowed to offset some other hour's deficit.
-        deliverable_to_someone = set()
-        for r in regions:
-            deliverable_to_someone |= {r} | links.get(r, set())
-        for cregion, its in ledger.items():
-            (surplus_parts if cregion in deliverable_to_someone
-             else rejected_parts).extend(i["kwh"] for i in its)
-
-        if regions and all(remaining[r] <= _EPS_KWH for r in regions) \
-                and any(loads[(hour, r)] > _EPS_KWH for r in regions):
-            # Counts HOURS, not (hour, region) buckets: an hour is fully matched only
-            # when every region's load in it was matched.
-            hours_fully_matched += 1
-
-        for r in regions:
-            load_kwh = loads[(hour, r)]
-            matched = matched_by[r]
-            unmatched = remaining[r]
-            matched_parts.append(matched)
-            cross_region_matched_kwh += cross_by[r]
-            matched_emissions += emissions_by[r]
-
-            info = intensity.get((hour, r))
-            residual = (info or {}).get("residual")
-            if unmatched > _EPS_KWH:
-                if residual is None:
-                    # NEVER substitute the average here: residual >= average always, so
-                    # falling back would understate. The hour is reported as unpriced.
-                    unpriced_kwh += unmatched
-                    unpriced_hours.add(hour)
-                    pieces = intensity_unusable["sub_hourly"].get((hour, r))
-                    if pieces:
-                        intensity_in_pieces.append(
-                            {"hour": hour, "grid_region": r, "stored_as": pieces})
-                    residual_missing_regions.add(
-                        f"{r} (intensity stored for parts of an hour)" if pieces
-                        else f"{r} (no residual rate)" if info is not None
-                        else f"{r} (only the sample data's rate, which prices only the "
-                             f"sample's own load)"
-                        if (hour, r) in intensity_unusable["sample_only"]
-                        else f"{r} (no intensity row)")
-                else:
-                    unmatched_emissions += unmatched * residual
-
-            per_hour.append({
-                "hour": hour, "grid_region": r,
-                "load_kwh": round(load_kwh, 6),
-                # What COULD have served this region's load. Two regions served by
-            # one certificate both see it here, so this column may sum to more than
-            # the certificates that exist; matched_kwh is the spend and never does.
-            "certificates_available_kwh": round(available_by[r], 6),
-                "matched_kwh": round(matched, 6),
-                "unmatched_kwh": round(unmatched, 6),
-                "cross_region_matched_kwh": round(cross_by[r], 6),
-                "residual_kg_co2e_per_kwh": residual,
-                "unpriced": unmatched > _EPS_KWH and residual is None,
-            })
-
-    matched_total = math.fsum(matched_parts)
-    surplus_kwh = math.fsum(surplus_parts)
-    rejected_undeliverable_kwh = math.fsum(rejected_parts)
+    # Every hour's ledger, spent in the stated order (hourly_allocation).
+    got = allocate(loads, certs, links, intensity, intensity_unusable)
+    total_load, per_hour = got["total_load"], got["per_hour"]
+    matched_emissions, unmatched_emissions = got["matched_emissions"], got["unmatched_emissions"]
+    unpriced_kwh, unpriced_hours = got["unpriced_kwh"], got["unpriced_hours"]
+    intensity_in_pieces = got["intensity_in_pieces"]
+    residual_missing_regions = got["residual_missing_regions"]
+    cross_region_matched_kwh = got["cross_region_matched_kwh"]
+    hours_fully_matched = got["hours_fully_matched"]
+    matched_total, surplus_kwh = got["matched"], got["surplus"]
+    rejected_undeliverable_kwh = got["rejected"]
     loaded_hours = {h for (h, _) in loads}
     hours_with_load = len(loaded_hours)
     expected_hours = int((end - start).total_seconds() // 3600)
@@ -310,12 +203,17 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # Hours no meter reported at all. Ambiguous hours have data: see ambiguous_load.
     runs_without_data = runs_not_in(period_hours, loaded_hours | ambiguous.keys())
 
-    cfe_pct = round(100.0 * matched_total / total_load, 4) if total_load > _EPS_KWH else None
     priced = unpriced_kwh <= _EPS_KWH
     # The period's total needs BOTH. Unpriced: an hour's unmatched load has no residual
     # rate. Incomplete: a meter has no row in some hour, or a row cannot be read or placed.
     # Either way the sum of what is known can only fall short of what the period emitted.
     publish_total = complete and priced
+    headline = figures(got, publish_total)
+    cfe_pct = headline["cfe_score_pct"]
+    # The same period matched as if no certificate were spread over more than one hour.
+    compared = without_apportioned(
+        allocate(loads, certs, links, intensity, intensity_unusable,
+                 leave_out_apportioned=True) if unplaced["apportioned"] else got, complete)
 
     out = {
         "available": True,
@@ -332,7 +230,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "covers_the_whole_period": complete,
             **meter_set,
             "cfe_score_pct": cfe_pct,
-            "matched_kwh": round(matched_total, 6),
+            "matched_kwh": headline["matched_kwh"],
             "unmatched_kwh": round(total_load - matched_total, 6),
             "total_load_kwh": round(total_load, 6),
             "hours_fully_matched": hours_fully_matched,
@@ -347,25 +245,26 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
                 "EVERY region's load in it was matched."),
             "allocation": {
                 "ledger": "depleting_per_hour",
-                "order": ["own_region_load_first", "deliverable_imports_by_region_name"],
-                "note": "Within an hour a certificate is spent ONCE. When two load "
-                        "regions can both be served by the same certificate, own-region "
-                        "load draws on it first and deliverable imports follow in a "
-                        "deterministic region order. Who wins moves the reported figures, "
-                        "so the rule is disclosed rather than left in the code. Surplus "
-                        "never carries to another hour.",
+                "order": list(REGION_ORDER),
+                # Within one hour and region: which certificate is spent first.
+                "certificate_order": list(CERTIFICATE_ORDER),
+                "note": ALLOCATION_NOTE,
             },
             "note": "Hourly carbon-free-energy score: matched kWh over consumed kWh, "
                     "computed hour by hour. Surplus in one hour never offsets a "
                     "deficit in another — that restriction IS the reform, and it is "
-                    "why this figure is normally well below an annual matched claim.",
+                    "why this figure is normally well below an annual matched claim. "
+                    "The exception is a certificate whose production window spans "
+                    "several hours: it is spread over them at an even rate, an "
+                    "assumption about when it produced, so it can serve an hour it "
+                    "produced nothing in. certificates.apportioned states how much of "
+                    "the match rests on that, and the score and total without it.",
         },
         "emissions": {
             # The PERIOD's total, so it needs every hour of the period: see
-            # coverage_reason and unpriced_reason for why it is None.
-            "hourly_market_based_kg_co2e": (
-                round(matched_emissions + unmatched_emissions, 6) if publish_total
-                else None),
+            # coverage_reason and unpriced_reason for why it is None, or
+            # `not_finite`, added by hourly_finite when it is too large for a double.
+            "hourly_market_based_kg_co2e": headline["hourly_market_based_kg_co2e"],
             **meter_set,
             "coverage_reason": None if complete else coverage_reason(
                 meters, expected_hours, ambiguous, unreadable,
@@ -467,12 +366,16 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         },
         "certificates": {
             # `covers` is the surplus figure's. `excluded` counts certificates never
-            # placed in an hour of the period; the two blocks below state their own.
+            # placed in an hour of the period; `apportioned` those placed in it by
+            # spreading a multi-hour window; the two blocks below state their own.
             "covers": COVERS,
             "covers_applies_to": ["surplus_kwh_not_carried_forward"],
             "covers_the_whole_period": complete,
             **meter_set,
             "excluded": cert_exclusions,
+            "apportioned": apportioned_block(
+                unplaced["apportioned"], got["spent_apportioned"],
+                got["apportioned_matched"], headline, compared),
             "surplus_kwh_not_carried_forward": round(surplus_kwh, 6),
             "surplus_note": "Certificate energy exceeding the load data in its own hour. "
                             "Under ANNUAL market-based accounting this would have offset "
