@@ -5618,10 +5618,14 @@ def get_sbti_report(target_id: int = Query(...), current_run_id: Optional[int] =
                     org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     """`submission_year`: the year the target was or will be submitted for validation,
     from which the near-term timeframe criterion (C13) counts. Not stored; without it
-    that criterion is undetermined unless the target year is 2030 (R7)."""
-    return JSONResponse(with_guidance(sbti_report(db, org.id, target_id, current_run_id=current_run_id,
-                                    current_year=current_year,
-                                    submission_year=submission_year)))
+    that criterion is undetermined unless the target year is 2030 (R7). A year before the
+    base year, or not before the target year, is refused (400)."""
+    try:
+        report = sbti_report(db, org.id, target_id, current_run_id=current_run_id,
+                             current_year=current_year, submission_year=submission_year)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return JSONResponse(with_guidance(report))
 
 
 @app.post("/credits")

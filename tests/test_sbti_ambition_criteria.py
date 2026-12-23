@@ -138,7 +138,8 @@ def test_the_control_target_meets_every_criterion(app_db):
     hdr, run = _org(app_db, "Control", LIGHT)
     aa, crit = _assess(app_db, hdr, _target(app_db, hdr, run, target_year=2030, pct=0.21))
     assert aa["meets_minimum"] is True, aa
-    assert set(crit) == {"base_year", "near_term_timeframe", "ambition", "scope3_coverage"}
+    assert set(crit) == {"base_year", "near_term_timeframe", "ambition", "declared_ambition",
+                         "scope3_coverage"}
     assert all(c["met"] is True for c in crit.values()), crit
     assert crit["scope3_coverage"]["scope3_share_pct"] == pytest.approx(21.3675)
     assert "R7" in crit["near_term_timeframe"]["clause"]
@@ -288,6 +289,42 @@ def test_the_submission_year_reaches_the_checklist(app_db):
     assert late["status"] == "short" and "C13" in late["explanation"], late
 
 
+def test_a_target_four_years_from_submission_fails_c13(app_db):
+    """With a submission year, fewer than 5 years to the target year fails C13. The target
+    year is 2031, so R7 (a 2030 target year) does not exempt it: 6 years x 4.2% = 25.2%."""
+    hdr, run = _org(app_db, "FourYears", LIGHT)
+    tid = _target(app_db, hdr, run, target_year=2031, pct=0.252)
+    _, crit = _assess(app_db, hdr, tid, submission_year=2027)        # 2031 - 2027 = 4
+    assert crit["near_term_timeframe"]["met"] is False, crit["near_term_timeframe"]
+    assert crit["near_term_timeframe"]["years_from_submission"] == 4
+    _, crit5 = _assess(app_db, hdr, tid, submission_year=2026)       # 2031 - 2026 = 5
+    assert crit5["near_term_timeframe"]["met"] is True, crit5["near_term_timeframe"]
+    _, unknown = _assess(app_db, hdr, tid)                           # 6 years from base
+    assert unknown["near_term_timeframe"]["met"] is None
+    # R7 exempts a 2030 target year from the window: 2027 -> 2030 is met.
+    r7 = _target(app_db, hdr, run, target_year=2030, pct=0.21)
+    _, crit_r7 = _assess(app_db, hdr, r7, submission_year=2027)
+    assert crit_r7["near_term_timeframe"]["met"] is True, crit_r7["near_term_timeframe"]
+
+
+@pytest.mark.parametrize("path", ["/reports/sbti", "/export/sbti", "/compliance/sbti"])
+def test_a_submission_year_outside_the_targets_years_is_refused(app_db, path):
+    """A target is submitted once its base-year inventory exists and before its target
+    year. Outside that window C13 counted from a date that cannot be one: 3000 for a 2035
+    target read as -965 years and failed, and 2031 for a 2030 target passed through R7."""
+    hdr, run = _org(app_db, "Submission" + path.replace("/", "_"), LIGHT)
+    y35 = _target(app_db, hdr, run, target_year=2035, pct=0.42)
+    y30 = _target(app_db, hdr, run, target_year=2030, pct=0.21)
+    c = app_db[0]
+    for tid, sub in ((y35, 2024), (y35, 2035), (y35, 3000), (y30, 2031), (y30, 2030)):
+        r = c.get(path, headers=hdr, params={"target_id": tid, "submission_year": sub})
+        assert r.status_code == 400, (sub, r.status_code, r.text[:300])
+        assert "submission_year" in r.json()["detail"], r.text
+    for tid, sub in ((y35, 2025), (y35, 2034), (y30, 2029)):
+        r = c.get(path, headers=hdr, params={"target_id": tid, "submission_year": sub})
+        assert r.status_code == 200, (sub, r.text[:300])
+
+
 def test_a_guessed_base_run_split_leaves_c4_open(db):
     """The scope split defines both halves of C4's share. On a run whose every category
     missed SCOPE_RULES, the whole inventory sits in Scope 3 by assumption: the share would
@@ -311,4 +348,26 @@ def test_a_guessed_base_run_split_leaves_c4_open(db):
     aa2, declared = c4(declared_scope_run, "Declared")
     assert declared["met"] is True, declared
     assert aa2["meets_minimum"] is True, aa2
+
+
+def test_a_label_shortfall_is_its_own_result_not_c18(app_db):
+    """NT C18 holds Scope 3 to well-below 2°C: 30% over 10 years is 3.0%/yr, over its 2.5%
+    floor. Labelled 1.5C, the same target is under that label's 4.2%/yr. The shortfall is
+    against the target's own claim and is reported as its own result; C18 is met."""
+    hdr, run = _org(app_db, "S3Label", LIGHT)
+    tid = _target(app_db, hdr, run, target_year=2035, pct=0.30, coverage="3", ambition="1.5C")
+    aa, crit = _assess(app_db, hdr, tid, submission_year=2026)      # 2035 - 2026 = 9 years
+    assert crit["ambition"]["met"] is True, crit["ambition"]          # C18: 3.0 >= 2.5
+    assert crit["ambition"]["minimum_annual_rate"] == pytest.approx(0.025)
+    assert crit["declared_ambition"]["met"] is False, crit["declared_ambition"]
+    assert crit["declared_ambition"]["label_floor"] == pytest.approx(0.042)
+    assert aa["meets_minimum"] is False and aa["criteria_failed"] == ["declared_ambition"], aa
+    assert "C18" not in aa["criterion"], aa["criterion"]
+    # The rate the verdict asks for is the label's, so 3.0%/yr under it reconciles.
+    assert aa["minimum_annual_rate"] == pytest.approx(0.042), aa
+    # Control: labelled WB2C, the target claims only what C18 asks.
+    wb = _target(app_db, hdr, run, target_year=2035, pct=0.30, coverage="3", ambition="WB2C")
+    aa2, crit2 = _assess(app_db, hdr, wb, submission_year=2026)
+    assert crit2["declared_ambition"]["met"] is True and aa2["meets_minimum"] is True, aa2
+    assert aa2["minimum_annual_rate"] == pytest.approx(0.025), aa2
 

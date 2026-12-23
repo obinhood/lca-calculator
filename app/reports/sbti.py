@@ -23,7 +23,9 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
     """Pathway, minimum-ambition check, and trajectory vs actuals for one target.
 
     `submission_year` is the year the target was or will be submitted for validation:
-    the near-term timeframe criterion (C13) counts from it, and it is not stored.
+    the near-term timeframe criterion (C13) counts from it, and it is not stored. A year
+    before the base year or not before the target year raises ValueError (a 400 at
+    every route that serves this report).
 
     Both years in play are ASSERTIONS about when a run's emissions occurred —
     `target.base_year` about the base run, `current_year` about the current run — and both

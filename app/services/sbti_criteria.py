@@ -19,6 +19,10 @@ Criteria V5.3.1, "NT", and SBTi Corporate Net-Zero Standard Criteria V1.3.1, "NZ
                          NT C18, NZ C22: near-term Scope 3 at a minimum of well-below
                          2°C. NT C20 fn 23, NZ C26: in a combined target each scope's
                          portion meets its own minimum.
+  declared_ambition      Not an SBTi clause: a near-term target is also held to the floor
+                         of the ambition it DECLARES (1.5C or WB2C). A Scope 3 target
+                         labelled 1.5C at 3%/yr meets C18 and falls short of its own
+                         label, and the two are reported apart so neither is misnamed.
   scope3_coverage        NT C4, NZ C4: relevant Scope 3 at 40% or more of Scope 1+2+3
                          must be in near-term targets, and NZ C4 puts all relevant Scope 3
                          in long-term targets. NT fn 27: boundary coverage is met
@@ -62,6 +66,27 @@ _TOL = 1e-9
 _B5_PREFIX = "Scope 3 lines carry no GHGP category"
 
 
+def check_submission_year(submission_year: Optional[int], base_year: Optional[int],
+                          target_year: Optional[int]) -> None:
+    """Raise ValueError unless base_year <= submission_year < target_year.
+
+    C13 counts the near-term window from submission. A target is submitted once its
+    base-year inventory exists, and before the year it is due, so a year outside that range
+    is not a submission date. Counted anyway, 3000 for a 2035 target read as -965 years
+    and failed C13, and 2031 for a 2030 target passed through R7 with the target year
+    already gone. The remedy is a corrected input, so it is refused rather than judged."""
+    if submission_year is None:
+        return
+    if base_year is not None and submission_year < base_year:
+        raise ValueError(
+            f"submission_year {submission_year} is before the target's base year "
+            f"{base_year}: a target is submitted once its base-year inventory exists")
+    if target_year is not None and submission_year >= target_year:
+        raise ValueError(
+            f"submission_year {submission_year} is not before the target year "
+            f"{target_year}: a target is submitted for validation before the year it is "
+            f"due, so none of it would lie ahead of the submission")
+
 
 def _c(cid: str, name: str, clause: str, met: Optional[bool], reason: str, **extra) -> dict:
     return {"id": cid, "name": name, "clause": clause, "determinable": met is not None,
@@ -88,12 +113,8 @@ def _near_term_timeframe(base_year: int, target_year: int,
         return _c(cid, name, clause, True, "a 2030 target year is exempt from the 5-10 "
                   "year window (R7)", **extra)
     if submission_year is not None:
-        if submission_year < base_year:
-            return _c(cid, name, clause, None,
-                      f"submission_year {submission_year} is before the base year "
-                      f"{base_year}, and a target is submitted after its base-year "
-                      f"inventory exists, so the timeframe cannot be counted from it",
-                      **extra)
+        # In range: check_submission_year refused a year before the base year or not
+        # before the target year, so `years` is at least 1.
         years = target_year - submission_year
         if years < NEAR_TERM_MIN_YEARS:
             return _c(cid, name, clause, False,
@@ -136,22 +157,18 @@ def _long_term_target_year(target_year: int) -> dict:
               f"sets an earlier year, which is not assessed here")
 
 
-def _near_term_ambition(rate: Optional[float], ambition: Optional[str],
-                        scopes: Optional[set]) -> dict:
+def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
+    """The SBTi minimum for each scope covered. The target's own label is not read here:
+    it is judged by `_declared_ambition`, which is not an SBTi clause."""
     cid, name = "ambition", "Ambition at the minimum for each scope covered"
-    label_floor = SBTI_MIN_ANNUAL_RATE.get(ambition or "")
     s12 = None if scopes is None else bool(scopes & {"1", "2"})
     s3 = None if scopes is None else "3" in scopes
     refs = (["C15", "C16"] if s12 is not False else []) + (["C18"] if s3 is not False else [])
     if s12 is not False and s3 is not False:
         refs.append("C20 (fn 23)")
     clause = f"{NT} {', '.join(refs) or 'C15, C18'}"
-    floors = [f for f, on in ((SBTI_MIN_ANNUAL_RATE["1.5C"], s12),
-                              (SBTI_MIN_ANNUAL_RATE["WB2C"], s3)) if on]
-    if label_floor is not None:
-        floors.append(label_floor)
-    extra = {"implied_annual_linear_rate": None if rate is None else round(rate, 4),
-             "label_floor": label_floor}
+    hi, lo = SBTI_MIN_ANNUAL_RATE["1.5C"], SBTI_MIN_ANNUAL_RATE["WB2C"]
+    extra = {"implied_annual_linear_rate": None if rate is None else round(rate, 4)}
     if rate is None:
         return _c(cid, name, clause, None, "the target year is not after the base year, "
                   "so there is no annual rate to judge", minimum_annual_rate=None, **extra)
@@ -161,8 +178,6 @@ def _near_term_ambition(rate: Optional[float], ambition: Optional[str],
     if scopes is None:
         # Which floor binds depends on scopes nobody stated: a rate at or above the
         # strictest passes any of them, one under the loosest fails all of them.
-        hi = max([SBTI_MIN_ANNUAL_RATE["1.5C"]] + floors)
-        lo = max([SBTI_MIN_ANNUAL_RATE["WB2C"]] + floors)
         if rate + _TOL >= hi:
             return _c(cid, name, clause, True, f"{rate:.2%}/yr clears the strictest "
                       f"floor, {hi:.1%}/yr", minimum_annual_rate=hi, **extra)
@@ -174,7 +189,7 @@ def _near_term_ambition(rate: Optional[float], ambition: Optional[str],
                   f"({lo:.1%}/yr) and the Scope 1 and 2 floor ({hi:.1%}/yr), and the "
                   f"target's scope coverage was not given", minimum_annual_rate=None,
                   **extra)
-    floor = max(floors)
+    floor = hi if s12 else lo
     why = []
     if s12:
         why.append("Scope 1 and 2 at 1.5°C (C15/C16): 4.2%/yr")
@@ -184,15 +199,35 @@ def _near_term_ambition(rate: Optional[float], ambition: Optional[str],
         why.append("a combined target's percentage applies to each scope it combines, "
                    "and each portion must meet its own minimum (C20 fn 23), so the "
                    "Scope 1 and 2 floor binds")
-    if label_floor is not None and label_floor > max(f for f, on in (
-            (SBTI_MIN_ANNUAL_RATE["1.5C"], s12), (SBTI_MIN_ANNUAL_RATE["WB2C"], s3)) if on):
-        why.append(f"the target is labelled {ambition}, whose floor is "
-                   f"{label_floor:.1%}/yr")
     ok = rate + _TOL >= floor
     return _c(cid, name, clause, ok,
               f"{rate:.2%}/yr linear is {'at or above' if ok else 'below'} the "
               f"{floor:.1%}/yr floor ({'; '.join(why)})", minimum_annual_rate=floor,
               **extra)
+
+
+def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Optional[dict]:
+    """The floor of the ambition the target DECLARES, or None when it declares none the
+    platform has a floor for. A target is held to what it claims, but the claim is not an
+    SBTi clause: a Scope 3 target labelled 1.5C at 3%/yr meets C18's well-below 2°C
+    minimum and falls short of its own label. Folded into `ambition`, that shortfall was
+    reported under C18, the one clause the target meets."""
+    floor = SBTI_MIN_ANNUAL_RATE.get(ambition or "")
+    if floor is None:
+        return None
+    cid, name = "declared_ambition", f"Rate at the floor of its declared {ambition} ambition"
+    clause = ("the target's own ambition label, at this platform's floor for it; not an "
+              "SBTi clause")
+    extra = {"implied_annual_linear_rate": None if rate is None else round(rate, 4),
+             "label_floor": floor}
+    if rate is None:
+        return _c(cid, name, clause, None, "the target year is not after the base year, "
+                  "so there is no annual rate to judge", **extra)
+    ok = rate + _TOL >= floor
+    return _c(cid, name, clause, ok,
+              f"{rate:.2%}/yr linear is {'at or above' if ok else 'below'} the "
+              f"{floor:.1%}/yr floor of the {ambition} ambition the target declares. "
+              f"The SBTi minimum for each scope is the ambition criterion's", **extra)
 
 
 def _long_term_ambition(pct: float) -> dict:
@@ -294,7 +329,10 @@ def assess_criteria(target_reduction_pct: float, base_year: int, target_year: in
                     scope_coverage: Optional[str] = None,
                     submission_year: Optional[int] = None,
                     scope3_evidence: Optional[dict] = None) -> dict:
-    """Every criterion for the target's horizon, and the verdict over all of them."""
+    """Every criterion for the target's horizon, and the verdict over all of them.
+
+    Raises ValueError for a submission_year outside [base_year, target_year)."""
+    check_submission_year(submission_year, base_year, target_year)
     long_term = target_type in LONG_TERM_TYPES
     scopes = None if scope_coverage is None else scopes_from_coverage(scope_coverage)
     rate = implied_annual_rate(target_reduction_pct, base_year, target_year)
@@ -305,8 +343,10 @@ def assess_criteria(target_reduction_pct: float, base_year: int, target_year: in
     else:
         criteria = [_base_year(base_year, False),
                     _near_term_timeframe(base_year, target_year, submission_year),
-                    _near_term_ambition(rate, ambition, scopes),
+                    _near_term_ambition(rate, scopes),
+                    _declared_ambition(rate, ambition),
                     _scope3_coverage(scopes, scope3_evidence, False)]
+        criteria = [c for c in criteria if c is not None]
     failed = [c for c in criteria if c["met"] is False]
     open_ = [c for c in criteria if c["met"] is None]
     meets = False if failed else (None if open_ else True)
@@ -342,7 +382,12 @@ def assess_criteria(target_reduction_pct: float, base_year: int, target_year: in
     if long_term:
         out["minimum_reduction_pct"] = amb["minimum_reduction_pct"]
     else:
-        out["minimum_annual_rate"] = amb["minimum_annual_rate"]
+        # The rate meets_minimum asks for: the higher of the SBTi floor for the scopes
+        # covered and the floor of the declared label, so a verdict printed beside it
+        # reconciles. Each criterion carries its own floor; None when either is unknown.
+        floors = [amb["minimum_annual_rate"]] + [
+            c["label_floor"] for c in criteria if c["id"] == "declared_ambition"]
+        out["minimum_annual_rate"] = None if None in floors else max(floors)
     return out
 
 
