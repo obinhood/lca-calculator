@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from ..models import ProductFootprint
 from .pact import kg_co2e_per_declared_unit, parse_document, summarise, validate
+from .pact_import_answer import incomplete, report_pass, report_released
 
 
 def _canonical_hash(doc: dict) -> str:
@@ -54,10 +55,6 @@ def _ids_of(text) -> set:
         return set()
     return {str(v).strip().lower() for v in vals if str(v).strip()} \
         if isinstance(vals, list) else set()
-
-
-RECHECK_FAILED = ("document stored; the holder check did not complete; re-importing the "
-                  "identical document retries it")
 
 
 # Supersession never crosses a source. A PUBLISHED footprint is this tenant's own
@@ -158,34 +155,39 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
     Active has its hand-over committed by then (services/pact_holdings.py, "WHY TWO
     LOOKS"). On a database error nothing is raised — the footprint is already stored — and
     `failed` says so; the caller answers non-2xx, and an identical re-import runs this
-    again. `released` is then what the release COMMITTED, or None when it never did: an
-    empty list would say no line rested on the withdrawn footprint, which nobody looked.
+    again. Each figure is then what its step COMMITTED, or None when the step never did:
+    `deprecated` and `superseded_by` until supersession has, `released` until the release
+    has, `queued` until the notices have (0 when there is nobody to notify). An empty list
+    or a 0 would say there was nothing to do, which nobody looked to see; and a step that
+    committed before a later one failed did what it did (pact_import_answer).
     """
     from . import pact_holdings as _H
     from .pact_withdrawal import release_withdrawn_bindings
-    released = None                     # not determined until the release has committed
+    res = {"deprecated": None, "superseded_by": None, "warnings": [], "changed": False,
+           "released": None, "queued": None if notify else 0, "failed": None}
     try:
         row = db.get(ProductFootprint, row_id)
-        res = _supersede(db, organisation_id, row)
-        if res["changed"]:
+        step = _supersede(db, organisation_id, row)
+        if step["changed"]:
             db.commit()
+        res.update(step)
         found = release_withdrawn_bindings(db, organisation_id)
         if found:
             db.commit()
-        res["released"] = released = found
-        res["queued"] = _H.notify_lineage(db, organisation_id=organisation_id,
-                                          pf_id=row.pf_id, source=source) if notify else 0
-        if res["queued"]:
-            db.commit()
-        res["failed"] = None
-        return res
+        res["released"] = found
+        if notify:
+            queued = _H.notify_lineage(db, organisation_id=organisation_id,
+                                       pf_id=row.pf_id, source=source)
+            if queued:
+                db.commit()
+            res["queued"] = queued
     except SQLAlchemyError as exc:
         try:
             db.rollback()
         except SQLAlchemyError:
             pass
-        return {"deprecated": [], "superseded_by": [], "warnings": [], "changed": False,
-                "released": released, "queued": 0, "failed": type(exc).__name__}
+        res["failed"] = type(exc).__name__
+    return res
 
 
 def _merge(*lists) -> list:
@@ -194,34 +196,6 @@ def _merge(*lists) -> list:
         for x in lst:
             if x not in out:
                 out.append(x)
-    return out
-
-
-def _report_released(out: dict, released: Optional[list]) -> dict:
-    """Say what the post-commit pass unbound. A count: the activities are in the review
-    queue, under the basis that says why. None when the pass failed before its release
-    committed: unknown, said so, never 0."""
-    if released is None:
-        out["bindings_released"] = None
-        out["bindings_released_note"] = (
-            "not determined: the pass that releases activities bound to a footprint its "
-            "supplier has withdrawn did not complete. Re-importing the identical document "
-            "runs it again, and every calculation run releases them before it computes.")
-        return out
-    n = len(released)
-    out["bindings_released"] = n
-    out["bindings_released_note"] = (
-        f"{n} {'activity was' if n == 1 else 'activities were'} bound to a footprint its "
-        f"supplier has withdrawn: unbound, journalled, and waiting in GET /mappings/review "
-        f"to be bound to the current footprint's factor."
-    ) if n else None
-    return out
-
-
-def _incomplete(out: dict, failed: str) -> dict:
-    """Mark an import whose post-commit pass failed. The route answers 503."""
-    out["holder_check_completed"] = False
-    out["reason"] = f"{RECHECK_FAILED} ({failed})"
     return out
 
 
@@ -276,14 +250,10 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
             out = {"stored": False, "idempotent": True, "id": existing.id,
                    "pf_id": existing.pf_id, "errors": [],
                    "warnings": _merge(verdict["warnings"], again["warnings"]),
-                   "published_events_queued": again["queued"],
                    "reason": "already held, byte-identical content — nothing to do"}
-            if again["deprecated"]:
-                out["deprecated_superseded"] = again["deprecated"]
-            if again["superseded_by"]:
-                out["deprecated_on_arrival_by"] = again["superseded_by"]
-            _report_released(out, again["released"])
-            return _incomplete(out, again["failed"]) if again["failed"] else out
+            report_pass(out, again)
+            report_released(out, again["released"])
+            return incomplete(out, again["failed"]) if again["failed"] else out
         return {
             "stored": False, "id": existing.id, "pf_id": existing.pf_id,
             "errors": [{"field": "id", "severity": "error",
@@ -362,26 +332,13 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
     db.commit()
     again = _after_commit(db, organisation_id, out["id"], notify=notify,
                           source=event_source)
-    deprecated = _merge(first["deprecated"], again["deprecated"])
-    superseded_by = _merge(first["superseded_by"], again["superseded_by"])
-
+    report_pass(out, again, first=first, queued_with_import=published_events)
     out.update({
-        "deprecated_superseded": deprecated,
-        "deprecated_on_arrival_by": superseded_by,
-        "deprecated_on_arrival_note": (
-            f"a footprint already held ({', '.join(superseded_by)}) declares this one "
-            f"among those it replaces, so it arrived already superseded and is stored "
-            f"Deprecated. It is kept, because a filed run that used it must still be "
-            f"able to show what it used."
-        ) if superseded_by else None,
-        # A count, not names: which partners hold what is admin-only access state,
-        # and this route takes any write credential.
-        "published_events_queued": published_events + again["queued"],
         "errors": [],
         "warnings": _merge(verdict["warnings"], first["warnings"], again["warnings"]),
         "reason": None})
-    _report_released(out, again["released"])
-    return _incomplete(out, again["failed"]) if again["failed"] else out
+    report_released(out, again["released"])
+    return incomplete(out, again["failed"]) if again["failed"] else out
 
 
 def footprint_view(row: ProductFootprint, *, include_document: bool = False) -> dict:
