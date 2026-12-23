@@ -44,6 +44,7 @@ import json
 from typing import Optional
 
 from sqlalchemy import exists, func, literal, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..models import EmissionFactor, ProductFootprint
@@ -161,6 +162,23 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
     }
 
 
+def _existing_factor(db: Session, organisation_id: int,
+                     pf_id: str) -> Optional[EmissionFactor]:
+    """The tenant's factor for this footprint, if it has one. Scoped to the importing
+    tenant: two buyers of the same supplier legitimately hold the same pf_id, and an
+    unscoped check would hand the second one the first one's private row instead of
+    minting their own."""
+    return db.query(EmissionFactor).filter(
+        EmissionFactor.source == PACT_FACTOR_SOURCE,
+        EmissionFactor.version == pf_id,
+        EmissionFactor.organisation_id == organisation_id).first()
+
+
+def _already(existing: EmissionFactor, pf_id: str) -> dict:
+    return {"materialised": False, "idempotent": True, "factor_id": existing.id,
+            "pf_id": pf_id, "reason": "a factor already exists for this footprint id"}
+
+
 def materialise(db: Session, row: ProductFootprint, *,
                 category: Optional[str] = None,
                 subcategory: Optional[str] = None) -> dict:
@@ -168,7 +186,10 @@ def materialise(db: Session, row: ProductFootprint, *,
 
     Idempotent by (source, version): the PACT id is the factor's version, so
     materialising twice returns the same factor rather than minting a duplicate
-    that would split a portfolio across two identical rows.
+    that would split a portfolio across two identical rows. The look below is not
+    what guarantees it: two calls can both look before either inserts. The unique
+    index `uq_factor_pact_footprint` refuses the second INSERT, and the call that
+    lost is answered as any second call is, `idempotent`, with the winner's id.
     """
     verdict = materialisation_verdict(db, row)
     if not verdict["can_materialise"]:
@@ -176,17 +197,10 @@ def materialise(db: Session, row: ProductFootprint, *,
                 "reason": "; ".join(verdict["problems"])}
 
     p = verdict["factor_preview"]
-    # Scoped to the importing tenant: two buyers of the same supplier legitimately
-    # hold the same pf_id, and an unscoped check would hand the second one the
-    # first one's private row instead of minting their own.
-    existing = db.query(EmissionFactor).filter(
-        EmissionFactor.source == PACT_FACTOR_SOURCE,
-        EmissionFactor.version == row.pf_id,
-        EmissionFactor.organisation_id == row.organisation_id).first()
+    organisation_id, pf_id = row.organisation_id, row.pf_id
+    existing = _existing_factor(db, organisation_id, pf_id)
     if existing is not None:
-        return {"materialised": False, "idempotent": True, "factor_id": existing.id,
-                "pf_id": row.pf_id,
-                "reason": "a factor already exists for this footprint id"}
+        return _already(existing, pf_id)
 
     factor = EmissionFactor(
         # A supplier's PCF is commercially confidential and usually under NDA. It is
@@ -202,7 +216,16 @@ def materialise(db: Session, row: ProductFootprint, *,
         unit=p["unit"], gwp_set=p["gwp_set"], value=p["value"],
         method_type="supplier_specific", lca_boundary=PACT_LCA_BOUNDARY)
     db.add(factor)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Another call inserted this footprint's factor after our look. Only that makes
+        # this a lost race; any other refusal is raised as it is.
+        db.rollback()
+        existing = _existing_factor(db, organisation_id, pf_id)
+        if existing is None:
+            raise
+        return _already(existing, pf_id)
     db.refresh(factor)
 
     return {
