@@ -135,9 +135,10 @@ def test_every_registered_framework_exports(client):
 
     Each is sent what its report route REQUIRES: the export reads its inputs with the
     route's own declaration, so a year CBAM's route cannot be asked without is no longer
-    invented by the export (a 422 then, as on the route). Assessment 1 does not exist
-    here: LCA answers 404 for it as its route does; EPD, RICS and PEF report it inside a
-    200, as theirs do."""
+    invented by the export (a 422 then, as on the route). Assessment 1 and target 1 do
+    not exist here, so each report about one object answers 404 for it, as its route
+    does (tests/test_report_answers.py); they are filed over real objects in
+    tests/test_exports_agree_with_reports.py."""
     c, h = client
     for key in sorted(BUILDERS):
         for fmt in ("csv", "pdf"):
@@ -151,5 +152,5 @@ def test_every_registered_framework_exports(client):
             if key == "eu_taxonomy":
                 params["reporting_year"] = "2025"
             r = c.get(f"/export/{key}", headers=h, params=params)
-            want = (404,) if key == "lca" else (200,)
+            want = (404,) if key in ("lca", "epd", "rics", "pef", "sbti") else (200,)
             assert r.status_code in want, f"{key}/{fmt} -> {r.status_code} {r.text[:120]}"
