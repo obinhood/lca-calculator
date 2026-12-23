@@ -23,6 +23,8 @@ read as it took the next write to ask again, those resets read as facts:
   the card sends for them.
 * The sector card's Check again threw away the lists read from the same server, and a
   failed read of the vocabulary hid the jurisdiction and listing controls unsaid.
+* Footprint kept a failed read of its runs or periods as the page's one error, unnamed,
+  after every read had answered.
 
 Each fact is now null until its own read answers, every page gives unknown wording of its
 own, a failed read is asked again when a page opens, and a run's period is named from what
@@ -238,6 +240,34 @@ def test_a_new_read_of_the_inventory_is_not_shown_the_last_ones_failure():
               if "api.summary(" in e]
     assert len(effect) == 1, effect
     assert "setSummaryError(null); api.summary(settings, runId)" in effect[0], effect[0]
+
+
+def test_footprint_names_the_read_that_failed_and_drops_it_when_it_asks_again():
+    """Footprint put a failed read of the runs or of the reporting periods in the page's
+    one `error`, which only an action clears: "service unavailable", with nothing to say
+    what had not been read, stood over the page after every read had answered (reproduced:
+    three 503s, three held re-reads, three answers). Each read has a failure of its own,
+    named, cleared when it is asked again, the periods' also when a newer read answers."""
+    src = source("components/Dashboard.tsx")
+    effect = [flat(e) for e in calls(src, "useEffect") if "api.runs(" in e]
+    assert len(effect) == 1, effect
+    runs = effect[0].find("setRunsError(null); api.runs(settings)")
+    periods = effect[0].find("setPeriodsError(null); const ask = ++periodsAsk.current; "
+                             "api.reportingPeriods(settings)")
+    assert -1 < runs and -1 < periods, effect[0]
+    assert calls(effect[0][runs:], ".catch")[0] == (
+        "((e) => { if (live) setRunsError(e.message); })"), effect[0]
+    assert calls(effect[0][periods:], ".catch")[0] == (
+        "((e) => { if (live && ask === periodsAsk.current) setPeriodsError(e.message); })")
+    assert "setError(" not in effect[0], effect[0]
+    assert ("takePeriods(ask, (await api.reportingPeriods(settings)).items); if (ask === "
+            "periodsAsk.current) setPeriodsError(null);") in flat(definition(src, "createPeriod"))
+    page = flat(src)
+    for shown in ("{runsError && <p className=\"bad\">Could not read this workspace's runs: "
+                  "{runsError}</p>}",
+                  "{periodsError && ( <p className=\"bad\">Could not read this workspace's "
+                  "reporting periods: {periodsError}</p> )}"):
+        assert shown in page, shown
 
 
 def test_the_audit_trail_says_a_read_failed_only_of_the_read_that_did():

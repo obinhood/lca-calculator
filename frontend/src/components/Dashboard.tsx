@@ -39,6 +39,11 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
   const [busy, setBusy] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Each read's failure, named and its own: kept in `error`, which only an action clears,
+  // a failed read of the runs or periods stood as "service unavailable" after every read
+  // had answered.
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [periodsError, setPeriodsError] = useState<string | null>(null);
   // Why the latest run is on screen when another was picked: the pick was refused (404).
   // Not kept in `error`, which nothing clears on a later load: this describes what is
   // shown, so picking a run ends it, and it is never shown beside a picked run.
@@ -81,8 +86,9 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
   // Without the guard, choosing #4 then #5 showed #4's late summary under #5's selector.
   useEffect(() => {
     let live = true;
+    setRunsError(null);
     api.runs(settings).then((r) => { if (live) setRuns(r.runs); })
-      .catch((e) => { if (live) setError(e.message); });
+      .catch((e) => { if (live) setRunsError(e.message); });
     // A read that has not answered has not failed: the last read's failure is not its own.
     setSummaryError(null);
     api.summary(settings, runId).then((s) => { if (live) { setSummary(s); setSummaryError(null); } })
@@ -99,10 +105,11 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
         // Not the inventory shown before (another run's, or an older read's).
         setSummary(null); setSummaryError(e.message);
       });
+    setPeriodsError(null);
     const ask = ++periodsAsk.current;
     api.reportingPeriods(settings)
       .then((r) => { if (live) takePeriods(ask, r.items); })
-      .catch((e) => { if (live && ask === periodsAsk.current) setError(e.message); });
+      .catch((e) => { if (live && ask === periodsAsk.current) setPeriodsError(e.message); });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, runId, version]);
 
@@ -138,6 +145,8 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
       const p = await api.createReportingPeriod(settings, label.trim(), start, end);
       const ask = ++periodsAsk.current;
       takePeriods(ask, (await api.reportingPeriods(settings)).items);
+      // The newest read of the periods answered: an older one's failure is not theirs.
+      if (ask === periodsAsk.current) setPeriodsError(null);
       // Select what was just created, unless the user chose another period meanwhile.
       if (moves === choiceMoves.current) setPeriodChoice(String(p.id));
       setNewPeriod(null);
@@ -237,6 +246,10 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
           </p>
         )}
         {fallback && runId === undefined && <p className="warn">⚠ {fallback}</p>}
+        {runsError && <p className="bad">Could not read this workspace's runs: {runsError}</p>}
+        {periodsError && (
+          <p className="bad">Could not read this workspace's reporting periods: {periodsError}</p>
+        )}
         {error && <p className="bad">{error}</p>}
       </div>
 
