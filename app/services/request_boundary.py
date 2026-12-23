@@ -14,10 +14,12 @@ route, before:
   id past the column as the id that exists nowhere it is (RESOLVED_AS_MISSING).
 - TEXT THE DATABASE CANNOT STORE. A lone surrogate (JSON's '\\ud800') answered 500 from the
   routes that store or print it, and NUL failed PostgreSQL's statement. Refused wherever
-  it arrives, in a query parameter's name or value, a path parameter, or anywhere in a
-  JSON body, key or value: a 422 naming each place, through
-  `crosswalk_chain.unstorable_problem`. The crosswalk routes refuse it themselves, naming
-  the hop or row that holds it (CHECKED_BY_THE_ROUTE).
+  it arrives, in a query parameter's name or value, a path parameter, anywhere in a JSON
+  body, key or value, or a form's field or a file's name: a 422 naming each place,
+  through `crosswalk_chain.unstorable_problem`. Where a route refuses it itself, in words
+  that say what the input may hold, it is left to (CHECKED_BY_THE_ROUTE), and so is NUL
+  where the route's rule for the field refuses every control character
+  (NUL_CHECKED_BY_THE_ROUTE).
 - MALFORMED JSON BEFORE THE CREDENTIAL. FastAPI decodes a body it parses itself before any
   dependency runs, so a caller with no key got 422 where the credential decides 401 or 403,
   and an upload's multipart body without its boundary 400. The body is read ahead of
@@ -39,7 +41,8 @@ bearer token, an engagement's reader, registration's token) would have told a ca
 does not admit about its input instead: answered at a0c23bb with the 401, and at the
 boundary's first form with 400 or 422. Its check is run before anything else here
 (`credential_first`), so that caller gets the 401 whatever else the request holds. The
-PACT host decodes its own body (CloudEvents, its own media type): its body is left to it.
+PACT host decodes its own body (CloudEvents, its own media type), which is checked like
+any other once its token is.
 """
 import copy
 import email.message
@@ -72,16 +75,33 @@ RESOLVED_AS_MISSING = frozenset({("POST", "/calculate/run", "reporting_period_id
                                  ("POST", "/removals", "entity_id"),
                                  ("POST", "/removals", "reverses_record_id")})
 
-# (method, path, where) whose route refuses text the database cannot store itself, through
-# the same rule, naming the hop or the row that holds it (bad_hops, bad_rows): the crosswalk
-# routes (tests/test_crosswalk_input_boundaries.py pins each answer).
+# (method, path, loc) at which the route refuses text the database cannot store itself, in
+# its own words: every place within `loc` is left to it. The crosswalk routes, through the
+# same rule, naming the hop or the row that holds it (bad_hops, bad_rows;
+# tests/test_crosswalk_input_boundaries.py pins each answer); a PACT recipient's URLs, which
+# must be printable ASCII (outbound_http.check_url_shape); and the token endpoint's form,
+# the credential itself, whose client id the database cannot store names no client
+# (pact_host.issue_token): the 401 any unknown one gets.
 CHECKED_BY_THE_ROUTE = frozenset({
-    ("POST", "/crosswalks", "query"), ("GET", "/crosswalks/resolve", "query"),
-    ("POST", "/crosswalks/own", "body"),
-    ("POST", "/crosswalks/own/{crosswalk_id}/retire", "body"),
-    ("POST", "/crosswalks/own/{crosswalk_id}/mappings", "body"),
-    ("POST", "/crosswalks/{crosswalk_id}/mappings", "body"),
-    ("POST", "/crosswalks/chain", "body"), ("POST", "/activities/crosswalk_chain", "body")})
+    ("POST", "/crosswalks", ("query",)), ("GET", "/crosswalks/resolve", ("query",)),
+    ("POST", "/crosswalks/own", ("body",)),
+    ("POST", "/crosswalks/own/{crosswalk_id}/retire", ("body",)),
+    ("POST", "/crosswalks/own/{crosswalk_id}/mappings", ("body",)),
+    ("POST", "/crosswalks/{crosswalk_id}/mappings", ("body",)),
+    ("POST", "/crosswalks/chain", ("body",)), ("POST", "/activities/crosswalk_chain", ("body",)),
+    ("PUT", "/pact/clients/{client_id}/recipient", ("body", "events_url")),
+    ("PUT", "/pact/clients/{client_id}/recipient", ("body", "token_url")),
+    ("POST", "/auth/token", ("body",))})
+
+# (method, path, loc) at which the route refuses NUL itself, as one of the control
+# characters its rule for the field refuses, in words that say what the field may hold
+# (hourly_load_store.point_refusal, hourly_meter_corrections.valid_reason). Those rules let a
+# lone surrogate through, so the boundary still refuses that there.
+NUL_CHECKED_BY_THE_ROUTE = frozenset({
+    ("POST", "/hourly/meters", ("query", "metering_point")),
+    ("POST", "/hourly/meters/{meter_id}/correct", ("body", "metering_point")),
+    ("POST", "/hourly/meters/{meter_id}/correct", ("body", "reason")),
+    ("POST", "/hourly/meters/{meter_id}/withdraw", ("body", "reason"))})
 
 JSON_ONLY = "the body must be JSON, sent as Content-Type: application/json"
 MAX_PLACES = 20                       # places one refusal names
@@ -165,20 +185,48 @@ def _refuse_places(places: list) -> None:
         for loc, text, is_key in places])
 
 
-def _url_places(request: Request, query_checked_by_route: bool) -> list:
+def _url_places(request: Request) -> list:
     """Each query parameter name or value, and each path parameter, the database cannot
     store. A URL cannot carry a lone surrogate (%ED%A0%80 decodes to U+FFFD): it is NUL."""
     out = []
-    if not query_checked_by_route:
-        for key, value in request.query_params.multi_items():
-            if unstorable(key):
-                out.append((("query", named_text(key)), key, True))
-            elif unstorable(value):
-                out.append((("query", named_text(key)), value, False))
+    for key, value in request.query_params.multi_items():
+        if unstorable(key):
+            out.append((("query", named_text(key)), key, True))
+        elif unstorable(value):
+            out.append((("query", named_text(key)), value, False))
     for key, value in request.path_params.items():
         if isinstance(value, str) and unstorable(value):
             out.append((("path", key), value, False))
-    return out[:MAX_PLACES]
+    return out
+
+
+def _form_places(request: Request) -> list:
+    """Each form field's name or text value, and each uploaded file's name, the database
+    cannot store, from the form the route parsed (Starlette's `Request._form`). A file's
+    name is stored with what is read from it (an activity's source_file)."""
+    form, out = request._form, []
+    for key, value in (form.multi_items() if form is not None else ()):
+        loc = ("body", named_text(key))
+        if unstorable(key):
+            out.append((loc, key, True))
+        elif isinstance(value, str):
+            if unstorable(value):
+                out.append((loc, value, False))
+        elif isinstance(getattr(value, "filename", None), str) and unstorable(value.filename):
+            out.append((loc + ("filename",), value.filename, False))
+    return out
+
+
+def _within(loc: tuple, prefixes) -> bool:
+    return any(loc[:len(p)] == p for p in prefixes)
+
+
+def _not_left_to_route(places: list, whole, nul_only) -> list:
+    """`places` but those the route refuses itself: each within a loc of `whole`, and
+    each within a loc of `nul_only` whose text the database refuses only for NUL."""
+    return [(loc, text, is_key) for loc, text, is_key in places
+            if not _within(loc, whole) and not (_within(loc, nul_only) and not any(
+                "\ud800" <= ch <= "\udfff" for ch in text))]
 
 
 class Answered(Exception):
@@ -350,21 +398,27 @@ def boundary_route(*, raw_body: Callable, form_body: Callable, refuses_own_body:
             return read_ahead
 
         def _boundary_check(self) -> Callable:
-            where = {w for m in self.methods for w in ("query", "body")
-                     if (m, self.path_format, w) in CHECKED_BY_THE_ROUTE}
+            def own(rules):
+                return frozenset(loc for m, p, loc in rules
+                                 if m in self.methods and p == self.path_format)
+            whole, nul_only = own(CHECKED_BY_THE_ROUTE), own(NUL_CHECKED_BY_THE_ROUTE)
+            body_left = ("body",) in whole
             calls = {d.call for d in _dependants(self.dependant)}
             raw = raw_body in calls
-            reads = self._decodes_json() or raw or form_body in calls or bool(self.body_field)
-            pact_host = self.path_format.startswith("/3/")
+            form = form_body in calls or (bool(self.body_field) and not self._decodes_json())
+            reads = self._decodes_json() or raw or form
             code = getattr(self.endpoint, "__code__", None)
             own_refusal = refuses_own_body.__name__ in getattr(code, "co_names", ())
             queries = sorted({f.alias for d in _dependants(self.dependant)
                               for f in d.query_params})
 
-            def checked(request: Request) -> None:
-                places = _url_places(request, "query" in where)
+            def refuse(places: list) -> None:
+                places = _not_left_to_route(places, whole, nul_only)[:MAX_PLACES]
                 if places:
                     _refuse_places(places)
+
+            def checked(request: Request) -> None:
+                refuse(_url_places(request))
                 if not reads:
                     if body_framed(request) and not own_refusal:
                         refuse_unread_body(request, queries)
@@ -373,12 +427,12 @@ def boundary_route(*, raw_body: Callable, form_body: Callable, refuses_own_body:
                 if refusal is not None:
                     raise refusal
                 decoded = request.scope.pop(_DECODED, _UNREAD)
-                if "body" not in where and decoded is not _UNREAD:
-                    places = unstorable_places(decoded, ("body",))
-                    if places:
-                        _refuse_places(places)
+                if not body_left and decoded is not _UNREAD:
+                    refuse(unstorable_places(decoded, ("body",)))
+                if not body_left and form:
+                    refuse(_form_places(request))
 
-            if not raw or "body" in where or pact_host:
+            if not raw or body_left:
                 return checked
 
             def checked_raw(request: Request, body: bytes = Depends(raw_body)) -> None:

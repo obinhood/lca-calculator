@@ -125,3 +125,82 @@ def test_a_client_id_the_database_cannot_store_is_an_unknown_client(env):
     ok = env.c.post("/auth/token", headers=_basic(creds["client_id"], creds["client_secret"]),
                     data=grant)
     assert ok.status_code == 200 and ok.json()["access_token"], ok.text[:300]
+
+
+def _route_rules(env, text, meter, client):
+    """(label, request) with `text` in each field whose route refuses every control
+    character itself, in words that say what the field may hold."""
+    c, h = env.c, env.owner
+    url = {"events_url": "https://p.example/3/events", "token_url": "https://p.example/auth/token",
+           "recipient_client_id": "us", "recipient_client_secret": "s"}
+    return [
+        ("POST /hourly/meters metering_point", lambda: c.post(
+            "/hourly/meters", headers=h, params={"metering_point": f"a{text}b"})),
+        ("correct metering_point", lambda: c.post(f"/hourly/meters/{meter}/correct", headers=h,
+                                                  json={"reason": "r", "metering_point": f"a{text}b"})),
+        ("correct reason", lambda: c.post(f"/hourly/meters/{meter}/correct", headers=h,
+                                          json={"reason": f"a{text}b", "label": "y"})),
+        ("withdraw reason", lambda: c.post(f"/hourly/meters/{meter}/withdraw", headers=h,
+                                           json={"reason": f"a{text}b"})),
+        ("events_url", lambda: c.put(f"/pact/clients/{client}/recipient", headers=h, json={
+            **url, "events_url": f"https://a{text}b.example/3/events"})),
+        ("token_url", lambda: c.put(f"/pact/clients/{client}/recipient", headers=h, json={
+            **url, "token_url": f"https://a{text}b.example/auth/token"})),
+    ]
+
+
+def test_a_field_whose_route_refuses_control_characters_keeps_its_own_answer_for_nul(env):
+    """Measured at c9f4f5c: the boundary answered NUL in these fields with its own 422,
+    where each route had answered with its own 400 saying what the field may hold (a
+    metering point or a reason with no control characters, a URL in printable ASCII), and
+    still does for U+0001. NUL is one of those control characters: the route's answer,
+    word for word, on both backends, so no statement is reached with it."""
+    meter = env.c.post("/hourly/meters", headers=env.owner,
+                       params={"metering_point": "M-1"}).json()["id"]
+    client = env.c.post("/pact/clients", headers=env.owner,
+                        json={"partner_name": "P"}).json()["client_id"]
+    soh = [(label, ask()) for label, ask in _route_rules(env, "\x01", meter, client)]
+    nul = [(label, ask()) for label, ask in _route_rules(env, "\x00", meter, client)]
+    assert [(label, r.status_code) for label, r in soh] == [(label, 400) for label, _ in soh]
+    differ = [f"{label}: {r.status_code} {r.text[:150]}" for (label, r), (_, ref) in zip(nul, soh)
+              if (r.status_code, r.json()) != (ref.status_code, ref.json())]
+    assert differ == [], "\n".join(differ)
+
+
+@pytest.mark.parametrize("field,body", [
+    ("metering_point", {"reason": "r", "metering_point": "a\ud800b"}),
+    ("reason", {"reason": "a\ud800b", "label": "y"}),
+])
+def test_a_surrogate_where_the_route_refuses_only_control_characters_is_still_refused(
+        env, field, body):
+    """Measured before on SQLite: a lone surrogate passed the correction's rule, which
+    refuses control characters only, and answered 500. The boundary still refuses it."""
+    meter = env.c.post("/hourly/meters", headers=env.owner,
+                       params={"metering_point": "M-1"}).json()["id"]
+    r = env.c.post(f"/hourly/meters/{meter}/correct", content=json.dumps(body).encode("ascii"),
+                   headers={**env.owner, "Content-Type": "application/json"})
+    status, message, fields = refusal(r)
+    assert (status, fields) == (422, [field]) and "U+D800" in message, r.text[:300]
+
+
+def test_nul_in_a_pact_event_is_refused_with_the_hosts_400(env, monkeypatch):
+    """Measured before, on PostgreSQL: POST /3/events with NUL in the event's id answered
+    500 'A string literal cannot contain NUL (0x00) characters'."""
+    from tests.request_boundary_util import pact_partner, request_created
+    bearer, product = pact_partner(env, monkeypatch)
+    h = {**bearer, "Content-Type": "application/cloudevents+json"}
+    r = env.c.post("/3/events", headers=h, content=json.dumps(request_created("a\x00b", product)))
+    status, message, _ = refusal(r)
+    assert status == 400 and message.startswith("id: ") and STORE in message, r.text[:300]
+    ok = env.c.post("/3/events", headers=h, content=json.dumps(request_created("Run/1", product)))
+    assert ok.status_code == 200, ok.text[:300]
+
+
+def test_nul_in_an_uploads_file_name_is_refused_before_it_is_stored(env):
+    """Measured before, on PostgreSQL: 500 ValueError, the name stored as source_file."""
+    from tests.test_request_boundary_inputs import _upload
+    r = _upload(env, "/activities/upload_csv", b"a\x00b.csv")
+    status, message, fields = refusal(r)
+    assert (status, fields) == (422, ["file.filename"]) and STORE in message, r.text[:300]
+    ok = _upload(env, "/activities/upload_csv", b"ok.csv")
+    assert ok.status_code == 200 and ok.json()["records_ingested"] == 7, ok.text[:300]

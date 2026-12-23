@@ -17,6 +17,7 @@ in a URL (%ED%A0%80 decodes to U+FFFD), so in the path and the query string it i
 PostgreSQL's half of each rule is in tests/test_request_boundary_postgres.py.
 """
 import json
+import pathlib
 from typing import Annotated, Optional
 
 import pytest
@@ -27,11 +28,12 @@ from app import main as main_mod
 from app.database import Base, _make_engine
 from app.services.report_inputs import DbInt
 from tests.request_boundary_util import (
-    CHECKED_BY_THE_ROUTE, INT4, INT8, RESOLVED_AS_MISSING, WINDOW, api, names_input,
-    operations, refusal)
+    CHECKED_BY_THE_ROUTE, INT4, INT8, NUL_CHECKED_BY_THE_ROUTE, RESOLVED_AS_MISSING, WINDOW,
+    api, names_input, operations, pact_partner, refusal, request_created)
 from tests.write_inputs_util import temporary_write
 
 STORE = "which the database cannot store"
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -192,7 +194,8 @@ def test_nul_in_any_query_parameter_is_refused_naming_it(env):
             r = _ask(env, op, "query", name, "a\x00b")
             asked += 1
             status, message, _ = refusal(r)
-            if (op.method, op.path, "query") in CHECKED_BY_THE_ROUTE:
+            if (op.method, op.path, ("query",)) in CHECKED_BY_THE_ROUTE or (
+                    op.method, op.path, ("query", name)) in NUL_CHECKED_BY_THE_ROUTE:
                 ok = 400 <= status < 500
             else:
                 ok = names_input(r, op, name) and STORE in message and "U+0000" in message
@@ -227,13 +230,13 @@ def test_text_the_database_cannot_store_is_refused_anywhere_in_any_json_body(env
               ({"note": "a\x00b"}, "note", "U+0000"),
               ({"items": [{"x": 1}, {"note": "a\udfffb"}]}, "items.1.note", "U+DFFF"))
     for op in operations():
-        if not op.json_body or op.pact_host:
-            continue
+        if not op.json_body or op.pact_host:      # the PACT host's: a CloudEvents event,
+            continue                              # asked below with a partner's token
         for body, named, char in probes:
             r = _ask(env, op, None, None, None, body=_raw(body))
             asked += 1
             status, message, fields = refusal(r)
-            if (op.method, op.path, "body") in CHECKED_BY_THE_ROUTE:
+            if (op.method, op.path, ("body",)) in CHECKED_BY_THE_ROUTE:
                 ok = 400 <= status < 500
             else:
                 ok = status == 422 and named in fields and char in message and STORE in message
@@ -277,3 +280,59 @@ def test_a_surrogate_in_a_reports_narrative_is_refused(env):
                        content=_raw({"assurance_provider": "Assure \ud800 LLP"}))
         status, message, fields = refusal(r)
         assert (status, fields) == (422, ["assurance_provider"]), (path, r.text[:300])
+
+
+def _queued(env) -> int:
+    from app.models import PactOutboundEvent
+    with env.Session() as s:
+        return s.query(PactOutboundEvent).count()
+
+
+def test_text_the_database_cannot_store_in_a_pact_event_is_refused_and_nothing_queued(
+        env, monkeypatch):
+    """Measured before: POST /3/events answered a lone surrogate in the event's id with
+    500 UnicodeEncodeError, from pact_outbound.accept_request_created, which stores it (and
+    PostgreSQL NUL with 500). The PACT host's body was left to its handler, which never
+    asked. Refused with the host's own 400 BadRequest naming where, after its token."""
+    bearer, product = pact_partner(env, monkeypatch)
+    h = {**bearer, "Content-Type": "application/cloudevents+json"}
+    for event, named in ((request_created("a\ud800", product), "id"),
+                         (request_created("a\x00b", product), "id"),
+                         ({**request_created("Run/2", product),
+                           "data": {"productId": [product, "urn:\udfff"]}}, "data.productId.1")):
+        r = env.c.post("/3/events", headers=h, content=_raw(event))
+        status, message, _ = refusal(r)
+        assert status == 400 and r.json()["code"] == "BadRequest" and message.startswith(
+            f"{named}: ") and STORE in message, r.text[:300]
+    assert _queued(env) == 0
+    # The control: the same request with an id written is answered, and queued once.
+    ok = env.c.post("/3/events", headers=h, content=_raw(request_created("Run/1", product)))
+    assert ok.status_code == 200 and _queued(env) == 1, ok.text[:300]
+
+
+SAMPLE = (ROOT / "sample_data" / "sample_activities.csv").read_bytes()
+
+
+def _upload(env, path, filename: bytes, content: bytes = SAMPLE):
+    body = (b'--B\r\nContent-Disposition: form-data; name="file"; filename="' + filename
+            + b'"\r\nContent-Type: text/csv\r\n\r\n' + content + b"\r\n--B--\r\n")
+    return env.c.post(path, content=body, headers={
+        **env.owner, "Content-Type": "multipart/form-data; boundary=B"})
+
+
+def test_nul_in_an_uploads_file_name_is_refused_and_nothing_is_stored(env):
+    """Measured before, on PostgreSQL: 500 ValueError from POST /activities/upload_csv,
+    which stores the name as each row's source_file; the hourly and Green Button uploads
+    store it too. Refused on every backend, naming the file's name, before it is read."""
+    from app.models import ActivityRecord, HourlyLoad
+    for path in ("/activities/upload_csv", "/hourly/loads", "/hourly/loads/green_button"):
+        r = _upload(env, path, b"a\x00b.csv")
+        status, message, fields = refusal(r)
+        assert (status, fields) == (422, ["file.filename"]) and "U+0000" in message, \
+            (path, r.text[:300])
+    with env.Session() as s:
+        assert (s.query(ActivityRecord).count(), s.query(HourlyLoad).count()) == (0, 0)
+    # The control: the same upload under a name the database can store is read, every row
+    # of the sample (8 lines: a header and 7 activities).
+    ok = _upload(env, "/activities/upload_csv", b"ok.csv")
+    assert ok.status_code == 200 and ok.json()["records_ingested"] == 7, ok.text[:300]

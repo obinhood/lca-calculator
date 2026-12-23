@@ -227,7 +227,7 @@ def test_a_footprint_sent_as_another_media_type_is_refused_and_not_stored(env, c
 
 
 def test_the_pact_host_checks_its_token_before_its_media_type(env):
-    """The control for leaving the PACT host's body to it: no token is still the 401 it
-    was, whatever the media type."""
+    """The control for leaving the PACT host's media type to it: no token is still the 401
+    it was, whatever the media type."""
     r = env.c.post("/3/events", headers={"Content-Type": "text/plain"}, content=b"{}")
     assert r.status_code == 401, r.text[:200]

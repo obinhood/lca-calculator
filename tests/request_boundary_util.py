@@ -35,18 +35,32 @@ RESOLVED_AS_MISSING = {("POST", "/calculate/run", "reporting_period_id"),
                        ("POST", "/removals", "entity_id"),
                        ("POST", "/removals", "reverses_record_id")}
 
-# Inputs whose routes refuse text the database cannot store themselves, through the same
-# rule (services.crosswalk_chain.unstorable), naming the hop or row that holds it
-# (tests/test_crosswalk_input_boundaries.py and tests/test_crosswalk_input_validation.py
-# pin each answer). Everything else a route takes, the boundary refuses.
-CHECKED_BY_THE_ROUTE = {("POST", "/crosswalks", "query"),
-                        ("GET", "/crosswalks/resolve", "query"),
-                        ("POST", "/crosswalks/own", "body"),
-                        ("POST", "/crosswalks/own/{crosswalk_id}/retire", "body"),
-                        ("POST", "/crosswalks/own/{crosswalk_id}/mappings", "body"),
-                        ("POST", "/crosswalks/{crosswalk_id}/mappings", "body"),
-                        ("POST", "/crosswalks/chain", "body"),
-                        ("POST", "/activities/crosswalk_chain", "body")}
+# (method, path, loc) whose route refuses text the database cannot store itself, in its
+# own words: the crosswalk routes through the same rule (services.crosswalk_chain
+# .unstorable), naming the hop or row that holds it (tests/test_crosswalk_input_boundaries
+# .py and tests/test_crosswalk_input_validation.py pin each answer); a PACT recipient's URLs
+# as printable ASCII (outbound_http.check_url_shape); and the token endpoint's form, the
+# credential itself. Everything else a route takes, the boundary refuses.
+CHECKED_BY_THE_ROUTE = {("POST", "/crosswalks", ("query",)),
+                        ("GET", "/crosswalks/resolve", ("query",)),
+                        ("POST", "/crosswalks/own", ("body",)),
+                        ("POST", "/crosswalks/own/{crosswalk_id}/retire", ("body",)),
+                        ("POST", "/crosswalks/own/{crosswalk_id}/mappings", ("body",)),
+                        ("POST", "/crosswalks/{crosswalk_id}/mappings", ("body",)),
+                        ("POST", "/crosswalks/chain", ("body",)),
+                        ("POST", "/activities/crosswalk_chain", ("body",)),
+                        ("PUT", "/pact/clients/{client_id}/recipient", ("body", "events_url")),
+                        ("PUT", "/pact/clients/{client_id}/recipient", ("body", "token_url")),
+                        ("POST", "/auth/token", ("body",))}
+
+# (method, path, loc) whose route refuses NUL itself, as one of the control characters its
+# rule for the field refuses (hourly_load_store.point_refusal, hourly_meter_corrections
+# .valid_reason), but not a lone surrogate, which the boundary still refuses there.
+NUL_CHECKED_BY_THE_ROUTE = {("POST", "/hourly/meters", ("query", "metering_point")),
+                            ("POST", "/hourly/meters/{meter_id}/correct",
+                             ("body", "metering_point")),
+                            ("POST", "/hourly/meters/{meter_id}/correct", ("body", "reason")),
+                            ("POST", "/hourly/meters/{meter_id}/withdraw", ("body", "reason"))}
 
 # The four report GETs that refuse a body themselves, naming the POST form of the same
 # path that takes their narrative (main._refuse_get_body).
