@@ -1,0 +1,167 @@
+"""A report's narrative never travels in a URL, on any path that renders the report.
+
+`/reports/sb253` and `/reports/iso_14064_2` refuse the assurance provider, the baseline
+justification and the project name in the query string, because the production access
+log keeps a URL verbatim, refused requests included. But `/export/{key}` and
+`/compliance/{key}` render the same reports through the same builders and never asked:
+they read those keys from the URL and printed the provider into the CSV and PDF a
+preparer files. The SPA sent all three in the URL as well, so Generate failed with a 400
+after the text had reached the log, and the export then carried it out through the URL.
+
+The rule now has one source, a per-framework map of narrative keys, read by every route
+that renders a report. The GET forms refuse those keys; POST forms of /export and
+/compliance take them in a JSON body.
+"""
+import csv
+import io
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.database import Base
+import app.models  # noqa: F401  (registers tables on Base.metadata)
+from app import main as main_mod
+from app.models import ActivityRecord, EmissionFactor, Organisation
+from app.services.calc import compute_co2e
+
+HDR = {"X-API-Key": "ka"}
+PROVIDER = "Jane Roe, Acme Assurance LLP"
+JUSTIFICATION = ("Per J. Roe's memo: the pre-retrofit boiler's metered use over the same "
+                 "twelve months, adjusted for degree days.")
+PROJECT = "Roe farm boiler retrofit"
+
+
+@pytest.fixture
+def env():
+    """The real app over ONE in-memory database, with a baseline and a project run."""
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                           poolclass=StaticPool)
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+
+    def override():
+        s = Session()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    main_mod.app.dependency_overrides[main_mod.get_db] = override
+    org = Organisation(name="Alpha", api_key_hash=main_mod._hash_key("ka"))
+    db.add(org); db.commit(); db.refresh(org)
+    f = EmissionFactor(source="T", version="1", geography="GB", year=2024,
+                       category="electricity", subcategory="", unit="kWh", gwp_set="AR6",
+                       value=0.2)
+    db.add(f); db.commit(); db.refresh(f)
+    a = ActivityRecord(organisation_id=org.id, date="2025-03-01", category="electricity",
+                       subcategory="", description="", quantity=1000.0, unit="kWh",
+                       geo="GB", factor_id=f.id, mapping_status="approved")
+    db.add(a); db.commit()
+    base = compute_co2e(db, org.id)
+    a.quantity = 400.0                       # the retrofit
+    db.commit()
+    proj = compute_co2e(db, org.id)
+    ids = {"sb253": {"run_id": proj.id, "assurance_level": "limited"},
+           "iso_14064_2": {"baseline_run_id": base.id, "project_run_id": proj.id,
+                           "leakage_tco2e": 0}}
+    try:
+        yield TestClient(main_mod.app), ids
+    finally:
+        main_mod.app.dependency_overrides.clear()
+        db.close()
+
+
+def _csv_rows(text):
+    return list(csv.reader(io.StringIO(text)))
+
+
+# Every route that renders one of these reports, and every query it takes besides.
+_ROUTES = [
+    ("GET", "/reports/{key}", {}), ("POST", "/reports/{key}", {}),
+    ("GET", "/compliance/{key}", {}), ("POST", "/compliance/{key}", {}),
+    ("GET", "/export/{key}", {"format": "csv"}), ("GET", "/export/{key}", {"format": "pdf"}),
+    ("POST", "/export/{key}", {"format": "csv"}), ("POST", "/export/{key}", {"format": "pdf"}),
+]
+_NARRATIVE = [("sb253", "assurance_provider"), ("iso_14064_2", "baseline_justification"),
+              ("iso_14064_2", "project_name")]
+
+
+@pytest.mark.parametrize("key,param", _NARRATIVE)
+@pytest.mark.parametrize("method,path,extra", _ROUTES)
+def test_every_report_route_refuses_the_narrative_in_the_url(env, key, param, method,
+                                                              path, extra):
+    """One rule on every path. On main the four /reports forms refused it while GET
+    /export printed the provider into a 200 CSV and GET /compliance answered 200."""
+    client, ids = env
+    r = client.request(method, path.format(key=key), headers=HDR,
+                       params={**ids[key], **extra, param: PROVIDER})
+    assert r.status_code == 400, f"{method} {path} -> {r.status_code}"
+    assert r.json()["error"]["context"]["moved_parameters"] == [param]
+    assert "Jane Roe" not in r.text, "the refusal echoed the narrative it refused"
+
+
+def test_the_export_body_form_prints_the_provider_and_changes_nothing_else(env):
+    """The POST form is the GET's document with the narrative read from the body: the
+    one row that differs is the provider's, which the GET cannot carry."""
+    client, ids = env
+    q = {**ids["sb253"], "format": "csv"}
+    posted = client.post("/export/sb253", headers=HDR, params=q,
+                         json={"assurance_provider": PROVIDER})
+    got = client.get("/export/sb253", headers=HDR, params=q)
+    assert posted.status_code == 200 and got.status_code == 200, posted.text[:200]
+    assert posted.headers["content-type"].startswith("text/csv")
+    p_rows, g_rows = _csv_rows(posted.text), _csv_rows(got.text)
+    assert len(p_rows) == len(g_rows) > 10
+    changed = [(g, p) for g, p in zip(g_rows, p_rows) if g != p]
+    assert changed == [(["assurance", "provider", ""], ["assurance", "provider", PROVIDER])]
+
+    pdf = client.post("/export/sb253", headers=HDR, params={**ids["sb253"], "format": "pdf"},
+                      json={"assurance_provider": PROVIDER})
+    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF")
+
+
+def test_the_iso_14064_2_body_reaches_the_checklist_and_the_document(env):
+    """Measured on the checklist, which reads the payload the builder produced: the
+    baseline justification is MISSING without the body and PRESENT with it."""
+    client, ids = env
+    q = ids["iso_14064_2"]
+    body = {"baseline_justification": JUSTIFICATION, "project_name": PROJECT}
+
+    def justification_status(check):
+        row, = [r for r in check["requirements"]
+                if r["requirement"] == "Justification of the baseline as a counterfactual"]
+        return row["status"]
+
+    without = client.get("/compliance/iso_14064_2", headers=HDR, params=q)
+    posted = client.post("/compliance/iso_14064_2", headers=HDR, params=q, json=body)
+    assert without.status_code == 200 and posted.status_code == 200, posted.text[:200]
+    assert justification_status(without.json()) == "missing"
+    assert justification_status(posted.json()) == "present"
+
+    exported = client.post("/export/iso_14064_2", headers=HDR,
+                           params={**q, "format": "csv"}, json=body)
+    assert exported.status_code == 200, exported.text[:200]
+    rows = _csv_rows(exported.text)
+    assert ["project", "name", PROJECT] in rows
+    assert ["project", "baseline_justification", JUSTIFICATION] in rows
+
+
+@pytest.mark.parametrize("path", ["/export/sb253", "/compliance/sb253",
+                                  "/export/secr", "/compliance/secr"])
+def test_a_body_key_this_report_does_not_take_is_refused_not_dropped(env, path):
+    """A key the report does not take, or one belonging to another report, would
+    otherwise be accepted and filed as nothing under a 200."""
+    client, ids = env
+    q = {**ids["sb253"], "format": "csv"}
+    r = client.post(path, headers=HDR, params=q, json={"project_name": PROJECT})
+    assert r.status_code == 422, f"{path} -> {r.status_code}"
+    assert "project_name" in r.json()["detail"]
+    # The same route with no body, or an empty one, is the GET's report.
+    for kw in ({}, {"json": {}}):
+        ok = client.post(path, headers=HDR, params=q, **kw)
+        assert ok.status_code == 200, f"{path} {kw} -> {ok.status_code} {ok.text[:160]}"
+
