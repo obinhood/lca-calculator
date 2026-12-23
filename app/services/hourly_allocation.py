@@ -24,8 +24,11 @@ nothing, so spending the cleanest first would publish a lower total from the sam
 holdings, and this is the conservative direction. At equal intensity, a certificate
 issued for its hour before one apportioned over a longer window, whose production in the
 hour is assumed rather than stated. Then the lowest certificate id. The same holdings and
-load publish the same figures whatever order they were registered in, and both rules are
-stated in the payload (cfe.allocation).
+load publish the same scores and totals whatever order they were registered in, and both
+rules are stated in the payload (cfe.allocation). What the id does decide is which of two
+certificates of equal intensity and kind is drawn, and so each one's matched kWh in
+certificates.apportioned.listed: an attribution between interchangeable certificates,
+which follows registration order, and the payload says so.
 """
 from collections import defaultdict
 
@@ -43,10 +46,13 @@ NOTE = ("Within an hour a certificate is spent ONCE. When two load regions can b
         "is surplus and prices nothing, so spending the cleanest first would publish a "
         "lower total from the same holdings. At equal intensity a certificate issued for "
         "its hour is spent before one apportioned over a longer window, then the lowest "
-        "certificate id first, so the same holdings and load publish the same figures in "
-        "whatever order they were registered. Who wins moves the reported figures, so the "
-        "rule is disclosed rather than left in the code. Surplus never carries to another "
-        "hour.")
+        "certificate id first, so the same holdings and load publish the same scores and "
+        "totals in whatever order they were registered. Between certificates of equal "
+        "intensity and kind, which one is drawn, and so each one's matched_kwh in "
+        "certificates.apportioned.listed, follows the certificate id, which is "
+        "registration order: it attributes the match and moves no score or total. Who "
+        "wins moves the reported figures, so the rule is disclosed rather than left in "
+        "the code. Surplus never carries to another hour.")
 
 
 def _spend_order(item: dict) -> tuple:

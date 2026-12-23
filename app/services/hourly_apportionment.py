@@ -13,8 +13,8 @@ Only a count, certificates.excluded.apportioned_multi_hour, in a block defined a
 certificates NEVER placed in the period, while such a certificate could supply every
 matched kWh. One annual certificate against a day of load scored CFE 100% and 0 kg; the
 same day's energy issued per hour on the plant's profile scored 33.3333% and 480 kg.
-Registration now bounds how long a window may be, but certificates stored before the
-bound stay stored, an annual one among them, so nothing here assumes any length.
+Whatever bound registration sets on a window's length, certificates stored before it
+stay stored, an annual one among them, so nothing here assumes any length.
 
 WHAT IT SAYS NOW
 How many such certificates are placed in the period, and their energy in its hours; how
@@ -49,7 +49,10 @@ _NOTE = {
         "exist, so the difference is what the assumption buys. Matched kWh and both CFE "
         "scores are over the load data that exists, as cfe's are; each total is the "
         "period's, withheld whenever emissions.hourly_market_based_kg_co2e would be. "
-        "`listed`: each such certificate, longest window first."),
+        "`listed`: each such certificate, longest window first. Its matched_kwh is an "
+        "attribution: between certificates of equal intensity, the lower certificate id "
+        "is drawn first (cfe.allocation.certificate_order), so which of them a match is "
+        "put against follows registration order, while matched_kwh above does not."),
     "unavailable": _WHAT + (
         "Nothing is matched in a report that is not available (see cannot_match), so "
         "every matched figure, and the score and total with or without them, is None: "
