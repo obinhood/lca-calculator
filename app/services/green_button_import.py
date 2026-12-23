@@ -233,16 +233,17 @@ def stored_meanwhile_remedy(stored: dict, source: Optional[tuple], point: str,
     as the API accepts it with what is stored now (`stored`): the file again as it was,
     unless the import did not name its meter and the point now holds another source's
     hours, which rule 2 refuses; then naming the meter, or for another meter's hour,
-    separating the two."""
+    separating the two: by a name of its own, or, if this usage point's hours are held
+    there too, by deleting them and storing each under its own."""
     if named:
         return f"Import the file again, with metering_point='{point}', to replace it."
-    others, _ = _held_beside(stored, source, point)
+    others, own = _held_beside(stored, source, point)
     if not others:
         return "Import the file again to replace it."
     name_it = _name_it(f"metering_point='{point}'", single, "import the file again")
     return (f"The metering point now holds {_what(others[0])}, so importing the file again "
             f"as it was would be refused. If it is the same meter, {name_it} to replace it; "
-            f"{_if_different(others[0], single, 'now')}.")
+            f"{_if_different(others[0], single, 'now' if own else None)}.")
 
 
 def nothing_imported_reason(parsed: dict) -> str:

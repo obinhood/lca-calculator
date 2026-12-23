@@ -18,12 +18,16 @@ Each test follows the refusal's words and checks where they land. Reproduced on 
     told, if it is a different meter, to take a new name, or to store each under its own
     name. Rule 1 refuses its href under any other name while that meter is stored, so the
     two cannot both be stored, and the way on that is accepted is to store one of them.
+  * AN IMPORT EVERY HOUR OF WHICH A CSV STORED MEANWHILE was told on 7b84199, if it is a
+    different meter, that "the two are now stored under one name" and to delete them. It
+    stored none, and a name of its own is accepted with nothing deleted.
 """
 import io
 import sys
 
 import app.services.calc as calc
 from app.services.green_button_import import import_green_button
+from app.services.hourly_load_store import insert_new_rows, store_csv_rows
 from tests.green_button_util import URL, feed, hourly, reading, usage_point
 from tests.test_green_button_meter_register import _day
 from tests.test_hourly_load_uniqueness import (  # noqa: F401  (fixture)
@@ -119,6 +123,60 @@ def test_if_that_csv_hour_is_another_meter_each_is_stored_under_its_own_name(api
     assert _gb(api, raw).json()["accepted"] == 24
     assert _csv(api, [(H0, 7.0, "site-B")], name="other.csv")["accepted"] == 1
     assert all(_rows(api, A, h) == [(1.0, "gb.xml")] for h in DAY)
+
+
+def _a_csv_stores_every_hour_meanwhile(monkeypatch, env, point):
+    """A CSV upload of the day's 24 hours under `point`, committed after the import under
+    test found each of them absent and before it inserts them: it stores none."""
+    fired = []
+
+    def insert(db, rows):
+        if not fired:
+            fired.append(len(rows))
+            with env["Session"]() as other:
+                out = store_csv_rows(other, env["org_id"], [
+                    (i + 2, h, 7.0, "GB", point) for i, h in enumerate(DAY)], "other.csv")
+                assert out["accepted"] == 24, out
+                other.commit()
+        return insert_new_rows(db, rows)
+    monkeypatch.setattr("app.services.green_button_import.insert_new_rows", insert)
+    return fired
+
+
+def test_an_import_that_stored_no_hour_beside_the_csv_is_told_to_take_a_name_of_its_own(
+        api, monkeypatch):
+    """None of this usage point's hours is stored under the name, so if it is another
+    meter the two are not stored together, and nothing is to be deleted for it."""
+    raw = feed(_day("UPA"))
+    fired = _a_csv_stores_every_hour_meanwhile(monkeypatch, api, A)
+    r = _gb(api, raw)
+    monkeypatch.undo()
+    assert fired == [24], "the other upload did not run inside the window"
+    assert r.status_code == 422, r.text
+    (said,) = {x["reason"] for x in r.json()["error"]["context"]["rejections"]}
+    assert "stored under one name" not in said and "DELETE" not in said, said
+    assert "if it is a different meter, import with a new metering_point." in said, said
+    assert f"import the file again with metering_point='{A}' to replace it" in said, said
+    assert _gb(api, raw).status_code == 422                           # as it was
+    other = _gb(api, raw, metering_point="site-B")                    # a different meter
+    assert other.status_code == 200 and other.json()["accepted"] == 24, other.text
+    assert all(_rows(api, A, h) == [(7.0, "other.csv")] for h in DAY)  # nothing deleted
+
+
+def test_the_same_from_a_file_of_two_takes_that_usage_point_from_a_file_of_its_own(
+        api, monkeypatch):
+    two = feed(_day("UPA"), _day("UPB"))
+    _a_csv_stores_every_hour_meanwhile(monkeypatch, api, A)
+    r = _gb(api, two)
+    monkeypatch.undo()
+    assert r.status_code == 200 and r.json()["accepted"] == 24, r.text   # B
+    (said,) = {x["reason"] for x in r.json()["rejections"] if x["metering_point"] == A}
+    assert "stored under one name" not in said and "DELETE" not in said, said
+    assert ("if it is a different meter, import this usage point from a file of its own "
+            "with a new metering_point.") in said, said
+    assert _gb(api, two, metering_point="site-B").status_code == 400   # one name, two meters
+    assert _gb(api, feed(_day("UPA")), metering_point="site-B").json()["accepted"] == 24
+    assert all(_rows(api, A, h) == [(7.0, "other.csv")] for h in DAY)
 
 
 def test_an_hour_the_same_usage_point_stored_meanwhile_is_replaced_by_importing_again(
