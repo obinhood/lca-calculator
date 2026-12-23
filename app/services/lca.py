@@ -10,7 +10,7 @@ unit. Standard-specific structure:
   * EN 15804 / EN 15978 — construction by lifecycle module, grouped A/B/C/D.
 Biogenic CO2 is reported separately (ISO 14067), never in the fossil total.
 """
-from typing import Optional
+from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ from ..models import LcaAssessment, LcaItem
 from .units import convert, UnitConversionError
 from .calc import compute_activity_co2e
 from .pact_factor import withdrawn_footprint
+from .biogenic import factor_biogenic, pool_reason
 
 STANDARDS = {"iso_14067", "iso_14040_44", "iso_14083", "en_15804", "en_15978"}
 
@@ -64,14 +65,20 @@ def valid_stage(standard: str, stage: str) -> bool:
     return bool((stage or "").strip())   # free-form for product/transport
 
 
-def _biogenic(item: LcaItem) -> float:
-    f = item.factor
-    if f is None or f.kg_co2_biogenic is None:
-        return 0.0
+def _biogenic(item: LcaItem) -> Tuple[Optional[float], Optional[str]]:
+    """(kg biogenic CO2 for the item, None), or (None, why it is not determined).
+
+    The shared rule (services/biogenic): a biogenic fuel with no figure is unknown, never
+    0.0. Allocated to 0 it adds exactly 0 whatever its figure.
+    """
+    per_unit, reason = factor_biogenic(item.factor)
+    if per_unit is None:
+        return (None, reason) if reason and item.allocation_factor != 0 else (0.0, None)
     try:
-        return convert(item.quantity, item.unit, f.unit) * f.kg_co2_biogenic * item.allocation_factor
-    except UnitConversionError:
-        return 0.0
+        return convert(item.quantity, item.unit, item.factor.unit) * per_unit \
+            * item.allocation_factor, None
+    except UnitConversionError as exc:
+        return None, f"not determined: item {item.id}: {exc}"
 
 
 def compute_assessment(db: Session, assessment: LcaAssessment) -> dict:
@@ -85,6 +92,7 @@ def compute_assessment(db: Session, assessment: LcaAssessment) -> dict:
     total = 0.0            # DECLARED total: A-C for EN standards (Module D excluded)
     total_module_d = 0.0   # EN 15804 §6 / EN 15978: reported SEPARATELY, never netted in
     total_biogenic = 0.0
+    biogenic_unknown = []  # why each item's biogenic CO2 is not determined
     lines = []
     excluded = []
     for it in items:
@@ -114,7 +122,11 @@ def compute_assessment(db: Session, assessment: LcaAssessment) -> dict:
             total_module_d += co2e
         else:
             total += co2e
-        total_biogenic += _biogenic(it)
+        _bio_kg, _bio_reason = _biogenic(it)
+        if _bio_kg is None:
+            biogenic_unknown.append(_bio_reason)
+        else:
+            total_biogenic += _bio_kg
         boundary = it.factor.lca_boundary or "unspecified"
         boundary_split[boundary] = boundary_split.get(boundary, 0.0) + co2e
         lines.append({
@@ -139,7 +151,9 @@ def compute_assessment(db: Session, assessment: LcaAssessment) -> dict:
                        "functional_unit_quantity": fu_qty},
         "total_co2e_kg": round(total, 6),
         "co2e_per_functional_unit_kg": round(total / fu_qty, 6),
-        "biogenic_co2_kg_separate": round(total_biogenic, 6),
+        "biogenic_co2_kg_separate": None if biogenic_unknown else round(total_biogenic, 6),
+        **({"biogenic_co2_kg_separate_reason": pool_reason(biogenic_unknown, noun="item")}
+           if biogenic_unknown else {}),
         "by_stage_kg": {k: round(v, 6) for k, v in by_stage.items()},
         "lines": lines,
         "excluded": excluded,

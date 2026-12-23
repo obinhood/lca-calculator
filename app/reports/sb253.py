@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
+from ..services.biogenic import run_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
@@ -101,6 +102,7 @@ def sb253_report(db: Session, organisation_id: int, run_id: Optional[int] = None
         f"{s['method_split']['primary_data_share_pct']}%."
     ) + methodology_sentence(dq)
 
+    _biogenic = biogenic_pool(db, run)   # None + reason if not determined
     return {
         "framework": "California SB 253 (CCDAA)",
         "filing_ready": not blockers,
@@ -132,7 +134,8 @@ def sb253_report(db: Session, organisation_id: int, run_id: Optional[int] = None
             "scope3_phase_in_note": "Scope 3 reporting begins the year after the "
                                     "first Scope 1/2 filing; no assurance required "
                                     "for Scope 3 before the 2030 review.",
-            "biogenic_co2_separate": round((run.total_biogenic_co2e or 0.0) / 1000.0, 6),
+            "biogenic_co2_separate": _biogenic.tco2,
+            **_biogenic.reason_entry("biogenic_co2_separate_reason"),
             "total_location_based": disclosed["total_location_based"],
             "total_market_based": disclosed["total_market_based"],
             "total_location_based_excl_financed":

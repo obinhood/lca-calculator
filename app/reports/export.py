@@ -146,7 +146,7 @@ def _b_removals(db, org, a):
     run = _resolve_run(db, org, a["run_id"])
     if run is None:
         return {"framework": framework, "disclosure_ready": False, "blockers": [_NO_RUN]}
-    g = removals_completeness(db, run)
+    g = removals_completeness(db, run, statement=True)
     return {
         "framework": framework,
         "disclosure_ready": bool(g.get("assessable")) and not g.get("blockers"),
@@ -377,15 +377,10 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     # their own key and the banner never learned them, so an ESOS/ETS/CBAM/EcoVadis PDF
     # that was NOT ready printed the neutral grey "INFORMATION REPORT" instead of the red
     # DRAFT stamp — the fail-closed gate held in the JSON and was lost on the way to the
-    # artefact a human actually files. Not `endswith("_ready")`: tcfd.py and pef.py
-    # publish top-level SUB-verdicts (one criterion each), which must not drive the
-    # banner for a whole document.
-    ready = None
-    for k in ("disclosure_ready", "filing_ready", "report_ready", "declaration_ready",
-              "assessment_ready", "submission_ready", "ok"):
-        if isinstance(payload.get(k), bool):
-            ready = payload[k]
-            break
+    # artefact a human actually files. The list is compliance.READINESS_KEYS, which the
+    # required-data checklist reads too, so the banner and the checklist never disagree.
+    from .compliance import report_readiness
+    ready = report_readiness(payload)
     # A report whose verdict is not a disclosure verdict says it in its own words, and
     # every blocker and warning it gives, at any depth, is printed: a blocker anywhere
     # is a document that cannot be filed as it stands (app/services/filed_document.py).

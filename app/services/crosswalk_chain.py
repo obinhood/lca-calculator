@@ -172,11 +172,13 @@ def chain_uncertainty(db, hops: list, org_id: Optional[int] = None,
                       row_authors: bool = False, refuse_unknown_keys: bool = False) -> dict:
     """Combine a chain of hops, e.g. chart of accounts -> UNSPSC -> CPC -> ISIC.
 
-    Variances add on the log scale. An UNRESOLVABLE hop makes the whole chain
-    unquantifiable rather than contributing zero — a chain is only as citable as
-    its weakest link. A malformed hop raises MalformedChain before any query, as does
-    an unknown key with `refuse_unknown_keys` (the preview); a stored chain is read
-    without it.
+    Variances add on the log scale. An UNRESOLVABLE hop, or one too ambiguous to
+    measure, makes the whole chain unquantifiable rather than contributing zero — a
+    chain is only as quantifiable as its weakest link. An uncitable hop (no
+    authoritative table) is listed in `uncitable_hops` and adds only its own measured
+    spread, like any other hop. A malformed hop raises MalformedChain before any query,
+    as does an unknown key with `refuse_unknown_keys` (the preview); a stored chain is
+    read without it.
     """
     from .crosswalk import CROSSWALK_VERSION, hop_uncertainty
     hops = check_chain(hops, refuse_unknown_keys)
@@ -217,7 +219,9 @@ def chain_uncertainty(db, hops: list, org_id: Optional[int] = None,
         "note": "Variances add on the log scale. A hop that cannot be resolved, or that "
                 "resolves ambiguously with too few factors loaded to measure its spread, "
                 "makes the CHAIN unquantifiable rather than contributing zero — a chain "
-                "is only as citable as its weakest link.",
+                "is only as quantifiable as its weakest link. A hop with no "
+                "authoritative table is listed in uncitable_hops and adds only its own "
+                "measured spread: the error of the correspondence itself is in no band.",
         "version_pinning_note": "Every hop carries its table version. A frozen report "
                                 "must freeze its crosswalk versions exactly as it "
                                 "freezes FX rates, or a concordance revision silently "

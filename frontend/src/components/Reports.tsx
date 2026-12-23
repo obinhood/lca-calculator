@@ -230,7 +230,7 @@ function Runner({ fw, settings, runId, back }:
               ) : p.options ? (
                 <select value={vals[p.name] ?? p.def}
                         onChange={(e) => setVals({ ...vals, [p.name]: e.target.value })}>
-                  {p.options.map((o) => <option key={o} value={o}>{o}</option>)}
+                  {p.options.map((o) => <option key={o} value={o}>{o === "" ? "— not stated —" : o}</option>)}
                 </select>
               ) : (
                 <input style={{ width: p.width ?? 130 }} value={vals[p.name] ?? ""}

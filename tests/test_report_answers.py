@@ -330,8 +330,8 @@ def test_no_neutrality_is_claimed_over_an_incomplete_figure(w):  # noqa: F811
     assert made[1:] == (0, 1)
     failures = []
     for case, hdr, run_id, basis, why in (
-            ("partial", partial, run, "location", ("run is PARTIAL", "coverage is 0.0%")),
-            ("partial", partial, run, "market", ("run is PARTIAL", "coverage is 0.0%")),
+            ("partial", partial, run, "location", ("run is PARTIAL", "1 of its 1 activities")),
+            ("partial", partial, run, "market", ("run is PARTIAL", "1 of its 1 activities")),
             ("stale", stale, then, "location", ("run is STALE",))):
         query, case = {"run_id": run_id, "basis": basis}, f"{case} {basis}"
         route, export, check = _ask(w, "neutrality", query, None, hdr=hdr)
