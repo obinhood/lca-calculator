@@ -1,12 +1,14 @@
 """Two identical writes in flight at once store one thing, and the other is told so.
 
 Every handler now runs in the threadpool (tests/test_handlers_off_event_loop.py), so two
-requests overlap on ONE worker as they always could on two. The upload looked for a row
+requests overlap on ONE worker as they always could on two. Two writes looked for a row
 and then inserted one, and nothing made the pair one step. Reproduced on a live
 single-worker server after the handlers left the event loop:
 
   * POST /activities/upload_csv, one file twice: 200 and 200 and every row stored twice,
     where the route promises "The same file uploaded twice is refused (409)".
+  * POST /pact/footprints/import, one document twice: 200 and 500, an IntegrityError on
+    UNIQUE(organisation_id, pf_id), where a re-import is answered as already held.
 
 Each race is made deterministic by PARKING one request at a known point on an event the
 test holds while the other runs, so no outcome depends on how fast anything is. The
@@ -15,6 +17,7 @@ factory, so each request has its own connection and transaction, as in productio
 tests' usual StaticPool shares ONE connection between sessions: two requests in flight
 there share one transaction, and no race can be shown.
 """
+import json
 import socket
 import threading
 import time
@@ -28,8 +31,10 @@ from sqlalchemy.orm import sessionmaker
 
 import app.database as database
 import app.services.attribution as attribution
+import app.services.pact_store as pact_store
 from app import main as main_mod
 from app.database import Base, _make_engine
+from tests.test_pact import _doc
 
 CSV = (b"date,category,subcategory,description,quantity,unit,geo\n"
        b"2025-01-15,electricity,,Head office,1000,kWh,GB\n"
@@ -190,3 +195,54 @@ def test_the_same_file_waits_for_the_upload_storing_it_and_is_then_refused(serve
     assert _statuses(first, second) == [200, 409], (first, second)
     assert first.response.status_code == 200          # the one holding the lock stored it
     assert _count(server, "activities") == 2
+
+
+# --- POST /pact/footprints/import --------------------------------------------------------
+
+def _import(server, doc):
+    return httpx.post(server.base + "/pact/footprints/import", headers=server.headers,
+                      content=json.dumps(doc).encode(), timeout=120)
+
+
+def _import_while_another_stores(server, monkeypatch, parked_doc, other_doc):
+    """`parked_doc` is parked after its look for a held footprint found none (in the
+    row's construction, which calls `kg_co2e_per_declared_unit`); `other_doc` is
+    imported and stored meanwhile; then the first is released."""
+    entered, release = _park_first_call(monkeypatch, pact_store, "kg_co2e_per_declared_unit")
+    first = _InFlight(lambda: _import(server, parked_doc))
+    try:
+        assert entered.wait(30), f"the import never reached its insert: {first!r}"
+        other = _InFlight(lambda: _import(server, other_doc))
+        other.join(60)
+        assert other.response is not None and other.response.status_code == 200, other
+        assert other.response.json()["stored"] is True, other
+    finally:
+        release.set()
+        first.join(120)
+    return first, other
+
+
+def test_a_footprint_imported_while_the_same_one_is_stored_is_already_held(server,
+                                                                          monkeypatch):
+    """Released, the first insert met UNIQUE(organisation_id, pf_id) and nothing caught
+    it: a 500 for a re-import the route answers as idempotent when it arrives second."""
+    first, other = _import_while_another_stores(server, monkeypatch, _doc(), _doc())
+    assert first.response is not None and first.response.status_code == 200, first
+    body = first.response.json()
+    assert (body["stored"], body["idempotent"]) == (False, True), body
+    assert body["id"] == other.response.json()["id"]
+    assert body["reason"] == "already held, byte-identical content — nothing to do"
+    assert _count(server, "product_footprints") == 1
+
+
+def test_a_different_footprint_under_an_id_stored_meanwhile_is_a_409(server, monkeypatch):
+    """Same id, different content: the protocol violation it is when it arrives second,
+    with both hashes, and not a 500."""
+    changed = _doc(pcf={"pcfExcludingBiogenicUptake": "99.0"})
+    first, other = _import_while_another_stores(server, monkeypatch, changed, _doc())
+    assert first.response is not None and first.response.status_code == 409, first
+    body = first.response.json()
+    assert body["id"] == other.response.json()["id"]
+    assert body["held_content_hash"] != body["incoming_content_hash"]
+    assert body["reason"] == "same id, different content — a protocol violation under v3"
+    assert _count(server, "product_footprints") == 1
