@@ -128,6 +128,11 @@ export const FRAMEWORKS: Framework[] = [
     path: "/reports/cdp", params: [
       { name: "intensity_denominator", label: "Intensity denominator", def: "1.0", width: 110 },
       { name: "intensity_denominator_unit", label: "Unit", def: "unit", width: 110 },
+      // C6.10's intensity gate asks for the span the denominator covers, and the form
+      // never offered it: every CDP report generated here was blocked on that input.
+      { name: "intensity_denominator_period_days", label: "Denominator period (days)",
+        def: "365", width: 130,
+        help: "the span the denominator covers — must match the run's reporting period" },
       { name: "verification_status", label: "Verification status", def: "no_third_party_verification",
         options: ["no_third_party_verification", "third_party_limited", "third_party_reasonable"] } ] },
   { key: "sb253", label: "California SB 253", full: "Climate Corporate Data Accountability Act",
@@ -272,6 +277,10 @@ export const FRAMEWORKS: Framework[] = [
     path: "/reports/ecovadis", params: [
       { name: "baseline_run_id", label: "Baseline run ID", def: "", width: 130 },
       { name: "intensity_denominator", label: "Intensity denominator", def: "1.0", width: 110 },
+      // Likewise for EcoVadis, whose route did not even take it until the same fix.
+      { name: "intensity_denominator_period_days", label: "Denominator period (days)",
+        def: "365", width: 130,
+        help: "the span the denominator covers — must match the run's reporting period" },
       { name: "denominator_unit", label: "Unit", def: "unit", width: 100 },
       { name: "has_environmental_policy", label: "Environmental policy", def: "false",
         options: ["false", "true"] },

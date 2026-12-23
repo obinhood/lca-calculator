@@ -2995,6 +2995,7 @@ def get_scope3_inventory(run_id: Optional[int] = None,
 def get_ecovadis_readiness(run_id: Optional[int] = None,
                            baseline_run_id: Optional[int] = None,
                            intensity_denominator: Optional[float] = None,
+                           intensity_denominator_period_days: Optional[int] = None,
                            denominator_unit: str = "revenue",
                            has_environmental_policy: bool = False,
                            iso_14001_certified: bool = False,
@@ -3005,10 +3006,16 @@ def get_ecovadis_readiness(run_id: Optional[int] = None,
 
     NOT a score or medal (only EcoVadis issues those) and NOT the Labour/Ethics/
     Procurement themes. Policy/ISO-14001/report flags are self-attested.
+
+    `intensity_denominator_period_days` is the span the denominator covers. The intensity
+    gate has always required it and this route never took it, so a report given a
+    denominator was blocked on an input nothing could send.
     """
     return JSONResponse(with_guidance(_report(
         "ecovadis", db, org, run_id=run_id, baseline_run_id=baseline_run_id,
-        intensity_denominator=intensity_denominator, denominator_unit=denominator_unit,
+        intensity_denominator=intensity_denominator,
+        intensity_denominator_period_days=intensity_denominator_period_days,
+        denominator_unit=denominator_unit,
         has_environmental_policy=has_environmental_policy,
         iso_14001_certified=iso_14001_certified,
         published_sustainability_report=published_sustainability_report)))

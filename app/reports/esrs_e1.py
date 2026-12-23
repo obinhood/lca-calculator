@@ -218,7 +218,9 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         # Annual revenue over a quarter's emissions is an intensity 4x too low, and both
         # inputs are individually right — nothing downstream can catch it.
         _dp = denominator_period_comparable(db, run, revenue_period_days,
-                                            ratio_name="E1-6 GHG intensity")
+                                            ratio_name="E1-6 GHG intensity",
+                                            period_input="revenue_period_days",
+                                            denominator_input="net_revenue_millions")
         if _dp:
             blockers.append(_dp)
     # ESRS AR 46(i): Scope 3 must be screened across all 15 GHG Protocol categories,
