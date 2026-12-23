@@ -1324,6 +1324,45 @@ def test_redaction_still_clears_a_field_that_was_populated(env):
     db.close()
 
 
+def test_auto_erasure_of_a_frozen_row_states_only_the_erasure_that_happened(env):
+    """mode=auto keeps a row a filed run froze, and its note says why. It also said "its
+    free text was erased" whatever the redaction did: over a row that held no free text
+    (fields_cleared [], nothing_to_redact true, whose own note it overwrote) and over a row
+    an earlier request had redacted, where this one changed nothing. The control is the
+    same request on a row that held text: that note must still say it was erased."""
+    c, hdr = env["client"], env["hdr_a"]
+    db = env["Session"]()
+    a = ActivityRecord(organisation_id=env["org_a"], date="2024-05-01",
+                       category="electricity", subcategory="", description=None,
+                       source_file=None, quantity=7.0, unit="kWh", geo="GB",
+                       factor_id=env["factor"], mapping_status="auto")
+    db.add(a)
+    db.commit()
+    bare = a.id
+    db.close()
+    assert c.post("/calculate/run", headers=hdr).status_code == 200    # freezes `bare`
+
+    def erase(activity_id):
+        r = c.delete(f"/activities/{activity_id}", headers=hdr)          # mode=auto
+        assert r.status_code == 200, r.text
+        assert r.json()["blocking_runs"], r.json()                       # kept, not deleted
+        return r.json()
+
+    empty = erase(bare)
+    held = erase(env["frozen"])                          # the control: it held text
+    again = [erase(bare), erase(env["frozen"])]          # both redacted already
+    assert (empty["action"], empty["fields_cleared"], empty["nothing_to_redact"]) == (
+        "redacted", [], True)
+    assert set(held["fields_cleared"]) == {"description", "source_file"}
+    assert "free text was erased" in held["note"] and "reproducible" in held["note"]
+    assert "nothing was erased" in empty["note"] and "reproducible" in empty["note"]
+    for body in [empty] + again:
+        assert "free text was erased" not in body["note"], body
+    for body in again:
+        assert body["action"] == "already_redacted"
+        assert "changed nothing" in body["note"], body
+
+
 def test_a_run_that_froze_an_activity_as_an_exclusion_blocks_hard_delete(env):
     """The reproduction contract must not be decided on half the picture.
 

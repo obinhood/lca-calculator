@@ -451,9 +451,18 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
     else:
         out = redact_activity(db, activity, reason, now)
         out["blocking_runs"] = blockers
+        # Only the erasure that happened: "its free text was erased" over a row that held
+        # none, or one an earlier request redacted, stated an erasure that never was.
+        if out["action"] == "already_redacted":
+            did = "it was redacted already, at {}, so this request changed nothing".format(
+                out["redacted_at"])
+        elif not out["fields_cleared"]:
+            did = "it held no free text, so no field was overwritten and nothing was erased"
+        else:
+            did = "its free text was erased ({})".format(", ".join(out["fields_cleared"]))
         out["note"] = ("hard delete was not available: {} filed run(s) froze this "
-                       "activity, so its free text was erased and the row kept so those "
-                       "runs stay reproducible".format(len(blockers)))
+                       "activity, and the row was kept so those runs stay reproducible; "
+                       "{}".format(len(blockers), did))
 
     # Declared once, at the one exit every success takes, rather than per outcome: a hard
     # delete and a row found already redacted each returned 200 without it.
