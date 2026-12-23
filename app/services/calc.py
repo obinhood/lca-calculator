@@ -217,8 +217,9 @@ def activities_in_scope(db: Session, organisation_id: int,
 
 def window_declared(a) -> bool:
     """Whether `a` carries a usable consumption window: the test activities_in_scope and
-    coverage_overlap each apply before reading one. In a period-scoped run such a window
-    decides the record's membership (and any proration), so the run rests on it."""
+    coverage_overlap each apply before reading one. Such a window decides the date the
+    record is priced at (pricing_date) in every run, and its membership (and any
+    proration) in a period-scoped one, so the run rests on it."""
     cs = _parse_iso_date(getattr(a, "coverage_start", None))
     ce = _parse_iso_date(getattr(a, "coverage_end", None))
     return cs is not None and ce is not None and ce >= cs
@@ -256,6 +257,24 @@ def coverage_overlap(a, p_start, p_end):
         "overlap_start": o_start.isoformat(), "overlap_end": o_end.isoformat(),
         "proration_fraction": frac, "proration_basis": "inclusive_calendar_days",
     }
+
+
+def pricing_date(a, cov) -> tuple:
+    """(date, basis): the date `a`'s consumption is priced at in this run.
+
+    A usable window decides it whenever there is one, as it decides membership: the
+    overlap's start for a share prorated into the period (`cov`, from coverage_overlap),
+    otherwise the window's start. A bill dated 5 January 2026 for December 2025's power is
+    December 2025 consumption, so 2025 prices it: the residual-mix year, the contractual
+    instruments it may draw on (Scope 2 Quality Criterion 4: an instrument is issued as
+    close as possible to the period of the consumption it is applied to), the spend CPI
+    year and the data-quality year. Without a window the record's date prices it.
+    """
+    if cov is not None:
+        return cov["overlap_start"], "consumption_window_overlap_start"
+    if window_declared(a):
+        return _parse_iso_date(a.coverage_start).isoformat(), "consumption_window_start"
+    return a.date, "record_date"
 
 
 def factor_gases(factor: EmissionFactor) -> dict:
@@ -640,9 +659,11 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 
     # The run's activity set — the SAME definition the staleness check uses.
     acts = activities_in_scope(db, organisation_id, period)
-    # In a period-scoped run an undatable row cannot be attributed to the period,
-    # so it is kept but bucketed as a data_error below (never silently dropped).
-    undatable = ({a.id for a in acts if _parse_iso_date(a.date) is None}
+    # In a period-scoped run a row with neither a date nor a window cannot be attributed
+    # to the period, so it is kept but bucketed as a data_error below (never silently
+    # dropped). A window places and prices a row that has no date.
+    undatable = ({a.id for a in acts
+                  if _parse_iso_date(a.date) is None and not window_declared(a)}
                  if period is not None else set())
 
     # Hoisted once per run (was an N+1 query inside the loop).
@@ -715,11 +736,10 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # everywhere below — the emissions figure, the biogenic pool and the Scope 2
             # kWh must all be on the SAME prorated basis or the line contradicts itself.
             _frac, _cov = coverage_overlap(a, _p_start, _p_end)
-            # The EFFECTIVE date for period-sensitive pricing. When a share was prorated
-            # into this period, that share is the consumption occurring inside the overlap,
-            # so it must be priced with the overlap's own vintage — residual-mix year,
-            # spend base year and contractual-instrument matching alike.
-            _eff_date = _cov["overlap_start"] if _cov else a.date
+            # The EFFECTIVE date for period-sensitive pricing: the consumption's own
+            # vintage, read from the window whenever there is one (pricing_date) — the
+            # residual-mix year, spend base year, DQ year and instrument matching alike.
+            _eff_date, _eff_basis = pricing_date(a, _cov)
             _qty = (a.quantity * _frac) if a.quantity is not None else None
             per_gas = a.factor.has_gas_breakdown
             # Aggregate factors bake a GWP vintage into `value`, so a vintage
@@ -844,6 +864,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 "quantity": _qty,
                 "quantity_as_recorded": a.quantity,
                 "temporal_proration": _cov,
+                "pricing_date": {"date": _eff_date, "basis": _eff_basis},
                 "calc_method": "per_gas" if per_gas else "aggregate",
                 # GHG Protocol Scope 3 method hierarchy + LCA system boundary —
                 # the lineage an assurer needs to check for double counting and
@@ -955,7 +976,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # line resting on none carries no key, so its lineage is unchanged.
             _declared_by = line_declarers(
                 a, scope_source=scope_source, ghgp_category_source=ghgp_src,
-                window_used=(period is not None and window_declared(a)))
+                window_used=window_declared(a))
             if _declared_by:
                 detail["declared_by"] = _declared_by
             line_items.append(EmissionLineItem(

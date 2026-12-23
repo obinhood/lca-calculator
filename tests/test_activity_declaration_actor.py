@@ -173,19 +173,46 @@ def test_a_line_that_lost_its_decider_counts_as_no_actor_not_as_closed(env):
     assert _identity_gap(st)["why_absent"].startswith("OPEN")
 
 
-def test_a_window_is_rested_on_only_by_a_period_scoped_run(env):
-    """With no reporting period a window neither admits nor prorates anything, so an
-    organisation-wide run does not rest on it; a period-scoped run does. The shared key
-    declares it, so resting on it shows as an impersonal judgement."""
+def test_a_window_is_rested_on_by_every_run_it_prices(env):
+    """A window decides the date its line is priced at in every run (calc.pricing_date),
+    and its membership in a period-scoped one, so an organisation-wide run rests on it as
+    a period-scoped run does. The shared key declares it, so resting on it shows as an
+    impersonal judgement."""
     assert _window(env, env.admin, activity_ids=str(env.act)).status_code == 200
     org_wide = env.c.post("/calculate/run", headers=env.admin).json()["run"]["id"]
     s = env.Session()
     st_wide = run_statement(s.get(CalculationRun, org_wide))
     st_period = run_statement(s.get(CalculationRun, _run(env)))
     s.close()
-    assert _rec(st_wide, "activity_coverage_window")["judgements"] == 0
-    w = _rec(st_period, "activity_coverage_window")
-    assert (w["judgements"], w["by_an_impersonal_credential"]) == (1, 1), w
+    for st in (st_wide, st_period):
+        w = _rec(st, "activity_coverage_window")
+        assert (w["judgements"], w["by_an_impersonal_credential"]) == (1, 1), w
+
+
+def test_a_windowed_line_that_lost_its_decider_counts_as_no_actor_not_as_closed(env):
+    """FAILS CLOSED, as for a scope. The window lies wholly inside FY25, so nothing was
+    prorated and `temporal_proration` cannot show the line used it; its `pricing_date`
+    does. Stripped of its frozen decider, the line still counts the window, with no
+    actor, rather than closing the gap. The control: with its decider it is the shared
+    key's."""
+    assert _window(env, env.admin, activity_ids=str(env.act)).status_code == 200
+    run_id = _run(env)
+    s = env.Session()
+    run = s.get(CalculationRun, run_id)
+    w = _rec(freeze_statement(s, run, "2026-12-23T00:00:00"), "activity_coverage_window")
+    assert (w["judgements"], w["no_actor_recorded"]) == (1, 0), w                   # control
+    for li in s.query(EmissionLineItem).filter(EmissionLineItem.run_id == run_id,
+                                               EmissionLineItem.activity_id == env.act):
+        d = json.loads(li.details)
+        assert d["temporal_proration"] is None
+        assert d.get("pricing_date") == {"date": "2025-01-01",
+                                         "basis": "consumption_window_start"}
+        assert d.pop("declared_by")
+        li.details = json.dumps(d)
+    s.flush()
+    w = _rec(freeze_statement(s, run, "2026-12-23T00:00:00"), "activity_coverage_window")
+    s.rollback(); s.close()
+    assert (w["judgements"], w["no_actor_recorded"]) == (1, 1), w
 
 
 # --- the engine, and the upload path ------------------------------------------------------

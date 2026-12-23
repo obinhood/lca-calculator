@@ -382,9 +382,10 @@ def _run_declaration_rows(db: Session, run) -> dict:
     cannot change the run's verdict.
 
     FAILS CLOSED. A line whose own lineage shows it used a declaration (scope_source,
-    ghgp_category_source, consolidation.entity_id, temporal_proration, crosswalk) counts
-    it even when no decider was frozen with it, and then as NO_ACTOR — a line that lost
-    its `declared_by` must not close the gap over the declaration it used.
+    ghgp_category_source, consolidation.entity_id, temporal_proration or a pricing_date
+    read from the window, crosswalk) counts it even when no decider was frozen with it,
+    and then as NO_ACTOR — a line that lost its `declared_by` must not close the gap over
+    the declaration it used.
     """
     from ..models import EmissionLineItem
     from .frozen import parse_detail
@@ -400,7 +401,11 @@ def _run_declaration_rows(db: Session, run) -> dict:
             "scope": d.get("scope_source") == "explicit",
             "ghgp_category": d.get("ghgp_category_source") in _DECLARED_GHGP_SOURCES,
             "entity": (d.get("consolidation") or {}).get("entity_id") is not None,
-            "coverage_window": d.get("temporal_proration") is not None,
+            # A window prices every line it is declared on (calc.pricing_date), prorated
+            # or not, and the line's lineage says so.
+            "coverage_window": (d.get("temporal_proration") is not None
+                                or str((d.get("pricing_date") or {}).get("basis", ""))
+                                .startswith("consumption_window")),
             "crosswalk_chain": d.get("crosswalk") is not None,
         }
         for decl in used:
