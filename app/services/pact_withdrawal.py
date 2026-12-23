@@ -14,8 +14,11 @@ the footprint was Active and wrote after the correction committed. So every run 
 under a look taken as it commits. If a line it priced rests on a footprint withdrawn by
 then, nothing is committed, and the release and the run are done again. Deprecated is
 terminal, so a footprint still Active at that look was Active when the run read the line:
-whatever a run commits, its supplier stood behind when the run priced it. calc.py stays free
-of PACT: the look is a commit hook set on the session, around the call, by this module.
+whatever a run commits, its supplier stood behind when the run priced it. The look also asks
+whether each footprint a line priced is valid for the line's activity, as the run read it
+and as it stands (`pact_expiry.lines_outside_validity`): an activity's dates can move after
+the release looked. calc.py stays free of PACT: the look is a commit hook set on the
+session, around the call, by this module.
 """
 import json
 from contextlib import contextmanager
@@ -178,15 +181,20 @@ ATTEMPTS = 3
 
 
 class WithdrawnMeanwhile(Exception):
-    """Lines of the run rest on footprints withdrawn while it computed. `withdrawn` holds
-    `withdrawn_footprint`'s answer for each."""
+    """Lines of the run rest on footprints withdrawn while it computed (`withdrawn`, holding
+    `withdrawn_footprint`'s answer for each), or not valid for an activity a line priced
+    (`outside_validity`, holding `pact_expiry.outside_validity`'s answer for each)."""
 
-    def __init__(self, withdrawn: list):
-        self.withdrawn = withdrawn
+    def __init__(self, withdrawn: list, outside_validity: list = ()):
+        self.withdrawn, self.outside_validity = withdrawn, list(outside_validity)
+        moved = ([f"a supplier withdrew {', '.join(w['pf_id'] for w in withdrawn)}"]
+                 if withdrawn else []) + ([
+            f"lines on {', '.join(sorted({o['pf_id'] for o in self.outside_validity}))} came "
+            f"to rest outside the footprint's validity"] if self.outside_validity else [])
         super().__init__(
-            f"a supplier withdrew {', '.join(w['pf_id'] for w in withdrawn)} while this "
-            f"run was computing, on each of {ATTEMPTS} attempts, and the run had priced it: "
-            f"nothing was written. Run it again: lines resting on a withdrawn footprint are "
+            f"{' and '.join(moved)} while this run was computing, on each of {ATTEMPTS} "
+            f"attempts, and the run had priced it: nothing was written. Run it again: lines "
+            f"resting on a withdrawn footprint, or on one not valid for their date, are "
             f"released for review before the run computes.")
 
 
@@ -213,8 +221,9 @@ def _withdrawn_lines(db: Session, organisation_id: int, run_ids: list) -> list:
 
 @contextmanager
 def _last_look(db: Session, organisation_id: int):
-    """While open, committing `db` with a run whose lines rest on a withdrawn footprint
-    raises WithdrawnMeanwhile instead, and compute_co2e rolls the run back."""
+    """While open, committing `db` with a run whose lines rest on a withdrawn footprint, or
+    on one not valid for a line's activity, raises WithdrawnMeanwhile instead, and
+    compute_co2e rolls the run back."""
     runs = []
 
     def persisted(session, obj):
@@ -222,11 +231,13 @@ def _last_look(db: Session, organisation_id: int):
             runs.append(obj.id)
 
     def look(session):
+        from .pact_expiry import lines_outside_validity
         if runs:
             session.flush()
             found = _withdrawn_lines(session, organisation_id, runs)
-            if found:
-                raise WithdrawnMeanwhile(found)
+            outside = lines_outside_validity(session, organisation_id, runs)
+            if found or outside:
+                raise WithdrawnMeanwhile(found, outside)
 
     event.listen(db, "pending_to_persistent", persisted)
     event.listen(db, "before_commit", look)
@@ -247,8 +258,9 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
     the newest run. A rollback releases what the wait holds, so each attempt waits again.
 
     The release runs first, uncommitted: it commits with the run, or not at all. The run
-    is computed under the last look; a run that priced a figure withdrawn meanwhile is
-    discarded whole by compute_co2e's rollback, release included, and both are done again.
+    is computed under the last look; a run that priced a figure withdrawn meanwhile, or one
+    a line came to rest outside the validity of, is discarded whole by compute_co2e's
+    rollback, release included, and both are done again.
     After ATTEMPTS such runs it raises WithdrawnMeanwhile, and nothing has been written.
     Anything else compute_co2e raises (a ReportingPeriodError) reaches the caller as before,
     with the release uncommitted for the caller to roll back.
@@ -265,5 +277,5 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
             with _last_look(db, organisation_id):
                 return compute_co2e(db, organisation_id, **kwargs)
         except WithdrawnMeanwhile as exc:
-            found = exc.withdrawn
-    raise WithdrawnMeanwhile(found)
+            last = exc
+    raise WithdrawnMeanwhile(last.withdrawn, last.outside_validity)

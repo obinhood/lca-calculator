@@ -8,10 +8,10 @@ journey of tests/test_pact_footprint_as_specified.py.
 """
 import pytest
 
-from app.models import ActivityRecord
+from app.models import ActivityRecord, CalculationRun
 from tests.test_pact_footprint_as_specified import (  # noqa: F401  (fixtures)
-    CSV_HEAD, _activity, _bind, _doc, _factor, _lines, _materialise, _org, _purchase, _run,
-    _upload, env, migrated)
+    CSV_HEAD, _activity, _bind, _doc, _factor, _lines, _materialise, _org, _org_id, _purchase,
+    _run, _upload, env, migrated)
 
 
 # --- pact-numbers-05: validity -----------------------------------------------------------------
@@ -138,3 +138,130 @@ def test_a_footprint_whose_validity_cannot_be_read_is_never_used(env):
     r = _materialise(env, hdr, imp.json()["id"])
     assert r.status_code == 422, r.text
     assert any("validityPeriodEnd" in p for p in r.json()["problems"]), r.json()
+
+
+@pytest.mark.parametrize("write,outside", [
+    ("coverage_widened", True), ("coverage_widened", False),
+    ("auto_bound", True), ("auto_bound", False)],
+    ids=["coverage_past_the_end", "control_coverage_inside", "auto_bound_past_the_end",
+         "control_auto_bound_inside"])
+def test_a_line_moved_outside_validity_while_the_run_computes_is_not_priced(
+        env, monkeypatch, write, outside):
+    """The release before a run looks once. Another request committing after it looked
+    can put a line outside its footprint's validity before the run commits: a coverage
+    window widened past the end (POST /activities/coverage_window rewrites a bound row), or
+    a purchase dated after it that the upload's mapping pass binds to the footprint's factor
+    on an exact match. The run looks again as it commits and computes again, and the second
+    release finds the line. The controls make the same write inside the validity, which
+    ends at 2026-01-01T00:00:00Z: priced once, 100 kg at 2.0 = 200."""
+    import app.services.pact_expiry as pact_expiry
+    hdr = _org(env)
+    m = _factor(env, hdr, _doc(**EXPIRED_EXPLICIT))
+    aid = None
+    if write == "coverage_widened":
+        aid = _purchase(env, hdr, date="2025-06-01")
+        assert _bind(env, hdr, m["factor_id"], aid).status_code == 200
+
+    def competing_write():
+        """Another request, with its own session, committing now."""
+        nonlocal aid
+        if write == "coverage_widened":
+            r = env.client.post("/activities/coverage_window", headers=hdr, params={
+                "coverage_start": "2025-06-01", "activity_ids": str(aid),
+                "coverage_end": "2026-03-01" if outside else "2025-12-31"})
+            assert r.status_code == 200, r.text
+        else:
+            aid = _purchase(env, hdr, date="2027-03-01" if outside else "2025-09-01",
+                            sub="Acme Chemicals GmbH")
+            assert _activity(env, aid)["factor_id"] == m["factor_id"]   # bound by the pass
+
+    original, releases = pact_expiry.release_expired_bindings, []
+
+    def release_then_write(db, organisation_id):
+        released = original(db, organisation_id)
+        releases.append(released)
+        if len(releases) == 1:
+            competing_write()
+        return released
+    monkeypatch.setattr(pact_expiry, "release_expired_bindings", release_then_write)
+    run = _run(env, hdr)
+    lines = _lines(env, hdr, run["run"]["id"])
+    if not outside:
+        assert len(releases) == 1, releases                       # computed once
+        assert lines[aid][0] == pytest.approx(200.0)
+        return
+    assert aid not in lines and run["total_co2e"] == pytest.approx(0.0), lines
+    assert len(releases) == 2, releases                           # computed again
+    assert _activity(env, aid) == {
+        "factor_id": None, "status": "needs_review", "suggested": None,
+        "basis": ("pact_footprint_withdrawn_auto" if write == "auto_bound"
+                  else "pact_footprint_withdrawn")}
+    events = env.client.get("/mappings/audit", headers=hdr,
+                            params={"activity_id": aid}).json()["events"]
+    assert events[-1]["action"] == "unmapped" and events[-1]["actor"] == "engine", events
+    assert "valid until 2026-01-01T00:00:00Z" in events[-1]["note"], events[-1]
+
+
+@pytest.mark.parametrize("read,now,found", [
+    ("2026-03-01", "2025-12-31", True),      # the run read it outside; narrowed since
+    ("2025-12-31", "2026-03-01", True),      # the run read it inside; widened since
+    ("2025-12-31", "2025-12-31", False)],    # CONTROL: inside both times
+    ids=["outside_as_read", "outside_now", "control_inside_both"])
+def test_the_last_look_asks_of_the_activity_as_read_and_as_it_stands(env, read, now, found):
+    """The look reads each activity a line priced twice: the session's object, as the run
+    read it, and the row as it stands. On PostgreSQL a write can commit between the two;
+    here another session's commit, after this one read the row, stands in for it. The
+    validity ends at 2026-01-01T00:00:00Z, so a window to 2026-03-01 runs past it."""
+    import app.services.pact_expiry as pact_expiry
+    lines_outside_validity = getattr(pact_expiry, "lines_outside_validity", None)
+    assert lines_outside_validity is not None, "the run's last look never asks about validity"
+    hdr = _org(env)
+    aid = _purchase(env, hdr, date="2025-06-01")
+    m = _factor(env, hdr, _doc(**EXPIRED_EXPLICIT))
+    assert _bind(env, hdr, m["factor_id"], aid).status_code == 200
+    run_id = _run(env, hdr)["run"]["id"]          # one line on the footprint's factor
+
+    def window(end):
+        r = env.client.post("/activities/coverage_window", headers=hdr, params={
+            "coverage_start": "2025-06-01", "coverage_end": end, "activity_ids": str(aid)})
+        assert r.status_code == 200, r.text
+    window(read)
+    with env.Session() as s:
+        # Held, as compute_co2e holds the activities it read while it commits: the identity
+        # map keeps only what something references.
+        as_read = s.get(ActivityRecord, aid)
+        assert as_read.coverage_end == read
+        window(now)                                                 # committed since
+        out = lines_outside_validity(s, _org_id(env, hdr), [run_id])
+        assert as_read.coverage_end == read                         # still as read
+    assert [o["activity_id"] for o in out] == ([aid] if found else []), out
+    assert all(o["valid_until"] == "2026-01-01T00:00:00Z" for o in out), out
+
+
+def test_a_run_that_meets_it_on_every_attempt_writes_nothing_and_says_so(env, monkeypatch):
+    """Each attempt's look finds a priced line outside its footprint's validity. After
+    ATTEMPTS of them the run is refused with a 503 naming the footprint, and nothing of any
+    attempt is written: no run, and the line still bound as it was."""
+    import app.services.pact_expiry as pact_expiry
+    from app.services.pact_withdrawal import ATTEMPTS
+    hdr = _org(env)
+    aid = _purchase(env, hdr, date="2025-06-01")
+    m = _factor(env, hdr, _doc(**EXPIRED_EXPLICIT))
+    assert _bind(env, hdr, m["factor_id"], aid).status_code == 200
+    tries = []
+
+    def always(db, organisation_id, run_ids):
+        tries.append(run_ids)
+        return [{"pf_id": "urn:moved", "activity_id": aid, "reason": "moved meanwhile",
+                 "valid_until": "2026-01-01T00:00:00Z"}]
+    monkeypatch.setattr(pact_expiry, "lines_outside_validity", always, raising=False)
+    r = env.client.post("/calculate/run", headers=hdr)
+    assert r.status_code == 503, r.text
+    assert len(tries) == ATTEMPTS, tries
+    context = r.json()["error"]["context"]
+    assert [o["pf_id"] for o in context.get("outside_validity", [])] == ["urn:moved"], context
+    assert context["withdrawn"] == [], context
+    assert "urn:moved came to rest outside the footprint's validity" in r.json()["detail"]
+    with env.Session() as s:
+        assert s.query(CalculationRun).count() == 0
+    assert _activity(env, aid)["factor_id"] == m["factor_id"]

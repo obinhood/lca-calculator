@@ -1527,7 +1527,8 @@ def _refuse_a_withdrawn_footprint(db: Session, factor: Optional[EmissionFactor])
 
 def _refuse_outside_validity(db: Session, factor: Optional[EmissionFactor], activity) -> None:
     """400 when `factor` carries a PACT footprint that is not valid for the activity's date
-    (services/pact_expiry): neither changes once written, so it is asked before the write."""
+    (services/pact_expiry), asked before the write. The dates can move after it (a coverage
+    window), which the run's release and its last look catch (services/pact_withdrawal)."""
     from .services.pact_expiry import outside_validity_of
     why = outside_validity_of(db, factor, activity)
     if why is not None:
@@ -1751,7 +1752,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
         raise HTTPException(status_code=400, detail=str(exc))
     except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
         db.rollback()
-        _refuse(503, str(exc), withdrawn=exc.withdrawn)
+        _refuse(503, str(exc), withdrawn=exc.withdrawn, outside_validity=exc.outside_validity)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 

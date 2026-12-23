@@ -22,15 +22,20 @@ WHERE IT IS ASKED. Every binding a person makes refuses it: POST /pact/factors/{
 And before every run (`pact_withdrawal.compute_current`), a line already resting on a
 footprint that is not valid for its date is released for review and journalled, as the
 lines of a withdrawn footprint are, under the same bases: the review queue and the mapping
-passes treat the two alike. Neither a footprint's validity nor an activity's dates change
-once written, so a line found outside its footprint's validity stays outside it.
+passes treat the two alike. A footprint's validity is stored once, but an activity's dates
+are not (POST /activities/coverage_window rewrites a bound row's window), and a binding
+can commit after the release looked (the upload's mapping pass). So the run looks again as
+it commits (`lines_outside_validity`, from `pact_withdrawal._last_look`) and computes again
+if a line it priced is outside, as the run read the activity or as it stands then.
 """
+import json
 from typing import Optional
 
-from sqlalchemy import case, func, literal
+from sqlalchemy import case, func, literal, select
 from sqlalchemy.orm import Session
 
-from ..models import ActivityRecord, EmissionFactor, ProductFootprint
+from ..models import (ActivityRecord, EmissionFactor, EmissionLineItem, ProductFootprint,
+                      factor_visible_to)
 from .pact_validity import Instant, _days_from_civil, validity_period
 
 EXPLICIT_BASIS = "validityPeriodEnd (section 4.6.1)"
@@ -158,3 +163,33 @@ def release_expired_bindings(db: Session, organisation_id: int) -> list:
         if why is not None and release_binding(db, a, fid, before, why["reason"]):
             released.append({"activity_id": a.id, "factor_id": fid, "pf_id": why["pf_id"]})
     return released
+
+
+def lines_outside_validity(db: Session, organisation_id: int, run_ids: list) -> list:
+    """`outside_validity`'s answer for each activity a line of these runs priced on a PACT
+    factor whose footprint is not valid for it, as the run read the activity (the session's
+    object) or as it stands now (read past the session), or [] if there is none. The factor
+    is the one each line froze: the activity may have been released since the run read it."""
+    from .pact_factor import PACT_FACTOR_SOURCE
+    pact = set(db.scalars(select(EmissionFactor.id).where(
+        EmissionFactor.source == PACT_FACTOR_SOURCE, factor_visible_to(organisation_id))))
+    if not pact:
+        return []
+    priced = {}
+    for aid, details in db.query(EmissionLineItem.activity_id, EmissionLineItem.details
+                                 ).filter(EmissionLineItem.run_id.in_(run_ids)):
+        fid = json.loads(details).get("factor_id")
+        if fid in pact and aid is not None:
+            priced.setdefault(aid, fid)
+    now = {row.id: row for row in db.execute(select(
+        ActivityRecord.id, ActivityRecord.date, ActivityRecord.coverage_start,
+        ActivityRecord.coverage_end).where(ActivityRecord.id.in_(priced)))} if priced else {}
+    footprints, found = {}, []
+    for aid, fid in sorted(priced.items()):
+        if fid not in footprints:
+            footprints[fid] = footprint_of(db, db.get(EmissionFactor, fid))
+        views = [v for v in (db.get(ActivityRecord, aid), now.get(aid)) if v is not None]
+        why = next((w for w in (outside_validity(footprints[fid], v) for v in views) if w), None)
+        if why is not None:
+            found.append(why)
+    return found
