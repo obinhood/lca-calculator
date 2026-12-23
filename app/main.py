@@ -1747,6 +1747,9 @@ def run_calculation(gwp_set: str = Query("AR6"),
     except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
         db.rollback()
         _refuse(503, str(exc), withdrawn=exc.withdrawn)
+    except _finite.NonFiniteRun as exc:  # a figure is not finite: the run was rolled back
+        db.rollback()
+        _refuse(422, str(exc), not_finite=exc.found[:100], not_finite_count=len(exc.found))
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 

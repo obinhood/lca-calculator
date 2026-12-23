@@ -30,6 +30,7 @@ from .crosswalk import activity_verdict as crosswalk_verdict
 from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
+from .finite import guard_run
 
 # GHG Protocol scope by activity category. Purchased energy carriers (electricity,
 # heat, steam, cooling) are Scope 2; on-site fuel combustion and fugitive/process
@@ -690,6 +691,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         consolidation_fingerprint=consolidation_fingerprint(approach, cons_reason, entities),
     )
     errors = []
+    # A line, pool or ratio that is not finite (1e308 L of diesel) refuses the run as it
+    # is flushed, before SQLite can bind a NaN as NULL; the except below rolls it back.
+    watch = guard_run(db, run)
     try:
         db.add(run)
         db.flush()  # assign run.id for the line-item FK
@@ -1477,6 +1481,8 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
     except Exception:
         db.rollback()
         raise
+    finally:
+        watch.stop()
 
     db.refresh(run)
     return run
