@@ -191,6 +191,28 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
     return res
 
 
+def _republished(db: Session, organisation_id: int, doc: dict, verdict: dict) -> dict:
+    """`verdict`, or a passing one when the only errors are those a NEW publication earns
+    (a JSON-number quantity) and `doc` is byte-identical to a footprint already held as
+    published. That one was stored before the refusal; re-importing it publishes nothing
+    new (/3 serves the held row, each number as its decimal string), and it is the retry
+    of the post-commit pass a 503 documents. Refused, the retry was lost. Each error is
+    kept as a warning, so the answer still names the field."""
+    held = db.query(ProductFootprint).filter(
+        ProductFootprint.organisation_id == organisation_id,
+        ProductFootprint.direction == "published",
+        func.lower(ProductFootprint.pf_id) == _norm(doc.get("id"))).first()
+    if held is None or _canonical_hash(_row_document(held)) != _canonical_hash(doc) or (
+            not validate(doc, direction="received")["valid"]):
+        return verdict
+    kept = [{**e, "severity": "warning",
+             "message": "This document is already held, byte-identical, as published "
+                        "before such a document was refused, so re-importing it publishes "
+                        "nothing new and it is not refused for this. A new footprint is: "
+                        + e["message"]} for e in verdict["errors"]]
+    return {**verdict, "valid": True, "errors": [], "warnings": verdict["warnings"] + kept}
+
+
 def _merge(*lists) -> list:
     out = []
     for lst in lists:
@@ -225,6 +247,8 @@ def import_footprint(db: Session, organisation_id: int, raw, *,
                 "warnings": [], "reason": parse_error}
 
     verdict = validate(doc, direction=direction)
+    if not verdict["valid"] and direction == "published":
+        verdict = _republished(db, organisation_id, doc, verdict)
     if not verdict["valid"]:
         return {"stored": False, "pf_id": doc.get("id"),
                 "errors": verdict["errors"], "warnings": verdict["warnings"],
