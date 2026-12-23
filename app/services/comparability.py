@@ -344,8 +344,8 @@ def scope_basis_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: 
 
 def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
                     quantity: str, measures: str, prefix: str = "",
-                    market_based: bool = True, live: bool = True,
-                    select_a: Optional[str] = None,
+                    market_based: bool = True, uncertainty: bool = True,
+                    live: bool = True, select_a: Optional[str] = None,
                     select_b: Optional[str] = None) -> list:
     """EVERY reason two runs cannot be subtracted, in one call.
 
@@ -371,6 +371,10 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
     exactly one gate, the residual-mix one — the only gate whose subject is the market-
     based total alone — so a Scope 2 pricing change cannot refuse a figure it cannot
     move. Every other answer is unchanged.
+
+    `uncertainty=False` is the same for a quantity that publishes no uncertainty
+    interval: it drops `pedigree_comparable`, whose subject is the interval alone (a
+    pedigree compilation rescales the band, never the central figure).
 
     `live` asks each run's CURRENCY as well as its frozen integrity: a run whose activity
     data changed after it was computed is subtracted as superseded figures, so a stale
@@ -406,7 +410,7 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # The same shape as the GWP gate: a methodology change that moves the
         # numbers without anything in the inventory moving.
         pedigree_comparable(run_a, run_b, label_a=label_a, label_b=label_b,
-                            quantity=quantity),
+                            quantity=quantity) if uncertainty else None,
         # And again: a category recognised in one year and not the other moves Scope 1
         # and 2 wholesale, because an unrecognised one defaults the whole inventory to
         # Scope 3. The single-run scope gate cannot see this — it judges one run, and

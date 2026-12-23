@@ -142,12 +142,13 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         # pricing change can move. (The per-scope test below compares the base run with
         # its own recomputation, not with the current run, so this pair's pricing does
         # not enter it; a pricing change between THOSE two runs would show in its
-        # market-based Scope 2 line.) And frozen questions only: a stale base year is
-        # MEASURED below, against its recomputation, rather than refused.
+        # market-based Scope 2 line.) Without the pedigree gate: no uncertainty interval
+        # is published here. And frozen questions only: a stale base year is MEASURED
+        # below, against its recomputation, rather than refused.
         blockers = cross_run_gates(db, base_run, run, label_a="base", label_b="current",
                                    quantity="the C8.3 recalculation test",
                                    measures="a change in significance", market_based=False,
-                                   live=False)
+                                   uncertainty=False, live=False)
         # The current run is judged TODAY, so it must also be current against its data.
         blockers += [b for b in run_integrity_gate(
             db, run, label="current", quantity="the C8.3 recalculation test",

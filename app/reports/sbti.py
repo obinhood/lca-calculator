@@ -26,9 +26,11 @@ def _trajectory_gates(db: Session, target, base_run, current, current_year: int,
     never asked at all. The trajectory subtracts a base-year total from a current total
     exactly as GRI 305-5 does, so it asks the same question: `cross_run_gates`, for both
     runs. Without the market-based gate — the trajectory sums location-based lines
-    (`run_scoped_emissions_kg`), which no residual mix can move. Currency is asked of
-    each run in its own terms (`live=False` there): the base run's by
-    `base_year_recalculation` in `base_gates`, the current run's below.
+    (`run_scoped_emissions_kg`), which no residual mix can move — and without the
+    pedigree gate, whose subject is an uncertainty interval this report does not publish:
+    a base run compiled before the pedigree correction has the same emissions, only a
+    wider band. Currency is asked of each run in its own terms (`live=False` there): the
+    base run's by `base_year_recalculation` in `base_gates`, the current run's below.
     """
     gates = list(base_gates)
     # The current run supplies the actual, judged TODAY: it must be complete, non-empty
@@ -39,7 +41,7 @@ def _trajectory_gates(db: Session, target, base_run, current, current_year: int,
     gates += cross_run_gates(db, base_run, current, label_a="base", label_b="current",
                              quantity="the trajectory",
                              measures="progress against the target", market_based=False,
-                             live=False)
+                             uncertainty=False, live=False)
     gates.append(financed_comparable(db, base_run.id, current.id, target.scope_coverage))
     # current_year decides WHERE on the pathway the run is judged. Free-floating, it could
     # place a 2024 run at 2030 and manufacture "on track" out of six years of allowance

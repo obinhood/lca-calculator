@@ -299,3 +299,34 @@ def test_iso_14064_2_keeps_a_frozen_scenario_frozen(api):
     j = r.json()
     assert not any("STALE" in b or "fingerprint" in b for b in j["blockers"]), j["blockers"]
     assert (j["project"]["scenario_notes"] or {}).get("baseline"), j["project"]
+
+
+# --- The pedigree gate is asked only where an interval is published -----------------------
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["superseded_pedigree", "control"])
+def test_targets_are_not_refused_over_a_pedigree_compilation_change(api, legacy):
+    """A base run frozen before the pedigree correction (no `pedigree_method`, as every
+    run before it carries) has the same emissions and a wider uncertainty band. The SBTi
+    trajectory and the C8.3 test publish no band, so the compilation cannot move them —
+    and SBTi refused the trajectory over it once it asked cross_run_gates."""
+    from app.models import CalculationRun
+    from app.services.comparability import cross_run_gates
+    o, fy25, base, cur = _two_years(api, f"Pedigree{legacy}", late_bill=False)
+    s = api.Session()
+    try:
+        if legacy:
+            s.get(CalculationRun, base).pedigree_method = None
+            s.commit()
+        a, b = s.get(CalculationRun, base), s.get(CalculationRun, cur)
+        # The cause is real: the pair's pedigree gate fires exactly when it was varied.
+        assert any("pedigree" in r for r in cross_run_gates(
+            s, a, b, label_a="base", label_b="current", quantity="q",
+            measures="m")) is legacy
+    finally:
+        s.close()
+    tid = o.target(base, 2025)
+    r = o.get("/reports/sbti", target_id=tid, current_run_id=cur, current_year=2026)
+    assert r["ok"] is True, r["blockers"]
+    assert r["trajectory"]["actual_tco2e"] == pytest.approx(GAS_T + ELEC_T)    # 3.54 t
+    rc = o.get("/reports/sbti_v2", run_id=cur, base_run_id=base)["recalculation"]
+    assert rc["determinable"] is True, rc["blockers"]
