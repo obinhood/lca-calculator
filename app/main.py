@@ -1456,6 +1456,8 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
     All or nothing, in one transaction (services/demo_seed.load_sample_data): a step that
     fails leaves the organisation with none of the sample and no run from it, and the
     answer names the step (500), or the certificate another organisation holds (409).
+    The sample loads only into a workspace that holds no data of its own: any other is
+    a 409 that says what it holds.
     """
     from .services.demo_seed import SampleDataNotLoaded, load_sample_data
     try:

@@ -10,8 +10,11 @@ ratio divides a period-scoped total by a per-period quantity, so an unscoped dem
 would make SECR, CDP, ESRS E1 and EcoVadis all refuse. A demo whose reports all block is
 a worse advert than no demo.
 
-Everything here is idempotent and additive: it never touches a run, and re-seeding an org
-that already has this data does nothing.
+What the sample IS, and how its rows are told from an organisation's own, is
+services/demo_sample.py. It loads ONLY INTO A WORKSPACE THAT HOLDS NOTHING OF ITS OWN: a
+workspace that holds any data is refused (409) with what it holds, before anything is
+written. Loading it again into a workspace that holds only the sample adds nothing but
+the two runs every load computes.
 
 ONE DATABASE, MANY ORGANISATIONS. The hosted demo keeps every visitor's workspace in one
 database, so nothing the seed writes may assume it is the first to write there. The
@@ -33,33 +36,10 @@ from ..models import (
     ReportingPeriod, HourlyLoad, GranularCertificate, HourlyGridIntensity,
     ActivityRecord, Scope3CategoryDeclaration, Organisation,
 )
+from . import demo_sample as sample
+from .demo_sample import DEMO_ISSUER, DEMO_REGION, DEMO_YEAR  # noqa: F401  (re-exported)
 
 log = logging.getLogger("app.demo_seed")
-
-DEMO_YEAR = 2025
-DEMO_REGION = "GB"
-DEMO_ISSUER = "EnergyTag (demo)"
-
-# A representative winter day. 24 hours of load with a solar-shaped certificate supply,
-# which is the shape that makes the point: annual matching would call this 100% clean,
-# and hourly matching does not, because the certificates arrive in daylight and the load
-# does not stop at night.
-_LOAD_KWH = [
-    40, 38, 36, 35, 35, 38, 52, 68, 82, 90, 94, 96,
-    96, 94, 92, 90, 88, 86, 80, 72, 64, 56, 48, 44,
-]
-_CERT_KWH = [
-    0, 0, 0, 0, 0, 0, 0, 6, 24, 52, 78, 96,
-    104, 98, 80, 54, 26, 6, 0, 0, 0, 0, 0, 0,
-]
-# Residual mix is always >= the average: uncovered load is priced at the residual, never
-# at the grid average, so the two are seeded separately.
-_AVG = 0.19
-_RESIDUAL = 0.31
-
-
-def _hour(h: int) -> str:
-    return f"{DEMO_YEAR}-06-15T{h:02d}:00:00"
 
 
 def demo_certificate_ref(organisation_id: int, hour: int) -> str:
@@ -76,7 +56,7 @@ def demo_certificate_ref(organisation_id: int, hour: int) -> str:
 
 class SampleDataNotLoaded(Exception):
     """POST /demo/seed's refusal: nothing of the sample was kept. `status` and `message`
-    are the answer; `context` (always `failed_step`) is what a client can act on."""
+    are the answer; `context` is what a client can act on."""
 
     def __init__(self, status: int, message: str, **context):
         super().__init__(message)
@@ -115,25 +95,27 @@ class _StepFailed(Exception):
 
 @contextmanager
 def _step(name: str):
-    """Names the step a failure came from; the innermost name wins."""
+    """Names the step a failure came from; the innermost name wins. A refusal is an
+    answer, not a failure, and passes through."""
     try:
         yield
-    except _StepFailed:
+    except (_StepFailed, SampleDataNotLoaded):
         raise
     except Exception as exc:
         raise _StepFailed(name) from exc
 
 
 def _ensure_year(db: Session, organisation_id: int, year: int) -> ReportingPeriod:
-    """The calendar year `year` as a reporting period labelled FY<year>, made if absent."""
-    label = f"FY{year}"
-    row = db.query(ReportingPeriod).filter(
-        ReportingPeriod.organisation_id == organisation_id,
-        ReportingPeriod.label == label).first()
+    """The calendar year `year` as a reporting period labelled FY<year>, made if absent.
+
+    Found by its label AND its dates (demo_sample.sample_period). By the label alone, an
+    organisation's own fiscal FY2025 (July to June) was taken for it, and the sample's
+    day and its retired certificates fell outside the period the answer named."""
+    row = sample.sample_period(db, organisation_id, year)
     if row is None:
+        label, start, end = sample.period_identity(year)
         row = ReportingPeriod(organisation_id=organisation_id, label=label,
-                              start_date=f"{year}-01-01", end_date=f"{year}-12-31",
-                              frozen=False)
+                              start_date=start, end_date=end, frozen=False)
         db.add(row); db.commit(); db.refresh(row)
     return row
 
@@ -153,14 +135,8 @@ def _sample_certificates(organisation_id: int, period_id: int) -> dict:
     and what a certificate this organisation holds under that reference must be to be
     taken for the sample's."""
     return {demo_certificate_ref(organisation_id, h): dict(
-        organisation_id=organisation_id, issuer=DEMO_ISSUER,
-        certificate_ref=demo_certificate_ref(organisation_id, h),
-        production_start=_hour(h),
-        production_end=_hour(h + 1) if h < 23 else f"{DEMO_YEAR}-06-16T00:00:00",
-        kwh=float(kwh), technology="solar", grid_region=DEMO_REGION,
-        production_device_id=None, kg_co2e_per_kwh=0.0,
-        retired_at=f"{DEMO_YEAR + 1}-01-15T00:00:00", retired_for_period_id=period_id)
-        for h, kwh in enumerate(_CERT_KWH) if kwh > 0}
+        certificate_ref=demo_certificate_ref(organisation_id, h), **columns)
+        for h, columns in sample.sample_certificates(organisation_id, period_id).items()}
 
 
 def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
@@ -179,32 +155,34 @@ def seed_hourly(db: Session, organisation_id: int, period_id: int) -> dict:
             HourlyLoad.organisation_id == organisation_id).first() is not None:
         return {"seeded": False, "reason": "hourly data already present"}
 
-    sample = _sample_certificates(organisation_id, period_id)
+    wanted = _sample_certificates(organisation_id, period_id)
     holding = db.query(GranularCertificate).filter(
         GranularCertificate.issuer == DEMO_ISSUER,
-        GranularCertificate.certificate_ref.in_(sorted(sample))).all()
+        GranularCertificate.certificate_ref.in_(sorted(wanted))).all()
     elsewhere = sorted(f"{DEMO_ISSUER}/{c.certificate_ref}" for c in holding
                        if c.organisation_id != organisation_id)
     not_the_sample = sorted(
         f"{DEMO_ISSUER}/{c.certificate_ref}" for c in holding
         if c.organisation_id == organisation_id
-        and {k: getattr(c, k) for k in sample[c.certificate_ref]} != sample[c.certificate_ref])
+        and {k: getattr(c, k) for k in wanted[c.certificate_ref]} != wanted[c.certificate_ref])
     if elsewhere or not_the_sample:
         raise CertificateReferenceTaken(elsewhere, not_the_sample)
     # Every one of these is now this organisation's, and the sample's own.
     held = {c.certificate_ref for c in holding}
 
     _seed_grid_hours(db)
-    for h, kwh in enumerate(_LOAD_KWH):
-        db.add(HourlyLoad(organisation_id=organisation_id, metering_point="HQ",
-                          hour_start=_hour(h), kwh=float(kwh), grid_region=DEMO_REGION,
-                          source_file="demo"))
-    for ref, columns in sample.items():
+    for h, kwh in enumerate(sample.LOAD_KWH):
+        db.add(HourlyLoad(organisation_id=organisation_id,
+                          metering_point=sample.SAMPLE_METER, hour_start=sample.hour(h),
+                          kwh=float(kwh), grid_region=DEMO_REGION,
+                          source_file=sample.SAMPLE_SOURCE_FILE))
+    for ref, columns in wanted.items():
         if ref not in held:
             db.add(GranularCertificate(**columns))
     db.commit()
     return {"seeded": True, "hours": 24,
-            "certificate_kwh": float(sum(_CERT_KWH)), "load_kwh": float(sum(_LOAD_KWH))}
+            "certificate_kwh": float(sum(sample.CERT_KWH)),
+            "load_kwh": float(sum(sample.LOAD_KWH))}
 
 
 def _grid_hours_missing(db: Session, hours) -> list:
@@ -212,7 +190,7 @@ def _grid_hours_missing(db: Session, hours) -> list:
     any source: a stored figure is never replaced or duplicated by the demo's."""
     return [h for h in hours if db.query(HourlyGridIntensity.id).filter(
         HourlyGridIntensity.grid_region == DEMO_REGION,
-        HourlyGridIntensity.hour_start == _hour(h)).first() is None]
+        HourlyGridIntensity.hour_start == sample.hour(h)).first() is None]
 
 
 def _seed_grid_hours(db: Session) -> None:
@@ -232,9 +210,10 @@ def _seed_grid_hours(db: Session) -> None:
         with savepoint(db):
             for h in missing:
                 db.add(HourlyGridIntensity(
-                    grid_region=DEMO_REGION, hour_start=_hour(h),
-                    kg_co2e_per_kwh_average=_AVG, kg_co2e_per_kwh_residual=_RESIDUAL,
-                    source="DEMO", version="v1"))
+                    grid_region=DEMO_REGION, hour_start=sample.hour(h),
+                    kg_co2e_per_kwh_average=sample.AVERAGE,
+                    kg_co2e_per_kwh_residual=sample.RESIDUAL,
+                    source=sample.GRID_SOURCE, version=sample.GRID_VERSION))
             db.flush()
     except IntegrityError:
         if _grid_hours_missing(db, missing):
@@ -311,7 +290,7 @@ def seed_scope3_declarations(db: Session, organisation_id: int, period_id: int,
         db.add(Scope3CategoryDeclaration(
             organisation_id=organisation_id, reporting_period_id=period_id,
             category=cat, standard_version="2004-revised",
-            screened_at=f"{DEMO_YEAR + 1}-01-15T00:00:00", declared_by="demo seed",
+            screened_at=sample.SAMPLE_SCREENED_AT, declared_by=sample.SAMPLE_DECLARED_BY,
             # A machine wrote these, and the record says so: 'engine', never the caller
             # of /demo/seed (who decided nothing) and never NULL (which would read as
             # "made before attribution existed"). See services/attribution.py.
@@ -352,7 +331,8 @@ def seed_all(db: Session, organisation_id: int, *, run=None) -> dict:
     declare a category included until you have looked at what is in it.
 
     Each step commits what it writes, so this holds together only inside
-    `one_transaction`, as `load_sample_data` runs it.
+    `one_transaction`, as `load_sample_data` runs it, and only over a workspace that
+    holds nothing but the sample, which `load_sample_data` checks first.
     """
     with _step("the reporting periods"):
         period = ensure_period(db, organisation_id)
@@ -386,10 +366,15 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
     an activity, a period, an hourly row, a certificate, a screen or a run of the
     sample, and the refusal (SampleDataNotLoaded) names the step. Before this a failure
     kept whatever the steps before it had committed, a first-pass run among them.
+
+    A workspace with data of its own is a 409 that says what it holds, before anything
+    is written.
     """
     try:
         with one_transaction(db) as s:
             return _load(s, organisation_id, activities)
+    except SampleDataNotLoaded:
+        raise
     except _StepFailed as failed:
         cause = failed.__cause__
         from .pact_withdrawal import WithdrawnMeanwhile
@@ -442,6 +427,12 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
     from .resolver import auto_map_activity
     with _step("the sample activities"):
         _one_load_at_a_time(db, organisation_id)
+        # Before anything is written, and after the lock: what is read is what the
+        # load before this one committed. A workspace with data of its own is refused
+        # (services/demo_sample.py).
+        refused = sample.refusal(db, organisation_id)
+        if refused is not None:
+            raise SampleDataNotLoaded(refused[0], refused[1], **refused[2])
         existing = db.query(ActivityRecord).filter(
             ActivityRecord.organisation_id == organisation_id).count()
         seeded = 0
@@ -449,7 +440,8 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
             db.add_all([ActivityRecord(
                 organisation_id=organisation_id, date=d, category=cat, subcategory=sub,
                 description=desc, quantity=float(qty), unit=unit, geo=geo,
-                source_file="demo", upload_hash="demo_seed", provenance="process")
+                source_file=sample.SAMPLE_SOURCE_FILE,
+                upload_hash=sample.SAMPLE_UPLOAD_HASH, provenance="process")
                 for (d, cat, sub, desc, qty, unit, geo) in activities])
             db.flush()
             seeded = len(activities)

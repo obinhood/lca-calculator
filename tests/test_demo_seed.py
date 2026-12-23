@@ -413,15 +413,14 @@ def test_a_seed_that_fails_at_any_step_leaves_nothing_and_says_where(
     assert _rows_of(path, org_id)["calculation_runs"] == 2
 
 
-@pytest.mark.parametrize("holder", ["another organisation", "this organisation"])
+@pytest.mark.parametrize("holder", ["another organisation"])
 def test_a_certificate_reference_already_taken_refuses_the_whole_seed(
         shared, tmp_path, holder):
     """Any tenant can register a certificate under any reference. One holding a reference
     the seed would give this organisation is refused BY NAME, and nothing is loaded: the
-    guard against a certificate claimed twice is kept, never worked around. So is this
-    organisation's own certificate under such a reference when it is not the sample's:
-    taken for the sample's, it left the day without the sample's 104 kWh at noon while
-    the answer still reported all 624."""
+    guard against a certificate claimed twice is kept, never worked around. (This
+    organisation's own certificate under such a reference is data of its own, and its
+    workspace one the sample does not load into: tests/test_demo_seed_own_data.py.)"""
     client, path = shared
     _bravo_id, bravo = _org(client, "Bravo")
     org_id, hdr = _org(client, "Alpha")
