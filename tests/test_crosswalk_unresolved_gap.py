@@ -372,6 +372,8 @@ def test_the_gap_over_an_unresolved_hop_ships_under_a_new_pack_version(env):
 # each such hop names, and a count no line says is null.)
 _UNRESOLVED_CLAUSES_BY_PACK_VERSION = {
     "evp-v11": "f2f87e3bc756c6cc3187905e24852c265f4ecaeea2b9d7ca48c9b8640ffc59af",
+    # Unchanged: evp-v12 moved the Scope 3 and boundary gates, not these words.
+    "evp-v12": "f2f87e3bc756c6cc3187905e24852c265f4ecaeea2b9d7ca48c9b8640ffc59af",
 }
 
 

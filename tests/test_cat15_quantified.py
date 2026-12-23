@@ -17,8 +17,12 @@ Figures, from the seeded DEFRA demo factors:
   position  outstanding / denominator x investee Scope 1+2:
             1,000,000 / 10,000,000 x (500 + 100) t = 60 t;  300,000 / 1,000,000 x 5.352 t
 """
+import hashlib
+import json
+
 import pytest
 
+from app.services.evidence_pack import PACK_VERSION
 from tests.report_gates_util import METHOD, api, seeded  # noqa: F401  (fixtures)
 
 EMPTY = "declared INCLUDED but the run contains no emission lines in it"
@@ -154,3 +158,29 @@ def test_a_financed_figure_summed_over_no_position_quantifies_nothing(api):  # n
         assert r[ready] is False, name
     # Nothing else holds IFRS S2 back: these two are the whole refusal.
     assert sorted(issb["blockers"]) == sorted([empty, _b8(issb)[0]]), issb["blockers"]
+
+
+# The words these two gates give inside the evidence pack's content_hash (section 7's Scope
+# 3 completeness blockers, section 9's consolidation blockers), under the PACK_VERSION that
+# ships them. evp-v11 gave neither for this run, so an assuror holding an evp-v11 stamp for
+# it would see the hash move with nothing to attribute it to. A change to them is a new
+# stamp and a new line here, never an edit to the line of a stamp that has shipped.
+_CAT15_GATES_BY_PACK_VERSION = {
+    "evp-v12": "b1a107b9ebdbb58e0c23dfd9135f6c28bb005b2d5a4187ffc02b02d6a7c274e1",
+}
+
+
+def test_the_cat15_gates_inside_the_pack_hash_change_only_with_the_pack_version(api):  # noqa: F811
+    org, run = _org(api, "Packed", cat15=15, associate=True)
+    pack = org.ok(org.get("/assurance/evidence_pack", run_id=run))
+    assert pack["pack"]["pack_version"] == PACK_VERSION
+    sections = pack["sections"]
+    s7 = sections["7_completeness_controls"]["scope3_completeness"]["blockers"]
+    s9 = sections["9_methodology"]["consolidation"]["blockers"]
+    rendered = [[b for b in s7 if b.startswith("category 15")], _b8({"blockers": s9})]
+    assert rendered[0] == [f"category 15 {EMPTY} and froze no financed position"], s7
+    assert len(rendered[1]) == 1 and rendered[1][0].endswith(
+        "; category [15] is declared included but this run holds nothing in it"), s9
+    digest = hashlib.sha256(json.dumps(rendered, sort_keys=True).encode()).hexdigest()
+    assert _CAT15_GATES_BY_PACK_VERSION.get(PACK_VERSION) == digest, (
+        PACK_VERSION, digest, rendered)
