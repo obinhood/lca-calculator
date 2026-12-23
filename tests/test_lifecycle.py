@@ -1513,38 +1513,67 @@ def test_erasure_and_retention_declare_what_they_do_not_cover(env):
     """Both reach activities only. A payload saying just "retention applied" invited
     the reading that the whole inventory had aged out.
 
+    EVERY success payload declares it. An erasure that hard-deleted the row (an
+    activity no run froze, under mode=auto or mode=hard) and one that found the row
+    already redacted both answered 200 with no scope at all.
+
     And the tables NOT covered include the tenant's own rows of the mixed-tenancy
     tables. The list named crosswalk_mappings and factor_gas_masses but not crosswalks
     or emission_factors, the tables those rows belong to, which hold the tenant's own
     crosswalk tables and contributed factors that neither operation touches.
     """
     c, hdr = env["client"], env["hdr_a"]
-    scope_sources = []
+    db = env["Session"]()
+    spare = ActivityRecord(organisation_id=env["org_a"], date="2024-05-01",
+                           category="electricity", subcategory="",
+                           description="spare meter", quantity=10.0, unit="kWh",
+                           geo="GB")
+    db.add(spare)
+    db.commit()
+    spare_id = spare.id
+    db.close()
 
-    scope_sources.append(c.delete(f"/activities/{env['frozen']}",
-                                  params={"mode": "redact"},
-                                  headers=hdr).json()["scope"])
+    payloads = []
+
+    def erase(label, activity_id, action, **params):
+        r = c.delete(f"/activities/{activity_id}", params=params, headers=hdr)
+        assert r.status_code == 200, (label, r.text)
+        assert r.json()["action"] == action, (label, r.json())
+        payloads.append((label, r.json()))
+
+    erase("redact", env["frozen"], "redacted", mode="redact")
+    erase("redact, already redacted", env["frozen"], "already_redacted", mode="redact")
+    erase("auto on a frozen row, already redacted", env["frozen"], "already_redacted")
+    erase("auto on a row no run froze", env["loose"], "deleted")
+    erase("hard on a row no run froze", spare_id, "deleted", mode="hard")
     c.post("/organisations/retention", params={"retention_days": 30}, headers=hdr)
-    scope_sources.append(c.post("/retention/preview", params={"as_of": "2024-12-31"},
-                                headers=hdr).json()["scope"])
-    scope_sources.append(c.post("/retention/apply",
-                                params={"confirm": True, "as_of": "2024-12-31"},
-                                headers=hdr).json()["scope"])
+    for label, path, params in (
+            ("retention preview", "/retention/preview", {"as_of": "2024-12-31"}),
+            ("retention apply", "/retention/apply",
+             {"confirm": True, "as_of": "2024-12-31"})):
+        r = c.post(path, params=params, headers=hdr)
+        assert r.status_code == 200, (label, r.text)
+        payloads.append((label, r.json()))
+
+    unscoped = [label for label, body in payloads if "scope" not in body]
+    assert not unscoped, f"success payloads that declare no scope: {unscoped}"
 
     tenant = set(L.TENANT_DIRECT) | set(L.TENANT_VIA) | set(L.MIXED_TENANCY)
-    for scope in scope_sources:
-        assert set(scope["tables_covered"]) == set(L.ERASURE_TABLES)
+    for label, body in payloads:
+        scope = body["scope"]
+        assert set(scope["tables_covered"]) == set(L.ERASURE_TABLES), label
         # Derived, not hardcoded: every tenant table is either covered or named as not.
         assert (set(scope["tables_covered"]) | set(scope["tables_not_covered"])
-                == tenant)
+                == tenant), (label, sorted(tenant ^ (set(scope["tables_covered"])
+                                                     | set(scope["tables_not_covered"]))))
         assert scope["tables_not_covered_count"] == len(scope["tables_not_covered"])
         assert "reporting_entities" in scope["tables_not_covered"]
         # Named outright, not only through the union: the tenant's own crosswalk
         # tables and the factors it contributed, and only its OWN rows of them.
         for own in ("crosswalks", "emission_factors"):
-            assert own in scope["tables_not_covered"], own
+            assert own in scope["tables_not_covered"], (label, own)
         assert sorted(scope.get("own_rows_only") or []) == ["crosswalks",
-                                                            "emission_factors"]
+                                                            "emission_factors"], label
 
 
 def test_new_lifecycle_columns_need_no_backfill(env):

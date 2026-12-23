@@ -365,8 +365,7 @@ def redact_activity(db: Session, activity: ActivityRecord, reason: str, now: str
         "activity_id": activity.id, "organisation_id": activity.organisation_id,
         "reason": reason, "fields_cleared": cleared}})
     out = {"action": "redacted", "activity_id": activity.id, "redacted_at": now,
-           "redaction_reason": reason, "fields_cleared": cleared,
-           "scope": erasure_scope()}
+           "redaction_reason": reason, "fields_cleared": cleared}
     if not cleared:
         # `redacted_at` still records that the request was honoured — the row is now
         # guaranteed free of free text, which is true and auditable — but the reader is
@@ -412,7 +411,8 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
       redact  - always redact, even when nothing froze it (erase the text, keep the row).
 
     Returns a dict carrying `action`; the caller maps that onto HTTP. `blocked` is the
-    only action that is a refusal, and it always carries `blocking_runs`.
+    only action that is a refusal, and it always carries `blocking_runs`. Every success
+    (`redacted`, `already_redacted`, `deleted`) carries `scope`, from erasure_scope().
     """
     if mode not in ("auto", "hard", "redact"):
         raise ValueError("mode must be auto, hard or redact")
@@ -428,12 +428,9 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
     if mode == "redact":
         out = redact_activity(db, activity, reason, now)
         out["blocking_runs"] = blockers
-        return out
-
-    if not blockers:
-        return _hard_delete_activity(db, activity)
-
-    if mode == "hard":
+    elif not blockers:
+        out = _hard_delete_activity(db, activity)
+    elif mode == "hard":
         # The refusal names what blocks it. A bare 409 would leave the caller with no
         # way to find out which disclosure they would have broken.
         log.info("hard delete refused", extra={"fields": {
@@ -451,12 +448,16 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
                 "reproducible.".format(len(blockers))),
             "remedy": "mode=redact",
         }
+    else:
+        out = redact_activity(db, activity, reason, now)
+        out["blocking_runs"] = blockers
+        out["note"] = ("hard delete was not available: {} filed run(s) froze this "
+                       "activity, so its free text was erased and the row kept so those "
+                       "runs stay reproducible".format(len(blockers)))
 
-    out = redact_activity(db, activity, reason, now)
-    out["blocking_runs"] = blockers
-    out["note"] = ("hard delete was not available: {} filed run(s) froze this activity, "
-                   "so its free text was erased and the row kept so those runs stay "
-                   "reproducible".format(len(blockers)))
+    # Declared once, at the one exit every success takes, rather than per outcome: a hard
+    # delete and a row found already redacted each returned 200 without it.
+    out["scope"] = erasure_scope()
     return out
 
 
