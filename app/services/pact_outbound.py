@@ -67,6 +67,7 @@ from typing import Optional
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from ..models import (PactClient, PactDeliveryAttempt, PactOutboundEvent,
                       PactRecipientEndpoint)
@@ -124,6 +125,9 @@ def recipient_view(client: PactClient, ep: Optional[PactRecipientEndpoint]) -> d
         "client_secret_stored": True,
         "encryption_key_configured_here": key_configured(),
         "created_at": ep.created_at, "updated_at": ep.updated_at,
+        # Bumped by every PUT. An outbox row's `endpoint_version` is the one its last
+        # attempt used (GET /pact/outbox).
+        "config_version": ep.config_version,
         "note": "The secret is stored encrypted and is never returned by any endpoint. "
                 "encryption_key_configured_here describes THIS process; the delivery "
                 "worker reads the same environment variable in its own.",
@@ -140,6 +144,11 @@ def get_recipient(db: Session, organisation_id: int, client_id: str) -> dict:
     return {"ok": True, "recipient": recipient_view(client, ep)}
 
 
+# What a PUT replaces: written in full by every one (configure_recipient).
+_REPLACED_ON_PUT = ("events_url", "token_url", "recipient_client_id",
+                    "client_secret_ciphertext", "updated_at")
+
+
 def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
                         events_url: str, token_url: str, recipient_client_id: str,
                         client_secret: str, environ: Optional[dict] = None) -> dict:
@@ -147,6 +156,16 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
 
     Every field is replaced, the secret included: there is no "keep the old secret" path
     to reason about. Refuses, storing NOTHING, when the encryption key is unavailable.
+
+    Every call is a new configuration: `config_version` is 1 on creation and bumped IN
+    SQL on every replacement, so a PUT that commits between this one's read and its
+    write is counted, and no two configurations share a version. `updated_at` is whole
+    seconds and is shown, never compared (models.PactRecipientEndpoint). And every field
+    is WRITTEN, even one equal to the value read: the ORM otherwise writes only what
+    differs, and that other PUT's value would stay in each column this one "did not
+    change" — its URLs beside this one's secret, a configuration nobody submitted, under
+    which a secret is sent to a token endpoint it was never given for. The last PUT to
+    write is the configuration, whole.
     """
     client = _client(db, organisation_id, client_id)
     if client is None:
@@ -175,13 +194,18 @@ def configure_recipient(db: Session, organisation_id: int, client_id: str, *,
         PactRecipientEndpoint.pact_client_id == client.id).first()
     if ep is None:
         ep = PactRecipientEndpoint(organisation_id=organisation_id,
-                                   pact_client_id=client.id, created_at=now)
+                                   pact_client_id=client.id, created_at=now,
+                                   config_version=1)
         db.add(ep)
+    else:
+        ep.config_version = PactRecipientEndpoint.config_version + 1
     ep.events_url = events_url.strip()
     ep.token_url = token_url.strip()
     ep.recipient_client_id = recipient_client_id.strip()
     ep.client_secret_ciphertext = ciphertext
     ep.updated_at = now
+    for name in _REPLACED_ON_PUT:
+        flag_modified(ep, name)                 # written whatever it was: see above
     db.commit()
     db.refresh(ep)
     return {"ok": True, "recipient": recipient_view(client, ep)}
@@ -355,6 +379,10 @@ def outbound_view(row: PactOutboundEvent, client: Optional[PactClient],
         "closed_at": row.closed_at, "last_attempt_at": row.last_attempt_at,
         "last_status_code": row.last_status_code,
         "last_error_class": row.last_error_class, "last_error": row.last_error,
+        # The recipient endpoint's config_version its last attempt used (0: none was
+        # configured; null: not recorded). An undeliverable NOTICE whose version is not
+        # the endpoint's current one is revived by the partner's next read that wants it.
+        "endpoint_version": row.endpoint_version,
         "attempts": [_attempt_view(a) for a in attempts],
     }
 

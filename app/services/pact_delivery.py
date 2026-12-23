@@ -16,7 +16,10 @@ ONE ATTEMPT, IN ORDER, STOPPING AT THE FIRST THING THAT FAILS
              every resolved address globally routable — see outbound_http.py)
   token      OAuth2 client credentials at the RECIPIENT's token endpoint, HTTP Basic with
              both halves form-urlencoded (RFC 6749 section 2.3.1). A token is reused within
-             a run until `expires_in` (less a margin) says otherwise.
+             a run until `expires_in` (less a margin) says otherwise, and only for the
+             configuration it was fetched under: the endpoint's `config_version`, bumped
+             by every PUT, and the URLs and credential (`_token_key`) — never `updated_at`,
+             which two PUTs in one second share.
   event      the stored CloudEvent, byte-for-byte, with the bearer token. A 401 here is
              what a PACT host MUST answer to an expired or invalid token (section 5.5.3),
              so the token is dropped, a fresh one fetched, and the event sent ONCE more.
@@ -129,6 +132,9 @@ BACKOFF_SECONDS = (60, 300, 1800, 7200, 21600, 43200, 86400)
 MAX_ATTEMPTS = len(BACKOFF_SECONDS) + 1
 LEASE_SECONDS = 300
 HOLD_RECHECK_SECONDS = 900          # a held row (organisation revoked) is re-checked after
+# The `endpoint_version` an attempt records when no recipient endpoint is configured. Every
+# endpoint's `config_version` is 1 or more, so any endpoint configured since differs.
+NO_ENDPOINT_VERSION = 0
 HELD_REASON = ("held, nothing sent: this organisation's access is revoked (POST "
                "/organisations/revoke_key). It goes once that is lifted, or is abandoned "
                "72 hours after acceptance.")
@@ -232,9 +238,26 @@ def _fetch_token(transport, dest, recipient_client_id: str, secret: str) -> tupl
                     f"{bad.missing}; {fix}", resp.status) from None
 
 
+def _token_key(ep: PactRecipientEndpoint) -> tuple:
+    """What a cached bearer token is good for: THIS configuration of the endpoint — its
+    version, bumped by every PUT, and the token endpoint and credential that issued the
+    token and the events URL configured alongside them, which alone may receive it. Never
+    `updated_at`: it is whole seconds, so a re-point in the same second as the PUT a
+    token was fetched under kept the key, and the OLD token endpoint's token went to the
+    NEW events_url. A key rotation (the ciphertext re-encrypted) costs one fetch more."""
+    return (ep.id, ep.config_version, ep.token_url, ep.events_url,
+            ep.recipient_client_id, ep.client_secret_ciphertext)
+
+
 def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
-             tokens: Tokens, clock) -> tuple:
-    """Run one attempt. Returns (status_code, body_error) on delivery; raises _Stop."""
+             tokens: Tokens, clock, used: dict) -> tuple:
+    """Run one attempt. Returns (status_code, body_error) on delivery; raises _Stop.
+
+    Once it has read the recipient endpoint it sets `used["endpoint_version"]`: the
+    configuration this attempt uses, or NO_ENDPOINT_VERSION when none is configured.
+    `_record` writes it on the row, and pact_holdings._queue revives an undeliverable row
+    only once the endpoint's version is no longer that one.
+    """
     client = db.get(PactClient, row.pact_client_id)
     if client is None or client.revoked:
         raise _Stop("preflight", "permanent", "recipient_revoked",
@@ -242,8 +265,10 @@ def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
     ep = db.query(PactRecipientEndpoint).filter(
         PactRecipientEndpoint.pact_client_id == client.id).first()
     if ep is None:
+        used["endpoint_version"] = NO_ENDPOINT_VERSION
         raise _Stop("preflight", "configuration", "no_recipient_endpoint",
                     "no recipient endpoint is configured for this client")
+    used["endpoint_version"] = ep.config_version
     try:
         secret, rotated = decrypt_with_rotation(ep.client_secret_ciphertext, environ)
     except SecretKeyUnavailable as exc:
@@ -261,7 +286,7 @@ def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
                  synchronize_session=False)
     token_dest = _vet("token", ep.token_url, resolver)
     event_dest = _vet("event", ep.events_url, resolver)
-    key, recipient_id = (ep.id, ep.updated_at), ep.recipient_client_id
+    key, recipient_id = _token_key(ep), ep.recipient_client_id
     payload = row.payload.encode("utf-8")
     # End the transaction before any network I/O, so a slow partner never holds one open.
     db.commit()
@@ -292,10 +317,13 @@ def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
 
 def _record(db: Session, row_id: int, lease: str, *, started: datetime, ended: datetime,
             stage: str, outcome: str, status_code: Optional[int],
-            error_class: Optional[str], detail: Optional[str]) -> str:
+            error_class: Optional[str], detail: Optional[str],
+            endpoint_version: Optional[int]) -> str:
     """Append the attempt and, IF THIS WORKER STILL HOLDS THE LEASE, move the row on.
 
-    Returns the row's new status, or "lease_lost" when the row was no longer ours to move.
+    `endpoint_version` is the configuration the attempt read (`_attempt`), None if it
+    stopped before reading one. Returns the row's new status, or "lease_lost" when the row
+    was no longer ours to move.
     """
     row = db.get(PactOutboundEvent, row_id)
     n_prior = db.query(PactDeliveryAttempt).filter(
@@ -304,7 +332,7 @@ def _record(db: Session, row_id: int, lease: str, *, started: datetime, ended: d
     ended_iso = iso(ended)
     values = {"attempt_count": count, "last_attempt_at": iso(started),
               "last_status_code": status_code, "last_error_class": error_class,
-              "last_error": detail}
+              "last_error": detail, "endpoint_version": endpoint_version}
     if outcome == "delivered":
         values.update(status="delivered", delivered_at=ended_iso, next_attempt_at=None)
     elif outcome == "permanent":
@@ -450,19 +478,22 @@ def deliver_due(db: Session, now: datetime, transport, *,
             summary[_hold(db, row_id, lease, started, limit_at)] += 1
             continue
         summary["attempted"] += 1
+        used = {}
         try:
             code, body_error = _attempt(db, row, transport, resolver, environ, tokens,
-                                        clock)
+                                        clock, used)
             status = _record(
                 db, row_id, lease, started=started, ended=clock(), stage="event",
                 outcome="delivered", status_code=code, error_class=None,
                 detail=(f"delivered; the response body then failed ({body_error}) and "
-                        f"was not needed") if body_error else None)
+                        f"was not needed") if body_error else None,
+                endpoint_version=used.get("endpoint_version"))
         except _Stop as stop:
             status = _record(db, row_id, lease, started=started, ended=clock(),
                              stage=stop.stage, outcome=stop.outcome,
                              status_code=stop.status_code, error_class=stop.error_class,
-                             detail=stop.detail)
+                             detail=stop.detail,
+                             endpoint_version=used.get("endpoint_version"))
         summary["retry_scheduled" if status == "pending" else status] += 1
         row = db.get(PactOutboundEvent, row_id)
         log.info("pact outbound attempt", extra={"fields": {
