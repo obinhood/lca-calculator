@@ -283,9 +283,12 @@ def unavailable(db: Session, organisation_id: int, period_id: int,
     no window, `unscoped` says why ("not_found" or "no_dates") and the certificates not
     retired elsewhere and with a readable window are `period_cannot_be_scoped`.
     """
+    # Imported here: hourly_apportionment publishes kWh with this module's _kwh.
+    from .hourly_apportionment import block as apportioned_block
     certs, excluded, unplaced = _certificates_by_hour(
         db, organisation_id, period_id, start, end)
-    block = {"excluded": excluded}
+    # Placed by spreading a multi-hour window, not excluded; nothing is matched here.
+    block = {"excluded": excluded, "apportioned": apportioned_block(unplaced["apportioned"])}
     windowed = start is not None
     if windowed:
         block["in_hours_with_no_scored_load"] = in_unscored_hours(

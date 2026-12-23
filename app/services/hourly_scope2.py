@@ -13,7 +13,10 @@ cancels 100 MWh of grid draw in December, and the resulting figure can read zero
 for an operation that ran on coal every winter night. Hourly matching forbids that
 netting. Surplus in one hour NEVER carries to another — that single rule is the
 entire reform, and it is why the hourly figure is typically far worse than the
-annual one for the same portfolio and the same certificates.
+annual one for the same portfolio and the same certificates. The one exception is a
+certificate whose production window spans several hours: it is spread over them at
+an even rate, so it can serve an hour it produced nothing in, and the report states
+what that buys (certificates.apportioned, hourly_apportionment).
 
 THREE THINGS THIS REFUSES TO DO
 1. Treat an unmetered hour as a zero-load hour. An hour with no meter reading is
@@ -78,15 +81,22 @@ from .hourly_meter_register import (
 from .hourly_allocation import (
     CERTIFICATE_ORDER, NOTE as ALLOCATION_NOTE, REGION_ORDER, _EPS_KWH, allocate,
 )
+# What spreading a multi-hour certificate over its window buys, published beside it.
+from .hourly_apportionment import (
+    block as apportioned_block, figures, without as without_apportioned,
+)
 
-HOURLY_SCOPE2_VERSION = "s2h-v1"
+# v2: a multi-hour certificate's apportionment is quantified (certificates.apportioned)
+# instead of counted under `excluded`, and certificates are spent in a stated order.
+HOURLY_SCOPE2_VERSION = "s2h-v2"
 
 # Certificates whose production window spans more than one hour are apportioned at an
 # EVEN RATE over the window: each hour takes the fraction of the window it covers (for
-# an hour-aligned window, an equal share per hour). EnergyTag granular certificates are issued
-# per hour, so this is a tolerance for imperfect inputs rather than the expected
-# case — and it is disclosed per statement, because even apportionment is an
-# assumption about a generation profile nobody measured.
+# an hour-aligned window, an equal share per hour). EnergyTag granular certificates are
+# issued per hour, so this is a tolerance for imperfect inputs rather than the expected
+# case, and even apportionment is an assumption about a generation profile nobody
+# measured. So it is quantified, not just counted: certificates.apportioned gives the
+# kWh it places and matches, and the CFE score and total with and without it.
 
 
 def match(db: Session, organisation_id: int, period_id: int) -> dict:
@@ -186,12 +196,17 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
     # Hours no meter reported at all. Ambiguous hours have data: see ambiguous_load.
     runs_without_data = runs_not_in(period_hours, loaded_hours | ambiguous.keys())
 
-    cfe_pct = round(100.0 * matched_total / total_load, 4) if total_load > _EPS_KWH else None
     priced = unpriced_kwh <= _EPS_KWH
     # The period's total needs BOTH. Unpriced: an hour's unmatched load has no residual
     # rate. Incomplete: a meter has no row in some hour, or a row cannot be read or placed.
     # Either way the sum of what is known can only fall short of what the period emitted.
     publish_total = complete and priced
+    headline = figures(got, publish_total)
+    cfe_pct = headline["cfe_score_pct"]
+    # The same period matched as if no certificate were spread over more than one hour.
+    compared = without_apportioned(
+        allocate(loads, certs, links, intensity, intensity_unusable,
+                 leave_out_apportioned=True) if unplaced["apportioned"] else got, complete)
 
     out = {
         "available": True,
@@ -208,7 +223,7 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "covers_the_whole_period": complete,
             **meter_set,
             "cfe_score_pct": cfe_pct,
-            "matched_kwh": round(matched_total, 6),
+            "matched_kwh": headline["matched_kwh"],
             "unmatched_kwh": round(total_load - matched_total, 6),
             "total_load_kwh": round(total_load, 6),
             "hours_fully_matched": hours_fully_matched,
@@ -231,14 +246,17 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
             "note": "Hourly carbon-free-energy score: matched kWh over consumed kWh, "
                     "computed hour by hour. Surplus in one hour never offsets a "
                     "deficit in another — that restriction IS the reform, and it is "
-                    "why this figure is normally well below an annual matched claim.",
+                    "why this figure is normally well below an annual matched claim. "
+                    "The exception is a certificate whose production window spans "
+                    "several hours: it is spread over them at an even rate, an "
+                    "assumption about when it produced, so it can serve an hour it "
+                    "produced nothing in. certificates.apportioned states how much of "
+                    "the match rests on that, and the score and total without it.",
         },
         "emissions": {
             # The PERIOD's total, so it needs every hour of the period: see
             # coverage_reason and unpriced_reason for why it is None.
-            "hourly_market_based_kg_co2e": (
-                round(matched_emissions + unmatched_emissions, 6) if publish_total
-                else None),
+            "hourly_market_based_kg_co2e": headline["hourly_market_based_kg_co2e"],
             **meter_set,
             "coverage_reason": None if complete else coverage_reason(
                 meters, expected_hours, ambiguous, unreadable,
@@ -340,12 +358,16 @@ def match(db: Session, organisation_id: int, period_id: int) -> dict:
         },
         "certificates": {
             # `covers` is the surplus figure's. `excluded` counts certificates never
-            # placed in an hour of the period; the two blocks below state their own.
+            # placed in an hour of the period; `apportioned` those placed in it by
+            # spreading a multi-hour window; the two blocks below state their own.
             "covers": COVERS,
             "covers_applies_to": ["surplus_kwh_not_carried_forward"],
             "covers_the_whole_period": complete,
             **meter_set,
             "excluded": cert_exclusions,
+            "apportioned": apportioned_block(
+                unplaced["apportioned"], got["spent_apportioned"],
+                got["apportioned_matched"], headline, compared),
             "surplus_kwh_not_carried_forward": round(surplus_kwh, 6),
             "surplus_note": "Certificate energy exceeding the load data in its own hour. "
                             "Under ANNUAL market-based accounting this would have offset "

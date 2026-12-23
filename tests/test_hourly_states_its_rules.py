@@ -141,6 +141,164 @@ def _headline(body) -> dict:
             "hourly_market_based_kg_co2e": body["emissions"]["hourly_market_based_kg_co2e"]}
 
 
+# --- H2: even apportionment stays, and says what it buys ---------------------------------
+
+def test_an_annual_certificate_is_spread_evenly_and_the_report_says_what_that_buys(api):
+    """p18 (A). 876,000 kWh over the 8,760 hours of 2027 is 100 kWh an hour at an even
+    rate, so the day's 24 hours hold 2,400 kWh of it, which matches the day's 100 kWh an
+    hour: CFE 100%, and 0 kg because the certificate's rate is 0. Without it nothing is
+    matched: CFE 0%, and 2,400 kWh at the 0.3 residual is 720 kg. The other 873,600 kWh
+    is produced outside the day."""
+    _rates(api, residual=0.3)
+    org = Org(api, "Annual")
+    p = org.period()
+    org.load(100.0)
+    org.cert("ANNUAL", "2027-01-01T00:00:00", "2028-01-01T00:00:00", 876000.0)
+    body = _ok(org.report(p))
+    c = body["certificates"]
+    # Never placed in the period: retired elsewhere, unreadable, outside. This one is in it.
+    assert c["excluded"] == {"retired_for_another_period": 0, "unparseable_window": 0,
+                             "outside_period": 0}
+    a = _apportioned(body)
+    assert {k: a.get(k) for k in ("rule", "certificates", "kwh_in_period",
+                                  "matched_kwh")} == {
+        "rule": "even_rate_over_the_production_window", "certificates": 1,
+        "kwh_in_period": 2400.0, "matched_kwh": 2400.0}
+    # Even apportionment stays the headline; the block shows the same period without it.
+    assert _headline(body) == {"cfe_score_pct": 100.0, "matched_kwh": 2400.0,
+                               "hourly_market_based_kg_co2e": 0.0}
+    assert a["with_apportioned_matching"] == _headline(body)
+    assert a["without_apportioned_matching"] == {
+        "cfe_score_pct": 0.0, "matched_kwh": 0.0, "hourly_market_based_kg_co2e": 720.0,
+        "withheld_reason": None}
+    assert a["listed"] == [{
+        "certificate": "EnergyTagCo/ANNUAL", "production_start": "2027-01-01T00:00:00",
+        "production_end": "2028-01-01T00:00:00", "hours_spread_over": 8760,
+        "kwh_in_period": 2400.0, "matched_kwh": 2400.0}]
+    # Every hour's match rests on the spreading, and each hour row says so.
+    assert {h["apportioned_matched_kwh"] for h in body["hours"]} == {100.0}
+    rec = c["reconciliation"]
+    assert rec["reconciles"] is True
+    assert rec["terms"][-1] == {
+        "term": "outside_period_part_of_certificates_straddling_its_edge",
+        "kwh": 873600.0, "certificates": 1}
+    assert "certificates.apportioned" in body["cfe"]["note"]
+    assert body["version"] == "s2h-v2"
+
+
+@pytest.mark.parametrize("holding, spread, kwh_in, matched_from, headline, without", [
+    # One certificate for the day: 2,400 kWh at 100 an hour, every hour matched, night
+    # included. Without it the day is unmatched: 2,400 x 0.3 = 720 kg.
+    ("day_window", 1, 2400.0, 2400.0, (100.0, 2400.0, 0.0), (0.0, 0.0, 720.0)),
+    # The same 2,400 kWh issued per hour on the plant's profile, 300 kWh in each of
+    # 08:00-15:00: 800 matched (33.3333%), 1,600 unmatched x 0.3 = 480 kg. Nothing is
+    # spread, so with and without are the same report.
+    ("plant_profile", 0, 0.0, 0.0, (33.3333, 800.0, 480.0), (33.3333, 800.0, 480.0)),
+])
+def test_the_same_energy_scores_better_spread_flat_and_the_report_shows_by_how_much(
+        api, holding, spread, kwh_in, matched_from, headline, without):
+    """p18 (B) and the verifier's v02: same energy, same plant, same load."""
+    _rates(api, residual=0.3)
+    org = Org(api, holding)
+    p = org.period()
+    org.load(100.0)
+    if holding == "day_window":
+        org.cert("SOLAR-DAY", DAY[0], DAY[24], 2400.0, technology="solar")
+    else:
+        for h in range(8, 16):
+            org.cert(f"SOLAR-{h}", DAY[h], DAY[h + 1], 300.0, technology="solar")
+    body = _ok(org.report(p))
+    a = _apportioned(body)
+    assert (a.get("certificates"), a.get("kwh_in_period"), a.get("matched_kwh")) == (
+        spread, kwh_in, matched_from)
+    keys = ("cfe_score_pct", "matched_kwh", "hourly_market_based_kg_co2e")
+    assert _headline(body) == dict(zip(keys, headline))
+    assert a["without_apportioned_matching"] == {**dict(zip(keys, without)),
+                                                 "withheld_reason": None}
+    night = [h["apportioned_matched_kwh"] for h in body["hours"][:8]]
+    assert night == ([100.0] * 8 if spread else [0.0] * 8)
+
+
+@pytest.mark.parametrize("first", ["apportioned", "hourly"])
+def test_an_hour_shared_by_both_kinds_spends_the_hour_issued_one_first(api, first):
+    """Load 100 kWh in each of 00-03 and an explicit 0 kWh after; residual 0.5. An hourly
+    certificate of 100 kWh in 00, and one of 200 kWh over 00-04 (50 an hour), both at 0
+    kg/kWh, registered in either order. Hour 00 holds 150 for a load of 100: at equal
+    intensity the hour-issued one is spent and the spread one's 50 is surplus. Then 50
+    matched in each of 01-03. Matched 100 + 150 = 250 of 400 (62.5%), 150 of it spread;
+    unmatched 3 x 50 x 0.5 = 75 kg. Without the spread one: 100 matched (25%), 300 x 0.5
+    = 150 kg. Either registration order publishes the same figures."""
+    _rates(api, residual=0.5)
+    org = Org(api, first)
+    p = org.period()
+    org.load([100.0] * 4 + [0.0] * 20)
+    made = {"apportioned": lambda: org.cert("SPREAD", DAY[0], DAY[4], 200.0),
+            "hourly": lambda: org.cert("HOURLY", DAY[0], DAY[1], 100.0)}
+    made[first]()
+    made["hourly" if first == "apportioned" else "apportioned"]()
+    body = _ok(org.report(p))
+    a = _apportioned(body)
+    assert (a.get("certificates"), a.get("kwh_in_period"), a.get("matched_kwh")) == (
+        1, 200.0, 150.0)
+    assert _headline(body) == {"cfe_score_pct": 62.5, "matched_kwh": 250.0,
+                               "hourly_market_based_kg_co2e": 75.0}
+    assert a["without_apportioned_matching"] == {
+        "cfe_score_pct": 25.0, "matched_kwh": 100.0, "hourly_market_based_kg_co2e": 150.0,
+        "withheld_reason": None}
+    assert body["certificates"]["surplus_kwh_not_carried_forward"] == 50.0
+    assert [h["apportioned_matched_kwh"] for h in body["hours"][:4]] == [0.0, 50.0, 50.0,
+                                                                          50.0]
+
+
+@pytest.mark.parametrize("gap", ["unpriced", "incomplete"])
+def test_the_comparison_withholds_its_total_rather_than_guess_it(api, gap):
+    """AFTERNOON spreads 1,200 kWh over 12:00-24:00, 100 an hour, against 100 kWh an
+    hour. unpriced: residual 0.3 in the morning, none in the afternoon. With it the
+    afternoon is matched and the morning priced: 50%, 1,200 kWh, 12 x 100 x 0.3 = 360 kg.
+    Without it 1,200 kWh is unmatched in hours with no residual rate, and the average is
+    never substituted: withheld. incomplete: no load in hour 23 (0.3 throughout), so
+    11 x 100 = 1,100 of 2,300 kWh is matched, 47.8261%, and no total either way."""
+    org = Org(api, "Gap")
+    p = org.period()
+    org.load(100.0, hours=DAY[:24] if gap == "unpriced" else DAY[:23])
+    _rates(api, hours=DAY[:12])
+    _rates(api, residual=None if gap == "unpriced" else 0.3, hours=DAY[12:24])
+    org.cert("AFTERNOON", DAY[12], DAY[24], 1200.0)
+    body = _ok(org.report(p))
+    without = _apportioned(body).get("without_apportioned_matching") or {}
+    assert (without.get("cfe_score_pct"), without.get("matched_kwh"),
+            without.get("hourly_market_based_kg_co2e")) == (0.0, 0.0, None)
+    if gap == "unpriced":
+        assert list(_headline(body).values()) == [50.0, 1200.0, 360.0]
+        assert ("1200.0 kWh of unmatched load is in hours with no published residual rate"
+                in without["withheld_reason"])
+    else:
+        assert list(_headline(body).values()) == [47.8261, 1100.0, None]
+        assert "hour coverage is incomplete" in without["withheld_reason"]
+
+
+def test_every_place_that_says_surplus_never_offsets_states_the_exception():
+    """README, the report catalogue and the SPA's note said surplus in one hour never
+    offsets a deficit in another, while one annual certificate could be spread over
+    every hour of the year. Each now states the exception and points at the figures."""
+    import pathlib
+
+    from app.reports.framework_guidance import FRAMEWORKS
+
+    readme = " ".join(pathlib.Path("README.md").read_text().split())
+    assert ("never offsets a deficit in another, with one stated exception: a certificate "
+            "whose production window spans several hours is spread over them at an even "
+            "rate, and `certificates.apportioned`") in readme
+    ts = pathlib.Path("frontend/src/frameworks.ts").read_text()
+    note = ts[ts.index('key: "hourly_scope2"'):]
+    note = note[:note.index("params:")]
+    said = " ".join(FRAMEWORKS["ghg_protocol_scope2"]["key_points"])
+    for text in (readme, note, said):
+        assert "spread over them at an even rate" in text
+        assert "spent highest intensity first, so registration order never moves" in text
+    assert "never offsets a deficit in another, with one exception" in note
+
+
 # --- H3: within an hour and a region, a stated spending order ----------------------------
 
 @pytest.mark.parametrize("order", [("nuclear", "wind"), ("wind", "nuclear")])

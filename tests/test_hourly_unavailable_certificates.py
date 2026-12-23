@@ -149,7 +149,13 @@ def test_an_unavailable_period_lists_every_certificate_in_hours_with_no_scored_l
         {"hour": H[14], "kwh": 200.0, "certificates": 1, "grid_regions": ["GB"],
          "why": NO_DATA}]
     assert c["excluded"] == {"retired_for_another_period": 0, "unparseable_window": 0,
-                             "outside_period": 0, "apportioned_multi_hour": 0}
+                             "outside_period": 0}
+    # Both are issued per hour, so none is apportioned; and nothing was matched, so
+    # no matched figure is published, not even a zero.
+    a = c["apportioned"]
+    assert {k: a[k] for k in a if k not in ("rule", "note")} == {
+        "certificates": 0, "kwh_in_period": 0.0, "matched_kwh": None,
+        "with_apportioned_matching": None, "without_apportioned_matching": None, "listed": []}
 
     rec = c["reconciliation"]
     assert (rec["covers"], rec["reconciles"], rec["certificates_held"],
@@ -188,7 +194,13 @@ def test_a_period_with_no_hours_lists_every_certificate_as_unplaceable(env, reas
         block["why"])
     assert "none is counted as in the period and none as outside it" in block["note"]
     assert c["excluded"] == {"retired_for_another_period": 0, "unparseable_window": 0,
-                             "period_cannot_be_scoped": 2, "apportioned_multi_hour": 0}
+                             "period_cannot_be_scoped": 2}
+    # No hour to spread a window over: whether any is apportioned is unknown, not 0.
+    a = c["apportioned"]
+    assert {k: a[k] for k in a if k not in ("rule", "note")} == {
+        "certificates": None, "kwh_in_period": None, "matched_kwh": None,
+        "with_apportioned_matching": None, "without_apportioned_matching": None, "listed": None}
+    assert "cannot be determined" in a["note"]
 
     rec = c["reconciliation"]
     assert (rec["reconciles"], rec["certificates_held"], rec["certificates_held_kwh"],
@@ -305,7 +317,20 @@ def test_a_mixed_holding_is_accounted_for_once_when_the_period_is_unavailable(db
     assert r["available"] is False and r["ambiguous_hours"] == 1
     c = r["certificates"]
     assert c["excluded"] == {"retired_for_another_period": 1, "unparseable_window": 1,
-                             "outside_period": 1, "apportioned_multi_hour": 2}
+                             "outside_period": 1}
+    # Placed by spreading, not excluded: split puts 6 + 6 in 19 and 20; straddle's
+    # 30 kWh over 23:00-01:00 puts 15 in 00 and 15 the day before. 12 + 15 = 27.
+    a = c["apportioned"]
+    assert {k: a[k] for k in a if k not in ("rule", "note")} == {
+        "certificates": 2, "kwh_in_period": 27.0, "matched_kwh": None,
+        "with_apportioned_matching": None, "without_apportioned_matching": None,
+        "listed": [
+            {"certificate": "E/split", "production_start": "2027-01-01T19:30:00",
+             "production_end": "2027-01-01T20:30:00", "hours_spread_over": 2,
+             "kwh_in_period": 12.0, "matched_kwh": None},
+            {"certificate": "E/straddle", "production_start": "2026-12-31T23:00:00",
+             "production_end": H[1], "hours_spread_over": 2, "kwh_in_period": 15.0,
+             "matched_kwh": None}]}
     block = c["in_hours_with_no_scored_load"]
     assert (block["kwh"], block["certificates"], block["hours"],
             block["hours_without_load_data"], block["hours_withheld_as_ambiguous"]) == (
@@ -340,7 +365,11 @@ def test_a_mixed_holding_against_an_undated_period_is_never_called_outside_it(db
     assert r["available"] is False and "cannot be scoped" in r["reason"]
     c = r["certificates"]
     assert c["excluded"] == {"retired_for_another_period": 1, "unparseable_window": 1,
-                             "period_cannot_be_scoped": 5, "apportioned_multi_hour": 0}
+                             "period_cannot_be_scoped": 5}
+    # Two of the five span two hours, but with no hour of the period to place them in,
+    # how many are spread over it is unknown: None, where the count used to read 0.
+    a = c["apportioned"]
+    assert (a["certificates"], a["kwh_in_period"], a["listed"]) == (None, None, None)
     block = c["period_cannot_be_scoped"]
     assert (block["kwh"], block["certificates"], block["certificate_refs"]) == (
         197.0, 5, ["E/ambiguous", "E/outside", "E/placed", "E/split", "E/straddle"])

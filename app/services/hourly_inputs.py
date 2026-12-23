@@ -210,6 +210,12 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     """{(hour, region): [{kwh, intensity, ref}]} for certificates usable in this period,
     the exclusion counts, and the energy it did NOT place in an hour of the period.
 
+    The third value also lists, as `apportioned`, each certificate placed in the period
+    whose window spans more than one hour, so its energy is spread over the window at an
+    even rate (hourly_apportionment): a placement by assumption, not an exclusion. With
+    no window it is None: whether any certificate is spread over hours of the period
+    cannot be determined.
+
     A certificate retired against a DIFFERENT period is excluded — that exclusion is
     the double-counting guard, and the count of excluded certificates is returned so
     it can be disclosed rather than inferred from a gap in the totals. The third value
@@ -226,7 +232,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         GranularCertificate.organisation_id == organisation_id).all()
     by_hour = defaultdict(list)
     retired_elsewhere, unparseable, outside = 0, 0, 0
-    apportioned_multi_hour = 0
+    apportioned = []
     unplaced = defaultdict(list)
     placed = straddling = unscoped = 0
 
@@ -254,8 +260,6 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
             unplaced["outside_period_kwh"].append(c.kwh or 0.0)
             continue
         placed += 1
-        if len(full) > 1:
-            apportioned_multi_hour += 1
         # Apportioned at an EVEN RATE over the window, so each hour takes the part of
         # the window it covers. Certificates issued per hour (the EnergyTag norm) take
         # the whole quantity and this is a no-op; an hour-aligned window splits equally.
@@ -265,6 +269,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         window = (e - s).total_seconds()
         inside = set(hours)
         straddling += len(inside) < len(full)
+        in_period = []
         for h in full:
             if aligned:
                 share = (c.kwh or 0.0) / len(full)
@@ -277,6 +282,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                 # figure of this report, and counted as outside it.
                 unplaced["straddling_outside_kwh"].append(share)
                 continue
+            in_period.append(share)
             by_hour[(h, _region(c.grid_region))].append({
                 "kwh": share,
                 "kg_co2e_per_kwh": c.kg_co2e_per_kwh or 0.0,
@@ -287,17 +293,23 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                 # Spread over more than one hour: its production in this one is assumed.
                 "apportioned": len(full) > 1,
             })
+        if len(full) > 1:
+            apportioned.append({
+                "certificate_id": c.id, "certificate": f"{c.issuer}/{c.certificate_ref}",
+                "production_start": c.production_start,
+                "production_end": c.production_end, "hours_spread_over": len(full),
+                "kwh_in_period": math.fsum(in_period)})
     sums = {k: math.fsum(unplaced[k]) for k in (
         "retired_for_another_period_kwh", "unparseable_window_kwh",
         "outside_period_kwh", "straddling_outside_kwh", "period_cannot_be_scoped_kwh")}
     where = ({"period_cannot_be_scoped": unscoped} if start is None
              else {"outside_period": outside})
     return (dict(by_hour), {"retired_for_another_period": retired_elsewhere,
-                            "unparseable_window": unparseable, **where,
-                            "apportioned_multi_hour": apportioned_multi_hour},
+                            "unparseable_window": unparseable, **where},
             {**sums, "placed": placed, "straddling": straddling,
              "period_cannot_be_scoped_refs": sorted(
-                 unplaced["period_cannot_be_scoped_refs"])})
+                 unplaced["period_cannot_be_scoped_refs"]),
+             "apportioned": None if start is None else apportioned})
 
 
 def _intensities(db: Session, start: datetime, end: datetime,

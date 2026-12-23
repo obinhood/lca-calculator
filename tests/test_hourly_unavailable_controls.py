@@ -126,12 +126,15 @@ def test_the_available_path_is_unchanged(db):
     assert r["available"] is True
     # meter_set / meter_set_note: the meter register's label (hourly_meter_register),
     # beside every statement of completeness. Added after this test was written.
+    # apportioned (s2h-v2): a multi-hour certificate is placed by spreading its window,
+    # not excluded, so its count left `excluded` for a block that quantifies it.
     assert list(c) == ["covers", "covers_applies_to", "covers_the_whole_period",
                        "meter_set", "meter_set_note",
-                       "excluded", "surplus_kwh_not_carried_forward", "surplus_note",
-                       "coverage_note", "in_hours_with_no_scored_load", "reconciliation"]
+                       "excluded", "apportioned", "surplus_kwh_not_carried_forward",
+                       "surplus_note", "coverage_note", "in_hours_with_no_scored_load",
+                       "reconciliation"]
     assert c["excluded"] == {"retired_for_another_period": 1, "unparseable_window": 0,
-                             "outside_period": 0, "apportioned_multi_hour": 0}
+                             "outside_period": 0}
     rec = c["reconciliation"]
     assert [t["term"] for t in rec["terms"]] == [
         "matched", "surplus_not_carried_forward", "rejected_undeliverable",

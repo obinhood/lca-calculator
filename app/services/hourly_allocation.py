@@ -53,14 +53,18 @@ def _spend_order(item: dict) -> tuple:
     return (-item["rate"], item["apportioned"], item["certificate_id"])
 
 
-def allocate(loads: dict, certs: dict, links: dict, intensity: dict,
-             unusable: dict) -> dict:
+def allocate(loads: dict, certs: dict, links: dict, intensity: dict, unusable: dict,
+             leave_out_apportioned: bool = False) -> dict:
     """Every hour's load matched against that hour's certificates: the period's figures.
 
     `loads` is {(hour, region): kWh} and `certs` {(hour, region): [shares]}
     (hourly_inputs); `links` {load region: {certificate regions that may serve it}};
     `intensity` and `unusable` are hourly_inputs._intensities'. Hours with no load are
     not walked: a certificate in one is counted by hourly_certificates.in_unscored_hours.
+
+    What is drawn from certificates spread over more than one hour is tallied, by hour
+    and by certificate; `leave_out_apportioned` matches as if they did not exist, which
+    is the comparison hourly_apportionment publishes.
     """
     certs_at = defaultdict(dict)                 # hour -> {certificate region: [shares]}
     for (hour, cregion), items in certs.items():
@@ -84,11 +88,13 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict,
     cross_region_matched_kwh = 0.0
     hours_fully_matched = 0
     per_hour = []
+    apportioned_parts, spent_apportioned = [], defaultdict(float)
 
     for hour in sorted(regions_at):
         ledger = {cregion: sorted(({"kwh": i["kwh"], "rate": i["kg_co2e_per_kwh"],
                                     "certificate_id": i["certificate_id"],
-                                    "apportioned": i["apportioned"]} for i in items),
+                                    "apportioned": i["apportioned"]} for i in items
+                                   if not (leave_out_apportioned and i["apportioned"])),
                                   key=_spend_order)
                   for cregion, items in certs_at.get(hour, {}).items()}
         regions = regions_at[hour]
@@ -96,6 +102,7 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict,
         matched_by = {r: 0.0 for r in regions}
         emissions_by = {r: 0.0 for r in regions}
         cross_by = {r: 0.0 for r in regions}
+        apportioned_by = {r: 0.0 for r in regions}
         available_by = {r: 0.0 for r in regions}
         for r in regions:
             servable = {r} | links.get(r, set())
@@ -118,6 +125,9 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict,
                 emissions_by[region] += take * item["rate"]
                 if cert_region != region:
                     cross_by[region] += take
+                if item["apportioned"]:
+                    apportioned_by[region] += take
+                    spent_apportioned[item["certificate_id"]] += take
             remaining[region] = need
 
         for r in regions:                       # pass 1: own region
@@ -149,6 +159,7 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict,
             matched = matched_by[r]
             unmatched = remaining[r]
             matched_parts.append(matched)
+            apportioned_parts.append(apportioned_by[r])
             cross_region_matched_kwh += cross_by[r]
             matched_emissions += emissions_by[r]
 
@@ -184,6 +195,9 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict,
                 "matched_kwh": round(matched, 6),
                 "unmatched_kwh": round(unmatched, 6),
                 "cross_region_matched_kwh": round(cross_by[r], 6),
+                # The part of matched_kwh drawn from certificates spread over more than
+                # one hour, whose production in this hour is assumed.
+                "apportioned_matched_kwh": round(apportioned_by[r], 6),
                 "residual_kg_co2e_per_kwh": residual,
                 "unpriced": unmatched > _EPS_KWH and residual is None,
             })
@@ -202,4 +216,6 @@ def allocate(loads: dict, certs: dict, links: dict, intensity: dict,
         "cross_region_matched_kwh": cross_region_matched_kwh,
         "hours_fully_matched": hours_fully_matched,
         "per_hour": per_hour,
+        "apportioned_matched": math.fsum(apportioned_parts),
+        "spent_apportioned": dict(spent_apportioned),
     }

@@ -57,7 +57,12 @@ produced.
   pricing for uncovered load, plus **hourly temporal matching** as a parallel
   method (`GET /reports/hourly_scope2`) for the proposed GHG Protocol revision:
   granular certificates, a CFE score, and deliverability gating. Surplus in one
-  hour never offsets a deficit in another. A missing hour is unknown consumption,
+  hour never offsets a deficit in another, with one stated exception: a
+  certificate whose production window spans several hours is spread over them at
+  an even rate, and `certificates.apportioned` gives how much of the match rests
+  on that, with the CFE score and total without it. Within an hour, certificates
+  are spent highest intensity first, so registration order never moves a figure.
+  A missing hour is unknown consumption,
   not zero, and coverage is counted per meter: every meter with load in the
   period is expected in every hour of it, and the period's hourly emissions total
   is withheld until each has load data in every hour and every hour is priced.
