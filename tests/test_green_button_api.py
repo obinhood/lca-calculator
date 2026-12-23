@@ -197,10 +197,15 @@ def test_no_ingestion_path_constructs_a_load_row_outside_the_shared_rule():
     own copy of the row checks. Only the shared store (and the demo seed, which writes
     fixed literals) may construct one. The store inserts new hours with one Core
     statement (insert_new_rows), so a Core insert of the table counts as constructing
-    one: a guard blind to that form passes over any writer that uses it."""
+    one, a dialect's insert under any name included: a guard blind to that form passes
+    over any writer that uses it."""
     import pathlib
     writes = re.compile(r"(?<!class )\bHourlyLoad\(|\bHourlyLoad\.__table__\.insert\b"
-                        r"|\binsert\(\s*HourlyLoad\b|\binsert\(\s*[\"']?hourly_loads\b")
+                        r"|\b\w*insert\(\s*(?:HourlyLoad\b|[\"']?hourly_loads\b)")
+    for form in ("HourlyLoad(kwh=1)", "HourlyLoad.__table__.insert()",
+                 "insert(HourlyLoad)", "pg_insert(HourlyLoad.__table__)",
+                 "sqlite.insert( HourlyLoad.__table__)", "insert('hourly_loads')"):
+        assert writes.search(form), form
     writers = sorted(
         str(p) for p in pathlib.Path("app").rglob("*.py")
         if writes.search(p.read_text(encoding="utf-8")))

@@ -40,16 +40,16 @@ before either committed both inserted: the unique key treats a NULL entity as di
 and no row stored here has one. The hour was then stored twice, and withheld. So the
 database refuses the second row (uq_hourly_load_point_hour_no_entity), and the rows a
 look found absent are inserted by `insert_new_rows`, which names each one the database
-refused: its hour holds the other upload's figure, and the caller reports it as already
-stored (`stored_meanwhile_reason`), never as stored, and never as a 500.
+held already: its hour holds the other upload's figure, and the caller reports it as
+already stored (`stored_meanwhile_reason`), never as stored, and never as a 500.
 """
 import math
 from typing import Optional
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import text
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 
-from ..database import savepoint
 from ..models import HourlyLoad
 from .csv_identifiers import text_cell
 from .hourly_time import _hour_key, _parse_hour, _parse_instant, hour_start_key
@@ -59,12 +59,10 @@ MAX_POINT_CHARS = 1024
 POINT_RULE = (f"metering_point must be at most {MAX_POINT_CHARS} characters with no "
               f"control characters")
 
-# The keys that hold one row per meter-hour, as each database names a refusal by them.
-LOAD_HOUR_KEYS = ("uq_hourly_load_point_hour", "uq_hourly_load_point_hour_no_entity")
-_SQLITE_LOAD_HOUR = tuple(f"UNIQUE constraint failed: {columns}" for columns in (
-    "hourly_loads.organisation_id, hourly_loads.entity_id, hourly_loads.metering_point, "
-    "hourly_loads.hour_start",
-    "hourly_loads.organisation_id, hourly_loads.metering_point, hourly_loads.hour_start"))
+# The insert that skips a row the database holds already, in each database it runs on,
+# and the key it skips by: uq_hourly_load_point_hour_no_entity, over rows with no entity.
+_SKIPPING_INSERT = {"postgresql": postgresql.insert, "sqlite": sqlite.insert}
+_METER_HOUR = ("organisation_id", "metering_point", "hour_start")
 
 
 def point_refusal(metering_point) -> Optional[str]:
@@ -162,42 +160,36 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
     return None, previous
 
 
-def stored_meanwhile(exc) -> bool:
-    """Whether the database refused an insert because its hour is already stored for
-    that meter — what an insert decided by a look meets when another request stored the
-    hour after the look. Any other refusal (the organisation deleted meanwhile) is not."""
-    said = str(getattr(exc, "orig", exc))
-    return (any(f'"{name}"' in said for name in LOAD_HOUR_KEYS)
-            or said.strip() in _SQLITE_LOAD_HOUR)
+def _meter_hour(row: dict) -> tuple:
+    return tuple(row[column] for column in _METER_HOUR)
 
 
 def insert_new_rows(db: Session, rows: list) -> set:
-    """Insert the rows store_load_row found absent: the indexes of those the database
-    refused because another request stored their hour meanwhile. Every other row is
-    inserted; any other refusal is raised.
+    """Insert the rows store_load_row found absent, each meter-hour once: the indexes of
+    those the database held already, because another request stored their hour
+    meanwhile. Every other row is inserted; any other refusal is raised.
 
-    One statement for all of them, under a savepoint. Only if the database refuses it is
-    each row inserted under its own, to find which hours were taken."""
+    One statement, which skips a row whose meter-hour the database holds
+    (uq_hourly_load_point_hour_no_entity) and returns those it stored, so a row it did
+    not return is one refused. Never a savepoint per row: on PostgreSQL a savepoint
+    rolled back is never released, so each next one nests inside it, and the transaction
+    held a lock per refused row until a large file exhausted the server's lock table.
+
+    In one order, the meter's then the hour's, whatever order the file gave: two uploads
+    of overlapping hours in different orders each held what the other's next statement
+    needed, and PostgreSQL broke the deadlock by failing one. And before the hours an
+    upload replaces are written (with the commit), so an upload waiting here for another's
+    new hours holds no row that one may be waiting for."""
     if not rows:
         return set()
-    insert = HourlyLoad.__table__.insert()
-    try:
-        with savepoint(db):
-            db.execute(insert, rows)
-        return set()
-    except IntegrityError as exc:
-        if not stored_meanwhile(exc):
-            raise
-    refused = set()
-    for i, row in enumerate(rows):
-        try:
-            with savepoint(db):
-                db.execute(insert, [row])
-        except IntegrityError as exc:
-            if not stored_meanwhile(exc):
-                raise
-            refused.add(i)
-    return refused
+    if len({_meter_hour(r) for r in rows}) < len(rows):
+        raise ValueError("insert_new_rows was given one meter-hour twice")
+    insert = _SKIPPING_INSERT[db.get_bind().dialect.name]
+    statement = insert(HourlyLoad.__table__).on_conflict_do_nothing(
+        index_elements=list(_METER_HOUR), index_where=text("entity_id IS NULL")
+    ).returning(*(HourlyLoad.__table__.c[column] for column in _METER_HOUR))
+    stored = {tuple(r) for r in db.execute(statement, sorted(rows, key=_meter_hour))}
+    return {i for i, row in enumerate(rows) if _meter_hour(row) not in stored}
 
 
 def stored_meanwhile_reason(again: str) -> str:
