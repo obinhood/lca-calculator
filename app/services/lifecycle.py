@@ -180,17 +180,26 @@ def erasure_scope() -> dict:
     The uncovered count is DERIVED from the table classification, not written down, for
     the same reason the delete order is: a hardcoded number silently stops being true
     the next time a tenant table is added.
+
+    The MIXED_TENANCY tables are in it, named again under `own_rows_only`: they also hold
+    platform reference rows, and only this organisation's own rows of them are meant.
+    Derived from TENANT_DIRECT and TENANT_VIA alone, the list named the rows of the
+    tenant's own crosswalk tables and contributed factors (crosswalk_mappings,
+    factor_gas_masses) but not the tables and factors themselves.
     """
-    all_tenant = set(TENANT_DIRECT) | set(TENANT_VIA)
+    all_tenant = set(TENANT_DIRECT) | set(TENANT_VIA) | set(MIXED_TENANCY)
     not_covered = sorted(all_tenant - set(ERASURE_TABLES))
     return {
         "tables_covered": list(ERASURE_TABLES),
         "tables_not_covered": not_covered,
         "tables_not_covered_count": len(not_covered),
+        "own_rows_only": sorted(MIXED_TENANCY),
         "note": ("Erasure and retention act on activity records only. The tables listed "
                  "in tables_not_covered are NOT touched — use "
                  "DELETE /organisations/self to remove everything, or "
-                 "GET /organisations/export to see the full set first."),
+                 "GET /organisations/export to see the full set first. The tables "
+                 "named in own_rows_only also hold the platform's reference data; in "
+                 "them, only this organisation's own rows are meant."),
     }
 
 

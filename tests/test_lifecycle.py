@@ -1511,7 +1511,13 @@ def test_tenant_deletion_verdict_declares_full_coverage(env):
 
 def test_erasure_and_retention_declare_what_they_do_not_cover(env):
     """Both reach activities only. A payload saying just "retention applied" invited
-    the reading that the whole inventory had aged out."""
+    the reading that the whole inventory had aged out.
+
+    And the tables NOT covered include the tenant's own rows of the mixed-tenancy
+    tables. The list named crosswalk_mappings and factor_gas_masses but not crosswalks
+    or emission_factors, the tables those rows belong to, which hold the tenant's own
+    crosswalk tables and contributed factors that neither operation touches.
+    """
     c, hdr = env["client"], env["hdr_a"]
     scope_sources = []
 
@@ -1525,7 +1531,7 @@ def test_erasure_and_retention_declare_what_they_do_not_cover(env):
                                 params={"confirm": True, "as_of": "2024-12-31"},
                                 headers=hdr).json()["scope"])
 
-    tenant = set(L.TENANT_DIRECT) | set(L.TENANT_VIA)
+    tenant = set(L.TENANT_DIRECT) | set(L.TENANT_VIA) | set(L.MIXED_TENANCY)
     for scope in scope_sources:
         assert set(scope["tables_covered"]) == set(L.ERASURE_TABLES)
         # Derived, not hardcoded: every tenant table is either covered or named as not.
@@ -1533,6 +1539,12 @@ def test_erasure_and_retention_declare_what_they_do_not_cover(env):
                 == tenant)
         assert scope["tables_not_covered_count"] == len(scope["tables_not_covered"])
         assert "reporting_entities" in scope["tables_not_covered"]
+        # Named outright, not only through the union: the tenant's own crosswalk
+        # tables and the factors it contributed, and only its OWN rows of them.
+        for own in ("crosswalks", "emission_factors"):
+            assert own in scope["tables_not_covered"], own
+        assert sorted(scope.get("own_rows_only") or []) == ["crosswalks",
+                                                            "emission_factors"]
 
 
 def test_new_lifecycle_columns_need_no_backfill(env):
