@@ -125,6 +125,37 @@ def test_re_adding_only_the_shared_keys_rows_leaves_the_other_chain_unresolved(e
         "activities_with_an_unresolved_chart_of_accounts_hop") == 1
 
 
+# --- (c) the sibling: a hop cut at the frozen cap, its chain pinned ------------------------
+
+CUT_STEPS = ("a new version of the table", "every account code the chains need",
+             "at most 1 codes", "under a person's own credential",
+             "any chain pinned to the old version re-declared against it", "or unpinned",
+             "recompute")
+
+
+@pytest.mark.parametrize("re_declare", [True, False], ids=["every-step", "control"])
+def test_every_step_of_the_cut_remedy_closes_a_pinned_chain(env, monkeypatch, re_declare):
+    """Every row a person's, but more per code than a run freezes (the cap, 1 here): the
+    rows beyond it name no one. No recompute can close that, and nor can a new version a
+    chain pinned to the old one never reaches. The control skips re-declaring it."""
+    from app.services import attribution_crosswalk
+    monkeypatch.setattr(attribution_crosswalk, "MAX_FROZEN_ROWS_PER_HOP", 1)
+    _add(env, env.person, _table(env, "fy25"), ("6100", "U1"), ("6100", "U2"))
+    _declare(env, env.person, env.act, "6100", "fy25")
+    gap, _ = _read(env, _run(env), [env.act])
+    assert gap["why_absent"].startswith("OPEN"), gap["why_absent"]
+    remedy = gap["what_would_close_it"]
+    assert [s for s in CUT_STEPS if s not in remedy] == [], remedy
+
+    _add(env, env.person, _table(env, "fy26"), ("6100", "U1"))
+    if re_declare:
+        _declare(env, env.person, env.act, "6100", "fy26")
+    gap, reasons = _read(env, _run(env), [env.act])
+    assert gap["why_absent"].startswith("CLOSED" if re_declare else "OPEN"), \
+        gap["why_absent"]
+    assert reasons == {env.act: [None]}
+
+
 # --- the pack's stamp ------------------------------------------------------------------------
 
 def test_a_statement_frozen_before_rows_were_counted_reads_not_measured_under_a_new_stamp(
@@ -147,7 +178,7 @@ def test_a_statement_frozen_before_rows_were_counted_reads_not_measured_under_a_
 # are inside the content_hash of an unchanged run, so a change to them is a new stamp and a
 # new line here, never an edit to this one.
 _CLAUSES_BY_PACK_VERSION = {
-    "evp-v10": "93a9086bbe43a1a00c2c07b7c5f6c13e691767e4a35c442fa976ef706f055fb4",
+    "evp-v10": "c09dac043394c64350296c09bc7b492f579cf04a2cea941663a4f747cb5f0559",
 }
 
 

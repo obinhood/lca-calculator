@@ -238,9 +238,12 @@ def gap_clauses(attribution: dict, not_measured: Optional[dict]) -> dict:
                                  "crosswalk row its lines rest on.")
         if cut:
             out["remedy"].append(
-                f"Nothing short of mapping each account code to at most "
-                f"{MAX_FROZEN_ROWS_PER_HOP} codes: a run freezes who added that many "
-                f"rows per hop, and recomputing freezes no more.")
+                f"Nothing short of a new version of the table mapping every account code "
+                f"the chains need to at most {MAX_FROZEN_ROWS_PER_HOP} codes, each row "
+                f"added under a person's own credential, with any chain pinned to the "
+                f"old version re-declared against it, or unpinned, and a recompute: a run "
+                f"freezes who added that many rows per hop, and recomputing alone freezes "
+                f"no more.")
         if (rec.get("by_an_impersonal_credential") or rec.get("by_the_engine")
                 or (rec.get("no_actor_recorded") or 0) > missing):
             # Every step, since each one left out was a way to follow this and stay OPEN:

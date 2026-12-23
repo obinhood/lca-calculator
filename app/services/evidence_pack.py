@@ -61,8 +61,9 @@ from ..models import (
 # evp-v10: the reviewer-identity gap (inside the hash) reads NOT MEASURED for a run whose
 # statement was frozen before crosswalk rows were counted (attr-v3) and whose own lines
 # rest on the organisation's own crosswalk rows (#149 changed that under evp-v9); and its
-# remedy for rows naming no person names every step that closes it: a new version holding
-# every row the chains need, added by a person, pinned chains re-declared, a recompute.
+# remedies for rows naming no person, and for a hop cut at the frozen cap, name every step
+# that closes them: a new version holding every row the chains need, added by a person,
+# chains pinned to the old version re-declared, and a recompute.
 # The stamp is inside content_hash, so the hash of every unchanged run moves once, here.
 # Old packs keep evp-v9.
 PACK_VERSION = "evp-v10"
