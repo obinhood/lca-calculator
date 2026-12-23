@@ -9,7 +9,6 @@ mid-pass; and on PostgreSQL, the order rows are locked in, by the pass, by a per
 a hard delete. Same harness: the real app, on a file database the migrations built, behind
 the engine the app builds. Where a case has a control, it differs in the cause alone.
 """
-import math
 import re
 import sys
 import threading
@@ -20,11 +19,11 @@ from sqlalchemy import event
 
 from app import database
 from app import main as main_mod
-from app.models import ActivityRecord, MappingAuditEvent
+from app.models import ActivityRecord, EmissionFactor, MappingAuditEvent
 from app.services import units
 from tests.test_automap_transitions import (  # noqa: F401  (live, migrated: fixtures)
     X, Y, _add_factor, _correction, _id, _import, _materialised, _post, _queue, _row,
-    _skip_notes, _upload, _upload_response, live, migrated, parked)
+    _skip_notes, _upload, _upload_response, _write_lock_free, live, migrated, parked)
 
 
 def _events(live, aid):
@@ -236,28 +235,92 @@ def _updates_of_activities(live):
         event.remove(engine, "before_cursor_execute", count)
 
 
-def test_the_pass_writes_rows_read_and_proposed_alike_a_batch_at_a_time(live):
+def _two_kinds(live):
+    """1,201 new rows, alternating two categories each with an exact factor: {description:
+    (the factor its pass binds it to, the state it is read in)}."""
+    steel, gb = _add_factor(live, "steel", "GB", "kg", 2.0), _row_factor(live, "electricity")
+    lines = [f"2025-01-15,electricity,,e{i},10,kWh,GB" if i % 2 else
+             f"2025-01-15,steel,,s{i},10,kg,GB" for i in range(1201)]
+    return lines, {line.split(",")[3]: ((gb if "electricity" in line else steel), "unmapped")
+                   for line in lines}
+
+
+def _a_factor_for_each_category(live):
+    """520 rows over 260 categories, read in two states (half suggested an industry
+    average, half unmapped), then each category given its own exact factor: every row of
+    a 500-row batch proposes a factor of its own."""
+    k = 260
+    for c in range(0, k, 2):
+        _add_factor(live, f"mix{c}", "GB", "kg", 1.0, "virgin")      # coarse: suggested
+    rows = [f"2025-01-15,mix{i % k},,m{i},10,kg,GB" for i in range(2 * k)]
+    _upload(live, "EARLIER", *rows)
+    exact = {c: _add_factor(live, f"mix{c}", "GB", "kg", 2.0 + c) for c in range(k)}
+    return ["2025-02-01,electricity,,the new row,10,kWh,GB"], {
+        f"m{i}": (exact[i % k], "needs_review" if (i % k) % 2 == 0 else "unmapped")
+        for i in range(2 * k)}
+
+
+def _row_factor(live, category):
+    with live["Session"]() as db:
+        return db.query(EmissionFactor.id).filter(EmissionFactor.category == category).one()[0]
+
+
+@pytest.mark.parametrize("mix", ["two_kinds", "a_factor_for_each_category"])
+def test_the_pass_writes_its_rows_with_a_statement_or_two_whatever_they_propose(live, mix):
     """SQLite admits one writer: from a pass's first write to its commit every other writer
     waits, and gives up at the 5 s busy timeout. The base pass flushed its writes as one
-    executemany. A compare-and-set per row held the lock 2.7 times as long (20,000 rows:
-    1.61 s against 0.60 s), and a pass changing 100,000 rows past the timeout, so a request
-    to create an organisation failed meanwhile. Rows read alike and proposed alike are
-    written by one compare-and-set for each batch of them, each journalled by its own event,
-    and whatever can be done before the first write is done before it."""
-    n = 1201
-    steel = _add_factor(live, "steel", "GB", "kg", 2.0)
-    lines = [f"2025-01-15,electricity,,e{i},10,kWh,GB" if i % 2 else
-             f"2025-01-15,steel,,s{i},10,kg,GB" for i in range(n)]   # interleaved: two kinds
+    executemany. At 50,000 rows over 1,000 factors that held the lock 1.2 s; a
+    compare-and-set per row held it 3.4 s, and one per group of rows read and proposed
+    alike 7 to 9.4 s, while a request to create an organisation failed at the timeout. The
+    cost is per statement, not per row. So one compare-and-set is run over every row
+    (executemany), 1.0 to 1.2 s, and the statements do not grow with the mix. None of
+    them needs RETURNING, which SQLite has only since 3.35."""
+    lines, expected = {"two_kinds": _two_kinds,
+                       "a_factor_for_each_category": _a_factor_for_each_category}[mix](live)
     with _updates_of_activities(live) as updates:
         body = _upload(live, "BIG", *lines)
-    assert body["mapping"] == {"auto": n, "needs_review": 0, "unmapped": 0}, body
-    assert len(updates) <= 2 * math.ceil(n / 500), len(updates)
+    changed = len(expected) + (1 if mix == "a_factor_for_each_category" else 0)
+    assert body["mapping"] == {"auto": changed, "needs_review": 0, "unmapped": 0}, body
+    assert len(updates) <= 2, len(updates)
+    assert not any("RETURNING" in s.upper() for s in updates), updates
     with live["Session"]() as db:
-        events = [tuple(e) for e in db.query(MappingAuditEvent.action,
-                                                 MappingAuditEvent.from_status)]
-        bound = {f for (f,) in db.query(ActivityRecord.factor_id)}
-    assert sorted(events) == [("auto_mapped", "unmapped")] * n
-    assert steel in bound and len(bound) == 2
+        rows = {d: (f, s, b) for d, f, s, b in db.query(
+            ActivityRecord.description, ActivityRecord.factor_id,
+            ActivityRecord.mapping_status, ActivityRecord.mapping_basis)}
+        last = {}
+        for d, action, frm, frm_f, to in db.query(
+                ActivityRecord.description, MappingAuditEvent.action,
+                MappingAuditEvent.from_status, MappingAuditEvent.from_factor_id,
+                MappingAuditEvent.to_factor_id).join(
+                ActivityRecord, ActivityRecord.id == MappingAuditEvent.activity_id).order_by(
+                MappingAuditEvent.id):
+            last[d] = (action, frm, frm_f, to)
+    for d, (factor, read_as) in expected.items():
+        assert rows[d] == (factor, "auto", "exact"), (d, rows[d])
+        assert last[d] == ("auto_mapped", read_as, None, factor), (d, last[d])
+
+
+def test_the_pass_reads_its_rows_again_under_the_lock_it_writes_them_under(live,
+                                                                            monkeypatch):
+    """Written all at once, the rows are no longer told apart by what each statement
+    matched: the pass reads them again to write only those still as read, and once more
+    to find those it wrote (the rest found their factor withdrawn). Both reads are true
+    only under the lock its writes take, held from before the first: read outside it,
+    another pass could commit the same proposal in between, and the row be journalled
+    twice. On SQLite the lock is the one writer. Control: the read of the rows the pass
+    leaves as they are, which comes before the lock."""
+    from app.services import mapping_pass
+    _upload(live, "S", "2025-01-01,steel,,old steel,5,kg,GB")          # nothing fits yet
+    _add_factor(live, "steel", "GB", "kg", 2.0)                         # now it does
+    real, free = mapping_pass.still_as_read, []
+
+    def looked(db, reads):
+        free.append(_write_lock_free(live))
+        return real(db, reads)
+    monkeypatch.setattr(mapping_pass, "still_as_read", looked)
+    body = _upload(live, "X", X[0])
+    assert body["mapping"] == {"auto": 2, "needs_review": 0, "unmapped": 0}, body
+    assert free == [True, False, False], free
 
 
 # --- an erasure mid-pass ------------------------------------------------------------------
@@ -315,13 +378,14 @@ def _as_postgresql_receives_them(live):
 @pytest.mark.parametrize("on_postgresql", [True, False], ids=["postgresql", "control_sqlite"])
 def test_a_pass_and_a_decision_lock_their_rows_in_id_order_on_postgresql(live, monkeypatch,
                                                                         on_postgresql):
-    """PostgreSQL locks rows as each statement reaches them. Written a group of alike rows
-    at a time, a pass takes its rows out of id order, and two passes could each hold a row
-    the other waits for. So each batch is locked in id order before it is written, as its
-    UPDATE would lock it (FOR NO KEY UPDATE: a run's lines referencing the rows need not
-    wait), and a person's decision locks the lines it reads the same way. SQLite admits
-    one writer and drops the clause: there the decision takes the organisation's lock.
-    Control: the dialect the suite runs on."""
+    """PostgreSQL locks rows as each statement reaches them. Written one statement at a
+    time, the rows resting on a factor first, a pass takes its rows out of id order, and two
+    passes could each hold a row the other waits for. So its rows are locked in id order
+    before any is written, as their UPDATE would lock them (FOR NO KEY UPDATE: a run's lines
+    referencing the rows need not wait), and read again under that lock; a person's
+    decision locks the lines it reads the same way. SQLite admits one writer and drops the
+    clause: there the decision takes the organisation's lock. Control: the dialect the
+    suite runs on."""
     from app.services import mapping_pass
     _upload(live, "R", "2025-01-01,steel,,R one,5,kg,GB", "2025-01-01,steel,,R two,5,kg,GB")
     steel, aid = _add_factor(live, "steel", "GB", "kg", 2.0), _id(live, "R one")
@@ -335,12 +399,14 @@ def test_a_pass_and_a_decision_lock_their_rows_in_id_order_on_postgresql(live, m
     writes = [i for i, s in enumerate(passed) if s.startswith("UPDATE activities SET")]
     locks = [i for i, s in enumerate(passed)
              if s.startswith("SELECT activities.id FROM activities") and s.endswith(held)]
+    rereads = [i for i, s in enumerate(passed)
+               if s.startswith("SELECT activities.id, activities.factor_id, ")]
     reads = [s for s in decided if s.startswith("SELECT activities.id AS activities_id")
              and " FROM activities WHERE" in s and "AND activities.id IN (" in s]
     org_lock = [s for s in decided if s.startswith("UPDATE organisations SET name = name")]
     assert writes and reads, (passed, decided)
     if on_postgresql:
-        assert locks and locks[0] < writes[0], passed
+        assert locks and rereads and locks[0] < rereads[0] < writes[0], passed
         assert reads[0].endswith(held) and not org_lock, decided
     else:
         assert not locks, passed

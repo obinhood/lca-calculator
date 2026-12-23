@@ -11,8 +11,8 @@ approval landing mid-pass had its basis rewritten, a binding the release had put
 the queue for a person was swapped for an industry average, and a row erased mid-pass
 failed the whole pass.
 
-EACH WRITE NAMES WHAT IT READ: ``UPDATE ... WHERE id IN (...) AND`` every mapping column
-``IS`` what the pass read. The status alone is not enough: a needs_review row keeps its
+EACH WRITE NAMES WHAT IT READ: ``UPDATE ... WHERE id = ? AND`` every mapping column ``IS``
+what the pass read. The status alone is not enough: a needs_review row keeps its
 status when it is re-proposed, and so does a line the release put back in the queue. A row
 that changed meanwhile is skipped, neither written, journalled nor counted: it was another
 writer's decision. Only a write that took is journalled, as in
@@ -31,17 +31,22 @@ the correction's release having looked before the binding existed. So the write 
 `usable_factor_clause(lock=True)`: on PostgreSQL it share-locks the footprint until the
 write commits, as `withdrawn_footprint(lock=True)` does for a person's bind.
 
-NO LOCK IS HELD WHILE THE PASS PROPOSES, AND ITS WRITES ARE BATCHED. Locking the
-organisation around the pass would hold SQLite's database-wide write lock through all of it
-(about 35 s for 50,000 rows), and every other writer would fail at the 5 s busy timeout. The
-pass proposes for every row first, only reading; its first write takes the lock, as the
-flush at commit did. Whatever can be done before that write is done before it, and it
-writes rows read alike and proposed alike with one statement for each batch of them, then
-journals them in one: one statement per row held that lock 2.7 times as long as the flush
-it replaced, past the busy timeout for a pass changing 100,000 rows. On PostgreSQL, which
-locks rows as each statement reaches them, each batch is locked in id order first, as its
-UPDATE would lock them (FOR NO KEY UPDATE: a run's lines referencing them do not wait), so
-two passes cannot each hold a row the other waits for.
+NO LOCK IS HELD WHILE THE PASS PROPOSES, AND IT WRITES ALL ITS ROWS IN ONE STATEMENT.
+Locking the organisation around the pass would hold SQLite's database-wide write lock
+through all of it (about 35 s for 50,000 rows), and every other writer would fail at the
+5 s busy timeout. The pass proposes for every row first, only reading, and does before it
+writes whatever it can. Then it takes the lock (`hold_rows` on PostgreSQL, which locks rows
+as each statement reaches them: its rows, in id order, as their UPDATE would lock them, so
+two passes cannot each hold a row the other waits for; SQLite's one writer, through
+`lock_organisation`), reads its rows again under it, and writes those still as read with
+one compare-and-set run over each of them (executemany). Under the lock only the pass can
+move them, so the rows it reads as proposed afterwards are the ones it wrote, and the rest
+found their factor withdrawn; then it journals them in one statement. Nothing uses
+RETURNING, which SQLite has only since 3.35. The cost was per statement, not per row: at
+50,000 rows over 1,000 factors one statement per row held SQLite's lock 3.4 s, one per
+group of rows read and proposed alike 7 to 9.4 s, and a writer waiting on it failed at the
+5 s busy timeout; the flush it replaced held it 1.2 s, and this run 1.0 to 1.2 s, however
+many factors the rows propose.
 """
 from functools import lru_cache
 
@@ -58,7 +63,7 @@ MAPPING_COLUMNS = ("factor_id", "suggested_factor_id", "mapping_status", "mappin
 # The column naming the factor a new state rests on, by the journal action for it.
 _RESTS_ON = {"auto_mapped": "factor_id", "suggested": "suggested_factor_id"}
 
-# Rows per statement: 500 ids and 11 more values, under SQLite's oldest variable limit.
+# Rows a lock or a read names at a time: 500 ids, under SQLite's oldest variable limit.
 _BATCH = 500
 
 # How many skipped rows the upload's note names.
@@ -74,34 +79,55 @@ def _postgresql(db: Session) -> bool:
     return db.get_bind().dialect.name == "postgresql"
 
 
+def hold_rows(db: Session, ids) -> None:
+    """On PostgreSQL, lock the activities `ids` as an UPDATE of them would, held to the
+    commit: FOR NO KEY UPDATE (a run's lines and the journal's events referencing them do
+    not wait), `_BATCH` at a time, in id order. Two transactions that each lock what they
+    write this way, before writing any of it, cannot each hold a row the other waits for.
+    SQLite drops the clause and admits one writer: nothing is read there."""
+    if not _postgresql(db):
+        return
+    t, ids = ActivityRecord.__table__, sorted(ids)
+    for i in range(0, len(ids), _BATCH):
+        db.execute(select(t.c.id).where(t.c.id.in_(ids[i:i + _BATCH]))
+                   .order_by(t.c.id).with_for_update(key_share=True))
+
+
 @lru_cache(maxsize=None)
 def _compare_and_set(rests_on_a_factor: bool):
-    """UPDATE activities SET <MAPPING_COLUMNS> WHERE id IN (the batch) AND each of
-    MAPPING_COLUMNS IS what was read [AND the factor the new state rests on is usable,
-    share-locking it] RETURNING id. Against the table, not the entity, so the ORM's
+    """UPDATE activities SET <MAPPING_COLUMNS> WHERE id = ? AND each of MAPPING_COLUMNS IS
+    what was read [AND the factor the new state rests on is usable, share-locking it]: run
+    over many rows at once (executemany). Against the table, not the entity, so the ORM's
     bulk-update machinery stays out of it."""
     from .pact_factor import usable_factor_clause
     t = ActivityRecord.__table__
-    where = [t.c.id.in_(bindparam("cas_ids", expanding=True)),
+    where = [t.c.id == bindparam("cas_id"),
              *(t.c[c].is_not_distinct_from(bindparam(f"was_{c}")) for c in MAPPING_COLUMNS)]
     if rests_on_a_factor:       # and only while the factor may still price a line
         where.append(select(EmissionFactor.id).where(
             EmissionFactor.id == bindparam("cas_on"),
             usable_factor_clause(lock=True)).exists())
     return t.update().where(*where).values(
-        {t.c[c]: bindparam(f"now_{c}") for c in MAPPING_COLUMNS}).returning(t.c.id)
+        {t.c[c]: bindparam(f"now_{c}") for c in MAPPING_COLUMNS})
 
 
-def write_mapping(db: Session, ids: list, read: dict, new: dict, action: str) -> set:
-    """Write `new` (the MAPPING_COLUMNS) over each of the activities `ids`, all read as
-    `read`, whose row is still as read, if the factor `new` rests on is still usable.
-    Returns the ids it wrote. Uncommitted, and not journalled: `settle` journals."""
-    params = {"cas_ids": list(ids), **{f"was_{c}": read[c] for c in MAPPING_COLUMNS},
-              **{f"now_{c}": new[c] for c in MAPPING_COLUMNS}}
-    rests_on = new[_RESTS_ON[action]] if action in _RESTS_ON else None
-    if rests_on is not None:
-        params["cas_on"] = rests_on
-    return set(db.execute(_compare_and_set(rests_on is not None), params).scalars())
+def write_mapping(db: Session, writes: list) -> None:
+    """Write each of `writes`, ``(activity id, the state read, the state proposed, its
+    journal action)``, over its row if the row is still as read and the factor the new
+    state rests on is still usable. One statement for the rows whose new state rests on a
+    factor and one for the rest, each run over all of them (executemany). Uncommitted, and
+    not journalled: `settle` reads which took, and journals them."""
+    shapes = {True: [], False: []}
+    for aid, read, new, action in writes:
+        params = {"cas_id": aid, **{f"was_{c}": read[c] for c in MAPPING_COLUMNS},
+                  **{f"now_{c}": new[c] for c in MAPPING_COLUMNS}}
+        rests_on = new[_RESTS_ON[action]] if action in _RESTS_ON else None
+        if rests_on is not None:
+            params["cas_on"] = rests_on
+        shapes[rests_on is not None].append(params)
+    for rests_on_a_factor, params in shapes.items():
+        if params:
+            db.execute(_compare_and_set(rests_on_a_factor), params)
 
 
 def _event(activity: ActivityRecord, read: dict, new: dict, action: str):
@@ -139,18 +165,19 @@ def still_as_read(db: Session, reads: dict) -> set:
 
 def settle(db: Session, plans: list) -> dict:
     """Carry out proposals made before any of them is written: each plan, ``(activity, the
-    state read, the state proposed, its journal action)``, in id order. A plan that changes
-    its row is written by `write_mapping`, a batch of plans read and proposed alike at a
-    time; the row of each that does not is read again. Returns ``{activity id: the status
-    the activity is left in}``, or None for one that was not this caller's to decide: its
-    row changed after it was read, or its factor was withdrawn meanwhile. A row not written
-    is expired, so whoever reads it next in this session reads it as it is now.
+    state read, the state proposed, its journal action)``, in id order. The plans that
+    change their row are written together by `write_mapping`, under the lock, if their row
+    is still as read; the row of each that does not is read again. Returns ``{activity id:
+    the status the activity is left in}``, or None for one that was not this caller's to
+    decide: its row changed after it was read, or its factor was withdrawn meanwhile. A row
+    not written is expired, so whoever reads it next in this session reads it as it is now.
 
-    What can be done for each row is done BEFORE the first write, which holds SQLite's one
-    writer until the commit: the state each write leaves is set on its activity as
-    committed (and expired again if the write does not take), its journal row is made, and
-    the rows it leaves as they are are read again.
+    What can be done for each row is done BEFORE the lock, which holds SQLite's one writer
+    until the commit: the state each write leaves is set on its activity as committed (and
+    expired again if the write does not take), its journal row is made, and the rows it
+    leaves as they are are read again.
     """
+    from ..database import lock_organisation
     from .calc import _utcnow_iso
     from .mapping_audit import record_many
     left, unchanged, changes = {}, {}, []
@@ -170,19 +197,22 @@ def settle(db: Session, plans: list) -> dict:
         else:
             db.expire(a)
             left[aid] = None
-    t, took = ActivityRecord.__table__, set()
-    for i in range(0, len(changes), _BATCH):
-        batch = changes[i:i + _BATCH]
-        if _postgresql(db):     # row locks taken in id order: two passes cannot deadlock
-            db.execute(select(t.c.id).where(t.c.id.in_([c[0] for c in batch]))
-                       .order_by(t.c.id).with_for_update(key_share=True))
-        alike = {}
-        for aid, _, read, new, action, _ in batch:
-            alike.setdefault((tuple(read[c] for c in MAPPING_COLUMNS),
-                              tuple(new[c] for c in MAPPING_COLUMNS), action),
-                             (read, new, action, []))[3].append(aid)
-        for read, new, action, ids in alike.values():
-            took |= write_mapping(db, ids, read, new, action)
+    took = set()
+    if changes:
+        # The lock, held to the commit: on PostgreSQL the rows, in id order, so two passes
+        # cannot deadlock; on SQLite the one writer, by a write that changes nothing.
+        hold_rows(db, [c[0] for c in changes])
+        if not _postgresql(db):
+            for organisation_id in sorted({c[1].organisation_id for c in changes}):
+                lock_organisation(db, organisation_id)
+        # Under it only this pass moves its rows: it writes those still as read, and those
+        # it then reads as proposed are the ones it wrote (the rest found their factor
+        # withdrawn).
+        mine = still_as_read(db, {aid: read for aid, _, read, _, _, _ in changes})
+        writes = [(aid, read, new, action) for aid, _, read, new, action, _ in changes
+                  if aid in mine]
+        write_mapping(db, writes)
+        took = still_as_read(db, {aid: new for aid, _, new, _ in writes})
     at, events = _utcnow_iso(), []      # stamped under the write, as `record` stamps
     for aid, a, _, new, _, event in changes:
         if aid not in took:
