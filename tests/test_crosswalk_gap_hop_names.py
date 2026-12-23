@@ -173,3 +173,36 @@ def test_hops_named_past_the_cap_are_still_counted_when_no_row_can_answer_them(
     assert (listed["hop_count"], len(listed["hops"]),
             listed.get("hops_no_row_can_answer_as_declared")) == (3, 1, 2), listed
     assert f"{NO_ROW} 2 of these hops as declared" in gap["what_would_close_it"]
+
+
+# The code declared, the row that answers it, and whether a row's code may be that.
+SHARP = {
+    "33 sharp s, frozen as 66 S": ("\u00df" * 33, "\u00df" * 33, True),
+    "65 S, which 32 sharp s and an S upper-case to": ("S" * 65, "\u00df" * 32 + "S", True),
+    "the control, 65 sevens": ("7" * 65, "7" * 65, False),
+}
+
+
+@pytest.mark.parametrize("case", list(SHARP))
+def test_a_code_is_judged_as_a_row_takes_it_not_as_the_line_froze_it(env, case):
+    """A code is frozen upper-cased, so 33 sharp s are frozen as 'SS' * 33, 66 characters,
+    yet a row whose code is the 33 sharp s is within 64 characters and is stored as those
+    66, so it answers the hop: not marked, and adding that row closes the gap. So is any
+    code some shorter text upper-cases to. The control, 65 sevens, which only itself
+    upper-cases to, is refused as a row: marked, and the gap stays open."""
+    code, row, a_row_can = SHARP[case]
+    xw = _table(env, "fy25")
+    _add(env, env.person, xw, ("6100", "U1"))
+    _declare(env, env.act, code)
+    gap = _gap(_pack(env, _run(env)))
+    hop, = gap["unresolved_chart_of_accounts_hops"]["hops"]
+    assert (hop["from_code"], hop.get("cut")) == (code.upper()[:64], {"from_code": len(
+        code.upper())}), hop
+    assert hop.get("no_row_can_answer_as_declared") is (not a_row_can), hop
+    assert (MARKED in gap["why_absent"]) is (not a_row_can), gap["why_absent"]
+    assert row.upper() == code.upper()
+    r = env.c.post(f"/crosswalks/own/{xw}/mappings", headers=env.person,
+                   json=[{"from_code": row, "to_code": "U2"}])
+    assert r.status_code == (200 if a_row_can else 400), r.text
+    gap = _gap(_pack(env, _run(env)))
+    assert gap["why_absent"].startswith("CLOSED" if a_row_can else "OPEN"), gap["why_absent"]

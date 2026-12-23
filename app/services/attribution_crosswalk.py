@@ -45,16 +45,16 @@ JUDGEMENT, its decider classified by `attribution.actor_kind` like every other.
   * A HOP IS NAMED SO THAT IT READS BACK. Its code shows as sent only when it prints as
     itself, escaped and cut otherwise (crosswalk_chain.named_text): a pasted '6100' and
     zero-width space is not the 6100 a row maps. No row may carry such a code, and no table
-    maps to a scheme outside SCHEMES, so the remedy says re-declaring alone closes those.
+    maps to a scheme outside SCHEMES (crosswalk_answerable), so the remedy says
+    re-declaring alone closes those.
 """
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from .crosswalk import SCHEMES
+from .crosswalk_answerable import TABLE_SCHEMES, no_row_can_answer
 from .crosswalk_chain import MAX_NAMED_LENGTH, named_text
-from .crosswalk_tenant import (MAX_CODE_LENGTH, OWNER_ORGANISATION, TENANT_FROM_SCHEME,
-                               _code_problem)
+from .crosswalk_tenant import MAX_CODE_LENGTH, OWNER_ORGANISATION, TENANT_FROM_SCHEME
 
 RECORD = "crosswalk_mapping"
 SHORT_LABEL = "rows of the organisation's own chart-of-accounts crosswalks"
@@ -245,17 +245,6 @@ def not_measured_for_statement(db: Session, run, statement) -> Optional[dict]:
 
 _HOP_NAME_KEYS = ("from_code", "to_scheme", "table_owner", "table_id", "table_version",
                   "retired_at")
-# The schemes a table maps the chart of accounts to (crosswalk_tenant.register_own).
-_TABLE_SCHEMES = tuple(s for s in SCHEMES if s != TENANT_FROM_SCHEME)
-
-
-def _no_row_can_answer(hop: dict) -> bool:
-    """Whether no row could answer the hop as declared: its code is one the row rules
-    refuse (crosswalk_tenant._code_problem), or no table maps to its scheme. A code or
-    scheme a line froze as null is not known to be either."""
-    code, to = hop.get("from_code"), hop.get("to_scheme")
-    return (isinstance(code, str) and _code_problem("from_code", code) is not None) or (
-        isinstance(to, str) and to not in _TABLE_SCHEMES)
 
 
 def _as_listed(key: tuple, activities: int) -> dict:
@@ -264,7 +253,7 @@ def _as_listed(key: tuple, activities: int) -> dict:
     can answer it as declared, judged on the text uncut."""
     hop = dict(zip(_HOP_NAME_KEYS, key))
     cut = {k: len(v) for k, v in hop.items() if isinstance(v, str) and len(v) > MAX_NAMED_LENGTH}
-    answer = {"no_row_can_answer_as_declared": _no_row_can_answer(hop)}
+    answer = {"no_row_can_answer_as_declared": no_row_can_answer(hop)}
     hop.update({k: hop[k][:MAX_NAMED_LENGTH] for k in cut})
     return {**hop, "activities": activities, **answer, **({"cut": cut} if cut else {})}
 
@@ -290,7 +279,7 @@ def unresolved_on_lines(db: Session, run) -> Optional[dict]:
             "hops": [_as_listed(key, len(aids))
                      for key, aids in named[:MAX_NAMED_UNRESOLVED_HOPS]],
             "hops_no_row_can_answer_as_declared": sum(
-                _no_row_can_answer(dict(zip(_HOP_NAME_KEYS, key))) for key in hops),
+                no_row_can_answer(dict(zip(_HOP_NAME_KEYS, key))) for key in hops),
             "activities_whose_chain_could_not_be_read": len(unreadable)}
 
 
@@ -397,7 +386,7 @@ def _unresolved_clauses(found: dict, per_hop: str) -> tuple:
                 f"a row's code is at most {MAX_CODE_LENGTH} characters, each printing as "
                 f"itself (a code is named with an escape, such as \\u200b, for one that does "
                 f"not), and a table maps the chart of accounts only to "
-                f"{', '.join(_TABLE_SCHEMES)}. Have a person re-declare each such chain under "
+                f"{', '.join(TABLE_SCHEMES)}. Have a person re-declare each such chain under "
                 f"their own credential, naming a code and scheme that table maps, and "
                 f"recompute.")
     m = found.get("activities_whose_chain_could_not_be_read")
