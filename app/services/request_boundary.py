@@ -12,15 +12,27 @@ route, before:
   with any narrower range it declares itself: a 422 naming it, and the range stated in the
   OpenAPI document. An id `services.tenant_ids.own` resolves is left to it: it answers any
   id past the column as the id that exists nowhere it is (RESOLVED_AS_MISSING).
+- MALFORMED JSON BEFORE THE CREDENTIAL. FastAPI decodes a body it parses itself before any
+  dependency runs, so a caller with no key got 422 where the credential decides 401 or 403,
+  and an upload's multipart body without its boundary 400. The body is read ahead of
+  FastAPI here, and its refusal raised only once the route's dependencies, the credential
+  among them, have run: FastAPI's own 422 json_invalid, or its 400.
 """
 import copy
+import email.message
+import json
 import types
 import typing
 from typing import Callable, Optional
 
 from annotated_types import Ge, Le
+from fastapi import HTTPException, Request, params
 from fastapi._compat import ModelField
+from fastapi.dependencies.utils import get_dependant
+from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from starlette.datastructures import FormData
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 INT4 = (-(2 ** 31), 2 ** 31 - 1)      # PostgreSQL integer: every Integer column
 INT8 = (-(2 ** 63), 2 ** 63 - 1)      # bigint: SQL LIMIT and OFFSET (and SQLite's INTEGER)
@@ -33,6 +45,23 @@ RESOLVED_AS_MISSING = frozenset({("POST", "/calculate/run", "reporting_period_id
                                  ("POST", "/removals", "reporting_period_id"),
                                  ("POST", "/removals", "entity_id"),
                                  ("POST", "/removals", "reverses_record_id")})
+
+_UNREAD = object()                    # what FastAPI is handed for JSON refused later
+_REFUSAL = "lca.boundary.body_refusal"     # a request.scope key
+
+
+# --- the shared rules ---------------------------------------------------------------------
+
+def is_json_media_type(content_type: Optional[str]) -> bool:
+    """FastAPI's own test for a body it decodes as JSON: no Content-Type at all, or
+    application/json or application/<anything>+json, whatever its parameters."""
+    if not content_type:
+        return True
+    message = email.message.Message()
+    message["content-type"] = content_type
+    subtype = message.get_content_subtype()
+    return message.get_content_maintype() == "application" and (
+        subtype == "json" or subtype.endswith("+json"))
 
 
 # --- integer parameters -------------------------------------------------------------------
@@ -93,6 +122,37 @@ def _bound_integers(route: APIRoute) -> None:
 
 # --- the route class ----------------------------------------------------------------------
 
+def _decode_ahead(request: Request, raw: bytes) -> None:
+    """Decode a body FastAPI would decode itself, keeping its refusal for later: FastAPI
+    reads the decoded value from Starlette's cache (`Request._json`), so it never raises
+    before the dependencies run. The refusal is the one FastAPI would have raised."""
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError as e:
+        request._json = _UNREAD
+        request.scope[_REFUSAL] = RequestValidationError(
+            [{"type": "json_invalid", "loc": ("body", e.pos), "msg": "JSON decode error",
+              "input": {}, "ctx": {"error": e.msg}}], body=e.doc)
+    except Exception:           # not text (UTF-8, -16 or -32), or nested past the stack
+        request._json = _UNREAD
+        request.scope[_REFUSAL] = HTTPException(status_code=400,
+                                                detail="There was an error parsing the body")
+    else:
+        request._json = decoded
+
+
+async def _parse_form_ahead(request: Request) -> None:
+    """Parse a form or an upload FastAPI would parse itself, keeping its refusal for later,
+    as `_decode_ahead` does: FastAPI is handed an empty form (Starlette's `Request._form`)
+    in place of one it cannot parse, and the refusal is FastAPI's own."""
+    try:
+        await request.form()
+    except Exception as exc:
+        request._form = FormData()
+        request.scope[_REFUSAL] = exc if isinstance(exc, StarletteHTTPException) else \
+            HTTPException(status_code=400, detail="There was an error parsing the body")
+
+
 def boundary_route() -> type:
     """The app's route class."""
 
@@ -100,5 +160,37 @@ def boundary_route() -> type:
         def __init__(self, path: str, endpoint: Callable, **kwargs):
             super().__init__(path, endpoint, **kwargs)
             _bound_integers(self)
+            self.dependant.dependencies.append(
+                get_dependant(path=self.path_format, call=self._boundary_check()))
+
+        def _decodes_json(self) -> bool:
+            return self.body_field is not None and not isinstance(
+                self.body_field.field_info, params.Form)
+
+        def get_route_handler(self):
+            handler = super().get_route_handler()
+            if self.body_field is None:
+                return handler
+            decodes_json = self._decodes_json()
+
+            async def read_ahead(request: Request):
+                if not decodes_json:
+                    await _parse_form_ahead(request)
+                    return await handler(request)
+                try:
+                    raw = await request.body()
+                except Exception:
+                    return await handler(request)     # FastAPI reads it, and answers
+                if raw and is_json_media_type(request.headers.get("content-type")):
+                    _decode_ahead(request, raw)
+                return await handler(request)
+            return read_ahead
+
+        def _boundary_check(self) -> Callable:
+            def checked(request: Request) -> None:
+                refusal = request.scope.pop(_REFUSAL, None)
+                if refusal is not None:
+                    raise refusal
+            return checked
 
     return BoundaryRoute
