@@ -3,10 +3,13 @@
 Measured before, on PostgreSQL 16: NUL answered 500 'A string literal cannot contain NUL
 (0x00) characters' from POST /reporting_periods label, GET /factors q, POST /users name
 and the selectors of POST /activities/crosswalk_chain; a year or a day count of 2**31
-answered 500 'integer out of range' from the int4 column it was written to; and an offset
-of 2**63 answered 500 'bigint out of range'. SQLite stored the NUL and took 2**31. Each
-is now the same 422 naming the input on both, and the edge of each range is still taken.
+answered 500 'integer out of range' from the int4 column it was written to; an offset
+of 2**63 answered 500 'bigint out of range'; and a PACT client id holding NUL answered
+POST /auth/token with 500, from HTTP Basic or the form alike. SQLite stored the NUL and
+took 2**31. Each is now the answer it is on both: a 422 naming the input, the edge of each
+range still taken, and a credential that names no client the 401 any unknown one gets.
 """
+import base64
 import json
 
 import pytest
@@ -100,3 +103,25 @@ def test_an_id_the_route_resolves_as_missing_is_the_missing_404(env):
                                                                     INT8[1] + 1)]
     assert {(r.status_code, r.json()["detail"]) for r in said} == {
         (404, "reporting period not found for this organisation")}, [r.text for r in said]
+
+
+def _basic(cid, secret):
+    return {"Authorization": "Basic " + base64.b64encode(f"{cid}:{secret}".encode()).decode()}
+
+
+def test_a_client_id_the_database_cannot_store_is_an_unknown_client(env):
+    """A credential failure is 401, whatever the credential holds: a client id with NUL
+    names no client, and is refused as one that does not exist, before the query."""
+    creds = env.c.post("/pact/clients", headers=env.owner,
+                       json={"partner_name": "Partner"}).json()
+    grant = {"grant_type": "client_credentials"}
+    unknown = env.c.post("/auth/token", headers=_basic("nobody", "s"), data=grant)
+    assert unknown.status_code == 401, unknown.text
+    for r in (env.c.post("/auth/token", headers=_basic("a\x00b", "s"), data=grant),
+              env.c.post("/auth/token", data={**grant, "client_id": "a\x00b",
+                                               "client_secret": "s"})):
+        assert r.status_code == 401 and r.json() == unknown.json(), r.text[:300]
+    # The control: the client's own credential is a token.
+    ok = env.c.post("/auth/token", headers=_basic(creds["client_id"], creds["client_secret"]),
+                    data=grant)
+    assert ok.status_code == 200 and ok.json()["access_token"], ok.text[:300]
