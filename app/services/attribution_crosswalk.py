@@ -42,12 +42,19 @@ JUDGEMENT, its decider classified by `attribution.actor_kind` like every other.
     unknown is not no. One predicate (`_unresolved_chart_hops`) serves the statement's
     count and the gap, so the two cannot disagree; it reads a line frozen before hops said
     why they failed (crosswalk xw-v1) by its frozen cardinality.
+  * A HOP IS NAMED SO THAT IT READS BACK. Its code shows as sent only when it prints as
+    itself, escaped and cut otherwise (crosswalk_chain.named_text): a pasted '6100' and
+    zero-width space is not the 6100 a row maps. No row may carry such a code, and no table
+    maps to a scheme outside SCHEMES, so the remedy says re-declaring alone closes those.
 """
 from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from .crosswalk_tenant import OWNER_ORGANISATION, TENANT_FROM_SCHEME
+from .crosswalk import SCHEMES
+from .crosswalk_chain import MAX_NAMED_LENGTH, named_text
+from .crosswalk_tenant import (MAX_CODE_LENGTH, OWNER_ORGANISATION, TENANT_FROM_SCHEME,
+                               _code_problem)
 
 RECORD = "crosswalk_mapping"
 SHORT_LABEL = "rows of the organisation's own chart-of-accounts crosswalks"
@@ -238,6 +245,28 @@ def not_measured_for_statement(db: Session, run, statement) -> Optional[dict]:
 
 _HOP_NAME_KEYS = ("from_code", "to_scheme", "table_owner", "table_id", "table_version",
                   "retired_at")
+# The schemes a table maps the chart of accounts to (crosswalk_tenant.register_own).
+_TABLE_SCHEMES = tuple(s for s in SCHEMES if s != TENANT_FROM_SCHEME)
+
+
+def _no_row_can_answer(hop: dict) -> bool:
+    """Whether no row could answer the hop as declared: its code is one the row rules
+    refuse (crosswalk_tenant._code_problem), or no table maps to its scheme. A code or
+    scheme a line froze as null is not known to be either."""
+    code, to = hop.get("from_code"), hop.get("to_scheme")
+    return (isinstance(code, str) and _code_problem("from_code", code) is not None) or (
+        isinstance(to, str) and to not in _TABLE_SCHEMES)
+
+
+def _as_listed(key: tuple, activities: int) -> dict:
+    """One hop as the gap lists it: each text as frozen, cut to MAX_NAMED_LENGTH
+    characters, with `cut` giving the full length of each text it cut, and whether no row
+    can answer it as declared, judged on the text uncut."""
+    hop = dict(zip(_HOP_NAME_KEYS, key))
+    cut = {k: len(v) for k, v in hop.items() if isinstance(v, str) and len(v) > MAX_NAMED_LENGTH}
+    answer = {"no_row_can_answer_as_declared": _no_row_can_answer(hop)}
+    hop.update({k: hop[k][:MAX_NAMED_LENGTH] for k in cut})
+    return {**hop, "activities": activities, **answer, **({"cut": cut} if cut else {})}
 
 
 def unresolved_on_lines(db: Session, run) -> Optional[dict]:
@@ -258,8 +287,10 @@ def unresolved_on_lines(db: Session, run) -> Optional[dict]:
         return None
     named = sorted(hops.items(), key=lambda kv: (-len(kv[1]), [str(v) for v in kv[0]]))
     return {"activities": len(activities), "hop_count": len(hops),
-            "hops": [{**dict(zip(_HOP_NAME_KEYS, key)), "activities": len(aids)}
+            "hops": [_as_listed(key, len(aids))
                      for key, aids in named[:MAX_NAMED_UNRESOLVED_HOPS]],
+            "hops_no_row_can_answer_as_declared": sum(
+                _no_row_can_answer(dict(zip(_HOP_NAME_KEYS, key))) for key in hops),
             "activities_whose_chain_could_not_be_read": len(unreadable)}
 
 
@@ -289,22 +320,36 @@ def _activities(n: int) -> str:
     return f"{n} activit{'y' if n == 1 else 'ies'}"
 
 
+def _shown(h: dict, key: str):
+    """One text of a listed hop as the prose names it (named_text), ending '...' when the
+    list cut it, as named_text ends a name it cuts; anything else as it is."""
+    v = h.get(key)
+    if not isinstance(v, str):
+        return v
+    shown = named_text(v)
+    return shown[:MAX_NAMED_LENGTH - 3] + "..." if key in (h.get("cut") or {}) else shown
+
+
 def _hop_named(h: dict) -> str:
     """A hop as the gap names it: by scheme, code and table, never by the engine's prose
-    (which can carry a retirement reason). A pin to a version the organisation retired is
-    named so: its mapping may well have been made."""
-    code = f" {h['from_code']}" if h.get("from_code") else ""
-    if h.get("table_owner") == OWNER_ORGANISATION:
+    (which can carry a retirement reason), each text as `_shown`, so a code holding a
+    character that does not print as itself never reads as the code a row maps. A pin to
+    a version the organisation retired is named so: its mapping may well have been made."""
+    t = {k: _shown(h, k) for k in _HOP_NAME_KEYS}
+    code = f" {t['from_code']}" if t["from_code"] else ""
+    if t["table_owner"] == OWNER_ORGANISATION:
         where = "the organisation's own table" + (
-            f" {h['table_id']}, version {h.get('table_version')}" if _is_count(h.get("table_id"))
-            else f", pinned to a version the organisation retired at {h['retired_at']}"
-            if h.get("retired_at") else ", no version of which answered it")
-    elif h.get("table_owner"):
-        where = f"{h['table_owner']} table {h.get('table_id')}, version {h.get('table_version')}"
+            f" {t['table_id']}, version {t['table_version']}" if _is_count(t["table_id"])
+            else f", pinned to a version the organisation retired at {t['retired_at']}"
+            if t["retired_at"] else ", no version of which answered it")
+    elif t["table_owner"]:
+        where = f"{t['table_owner']} table {t['table_id']}, version {t['table_version']}"
     else:
-        where = f"version {h['table_version']}" if h.get("table_version") else "no table"
-    return (f"{TENANT_FROM_SCHEME}{code} -> {h.get('to_scheme')} "
-            f"({where}; {_activities(h.get('activities') or 0)})")
+        where = f"version {t['table_version']}" if t["table_version"] else "no table"
+    marked = "; no row can answer it as declared" if h.get("no_row_can_answer_as_declared") \
+        else ""
+    return (f"{TENANT_FROM_SCHEME}{code} -> {t['to_scheme']} "
+            f"({where}; {_activities(h.get('activities') or 0)}{marked})")
 
 
 def _unresolved_found(rec: Optional[dict], lines: Optional[dict]) -> Optional[dict]:
@@ -315,6 +360,7 @@ def _unresolved_found(rec: Optional[dict], lines: Optional[dict]) -> Optional[di
     counted = counted if _is_count(counted) else 0
     if lines is None:
         return {"activities": counted, "hop_count": None, "hops": None,
+                "hops_no_row_can_answer_as_declared": None,
                 "activities_whose_chain_could_not_be_read": None} if counted else None
     found = {**lines, "activities": max(counted, lines.get("activities") or 0)}
     return found if found["activities"] or found.get(
@@ -344,6 +390,16 @@ def _unresolved_clauses(found: dict, per_hop: str) -> tuple:
             "pinned to another version against it, or unpin it; or re-declare the chain "
             "naming a code and version that table maps. Then recompute: the next run freezes "
             f"who added each row its hops rest on, {per_hop}.")
+        k = found.get("hops_no_row_can_answer_as_declared")
+        if k:
+            remedy.append(
+                f"No row can answer {k} of these hops as declared (each one named says so): "
+                f"a row's code is at most {MAX_CODE_LENGTH} characters, each printing as "
+                f"itself (a code is named with an escape, such as \\u200b, for one that does "
+                f"not), and a table maps the chart of accounts only to "
+                f"{', '.join(_TABLE_SCHEMES)}. Have a person re-declare each such chain under "
+                f"their own credential, naming a code and scheme that table maps, and "
+                f"recompute.")
     m = found.get("activities_whose_chain_could_not_be_read")
     if m:
         why += (f" {_activities(m)} in this run declare{'s' if m == 1 else ''} a "

@@ -353,24 +353,28 @@ def test_the_gap_over_an_unresolved_hop_ships_under_a_new_pack_version(env):
 
 
 # The words the gap gives unresolved hops and unreadable chains, under the PACK_VERSION that
-# ships them. A change to them is a new stamp and a new line here. (evp-v11's line was
-# amended before it shipped: retired pins.)
+# ships them. A change to them is a new stamp and a new line here. (evp-v11's line changed
+# once before it shipped: retired pins, escaped and cut text, hops no row can answer.)
 _UNRESOLVED_CLAUSES_BY_PACK_VERSION = {
-    "evp-v11": "6ab306bd59484c045422b4a1807ee04d7f3cd92c44ce421f0f3a1c1da6c0d9a6",
+    "evp-v11": "ef9307cdbd55004d44660ab40c87bbd18e3b47db41eab58f934bbfb3bf72ac15",
 }
 
 
 def _listed_hop(code, to=UNSPSC, owner=None, table_id=None, version=None, retired=None,
                 **extra):
     return {"from_code": code, "to_scheme": to, "table_owner": owner, "table_id": table_id,
-            "table_version": version, "retired_at": retired, "activities": 1, **extra}
+            "table_version": version, "retired_at": retired, "activities": 1,
+            "no_row_can_answer_as_declared": False, **extra}
 
 
 def test_the_unresolved_clauses_of_the_gap_change_only_with_the_pack_version():
-    lines = {"activities": 3, "hop_count": 4, "activities_whose_chain_could_not_be_read": 1,
+    lines = {"activities": 4, "hop_count": 5, "activities_whose_chain_could_not_be_read": 1,
+             "hops_no_row_can_answer_as_declared": 2,
              "hops": [_listed_hop("6999", owner="organisation", table_id=3, version="fy25"),
                       _listed_hop(None),
-                      _listed_hop("6100", owner="organisation", retired="2026-12-01T00:00:00")]}
+                      _listed_hop("6100", owner="organisation", retired="2026-12-01T00:00:00"),
+                      _listed_hop("6100\u200b" + "7" * 59, to="UNSPSCX",
+                                  cut={"from_code": 5000}, no_row_can_answer_as_declared=True)]}
     rec = {"record": XW, "judgements": 0, "by_a_named_person": 0,
            "activities_with_an_unresolved_chart_of_accounts_hop": 1}
     alone = gap_clauses({"by_record": [rec]}, None)

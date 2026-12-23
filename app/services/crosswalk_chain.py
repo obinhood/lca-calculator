@@ -26,7 +26,7 @@ from typing import Optional
 HOP_REQUIRED_KEYS = ("from_scheme", "from_code", "to_scheme")     # non-empty strings
 HOP_OPTIONAL_KEYS = ("table_version", "factor_source")            # absent, null or a string
 HOP_KEYS = HOP_REQUIRED_KEYS + HOP_OPTIONAL_KEYS
-MAX_NAMED_KEY_LENGTH = 64
+MAX_NAMED_LENGTH = 64
 
 
 def pinned_version(table_version: Optional[str]) -> Optional[str]:
@@ -110,20 +110,24 @@ def _problem(hop: dict, key: str) -> Optional[str]:
     return None if bad is None else f"{bad}: remove it"
 
 
-def _named_key(key: str) -> str:
-    """An unknown key as a refusal names it: as sent when it prints as itself, escaped
-    otherwise, and cut either way, so no key can make the 400 unencodable (a lone surrogate
-    has no UTF-8) or as long as the body."""
-    shown = key if key.isprintable() else ascii(key)[1:-1]
-    return shown if len(shown) <= MAX_NAMED_KEY_LENGTH else (
-        shown[:MAX_NAMED_KEY_LENGTH - 3] + "...")
+def named_text(text: str) -> str:
+    """Text that was sent, as the product names it back (an unknown key in a refusal, a
+    hop's code in the reviewer-identity gap): as sent when it prints as itself, escaped
+    otherwise, and cut either way. So no text makes a response unencodable (a lone
+    surrogate has no UTF-8), reorders or hides the words after it, reads as other text
+    ('6100' and a zero-width space is named 6100\\u200b), or runs as long as the body. A
+    sent backslash is escaped too, so a name not cut reads back as exactly what was sent."""
+    shown = text if text.isprintable() and "\\" not in text else (
+        text.encode("unicode_escape").decode("ascii"))
+    return shown if len(shown) <= MAX_NAMED_LENGTH else (
+        shown[:MAX_NAMED_LENGTH - 3] + "...")
 
 
 def _unknown_keys(i: int, hop: dict) -> list:
     return [{"index": i, "key": shown,
              "problem": f"unknown key '{shown}', which the resolver would ignore: a hop "
                         f"carries only {', '.join(HOP_KEYS)}"}
-            for shown in map(_named_key, sorted(set(hop) - set(HOP_KEYS)))]
+            for shown in map(named_text, sorted(set(hop) - set(HOP_KEYS)))]
 
 
 def check_chain(hops: list, refuse_unknown_keys: bool = False) -> list:

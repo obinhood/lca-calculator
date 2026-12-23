@@ -135,6 +135,20 @@ def test_an_unknown_key_the_response_cannot_carry_is_named_escaped_not_a_500(env
     assert all(chain is None for _, chain, _ in _declared(env))
 
 
+def test_a_key_spelling_an_escape_is_named_apart_from_the_character_it_spells(env):
+    """A zero-width space after table_version, and the six characters '\\u200b' typed out
+    after it, are two keys. Each is named so that it reads back as itself: a backslash
+    sent is shown escaped too, so the escape a reader sees is never one that was sent."""
+    _two_versions(env)
+    aid = _new_activity(env)
+    named = []
+    for key in ("table_version\u200b", "table_version\\u200b"):
+        r = _declare(env, aid, [{**GOOD, key: "fy26"}])
+        assert r.status_code == 400, r.text[:300]
+        named += [b["key"] for b in _ctx(r)["bad_hops"]]
+    assert named == ["table_version\\u200b", "table_version\\\\u200b"], named
+
+
 def test_a_chain_stored_with_an_unknown_key_still_resolves_as_it_did(env):
     """Stored before this, the misspelt pin is read exactly as it was: ignored, the hop
     unpinned and answered by the newest version, under the unchanged stamp. Refusing it
