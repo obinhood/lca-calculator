@@ -21,7 +21,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, CalculationRun, EmissionLineItem
-from ..services.units import convert, UnitConversionError
+from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
@@ -134,14 +134,16 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
         # periods for a 1000 kWh invoice. Falls back for runs frozen before proration
         # existed, whose details carry no `quantity` key, so those stay byte-identical.
         _qty = _d["quantity"] if "quantity" in _d else _live_qty
+        # convert_frozen: the line was priced under the unit rules of its run, so a unit
+        # a later rule refuses ("gals") keeps the energy figure filed beside it.
         try:
             if cat == "diesel":
-                litres = convert(_qty, unit, "L")
+                litres = convert_frozen(_qty, unit, "L")
                 out["diesel"] += litres * DIESEL_KWH_PER_LITRE_DEMO * share
                 notes.append(f"diesel converted at DEMO constant "
                              f"{DIESEL_KWH_PER_LITRE_DEMO} kWh/L")
             else:
-                out[cat] += convert(_qty, unit, "kWh") * share
+                out[cat] += convert_frozen(_qty, unit, "kWh") * share
         except UnitConversionError as exc:
             notes.append(f"activity {_aid} excluded from energy figure: {exc}")
     if omitted:

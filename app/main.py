@@ -1328,11 +1328,19 @@ def upload_activities(file: UploadFile = File(...),
     the authenticated principal that uploaded it as its decider (`coverage_window_actor`),
     exactly as POST /activities/coverage_window would.
 
+    A file the reader would misread is refused (400) before a row of it is stored: one
+    holding a NUL byte (`error.context.row` names the first row that does), one whose
+    header names a column twice (`amount` and `qty` are read as `quantity`, `country` and
+    `region` as `geo`), one without the date, category, quantity and unit columns (as a
+    semicolon- or tab-delimited file is, read as one column), or one whose first row has
+    more cells than the header has columns.
+
     `mapping` counts the rows of this organisation this upload's mapping pass decided, by
     the status it left them in. A row another writer changed while the pass ran is theirs,
     not counted, and `issues` says how many.
     """
     from .database import lock_organisation
+    from .services.csv_identifiers import UploadRefused
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
@@ -1343,6 +1351,8 @@ def upload_activities(file: UploadFile = File(...),
         df = parse_csv(content, filename=file.filename)
     except CoverageWindowRefused as exc:
         _refuse(400, str(exc), refused=len(exc.refusals), refusals=exc.refusals[:50])
+    except UploadRefused as exc:
+        _refuse(400, str(exc), **exc.context)
     except Exception:
         raise HTTPException(status_code=400, detail="unable to parse CSV file")
     if len(df) > MAX_UPLOAD_ROWS:
@@ -5015,25 +5025,25 @@ def upload_hourly_load(file: UploadFile = File(...),
     means the default meter; a placeholder grid_region ("N/A", "null") is missing. A row
     whose metering_point the meter register would refuse (over 1,024 characters, or a
     control character) is rejected: load under it could never be checked against the
-    register.
+    register. A file holding a NUL byte, whose header names a column twice or lacks one
+    of the three required columns, or whose first row is wider than its header, is
+    refused (400) and nothing in it stored: the activity upload's rules, one reader.
     """
-    from .services.csv_identifiers import read_csv_keeping_text, region_cell, text_cell
+    from .services.csv_identifiers import (UploadRefused, read_upload_csv, region_cell,
+                                           text_cell)
     from .services.hourly_load_store import store_csv_rows
     raw = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
     try:
-        df = read_csv_keeping_text(raw, {"metering_point", "grid_region"})
+        df = read_upload_csv(raw, text_columns={"metering_point", "grid_region"},
+                             required={"hour_start", "kwh", "grid_region"})
+    except UploadRefused as exc:
+        _refuse(400, str(exc), **exc.context)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"could not parse CSV: {exc}")
     if len(df) > MAX_UPLOAD_ROWS:
         raise HTTPException(status_code=413, detail=f"upload exceeds {MAX_UPLOAD_ROWS} rows")
-    df.columns = [c.strip().lower() for c in df.columns]
-    required = {"hour_start", "kwh", "grid_region"}
-    missing = required - set(df.columns)
-    if missing:
-        raise HTTPException(status_code=400,
-                            detail=f"CSV is missing required column(s): {sorted(missing)}")
     # hour_start is read with pandas' default missing values, so an empty cell is NaN —
     # TRUTHY, so `x or ""` would yield "nan" (_csv_str). The two identifier columns are
     # read as text (csv_identifiers): a blank cell is "". A meter may be named "NA" or
