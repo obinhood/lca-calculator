@@ -191,6 +191,23 @@ def test_a_voided_credit_counts_toward_no_claim_stays_retired_and_frees_its_seri
     assert _items(api, a, "/credits")[spare["id"]]["retired"] is False
 
 
+def test_a_voided_credit_is_not_an_unretired_credit_in_the_register(api):
+    """Neutrality's register hygiene counts the credits held and not yet retired. A voided
+    entry is held by no one (its serial is free for its true holder), so it is not one."""
+    a = org(api, "Alpha")
+    filed = run(api, a, inventory(api, a))
+    mistake = credit(api, a, project_id="GS-1")                     # no serial, never retired
+    held = credit(api, a, serial_number=SERIAL)
+
+    def unretired():
+        return report(api, a, "neutrality", run_id=filed)["unretired_credits_in_register"]
+    assert unretired() == 2
+    _void(api, a, "credits", mistake["id"])
+    assert unretired() == 1                                         # `held`, and only it
+    retire(api, a, held["id"], filed)
+    assert unretired() == 0
+
+
 @pytest.mark.parametrize("kind", ["credits", "removals"])
 def test_a_voided_record_is_listed_with_who_voided_it(api, kind):
     a = org(api, "Alpha")

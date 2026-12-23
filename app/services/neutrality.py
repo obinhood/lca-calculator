@@ -79,10 +79,11 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     # that the claim was decided within rounding rather than with room to spare.
     within_tolerance = None if neutral is None else (neutral and residual_t > 0)
 
-    # Register hygiene (context, not claim-affecting on their own).
+    # Register hygiene (context, not claim-affecting on their own). A VOIDED entry was a
+    # mistake (POST /credits/{id}/void) and is held by no one, so it is not unretired.
     n_unretired = db.query(CarbonCredit).filter(
         CarbonCredit.organisation_id == organisation_id,
-        CarbonCredit.retired.is_(False)).count()
+        CarbonCredit.retired.is_(False), CarbonCredit.voided_at.is_(None)).count()
 
     warnings = []
     if neutral is False:
