@@ -186,7 +186,7 @@ def _b_removals(db, org, p):
     if run is None:
         return {"framework": "GHG Protocol Land Sector & Removals", "disclosure_ready": False,
                 "blockers": ["no calculation run exists"]}
-    g = removals_completeness(db, run)
+    g = removals_completeness(db, run, statement=True)
     return {"framework": "GHG Protocol Land Sector & Removals",
             "disclosure_ready": bool(g.get("assessable")) and not g.get("blockers"),
             "blockers": g.get("blockers", []), "run": {"id": run.id}, **g}

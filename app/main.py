@@ -2419,7 +2419,7 @@ def get_removals_report(run_id: Optional[int] = None,
     if run is None:
         return JSONResponse({"framework": "GHG Protocol Land Sector & Removals",
                              "disclosure_ready": False, "blockers": ["no calculation run exists"]})
-    g = removals_completeness(db, run)
+    g = removals_completeness(db, run, statement=True)
     ready = bool(g.get("assessable")) and not g.get("blockers")
     return JSONResponse(with_guidance({
         "framework": "GHG Protocol Land Sector & Removals",

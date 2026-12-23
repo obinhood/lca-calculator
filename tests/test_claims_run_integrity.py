@@ -240,6 +240,54 @@ def test_neutrality_over_the_complete_run_is_the_control(api):
     assert n.get("disclosure_ready") is True and n.get("blockers") == [], n.get("blockers")
 
 
+def test_the_removals_statement_is_refused_over_a_partial_run(api):
+    o, fy = _claim_org(api, "RemovalsPartial", _gas_and_electricity(2025, "kg"))
+    run = o.run(fy)
+    j = o.get("/reports/removals", run_id=run)
+    assert j["disclosure_ready"] is False, (
+        f"a removals statement over a partial gross ({j['gross_emissions_kg']} kg)")
+    assert any("PARTIAL" in b for b in j["blockers"]), j["blockers"]
+    # The exported statement is the same statement: its builder asks the same question.
+    csv = o.c.get("/export/removals", params={"run_id": run, "format": "csv"}, headers=o.h)
+    assert csv.status_code == 200, csv.text
+    assert "PARTIAL" in csv.text, csv.text[:2000]
+
+
+def test_the_removals_statement_over_the_complete_run_is_the_control(api):
+    o, fy = _claim_org(api, "RemovalsComplete", _gas_and_electricity(2025))
+    run = o.run(fy)
+    j = o.get("/reports/removals", run_id=run)
+    assert j["disclosure_ready"] is True, j["blockers"]
+    assert j["gross_emissions_kg"] == pytest.approx(GAS_KG + ELEC_KG)               # 3,540
+    assert j["net_emissions_after_removals_kg"] == pytest.approx(GAS_KG + ELEC_KG - 1000.0)
+
+
+@pytest.mark.parametrize("late_bill", [True, False], ids=["late_bill", "control"])
+def test_a_claim_is_refused_over_a_run_the_product_flags_stale(api, late_bill):
+    """A second FY25 gas bill arrives after the run: the period really emitted 3.68 t,
+    the run says 1.84 t, and 2.0 t of credits were retired against the smaller figure."""
+    o, fy = _claim_org(api, f"Stale{late_bill}",
+                       [("2025-06-01", "gas", "", 10_000, "kWh", "GB")], removal_t=0.5)
+    run = o.run(fy)
+    o.retire_credit(run, 2.0, serial=f"PURO-ST-{late_bill}")
+    if late_bill:
+        o.upload([("2025-11-01", "gas", "", 10_000, "kWh", "GB")], "late.csv")
+    assert o.get("/results/summary", run_id=run)["coverage"]["stale"] is late_bill
+    n = o.get("/reports/neutrality", run_id=run)
+    rm = o.get("/reports/removals", run_id=run)
+    if late_bill:
+        assert n["neutral"] is None, "a neutrality verdict over superseded figures"
+        assert any("STALE" in b for b in n.get("blockers", [])), n.get("blockers")
+        assert rm["disclosure_ready"] is False
+        assert any("STALE" in b for b in rm["blockers"]), rm["blockers"]
+    else:
+        assert n["neutral"] is True                    # 2.0 t retired against 1.84 t
+        assert n["residual_tco2e"] == pytest.approx(GAS_KG / 1000 - 2.0)   # -0.16
+        assert n.get("disclosure_ready") is True, n.get("blockers")
+        assert rm["disclosure_ready"] is True, rm["blockers"]
+        assert rm["net_emissions_after_removals_kg"] == pytest.approx(GAS_KG - 500.0)
+
+
 def test_neutrality_is_refused_over_a_run_that_covered_nothing(api):
     """T7: a period with no activity data computes a run 'complete' at 0 of 0 activities,
     total 0.0. That is an absence of data; `0.0 <= tolerance` read it as neutral, and one
