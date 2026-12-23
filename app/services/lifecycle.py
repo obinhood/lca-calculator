@@ -575,7 +575,8 @@ def _cutoff(retention_days: int, as_of: str) -> str:
             return (d - timedelta(days=retention_days)).isoformat()
         except OverflowError:
             raise ValueError(
-                f"as_of {as_of} minus {retention_days} days is before 0001-01-01, the "
+                f"as_of {as_of} minus {retention_days} "
+                f"day{'' if retention_days == 1 else 's'} is before 0001-01-01, the "
                 f"earliest date a cutoff can be: pass a later as_of")
     raise ValueError("as_of must be an ISO date (YYYY-MM-DD)")
 

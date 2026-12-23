@@ -52,6 +52,8 @@ def test_preview_computes_the_cutoff_by_hand_and_refuses_what_it_cannot_compute(
         r = _preview(fenv, **params)
         assert (r.status_code, "as_of" in detail(r)) == (400, True), (
             params, r.text)
+        n = params["retention_days"]
+        assert f"minus {n} day{'' if n == 1 else 's'} is before" in detail(r), detail(r)
 
 
 def test_a_period_stored_before_the_bound_is_refused_with_a_remedy_the_api_accepts(fenv):
