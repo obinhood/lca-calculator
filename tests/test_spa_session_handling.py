@@ -292,9 +292,10 @@ def test_a_failed_me_is_asked_again_and_asking_again_forgets_nothing_else():
     assert "setAccess(null); setMeError(null);" in reset[0], reset[0]
     recheck = flat(definition(app, "recheck"))
     assert "() => { setMeError(null); setMeAsk((n) => n + 1); };" in recheck, recheck
-    # Opening a page asks again if the last ask failed, from the sidebar or a page's link.
+    # Opening a page asks again if the last ask failed, from the sidebar or a page's link
+    # (and asks App's workspace reads again too: tests/test_spa_unknown_is_not_no.py).
     open_page = flat(definition(app, "openPage"))
-    assert "(p: Page) => { setPage(p); if (meError) recheck(); };" in open_page, open_page
+    assert "(p: Page) => { setPage(p); if (meError) recheck(); if (" in open_page, open_page
     assert "const go = scoped(openPage);" in app and "const checkAgain = scoped(recheck);" in app
     sidebar = flat(app[app.index('<aside className="sidebar">'):app.index('<div className="main">')])
     assert "setPage(" not in sidebar and sidebar.count("onClick={() => openPage(") == 2, sidebar
@@ -325,13 +326,13 @@ def test_where_me_is_unknown_the_page_says_why_and_offers_to_ask_again():
 # answer is still the newest before it sets anything.
 GUARDED = {
     ("App.tsx", "[settings.apiKey, settings.baseUrl, meAsk]"),                   # /me
-    ("App.tsx", "[settings.apiKey, settings.baseUrl, version]"),                 # /runs, queue
+    ("App.tsx", "[settings.apiKey, settings.baseUrl, version, readAsk]"),        # /runs, ...
     ("components/Home.tsx", "[settings.apiKey, settings.baseUrl, version, hasRun]"),
     ("components/Dashboard.tsx", "[settings.apiKey, settings.baseUrl, runId, version]"),
     ("components/Lineage.tsx", "[settings.apiKey, settings.baseUrl, version]"),
     ("components/Lineage.tsx", "[selected, settings.apiKey, settings.baseUrl, version]"),
     ("components/Obligations.tsx", "[settings.apiKey, settings.baseUrl, version]"),
-    ("components/SectorCard.tsx", "[settings.baseUrl, settings.apiKey]"),
+    ("components/SectorCard.tsx", "[settings.baseUrl, settings.apiKey, profileAsk]"),
     ("components/Crosswalks.tsx", "[settings.apiKey, settings.baseUrl, version, reload]"),
     ("components/CrosswalkTable.tsx",
      "[settings.apiKey, settings.baseUrl, id, offset, reload]"),

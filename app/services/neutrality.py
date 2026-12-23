@@ -14,6 +14,23 @@ from sqlalchemy.orm import Session
 from ..models import CarbonCredit, CalculationRun
 
 
+def _figure_incomplete(db: Session, organisation_id: int, run: CalculationRun) -> list:
+    """Why the run's gross figure is not the whole inventory, in the words SECR and ISSB
+    S2 block the same run with: neutrality is that figure covered by retired credits, so
+    a run that left activities out (0 kg at 0% coverage, say) cannot be called neutral."""
+    from ..reports.summary import summary
+    s = summary(db, organisation_id=organisation_id, run_id=run.id)
+    cov, blockers = s["coverage"], []
+    if s.get("partial"):
+        blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
+    if cov["stale"]:
+        blockers.append("run is STALE relative to current activity data — recompute first")
+    if cov["coverage_pct"] < 100.0:
+        blockers.append(f"coverage is {cov['coverage_pct']}% (count-based) — "
+                        f"resolve unmapped/errored activities or document exclusions")
+    return blockers
+
+
 def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun,
                           basis: str = "location") -> dict:
     gross_kg = run.total_co2e if basis == "location" else run.total_co2e_market
@@ -42,6 +59,9 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     applied_total = sum(c.quantity_tco2e for c in applied)
     removals_total = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
 
+    # Over a figure that leaves activities out, whether the credits cover the inventory
+    # is not known: neutral is null, with the reason, and no claim is supportable.
+    blockers = _figure_incomplete(db, organisation_id, run)
     residual_t = gross_t - applied_total
     # RELATIVE tolerance. `gross_t` is the sum of thousands of float line items, so its
     # accumulated representation error scales with the inventory: for a megatonne
@@ -54,10 +74,10 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     # symmetrically: it can only ever forgive a rounding-scale residual, never a real one
     # (1e-9 relative on a megatonne is a single kilogram).
     neutrality_tolerance_t = max(1e-9, abs(gross_t) * 1e-9)
-    neutral = residual_t <= neutrality_tolerance_t
+    neutral = None if blockers else residual_t <= neutrality_tolerance_t
     # True only when the verdict RESTS on the tolerance — surfaced so an assurer can see
     # that the claim was decided within rounding rather than with room to spare.
-    within_tolerance = neutral and residual_t > 0
+    within_tolerance = None if neutral is None else (neutral and residual_t > 0)
 
     # Register hygiene (context, not claim-affecting on their own).
     n_unretired = db.query(CarbonCredit).filter(
@@ -65,7 +85,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         CarbonCredit.retired.is_(False)).count()
 
     warnings = []
-    if not neutral:
+    if neutral is False:
         warnings.append(f"NOT neutral: {round(residual_t, 6)} tCO2e residual remains "
                         f"after applied retirements — retire more credits or reduce first")
     elif within_tolerance:
@@ -97,7 +117,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         "neutrality_tolerance_tco2e": neutrality_tolerance_t,
         "neutral_within_tolerance_only": within_tolerance,
         "scope2_residual_mix_blockers": residual_blockers,
-        "claim_supportable": not residual_blockers,
+        "claim_supportable": not residual_blockers and not blockers,
         "framework": "ISO 14068-1 carbon neutrality",
         "basis": basis,
         "gross_tco2e": round(gross_t, 6),
@@ -106,6 +126,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
         "residual_tco2e": round(residual_t, 6),
         "neutral": neutral,
         "iso14068_conformant_claim": iso14068_conformant,
+        "blockers": blockers,
         "credits": [{
             "id": c.id, "registry": c.registry, "project_id": c.project_id,
             "vintage_year": c.vintage_year, "quantity_tco2e": c.quantity_tco2e,

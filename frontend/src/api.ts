@@ -43,6 +43,20 @@ export type ReportingPeriod = {
   start_date: string | null; end_date: string | null; frozen: boolean;
 };
 
+/** The reporting period a run covers, in words, from the periods the caller has READ.
+ *  Only a run whose `reporting_period_id` is null is whole-history. A run with a period id
+ *  is scoped to that period whether or not its label has been read (the periods may be
+ *  unanswered, their read may have failed, or the period may be past the page read), so
+ *  it is named by its id, never called whole-history. `withDates` adds the period's span. */
+export const runPeriodLabel = (run: { reporting_period_id?: number | null },
+                               periods: ReportingPeriod[], withDates = false): string => {
+  if (run.reporting_period_id === null) return "whole history";
+  if (run.reporting_period_id === undefined) return "reporting period not stated";
+  const p = periods.find((x) => x.id === run.reporting_period_id);
+  if (!p) return `reporting period #${run.reporting_period_id}`;
+  return withDates ? `${p.label} (${p.start_date} → ${p.end_date})` : p.label;
+};
+
 /** GET /me: the principal behind the stored credential and what it may do. `may_write`
  *  and `may_administer` are the properties the API's own gates read. */
 export type Me = {
@@ -148,17 +162,19 @@ const failed = (s: Settings, e: ApiError, ownAuth = false): ApiError => {
  *  revoked one alike. It does not say the workspace is gone. */
 export const KEY_NOT_ACCEPTED = "invalid or revoked API key";
 /** What the API answers for a token whose ORGANISATION was revoked: every credential the
- *  organisation issued stops, its administrators' included, and only an operator can lift
- *  it (rotating the key needs a live admin credential). */
+ *  organisation issued stops, its owners' included, and only an operator can lift it
+ *  (rotating the key needs a live credential of the owner's). */
 export const ORG_REVOKED = "the organisation this token belongs to is revoked";
 
 async function request<T = any>(s: Settings, method: string, path: string,
                        opts: { params?: Record<string, string | number | undefined>,
                                body?: FormData, json?: unknown,
-                               ownAuth?: boolean } = {}): Promise<T> {
+                               ownAuth?: boolean, keepEmpty?: boolean } = {}): Promise<T> {
   const url = new URL(s.baseUrl + path);
+  // An empty input is an unfilled one, and is not sent; unless "" is itself the answer
+  // the call gives (`keepEmpty`): the profile's "none" for listings and jurisdictions.
   for (const [k, v] of Object.entries(opts.params || {})) {
-    if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
+    if (v !== undefined && (v !== "" || opts.keepEmpty)) url.searchParams.set(k, String(v));
   }
   const headers: Record<string, string> = s.apiKey ? { "X-API-Key": s.apiKey } : {};
   if (opts.json !== undefined) headers["Content-Type"] = "application/json";
@@ -252,10 +268,15 @@ export const api = {
             { params: { label, start_date: startDate, end_date: endDate } }),
   runs: (s: Settings, limit = 100): Promise<RunsPage> =>
     request<RunsPage>(s, "GET", "/runs", { params: { limit } }),
+  // How many activity records this organisation holds: one row's page, for its count.
+  activityCount: (s: Settings): Promise<number> =>
+    request<ItemsPage>(s, "GET", "/activities", { params: { limit: 1 } }).then((p) => p.total_matched),
   seedDemo: (s: Settings) => request(s, "POST", "/demo/seed"),
   sectors: (s: Settings) => request(s, "GET", "/sectors"),
+  // The sector card passes only what it means to write, and "" for a list answered
+  // "none" (unlisted, no jurisdiction): dropped, the save sent nothing for it.
   setProfile: (s: Settings, params: Record<string, string | number | undefined>) =>
-    request(s, "POST", "/organisations/profile", { params }),
+    request(s, "POST", "/organisations/profile", { params, keepEmpty: true }),
   applicability: (s: Settings) => request(s, "GET", "/applicability"),
   applicabilityVocab: (s: Settings) => request(s, "GET", "/applicability/vocabulary"),
   summary: (s: Settings, runId?: number) =>

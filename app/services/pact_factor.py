@@ -15,7 +15,7 @@ every existing mechanism then applies to it unmodified:
 Forking `compute_co2e` to special-case supplier footprints would have duplicated
 all of that and then drifted from it.
 
-THREE REFUSALS, because a factor is a live input to every future run:
+FOUR REFUSALS, because a factor is a live input to every future run:
 
 1. A DECLARED UNIT WE CANNOT CONVERT IS NOT MATERIALISED. PACT's unit vocabulary
    is not ours; each is mapped explicitly and an unmapped one refuses. Guessing a
@@ -29,6 +29,10 @@ THREE REFUSALS, because a factor is a live input to every future run:
 3. A DEPRECATED FOOTPRINT IS NOT MATERIALISED. Under v3 a Deprecated PCF has been
    superseded by its author. Turning one into a live factor would put a figure the
    supplier has withdrawn into next year's inventory.
+
+4. A FOOTPRINT THE ORGANISATION PUBLISHED IS NOT MATERIALISED. Only a received one is a
+   supplier standing behind a figure (`withdrawn_footprint`), so a factor minted from the
+   tenant's own could price nothing. It used to be minted, with a 200.
 
 AND A FACTOR MINTED BEFORE ITS FOOTPRINT WAS SUPERSEDED PRICES NOTHING NEW. Refusing at
 materialisation alone left the factor minted from the old footprint usable: bound by
@@ -107,6 +111,13 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
     """
     problems = []
 
+    if row.direction != "received":
+        problems.append(
+            f"the footprint is one this organisation publishes (direction "
+            f"{row.direction!r}), not one a supplier sent it. A factor stands for a supplier "
+            f"standing behind its figure, which only a received footprint is: one minted "
+            f"from this would be refused by every binding and released at the next run")
+
     if row.status == "Deprecated":
         problems.append(
             "the footprint is Deprecated: its author has superseded it, and "
@@ -167,11 +178,14 @@ def _existing_factor(db: Session, organisation_id: int,
     """The tenant's factor for this footprint, if it has one. Scoped to the importing
     tenant: two buyers of the same supplier legitimately hold the same pf_id, and an
     unscoped check would hand the second one the first one's private row instead of
-    minting their own."""
+    minting their own. The pf_id in any letter case (RFC 4122), as `uq_factor_pact_footprint`
+    keys it and `withdrawn_footprint` ties a factor to its footprint: compared byte-wise, a
+    factor held under another spelling was minted again, two factors for one footprint."""
     return db.query(EmissionFactor).filter(
         EmissionFactor.source == PACT_FACTOR_SOURCE,
-        EmissionFactor.version == pf_id,
-        EmissionFactor.organisation_id == organisation_id).first()
+        func.lower(EmissionFactor.version) == func.lower(literal(pf_id)),
+        EmissionFactor.organisation_id == organisation_id).order_by(
+        EmissionFactor.id).first()
 
 
 def _already(existing: EmissionFactor, pf_id: str) -> dict:

@@ -9,9 +9,9 @@ const NOT_RECOGNISED =
 
 /** What the holder of a refused token can do, by the server's reason. A revoked, expired
  *  or suspended token is one its organisation's administrator can replace. A revoked
- *  ORGANISATION is not: every credential it issued is refused, its administrators' too,
- *  and it cannot lift that itself, because rotating its key needs a live admin
- *  credential. Only an operator of the deployment can. */
+ *  ORGANISATION is not: every credential it issued is refused, its owners' too, and it
+ *  cannot lift that itself, because rotating its key needs a live credential of its
+ *  owner. Only an operator of the deployment can. */
 const remedy = (reason: string) =>
   reason === ORG_REVOKED
     ? "Every credential your organisation issued is refused, its administrators' included, "
@@ -155,7 +155,11 @@ export default function SignIn({ settings, onChange, onBack, notice, initialMode
           </p>
           <ul className="auth-points">
             <li><b>Issued once.</b> We store only a hash, so we cannot show it to you again.</li>
-            <li><b>Revocable.</b> Rotate or revoke it from Settings at any time.</li>
+            {/* Since #163 the organisation key is the OWNER's to rotate or revoke, and the
+                API is the only place to do it: Settings has no control for either. */}
+            <li><b>Revocable, through the API.</b> Your organisation's owner can rotate or
+              revoke the organisation key, and an administrator can revoke a token (an
+              owner's token, only an owner). This app has no control for either.</li>
             <li><b>Scoped to one organisation.</b> Every request it makes is confined to your data.</li>
           </ul>
         </div>
@@ -275,7 +279,10 @@ export default function SignIn({ settings, onChange, onBack, notice, initialMode
               </button>
               {advanced && (
                 <label className="field block" style={{ marginTop: 8 }}>Base URL
-                  <input value={settings.baseUrl}
+                  {/* Fixed while a key is checked or a workspace created: the key is
+                      admitted with the URL it was checked (or issued) at, so an edit made
+                      meanwhile was reverted, or the key admitted where it does not work. */}
+                  <input value={settings.baseUrl} disabled={busy}
                          onChange={(e) => onChange({ ...settings, baseUrl: e.target.value })} />
                   <span className="hint">
                     Defaults to this site. Only change it to point at another server.

@@ -332,6 +332,13 @@ def _text(value, name: str, limit: int, required: bool,
     return value.strip()
 
 
+def version_text(value) -> str:
+    """A table_version as register_own stores it, or CrosswalkRefused: the one rule for a
+    version an organisation's table can be registered at, which the gap also applies to
+    the version a hop no table answered was pinned to (crosswalk_answerable)."""
+    return _text(value, "table_version", MAX_LABEL_LENGTH, True, "code")
+
+
 def _own(db: Session, org_id: int, crosswalk_id: int) -> Crosswalk:
     """This organisation's table, or 404 — the same 404 whether the id is unknown, a
     platform table or another tenant's, so no table's existence is disclosed."""
@@ -363,7 +370,7 @@ def register_own(db: Session, org_id: int, *, from_scheme, to_scheme, source,
         raise CrosswalkRefused(400, f"to_scheme must be one of "
                                     f"{[s for s in SCHEMES if s != a]}", to_scheme=b)
     source = _text(source, "source", MAX_LABEL_LENGTH, True)
-    version = _text(table_version, "table_version", MAX_LABEL_LENGTH, True, "code")
+    version = version_text(table_version)
     licence = _text(licence, "licence", MAX_LABEL_LENGTH, False)
     url = _text(url, "url", MAX_URL_LENGTH, False, "code")
 
