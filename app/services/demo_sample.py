@@ -320,11 +320,23 @@ def describe(held: dict, periods: list) -> str:
         for t, n in sorted(held.items()))
 
 
+def frozen(period: ReportingPeriod) -> tuple:
+    """(409, message, context) for a sample year that is frozen."""
+    return 409, (
+        f"The sample data's reporting period {period.label} ({period.start_date} to "
+        f"{period.end_date}) is frozen, so nothing was loaded: loading the sample "
+        f"computes a new run for that period, and a frozen period takes none. To explore "
+        f"the sample, load it into a new organisation."), {"frozen_period": {
+            "id": period.id, "label": period.label, "start_date": period.start_date,
+            "end_date": period.end_date}}
+
+
 def refusal(db: Session, organisation_id: int) -> Optional[tuple]:
     """(409, message, context) for a workspace the sample may not load into, or None.
 
     One that holds data of its own (`own_data`): the sample never writes onto, or
-    declares a judgement over, an organisation's own data."""
+    declares a judgement over, an organisation's own data. One whose sample year is
+    frozen: loading computes a run for it."""
     held, periods = own_data(db, organisation_id)
     if held:
         return 409, (
@@ -333,4 +345,7 @@ def refusal(db: Session, organisation_id: int) -> Optional[tuple]:
             f"into the organisation's own figures and nothing it declares is declared "
             f"over them: nothing was loaded. To explore the sample, load it into a new "
             f"organisation."), {"own_data": held}
+    fy = sample_period(db, organisation_id)
+    if fy is not None and fy.frozen:
+        return frozen(fy)
     return None

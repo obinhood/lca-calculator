@@ -13,8 +13,8 @@ a worse advert than no demo.
 What the sample IS, and how its rows are told from an organisation's own, is
 services/demo_sample.py. It loads ONLY INTO A WORKSPACE THAT HOLDS NOTHING OF ITS OWN: a
 workspace that holds any data is refused (409) with what it holds, before anything is
-written. Loading it again into a workspace that holds only the sample adds nothing but
-the two runs every load computes.
+written, and so is one whose sample year is frozen. Loading it again into a workspace
+that holds only the sample adds nothing but the two runs every load computes.
 
 ONE DATABASE, MANY ORGANISATIONS. The hosted demo keeps every visitor's workspace in one
 database, so nothing the seed writes may assume it is the first to write there. The
@@ -27,9 +27,10 @@ that fails leaves the organisation with nothing of the sample, not with a first-
 and some of its rows.
 """
 import logging
+import sqlite3
 from contextlib import contextmanager
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 from ..database import one_transaction, savepoint
@@ -308,6 +309,34 @@ def seed_all(db: Session, organisation_id: int, *, run=None) -> dict:
     }
 
 
+# A lock the database refused: PostgreSQL's serialization failure, deadlock and lock not
+# available. SQLite's is "database is locked", past the busy timeout.
+_BUSY_SQLSTATES = {"40001", "40P01", "55P03"}
+
+
+def _busy(exc) -> bool:
+    """Whether `exc` comes of another write holding what this one needed: a 503 to try
+    again, not a fault."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, PoolTimeout) or (isinstance(exc, sqlite3.OperationalError)
+                                            and "locked" in str(exc)):
+            return True
+        if (getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)) \
+                in _BUSY_SQLSTATES:
+            return True
+        exc = getattr(exc, "orig", None) or exc.__cause__ or exc.__context__
+    return False
+
+
+def _busy_refusal(step: str) -> SampleDataNotLoaded:
+    return SampleDataNotLoaded(
+        503, "The database was busy with another write and could not take the sample "
+             "data in time, so nothing was loaded: everything this attempt wrote was "
+             "undone. Try again in a moment.", failed_step=step)
+
+
 def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
     """POST /demo/seed: the sample activities (if the organisation has none), a
     calculation, everything `seed_all` adds, and the run the reports read.
@@ -319,8 +348,9 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
     sample, and the refusal (SampleDataNotLoaded) names the step. Before this a failure
     kept whatever the steps before it had committed, a first-pass run among them.
 
-    A workspace with data of its own is a 409 that says what it holds, before anything
-    is written.
+    A workspace with data of its own, or a frozen sample year, is a 409 that says so; a
+    database too busy to take the write in time is a 503 that says to try again (it was
+    a 500, 'Saving the sample data failed'); anything else is a 500 naming the step.
     """
     try:
         with one_transaction(db) as s:
@@ -335,6 +365,8 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
             # 503 as POST /calculate/run, naming the figures, with nothing loaded.
             raise SampleDataNotLoaded(503, str(cause), failed_step=failed.step,
                                       withdrawn=cause.withdrawn) from cause
+        if _busy(cause):
+            raise _busy_refusal(failed.step) from cause
         log.error("sample data not loaded", exc_info=failed, extra={"fields": {
             "organisation_id": organisation_id, "failed_step": failed.step}})
         raise SampleDataNotLoaded(
@@ -343,6 +375,8 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
                  f"runs included.", failed_step=failed.step) from cause
     except Exception as exc:
         step = "saving the sample data"
+        if _busy(exc):
+            raise _busy_refusal(step) from exc
         log.error("sample data not loaded", exc_info=exc, extra={"fields": {
             "organisation_id": organisation_id, "failed_step": step}})
         raise SampleDataNotLoaded(
@@ -372,13 +406,14 @@ def _one_load_at_a_time(db: Session, organisation_id: int) -> None:
 def _load(db: Session, organisation_id: int, activities) -> dict:
     # As POST /calculate/run: each run releases lines resting on a withdrawn PACT figure
     # first, and looks again as it commits.
+    from .calc import ReportingPeriodError
     from .pact_withdrawal import compute_current, reproposable
     from .resolver import auto_map_activity
     with _step("the sample activities"):
         _one_load_at_a_time(db, organisation_id)
         # Before anything is written, and after the lock: what is read is what the
-        # load before this one committed. A workspace with data of its own is refused
-        # (services/demo_sample.py).
+        # load before this one committed. A workspace with data of its own, or with its
+        # sample year frozen, is refused (services/demo_sample.py).
         refused = sample.refusal(db, organisation_id)
         if refused is not None:
             raise SampleDataNotLoaded(refused[0], refused[1], **refused[2])
@@ -421,9 +456,17 @@ def _load(db: Session, organisation_id: int, activities) -> dict:
     extras = seed_all(db, organisation_id, run=first_pass)
     # Always (re)compute so a run exists for the reports to read — SCOPED to the demo
     # reporting period, which is what every intensity ratio needs.
+    period_id = extras["reporting_period"]["id"]
     with _step("the final calculation"):
-        run = compute_current(db, organisation_id, gwp_set="AR6",
-                              reporting_period_id=extras["reporting_period"]["id"])
+        try:
+            run = compute_current(db, organisation_id, gwp_set="AR6",
+                                  reporting_period_id=period_id)
+        except ReportingPeriodError as exc:
+            # Frozen since the look above, by a write the lock does not hold off.
+            if "frozen" not in str(exc):
+                raise
+            status, message, context = sample.frozen(db.get(ReportingPeriod, period_id))
+            raise SampleDataNotLoaded(status, message, **context) from exc
         return {
             "seeded_activities": seeded,
             "already_had_activities": existing > 0,

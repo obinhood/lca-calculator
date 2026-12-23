@@ -10,10 +10,12 @@ block it: its certificate references cannot be predicted.
 """
 import shutil
 import sqlite3
+import threading
 from collections import defaultdict
 from contextlib import closing
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from tests.test_demo_seed import (  # noqa: F401  (migrated_db, shared: fixtures)
     _api_over, _everything, _org, _rows_of, _sql, migrated_db, shared,
@@ -197,6 +199,122 @@ def test_each_site_and_fuel_is_its_own_series_and_the_screen_says_so(shared):
                    ("demo:electricity:Workshop", "kWh", 28300.0),
                    ("demo:gas:HQ", "kWh", 40350.0)]
     assert {k: q for k, _u, q in new} == dict(totals)       # what it screens, reproduced
+
+
+# --- a frozen year, a busy database --------------------------------------------------------
+
+def test_a_frozen_sample_year_is_a_409_that_names_it(shared, monkeypatch):
+    """It was a 500, 'failed at the final calculation', which named no period."""
+    from app.services import calc
+    client, path = shared
+    _org_id, hdr = _org(client, "Alpha")
+    first = client.post("/demo/seed", headers=hdr)
+    assert first.status_code == 200, first.text[:400]
+    fy = first.json()["also_seeded"]["reporting_period"]["id"]
+    assert client.post(f"/reporting_periods/{fy}/freeze", headers=hdr).status_code == 200
+    before = _everything(path)
+    computed, real = [], calc.compute_co2e
+    monkeypatch.setattr(calc, "compute_co2e",
+                        lambda *a, **kw: computed.append(kw) or real(*a, **kw))
+
+    again = client.post("/demo/seed", headers=hdr)
+    assert again.status_code == 409, again.text[:400]
+    assert _everything(path) == before
+    assert computed == []                   # refused before anything was computed
+    detail = again.json()["detail"]
+    assert "FY2025" in detail and "frozen" in detail and "nothing was loaded" in detail, \
+        detail
+    assert again.json()["error"]["context"]["frozen_period"]["id"] == fy
+
+
+def test_a_year_frozen_while_the_sample_loads_is_a_409_too(shared, monkeypatch):
+    """Frozen between the look and the final run: the engine refuses the run, and the
+    answer says why instead of 'failed at the final calculation'."""
+    from app.services import demo_seed
+    client, path = shared
+    _org_id, hdr = _org(client, "Alpha")
+    real = demo_seed.seed_scope3_declarations
+
+    def and_freeze(db, organisation_id, period_id, **kw):
+        out = real(db, organisation_id, period_id, **kw)
+        from app.models import ReportingPeriod
+        db.get(ReportingPeriod, period_id).frozen = True
+        db.flush()
+        return out
+    monkeypatch.setattr(demo_seed, "seed_scope3_declarations", and_freeze)
+    before = _everything(path)
+    r = client.post("/demo/seed", headers=hdr)
+    assert r.status_code == 409, r.text[:400]
+    assert _everything(path) == before
+    assert "frozen" in r.json()["detail"] and "FY2025" in r.json()["detail"], r.json()
+
+
+def test_a_busy_database_is_a_503_that_says_to_retry(migrated_db, tmp_path):
+    """Another connection holding SQLite's write lock past the busy timeout read
+    'Saving the sample data failed' (500)."""
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+    from app import main as main_mod
+    from app.database import _make_engine
+    path = tmp_path / "busy.db"
+    shutil.copy(migrated_db, path)
+    # The app's engine, with a short busy timeout so the test does not wait 5 s.
+    engine = _make_engine(f"sqlite:///{path}",
+                          connect_args={"check_same_thread": False, "timeout": 0.2})
+    Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def override():
+        s = Session()
+        try:
+            yield s
+        finally:
+            s.close()
+    main_mod.app.dependency_overrides[main_mod.get_db] = override
+    try:
+        client = TestClient(main_mod.app, raise_server_exceptions=False)
+        org_id, hdr = _org(client, "Alpha")
+        with closing(sqlite3.connect(path, isolation_level=None)) as holder:
+            holder.execute("BEGIN IMMEDIATE")
+            answer = {}
+            t = threading.Thread(target=lambda: answer.__setitem__(
+                "r", client.post("/demo/seed", headers=hdr)))
+            t.start()
+            t.join(30)
+            holder.execute("ROLLBACK")
+        r = answer["r"]
+        assert r.status_code == 503, r.text[:400]
+        assert "busy" in r.json()["detail"] and "try again" in r.json()["detail"].lower()
+        assert "nothing was loaded" in r.json()["detail"], r.json()["detail"]
+        assert _rows_of(path, org_id)["activities"] == 0
+        # The control: the lock released, the same request loads the sample.
+        assert client.post("/demo/seed", headers=hdr).status_code == 200
+    finally:
+        main_mod.app.dependency_overrides.pop(main_mod.get_db, None)
+        engine.dispose()
+
+
+class _PgLockError(Exception):
+    """What psycopg2 raises for a lock refused: the SQLSTATE in `pgcode`."""
+    def __init__(self, pgcode):
+        super().__init__(f"SQLSTATE {pgcode}")
+        self.pgcode = pgcode
+
+
+@pytest.mark.parametrize("pgcode", ["40P01", "40001", "55P03"])
+def test_a_lock_postgresql_refuses_inside_a_step_is_a_503(shared, monkeypatch, pgcode):
+    """A deadlock, a serialization failure or a lock not available, inside a step."""
+    from app.services import demo_seed
+    client, path = shared
+    _org_id, hdr = _org(client, "Alpha")
+
+    def refused(*_a, **_kw):
+        raise OperationalError("INSERT INTO hourly_loads ...", {}, _PgLockError(pgcode))
+    monkeypatch.setattr(demo_seed, "seed_hourly", refused)
+    before = _everything(path)
+    r = client.post("/demo/seed", headers=hdr)
+    assert r.status_code == 503, r.text[:400]
+    assert _everything(path) == before
+    assert r.json()["error"]["context"]["failed_step"] == "the hourly Scope 2 day"
 
 
 # --- no other tenant can block it ------------------------------------------------------------

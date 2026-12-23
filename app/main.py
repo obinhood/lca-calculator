@@ -1406,7 +1406,8 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
     All or nothing, in one transaction (services/demo_seed.load_sample_data): a step that
     fails leaves the organisation with none of the sample and no run from it, and the
     answer names the step (500). The sample loads only into a workspace that holds no
-    data of its own: any other is a 409 that says what it holds.
+    data of its own: any other, or one whose sample year is frozen, is a 409 that says
+    what it holds, and a database too busy to take the write in time is a 503.
     """
     from .services.demo_seed import SampleDataNotLoaded, load_sample_data
     try:
