@@ -5559,9 +5559,8 @@ def create_target(name: str = Query(...), target_type: str = Query(...),
     target_years(base_year=base_year, target_year=target_year)      # 1990..2100, or 400
     if target_year <= base_year:
         raise HTTPException(status_code=400, detail="target_year must be after base_year")
-    base = db.query(CalculationRun).filter(CalculationRun.id == base_run_id,
-                                           CalculationRun.organisation_id == org.id).first()
-    if base is None:
+    from .services.tenant_ids import own_row       # 2**63 is missing too, never a 500
+    if own_row(db, org.id, CalculationRun, base_run_id) is None:
         raise HTTPException(status_code=404, detail="base_run_id not found for this organisation")
     t = EmissionsTarget(organisation_id=org.id, name=name, target_type=target_type,
                         scope_coverage=scope_coverage, base_run_id=base_run_id,

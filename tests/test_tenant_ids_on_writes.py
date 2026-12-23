@@ -427,7 +427,8 @@ def test_an_id_past_the_widest_key_is_the_same_404(env):
                      ("POST", "/removals/{removal_id}/void", "removal_id"),
                      ("POST", "/credits/{credit_id}/void", "credit_id"),
                      ("POST", "/credits/{credit_id}/retire", "credit_id"),
-                     ("POST", "/credits/{credit_id}/retire", "run_id")):
+                     ("POST", "/credits/{credit_id}/retire", "run_id"),
+                     ("POST", "/targets", "base_run_id")):
             fv = _value(*case, env.a)
             foreign, past = (_ask(c, *case, v, env.b) for v in (fv, 2 ** 63))
             if foreign.status_code != 404 or not _same(foreign, past, fv, 2 ** 63):
