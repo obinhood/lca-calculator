@@ -1115,8 +1115,10 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         name: reason for name, reason in ADMIN_ONLY_TABLES.items()
         if name in EXPORT_TABLES}
 
+    from .export_floats import note as _non_finite_note, null_non_finite
     data: Dict[str, list] = {}
     counts: Dict[str, int] = {}
+    non_finite: list = []
     for name in EXPORT_TABLES:
         if name in withheld:
             continue
@@ -1129,6 +1131,7 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
             inner = select(p.c[parent_pk]).where(p.c.organisation_id == organisation_id)
             stmt = select(t).where(t.c[fk_col].in_(inner))
         rows = [safe_row(r._mapping) for r in db.execute(stmt.order_by(t.c.id))]
+        non_finite += null_non_finite(name, rows)
         data[name] = rows
         counts[name] = len(rows)
 
@@ -1136,6 +1139,7 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         t = md.tables[name]
         own = [safe_row(r._mapping) for r in db.execute(
             select(t).where(t.c.organisation_id == organisation_id).order_by(t.c.id))]
+        non_finite += null_non_finite(f"own_{name}", own)
         data[f"own_{name}"] = own
         counts[f"own_{name}"] = len(own)
 
@@ -1167,6 +1171,8 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         notes.append(
             f"assurance_engagements: {unrecorded} engagement(s) have an assuror access "
             "grant whose access_granted_actor is NULL. " + GRANTED_BY_UNKNOWN_REASON)
+    if non_finite:
+        notes.append(_non_finite_note(non_finite))
     if withheld:
         notes.append(
             "This export is PARTIAL. The credential that requested it may not administer "
