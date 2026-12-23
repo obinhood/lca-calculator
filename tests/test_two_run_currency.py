@@ -209,16 +209,35 @@ def test_a_stale_prior_run_is_not_offered_but_its_recomputation_is(api):
     assert _esrs(o, cur, fresh)["e1_6_comparative"]["status"] == "computed"
 
 
-def test_every_sound_prior_period_is_offered(api):
-    """Two prior periods, each with one sound run, and neither is stale: both are offered.
-    Each is judged against its OWN period's activity data — the candidate list reads that
-    data once per period, never one period's for another's."""
-    o = api.org("TwoPriorPeriods")
-    fy24, fy25, fy26 = o.period(*FY24), o.period(*FY25), o.period(*FY26)
-    o.upload(_year(2024) + _year(2025) + _year(2026))
-    r24, r25, r26 = o.run(fy24), o.run(fy25), o.run(fy26)
+@pytest.mark.parametrize("fy25", ["sound", "stale", "partial"])
+def test_the_comparative_is_the_immediately_preceding_period(api, fy25):
+    """FY24 sound, FY25 sound, stale (a late bill) or partial (electricity in 'kg'), FY26
+    reported. FY24 was offered beside or instead of FY25 ('1 completed run(s)', with
+    nothing about FY25), and FY24 supplied as the comparative computed as the prior year:
+    a two-year change published as year on year."""
+    o = api.org(f"Adjacent{fy25}")
+    o.consolidation()
+    fy24, p25, fy26 = o.period(*FY24), o.period(*FY25), o.period(*FY26)
+    o.upload(_year(2024) + _year(2026), "fy24_fy26.csv")
+    o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB"),
+              ("2025-06-01", "electricity", "", 10_000,
+               "kg" if fy25 == "partial" else "kWh", "GB")], "fy25.csv")
+    r24, r25, r26 = o.run(fy24), o.run(p25), o.run(fy26)
+    if fy25 == "stale":
+        o.upload([("2025-09-01", "gas", "", 10_000, "kWh", "GB")], "late.csv")
     comp = _esrs(o, r26)["e1_6_comparative"]
-    assert [c["run_id"] for c in comp["prior_periods_on_file"]] == [r25, r24], comp
+    assert comp["reason_code"] == "no_prior_run_requested", comp
+    offered = [c["run_id"] for c in comp["prior_periods_on_file"]]
+    assert offered == ([r25] if fy25 == "sound" else []), offered
+    said = comp["reason"] + " ".join(comp["blockers"])
+    assert f"#{r25}" in said and "FY25" in said and f"#{r24}" not in said, said
+    for got in (_esrs(o, r26, r24)["e1_6_comparative"],
+                _secr(o, r26, r24)["prior_year_comparative"]):
+        assert got["reason_code"] == "not_a_prior_period", got
+        assert got["figures"] is None
+        assert any("'FY25'" in b and f"#{r25}" in b for b in got["blockers"]), got
+    if fy25 == "sound":
+        assert _esrs(o, r26, r25)["e1_6_comparative"]["status"] == "computed"
 
 
 def test_an_empty_prior_run_is_not_a_prior_period_on_file(api):

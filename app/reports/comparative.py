@@ -50,6 +50,7 @@ from ..models import CalculationRun
 from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
+from ..services.prior_period import intervening_period_problem
 from ..services.run_integrity import (FINISHED_STATUSES, completeness_gate,
                                       empty_run_gate, run_integrity_gate,
                                       sound_and_current)
@@ -84,7 +85,7 @@ def _run_descriptor(db: Session, run: CalculationRun) -> dict:
 
 def prior_period_candidates(db: Session, organisation_id: int,
                             run: CalculationRun) -> list:
-    """Completed runs of this organisation scoped to a DIFFERENT reporting period.
+    """Sound runs of the reporting period immediately preceding this run's.
 
     "A different period" is the whole test, and it is deliberately not "an earlier run":
     a preparer re-runs the same period many times while resolving mappings, and offering
@@ -95,9 +96,9 @@ def prior_period_candidates(db: Session, organisation_id: int,
     `period_comparable` would refuse it anyway. Reported so a renderer can say "a prior
     period is on file and you did not compare against it" instead of staying silent.
 
-    PRIOR means prior: a period that ends before this one starts. A later period is a
-    pair `_pairing_problem` refuses, so offering one here would name as a remedy
-    something the builder goes on to reject.
+    PRIOR means the IMMEDIATELY preceding period: it ends before this one starts, with
+    no period on file between them. Any other is a pair `_pairing_problem` refuses, so
+    offering it here would name as a remedy something the builder goes on to reject.
 
     And SOUND means the builder's own standard — complete, non-empty and current
     against its data (`services.run_integrity`, the question `cross_run_gates` asks of
@@ -135,14 +136,11 @@ def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -
 
 def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRun, *,
                            quantity: str) -> list:
-    """[(label, run, reasons)] for each prior period whose LATEST run cannot be the
-    comparative — asked when no candidate is sound. A prior period whose only run was
-    partial vanished from the candidates, and with it the statement that one is on file:
-    the comparative read as a first year and the statement went ready without it.
-
-    A latest run that is EMPTY and nothing else is not listed: a period with no activity
-    data has no inventory to compare against, which is the first-year case. Empty AND
-    stale (data uploaded since) is listed — recomputing it makes the comparative.
+    """[(label, run, reasons)] for each immediately preceding period whose LATEST run
+    cannot be the comparative, asked when no candidate is sound: a prior period whose
+    only run was partial vanished from the candidates, and the statement went ready.
+    A latest run that is EMPTY and nothing else is not listed (a period with no activity
+    data is the first-year case); empty AND stale (data uploaded since) is listed.
     """
     latest = {}
     for r in _prior_period_runs(db, organisation_id, run):
@@ -165,8 +163,9 @@ def _pairing_problem(db: Session, prior: CalculationRun,
     rather than pushed into it: that function answers "can these two totals be
     subtracted?", which is SYMMETRIC — swap the arguments and every one of its five
     answers is unchanged. A prior-period comparative is DIRECTIONAL, because it
-    publishes `current - prior` and calls the result a year-on-year change. Three things
-    can therefore be wrong about a pair that every symmetric gate accepts:
+    publishes `current - prior` and calls the result a year-on-year change. Four things
+    can therefore be wrong about a pair that every symmetric gate accepts (the fourth,
+    an earlier period that is not the IMMEDIATELY preceding one, `services.prior_period`):
 
     * The two runs are the same run. The delta is zero, and a zero delta is not "no
       comparative available" — it is a published claim that emissions did not change.
@@ -202,7 +201,7 @@ def _pairing_problem(db: Session, prior: CalculationRun,
                 f"period. The change is published as current minus comparative, so a "
                 f"later or overlapping period reports a rise as a fall, with both "
                 f"totals correct and every comparability gate passed")
-    return None
+    return intervening_period_problem(db, run.organisation_id, p_prior, p_run)
 
 
 def _delta(current: Optional[float], prior: Optional[float]) -> dict:
@@ -296,11 +295,13 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         # filer whose statement would otherwise omit a mandatory comparative in silence.
         if candidates:
             _ids = ", ".join(f"#{c['run_id']}" for c in candidates[:5])
+            _lbl = ", ".join(dict.fromkeys(repr((c["reporting_period"] or {}).get("label"))
+                                           for c in candidates))
             return _cannot(
                 "no_prior_run_requested",
-                f"no comparative_run_id was supplied, but this organisation has "
-                f"{len(candidates)} completed run(s) scoped to a different reporting "
-                f"period ({_ids}) — {clause} requires the prior period's figures, so "
+                f"no comparative_run_id was supplied, but the period immediately preceding "
+                f"this one ({_lbl}) holds {len(candidates)} sound, current run(s) "
+                f"({_ids}) — {clause} requires the prior period's figures, so "
                 f"supply one of these as comparative_run_id. Omitting it publishes a "
                 f"single-period statement where a comparative is mandatory.",
                 blockers=[f"{prefix}{clause}: a prior reporting period is on file "
@@ -320,8 +321,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                           f"comparative — {'; '.join(why)}" for lbl, r, why in unsound])
         return _cannot(
             "no_prior_period_on_file",
-            f"no comparative_run_id was supplied and this organisation has no completed "
-            f"run scoped to a different reporting period — there is no prior period to "
+            f"no comparative_run_id was supplied and no inventory of the period "
+            f"immediately preceding this one is on file — there is no prior period to "
             f"compare against. A first reporting period legitimately has no comparative; "
             f"{clause} is satisfied by stating that, not by a zero.",
             blockers=[])
