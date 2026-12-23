@@ -34,7 +34,10 @@ STORED DUPLICATES ARE NOT MERGED: THE UPGRADE STOPS, HAVING CHANGED NOTHING
     database (the hosted demo's, on every deploy) has none. Two footprints whose ids
     differ only by whitespace around one are named too: the index would admit them, but
     the import compares ids trimmed (pact_store._norm), and the validator admitted a
-    trailing newline until it compared the whole string.
+    trailing newline until it compared the whole string. So is any footprint id or PACT
+    factor version with whitespace around it, twin or not: no import or correction finds
+    it as stored, so a correction naming the id left it Active and its factor pricing
+    lines, and the id imported again was stored beside it, with a factor of its own.
 
 The downgrade drops uq_pf_org_lower_pfid and rebuilds uq_factor_pact_footprint on version,
 as it was. Neither can fail: whatever a case-insensitive key admits, a byte-wise one does.
@@ -80,11 +83,19 @@ def _named(groups: dict, noun: str) -> str:
         for (org, key), held in groups.items())
 
 
+def _spaced(rows, noun: str) -> str:
+    """Each id that is not its own trimmed form, as pact_store._norm trims it, named."""
+    return "; ".join(f"organisation {org}, {noun} id {rid} ({value!r})"
+                     for org, value, rid in rows if str(value) != str(value).strip())
+
+
 def _refuse_duplicates(bind) -> None:
     # Footprint ids as the import compares them (pact_store._norm), trimmed and lower
     # case; factor versions as the index and pact_factor compare them, lower case.
-    footprints = _groups(bind.execute(_FOOTPRINTS), lambda v: v.strip().lower())
-    factors = _groups(bind.execute(_FACTORS), str.lower)
+    footprint_rows = bind.execute(_FOOTPRINTS).fetchall()
+    factor_rows = bind.execute(_FACTORS).fetchall()
+    footprints = _groups(footprint_rows, lambda v: v.strip().lower())
+    factors = _groups(factor_rows, str.lower)
     problems = []
     if footprints:
         problems.append(
@@ -107,6 +118,21 @@ def _refuse_duplicates(bind) -> None:
             f"pair; the others may be bound to activities or LCA items and named by "
             f"mapping_audit_events and by calculation runs' frozen lines "
             f"(emission_line_items.details)")
+    # Twin or not: the import and a correction compare an id trimmed and the keys do not,
+    # so neither finds one held with whitespace. A correction naming it left it Active, its
+    # factor pricing lines, and the id imported again was a second footprint (and factor).
+    spaced = [s for s in (_spaced(footprint_rows, "footprint"),
+                          _spaced(factor_rows, "factor")) if s]
+    if spaced:
+        problems.append(
+            f"product_footprints.pf_id or a PACT factor's emission_factors.version holds "
+            f"an id with whitespace around it, stored while the validator admitted a "
+            f"newline after an id: {'; '.join(spaced)}. The import, a correction's "
+            f"precedingPfIds and GET /3/footprints/{{id}} compare an id trimmed, so none "
+            f"finds it as stored, and neither index would refuse the id beside it. Trim "
+            f"each: a footprint's pf_id and the id in its document, a factor's version, "
+            f"and the id wherever else it is held as stored (pact_footprint_holdings.pf_id, "
+            f"pact_outbound_events.published_pf_id); or remove it")
     if problems:
         raise RuntimeError(
             ". ".join(problems) + f". Nothing was changed: decide by hand, then run the "

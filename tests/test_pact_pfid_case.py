@@ -21,11 +21,14 @@ The races run the real app under uvicorn on SQLite files built from the models A
 migrations. The migration itself is pinned on databases it upgrades: `alembic check`
 cannot reflect an expression index on SQLite, and compares no partial index's WHERE.
 """
+import json
+import re
 import shutil
 import socket
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -40,6 +43,7 @@ from sqlalchemy.schema import CreateIndex
 from app import main as main_mod
 from app.database import Base, SessionLocal, _make_engine
 from app.models import EmissionFactor, Organisation, ProductFootprint
+from app.services import pact as pact_mod
 from app.services.pact_host import EVENT_TYPES
 from tests.pact_outbound_util import env, _send  # noqa: F401  (env is a fixture)
 from tests.test_duplicate_writes_in_flight import (
@@ -281,9 +285,10 @@ def test_the_upgrade_builds_both_keys_on_the_lower_case_id_as_the_models_declare
 
 def _seed_twins(db, a, b):
     """Organisation 1 holds `a` twice, in two cases, and `b` twice, once with a newline
-    after it, and two PACT factors for `a` in two cases. Every other row is one the
-    upgrade lets through: two factor versions differing by whitespace are two keys to the
-    index, and to pact_factor, which compare them in lower case only."""
+    after it, and two PACT factors for `a` in two cases, and one for `b` with a newline
+    after it: named on its own, not as the twin of the one without, since the index and
+    pact_factor compare versions in lower case only. Every other row is one the upgrade
+    lets through."""
     doc = "{}"
     with sqlite3.connect(db) as c:
         c.executemany("INSERT INTO organisations (id, name) VALUES (?, ?)",
@@ -317,6 +322,9 @@ def test_the_upgrade_stops_over_an_id_held_twice_names_each_and_changes_nothing(
     assert f"organisation 1, pf_id {a!r}: factor ids 1 ({a.upper()!r}), 2 ({a!r})" in err
     assert "1 (organisation, pf_id) pair(s)" in err
     assert "Nothing was changed" in err
+    # Each id with whitespace around it, on its own too (the next test says why).
+    assert f"organisation 1, footprint id 3 ({b + chr(10)!r})" in err
+    assert f"organisation 1, factor id 8 ({b + chr(10)!r})" in err
     for absent in ("organisation 2", "'other'", "2024.1", "factor ids 6", "factor ids 8"):
         assert absent not in err
     assert _current(db) == [PREVIOUS]
@@ -326,10 +334,71 @@ def test_the_upgrade_stops_over_an_id_held_twice_names_each_and_changes_nothing(
         assert c.execute("SELECT COUNT(*) FROM emission_factors").fetchone()[0] == 9
     with sqlite3.connect(db) as c:                     # resolved by hand, it goes through
         c.execute("DELETE FROM product_footprints WHERE id IN (2, 3)")
-        c.execute("DELETE FROM emission_factors WHERE id = 2")
+        c.execute("DELETE FROM emission_factors WHERE id IN (2, 8)")
     _alembic(db, "upgrade", MIGRATION)
     assert _current(db) == [MIGRATION]
     assert (_ddl(db, PF_INDEX), _ddl(db, FACTOR_INDEX)) == (PF_DDL, FACTOR_DDL)
+
+
+@contextmanager
+def _client_over(db):
+    """The real app over the SQLite file `db`, a 500 an answer rather than an exception."""
+    engine = _make_engine(f"sqlite:///{db}", connect_args={"check_same_thread": False})
+    main_mod.app.dependency_overrides[main_mod.get_db] = _sessions(engine)
+    try:
+        yield TestClient(main_mod.app, raise_server_exceptions=False)
+    finally:
+        main_mod.app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_an_id_stored_with_a_newline_after_it_stops_the_upgrade_twin_or_not(tmp_path,
+                                                                           monkeypatch):
+    """What the validator stored while `$` ended its pattern: a received footprint whose id
+    has a newline after it, materialised. No twin of it is held, so both keys would be
+    built over it, and then nothing finds it as stored, since the import and a correction's
+    precedingPfIds compare an id trimmed: a correction naming the id left it Active, its
+    factor still pricing lines, and the id imported again was stored beside it."""
+    db = tmp_path / "legacy.db"
+    _alembic(db, "upgrade", PREVIOUS)
+    doc = _doc()
+    pf, legacy = doc["id"], doc["id"] + "\n"
+    with _client_over(db) as c, monkeypatch.context() as m:
+        m.setattr(pact_mod, "_UUID_RE", re.compile(                 # the validator as it was
+            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I))
+        hdr = {"X-API-Key": c.post("/organisations", params={"name": "A"}).json()["api_key"]}
+        r = c.post("/pact/footprints/import", headers=hdr, params={"direction": "received"},
+                   json=dict(doc, id=legacy))
+        assert r.status_code == 200 and r.json()["pf_id"] == legacy, r.text
+        f = c.post(f"/pact/footprints/{r.json()['id']}/materialise", headers=hdr)
+        assert f.status_code == 200 and f.json()["materialised"], f.text
+    fp, factor = r.json()["id"], f.json()["factor_id"]
+    run = _alembic_run(db, "upgrade", MIGRATION)
+    assert run.returncode != 0, "the upgrade built both keys over an id nothing finds"
+    assert f"organisation 1, footprint id {fp} ({legacy!r})" in run.stderr, run.stderr[-2000:]
+    assert f"organisation 1, factor id {factor} ({legacy!r})" in run.stderr
+    assert "Nothing was changed" in run.stderr
+    assert _current(db) == [PREVIOUS]
+    assert _ddl(db, PF_INDEX) is None and _ddl(db, FACTOR_INDEX) == BYTEWISE_FACTOR_DDL
+    with sqlite3.connect(db) as c:          # resolved by hand, as the refusal says
+        stored = json.loads(c.execute("SELECT document FROM product_footprints WHERE id = ?",
+                                      (fp,)).fetchone()[0])
+        c.execute("UPDATE product_footprints SET pf_id = ?, document = ? WHERE id = ?",
+                  (pf, json.dumps(dict(stored, id=pf), sort_keys=True,
+                                  separators=(",", ":")), fp))
+        c.execute("UPDATE emission_factors SET version = ? WHERE id = ?", (pf, factor))
+    _alembic(db, "upgrade", MIGRATION)
+    with _client_over(db) as c:             # one footprint, found as any other is
+        again = c.post("/pact/footprints/import", headers=hdr,
+                       params={"direction": "received"}, json=doc)
+        assert (again.status_code, again.json().get("idempotent"), again.json()["id"]) == (
+            200, True, fp), again.text
+        fix = c.post("/pact/footprints/import", headers=hdr,
+                     params={"direction": "received"}, json=_doc(precedingPfIds=[pf]))
+        assert fix.status_code == 200 and fix.json()["deprecated_superseded"] == [pf], fix.text
+    with sqlite3.connect(db) as c:
+        assert c.execute("SELECT id, status FROM product_footprints WHERE pf_id = ?",
+                         (pf,)).fetchall() == [(fp, "Deprecated")]
 
 
 def test_the_downgrade_restores_the_byte_wise_keys_and_upgrades_again(tmp_path):
