@@ -23,11 +23,11 @@ HOP_OPTIONAL_KEYS = ("table_version", "factor_source")            # absent, null
 
 
 def pinned_version(table_version: Optional[str]) -> Optional[str]:
-    """A pinned table_version as registration stores it: stripped, and None when blank.
+    """A table_version as registration stores it: stripped, and None when blank.
 
-    Registration strips the version, so a hop pinned ' fy27 ' compared raw was unresolved
-    against the table stored as 'fy27'. Pinning, resolution and declaration all read the
-    version through this one function."""
+    Registration strips the version, so a hop pinned ' fy27 ' and compared raw was
+    unresolved against the table stored as 'fy27'. A blank pin never reaches this from a
+    hop: `check_chain` refuses it."""
     return None if table_version is None else (table_version.strip() or None)
 
 
@@ -94,6 +94,11 @@ def _problem(hop: dict, key: str) -> Optional[str]:
                 else f"{key} must be a string when given, not {_kind(value)}")
     if required and not value.strip():
         return f"{key} must be a non-empty string, not blank"
+    if key == "table_version" and not value.strip():
+        # Neither a version nor no version: read as unpinned, it would be answered by
+        # whichever version is newest, a table the preparer never named.
+        return ("table_version is blank: name a version, or leave it out (or null) for "
+                "an unpinned hop")
     bad = unstorable_problem(**{key: value})
     return None if bad is None else f"{bad}: remove it"
 
@@ -102,9 +107,9 @@ def check_chain(hops: list) -> list:
     """The hops as they are resolved and stored, or MalformedChain naming every problem.
 
     A hop is an object whose from_scheme, from_code and to_scheme are non-empty strings,
-    and whose table_version and factor_source are absent, null or strings, none holding a
-    character the database cannot store (`unstorable`). A pinned table_version is
-    stripped (`pinned_version`).
+    whose table_version is absent, null or a non-blank string, and whose factor_source is
+    absent, null or a string, none holding a character the database cannot store
+    (`unstorable`). A pinned table_version is stripped (`pinned_version`).
     """
     problems, out = [], []
     for i, h in enumerate(hops):

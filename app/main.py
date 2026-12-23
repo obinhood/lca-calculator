@@ -3581,8 +3581,9 @@ async def declare_crosswalk_chain(request: Request,
     this organisation's activity is 404, and nothing is updated. So is the chain: a hop
     whose from_scheme, from_code or to_scheme is not a non-empty string, or whose
     table_version or factor_source is not a string, is 400 naming the hop's index and
-    the key (`error.context.bad_hops`), and nothing is declared. So is hop text holding
-    a character the database cannot store (NUL, or half of a surrogate pair).
+    the key (`error.context.bad_hops`), and nothing is declared. So is a table_version
+    that is blank (leave it out, or null, for an unpinned hop), and hop text holding a
+    character the database cannot store (NUL, or half of a surrogate pair).
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
@@ -3649,8 +3650,8 @@ def resolve_crosswalk(from_scheme: str, from_code: str, to_scheme: str,
     A CHART_OF_ACCOUNTS hop resolves against this organisation's own table when it has
     one for the pair (POST /crosswalks/own), and then only against its own; every other
     hop against platform tables. `table_owner`, `table_id` and `table_version` say which
-    table answered. The hop is checked as a declared chain's are: text the database
-    cannot store is 400 naming the key.
+    table answered. The hop is checked as a declared chain's are: a blank pin, or
+    text the database cannot store, is 400 naming the key.
     """
     from .services.crosswalk import hop_uncertainty
     from .services.crosswalk_chain import MalformedChain, check_chain

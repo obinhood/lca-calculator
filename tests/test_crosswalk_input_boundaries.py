@@ -4,6 +4,8 @@ An adversarial verifier reproduced, by execution:
   * A hop whose text held a NUL (PostgreSQL) or half of a surrogate pair (any database)
     passed the hop check, failed in the database driver, and, once stored, still failed
     every calculation run of the organisation with a 500.
+  * A whitespace-only pinned table_version silently became unpinned, and the same stored
+    chains froze different verdicts under the unchanged stamp xw-v3.
 
 Each test drives the real app over HTTP and FAILS by assertion on the tree before these
 fixes. Hop text the database cannot store is sent as JSON's own escapes, so no client
@@ -140,5 +142,57 @@ def test_platform_registration_refuses_text_the_database_cannot_store(env):
         "table_version": "2.1"})
     assert r.status_code == 400 and "U+0000" in r.json()["detail"], r.text[:300]
     assert env.db.query(Crosswalk).count() == 0
+
+
+# --- a blank pin names no table ----------------------------------------------------------
+
+@pytest.mark.parametrize("pin", ["   ", ""])
+def test_a_blank_pin_is_refused_not_read_as_unpinned(env, pin):
+    """Read as unpinned, it was answered by whichever version is newest: a table the
+    preparer never named. Null or no table_version is the unpinned hop."""
+    _table(env)
+    aid = _new_activity(env)
+    before = _declared(env)
+    blank = {**GOOD, "table_version": pin}
+    r = env.c.post("/activities/crosswalk_chain", headers=env.preparer,
+                   params={"activity_ids": str(aid)}, json=[blank])
+    assert r.status_code == 400, r.text[:300]
+    assert [(b.get("index"), b.get("key")) for b in _ctx(r).get("bad_hops", [])] == \
+        [(0, "table_version")]
+    assert _declared(env) == before
+    assert env.c.post("/crosswalks/chain", headers=env.hdr_a, json=[blank]).status_code \
+        == 400
+    assert env.c.get("/crosswalks/resolve", headers=env.hdr_a,
+                     params={**GOOD, "table_version": pin}).status_code == 400
+    # The control: a null pin is the unpinned hop, and is declared.
+    r = env.c.post("/activities/crosswalk_chain", headers=env.preparer,
+                   params={"activity_ids": str(aid)}, json=[{**GOOD, "table_version": None}])
+    assert r.status_code == 200 and r.json()["chain"]["quantifiable"] is True, r.text[:300]
+
+
+def test_a_stored_blank_pin_cannot_say_which_table_answers(env):
+    _table(env)
+    aid = _new_activity(env, chain=[{**GOOD, "table_version": "   "}])
+    run = env.c.post("/calculate/run", headers=env.hdr_a)
+    assert run.status_code == 200
+    frozen = _frozen(env, run.json()["run"]["id"], aid)
+    assert frozen.get("quantifiable") is False
+    assert "table_version is blank" in (frozen.get("reason") or ""), frozen
+
+
+# --- the same stored chain, a new verdict, a new stamp ----------------------------------
+
+def test_a_verdict_that_changed_for_the_same_stored_chain_carries_a_new_stamp(env):
+    """Under xw-v3 the pin ' fy27 ' froze unresolved; it now resolves, so the verdict may
+    not carry xw-v3. A malformed hop's verdict carries the stamp as every verdict does."""
+    xw = _table(env)
+    padded = _new_activity(env, chain=[{**GOOD, "table_version": " fy27 "}])
+    bad = _new_activity(env, chain=[{k: v for k, v in GOOD.items() if k != "to_scheme"}])
+    run_id = env.c.post("/calculate/run", headers=env.hdr_a).json()["run"]["id"]
+    resolved = _frozen(env, run_id, padded)
+    assert resolved.get("quantifiable") is True
+    assert resolved["hops"][0].get("table_id") == xw
+    assert resolved.get("version") not in (None, "xw-v3"), resolved.get("version")
+    assert _frozen(env, run_id, bad).get("version") == resolved.get("version")
 
 

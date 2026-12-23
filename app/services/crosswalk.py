@@ -68,7 +68,10 @@ from .crosswalk_chain import (MalformedChain, chain_uncertainty, pinned_version,
 # xw-v2: a CHART_OF_ACCOUNTS hop may resolve against the organisation's own table, and
 # every hop names the table that answered it (owner, id, version).
 # xw-v3: a hop the organisation's own table answered freezes who added each answering row.
-CROSSWALK_VERSION = "xw-v3"
+# xw-v4: a pin is read as registration stores it (stripped, so ' fy27 ' resolves; a blank
+# pin is malformed, never unpinned); a malformed hop, text the database cannot store
+# included, names its index and key; and every verdict carries this stamp.
+CROSSWALK_VERSION = "xw-v4"
 # The keys that freeze them: what attribution_crosswalk.answering_rows returns, named here
 # so that importing this module does not import that one.
 FROZEN_ROW_KEYS = ("answering_rows", "answering_rows_cut", "answering_rows_note")
@@ -395,6 +398,12 @@ def effective_resolution(db: Session, scheme: str,
     }
 
 
+def _undeterminable(reason: str) -> dict:
+    """The verdict on a declared chain that cannot be read: unquantifiable, saying why."""
+    return {"declared": True, "version": CROSSWALK_VERSION, "quantifiable": False,
+            "reason": reason}
+
+
 def activity_verdict(db: Session, activity) -> Optional[dict]:
     """The declared chain's contribution for one activity, frozen onto its line.
 
@@ -410,24 +419,20 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
     try:
         hops = _json.loads(raw)
     except (ValueError, TypeError):
-        return {"declared": True, "quantifiable": False,
-                "reason": "crosswalk_chain is not valid JSON"}
+        return _undeterminable("crosswalk_chain is not valid JSON")
     if not isinstance(hops, list) or not hops:
-        return {"declared": True, "quantifiable": False,
-                "reason": "crosswalk_chain must be a non-empty array of hops"}
+        return _undeterminable("crosswalk_chain must be a non-empty array of hops")
     try:
         # The activity names its own tenant, so the frozen verdict is scoped
         # without activity_verdict's callers having to pass anything.
         out = chain_uncertainty(db, hops, getattr(activity, "organisation_id", None),
                                 row_authors=True)
     except MalformedChain as exc:
-        # Declaration now refuses such a chain, but one stored before it did is still
-        # here. Reported on the line, never raised: raised, it failed every run of the
-        # organisation with a 500.
-        return {"declared": True, "quantifiable": False, "reason": str(exc)}
+        # Declaration refuses such a chain, but one stored before it did is still here:
+        # reported on the line, never raised (raised, it failed every run with a 500).
+        return _undeterminable(str(exc))
     except (KeyError, TypeError) as exc:
-        return {"declared": True, "quantifiable": False,
-                "reason": f"malformed hop: {exc}"}
+        return _undeterminable(f"malformed hop: {exc}")
     return {
         "declared": True,
         "version": out["version"],
