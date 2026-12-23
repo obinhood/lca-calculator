@@ -27,6 +27,10 @@ route, before:
   {"reporting_period_id": 1} computed an all-time run. Refused with 400, after the
   credential. A report GET that refuses one itself, naming the POST form that takes its
   narrative (main._refuse_get_body), is left to.
+- A BODY THAT IS NOT JSON, to a route that decodes its own: POST /pact/footprints/import
+  stored a footprint sent as text/plain, as a form or as XML. Refused with 422 by
+  `refuse_unless_json`, which main._request_body, the helper those routes share, calls
+  before anything decodes the body.
 
 The PACT host (/3/...) checks its bearer token in its handler, first, and decodes its own
 body (CloudEvents, its own media type): its body is left to it. Its query and path are not.
@@ -72,6 +76,7 @@ CHECKED_BY_THE_ROUTE = frozenset({
     ("POST", "/crosswalks/{crosswalk_id}/mappings", "body"),
     ("POST", "/crosswalks/chain", "body"), ("POST", "/activities/crosswalk_chain", "body")})
 
+JSON_ONLY = "the body must be JSON, sent as Content-Type: application/json"
 MAX_PLACES = 20                       # places one refusal names
 
 _UNREAD = object()                    # what FastAPI is handed for JSON refused later
@@ -91,6 +96,15 @@ def is_json_media_type(content_type: Optional[str]) -> bool:
     subtype = message.get_content_subtype()
     return message.get_content_maintype() == "application" and (
         subtype == "json" or subtype.endswith("+json"))
+
+
+def refuse_unless_json(request: Request) -> None:
+    """A 422 for a body sent under a media type that is not JSON, to a route that decodes
+    its body itself. It acted on JSON sent as text/plain, a form or XML, where every route
+    FastAPI decodes for refused it."""
+    if not is_json_media_type(request.headers.get("content-type")):
+        raise RequestValidationError([{"type": "json_invalid", "loc": ("body",),
+                                       "msg": JSON_ONLY}])
 
 
 def body_framed(request: Request) -> bool:
@@ -331,7 +345,7 @@ def boundary_route(*, raw_body: Callable, form_body: Callable,
                 return checked
 
             def checked_raw(request: Request, body: bytes = Depends(raw_body)) -> None:
-                if body:
+                if body:                  # its media type was refused unless JSON
                     try:
                         request.scope[_DECODED] = json.loads(body)
                     except Exception:

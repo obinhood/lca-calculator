@@ -34,7 +34,8 @@ from .services.report_inputs import (DbInt, ReportInputError as _ReportInputErro
                                      ReportInputInvalid as _ReportInputInvalid,
                                      ReportObjectNotFound as _ReportObjectNotFound)
 from .services.request_boundary import (body_framed as _body_framed,
-                                        boundary_route as _boundary_route)
+                                        boundary_route as _boundary_route,
+                                        refuse_unless_json as _refuse_unless_json)
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
@@ -132,8 +133,13 @@ async def _request_body(request: Request) -> bytes:
     """The raw request body, read on the loop so the handler can be a plain `def`.
 
     Listed AFTER the credential in a handler's signature, it is read only once the
-    credential has been checked (`_narrative_body`)."""
-    return await request.body()
+    credential has been checked (`_narrative_body`). A body it hands over is JSON by its
+    media type, for every route that takes one this way: the PACT host's /3/events checks
+    its own, CloudEvents, after its bearer token."""
+    body = await request.body()
+    if body and not _is_pact_path(request):
+        _refuse_unless_json(request)
+    return body
 
 
 async def _request_form(request: Request) -> dict:
@@ -168,23 +174,16 @@ def _narrative_body(request: Request, raw: bytes, model):
     A body FastAPI parses itself is decoded before any dependency runs, so a malformed
     one was a 422 to a caller with no credential, or one that may not write, instead of
     401 or 403. A handler that takes its body this way checks the credential first.
-    Refusals keep FastAPI's: 422 naming the body, and the same content types."""
+    Refusals keep FastAPI's: 422 naming the body, and the same content types, which
+    `_request_body` has checked."""
     from pydantic import ValidationError
     if not raw:
         return None
-    ctype = (request.headers.get("content-type") or "application/json").split(";")[0]
-    ctype, problem = ctype.strip().lower(), None
-    if ctype != "application/json" and not (ctype.startswith("application/")
-                                            and ctype.endswith("+json")):
-        problem = "the body must be JSON, sent as Content-Type: application/json"
-    else:
-        try:
-            data = _json.loads(raw)
-        except ValueError as exc:
-            problem = f"JSON decode error: {exc}"
-    if problem:
+    try:
+        data = _json.loads(raw)
+    except ValueError as exc:
         raise RequestValidationError([{"type": "json_invalid", "loc": ("body",),
-                                       "msg": problem}])
+                                       "msg": f"JSON decode error: {exc}"}])
     if data is None:
         return None
     try:

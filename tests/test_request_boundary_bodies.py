@@ -9,17 +9,22 @@ Measured before:
 - A body sent to a route that reads none was dropped: POST /calculate/run with
   {"reporting_period_id": 1} computed and stored an all-time run, and GET /reports/secr
   answered 200, while GET /export/{key} and three report GETs refused one.
+- The routes that take their body undecoded acted on JSON sent as text/plain, as a form
+  or as XML: POST /pact/footprints/import stored a footprint so sent.
 """
 import json
 
 import pytest
 
 from app.database import Base, _make_engine
-from app.models import CalculationRun
+from app.models import CalculationRun, ProductFootprint
 from tests.request_boundary_util import REFUSE_THEIR_OWN_BODY, api, operations, refusal
+from tests.test_read_only_posts import _requests
 
 MALFORMED = b'{"x": '
 NOT_TEXT = b'{"x": "\xff"}'          # not UTF-8: no text to decode
+NOT_JSON = ("text/plain", "application/x-www-form-urlencoded", "application/xml")
+JSON_ONLY = "the body must be JSON, sent as Content-Type: application/json"
 
 
 @pytest.fixture
@@ -35,6 +40,10 @@ def env(tmp_path, monkeypatch):
 def _send(env, op, headers, content, ctype="application/json", **kw):
     return env.c.request(op.method, op.url(), headers={**headers, "Content-Type": ctype},
                          content=content, **kw)
+
+
+def _pact_doc():
+    return _requests(1, 2)["/pact/validate"][1]["json"]
 
 
 # --- BND-12: the credential, then the body --------------------------------------------------
@@ -173,3 +182,52 @@ def test_a_report_get_sent_a_body_is_refused(env):
     assert status == 400 and message.startswith("GET /reports/secr reads no request body"), \
         r.text[:300]
     assert r.json()["error"]["context"]["remedy"] == "send no request body"
+
+
+# --- BND-15: a body that must be JSON is sent as JSON ---------------------------------------
+
+def test_every_route_taking_its_body_undecoded_refuses_one_that_is_not_json(env):
+    """Each route that decodes its own body (main._request_body) answers a body sent under
+    another media type as /crosswalks/own already did, before decoding it. The PACT host
+    keeps its own: CloudEvents, after its bearer token."""
+    failures, asked = [], 0
+    for op in operations():
+        if not op.raw_body or op.pact_host:
+            continue
+        for ctype in NOT_JSON:
+            asked += 1
+            r = _send(env, op, env.every(), b'{"probe": 1}', ctype=ctype)
+            status, message, _ = refusal(r)
+            if status != 422 or JSON_ONLY not in message:
+                failures.append(f"{op.method} {op.path} [{ctype}]: {status} {message[:120]}")
+    assert asked >= 27, asked
+    assert failures == [], f"{len(failures)} of {asked}:\n" + "\n".join(failures)
+
+
+def _footprints(env):
+    with env.Session() as s:
+        return s.query(ProductFootprint).count()
+
+
+@pytest.mark.parametrize("ctype", NOT_JSON)
+def test_a_footprint_sent_as_another_media_type_is_refused_and_not_stored(env, ctype):
+    """Measured before: 200, and the footprint stored."""
+    doc = json.dumps(_pact_doc()).encode()
+    r = env.c.post("/pact/footprints/import", headers={**env.owner, "Content-Type": ctype},
+                   content=doc)
+    status, message, _ = refusal(r)
+    assert status == 422 and JSON_ONLY in message, r.text[:300]
+    assert _footprints(env) == 0
+    # The control: the same document as JSON is stored, with or without a charset.
+    for sent in ("application/json", "application/json; charset=utf-8"):
+        ok = env.c.post("/pact/footprints/import", headers={**env.owner, "Content-Type": sent},
+                        content=doc)
+        assert ok.status_code == 200, (sent, ok.text[:300])
+    assert _footprints(env) == 1
+
+
+def test_the_pact_host_checks_its_token_before_its_media_type(env):
+    """The control for leaving the PACT host's body to it: no token is still the 401 it
+    was, whatever the media type."""
+    r = env.c.post("/3/events", headers={"Content-Type": "text/plain"}, content=b"{}")
+    assert r.status_code == 401, r.text[:200]
