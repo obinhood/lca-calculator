@@ -8,7 +8,7 @@ import pandas as pd
 from fastapi import (FastAPI, UploadFile, File, Depends, Query, Header, HTTPException,
                      Request, Response, Body)
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse as _ExactJSON, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy.orm import Session
 
@@ -4105,7 +4105,7 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                                       page["next_offset"])
     return _pact_hand_over(
         request, db, auth, page["rows"], via="list",
-        render=lambda: JSONResponse(
+        render=lambda: _ExactJSON(
             {"data": [served_document(r) for r in page["rows"]]}, headers=headers))
 
 
@@ -4114,7 +4114,9 @@ def _pact_hand_over(request: Request, db: Session, auth: dict, rows: list, *, vi
     """Hand footprints to a PACT partner: RENDER, then record the hand-over and commit,
     then return the rendered bytes — so nothing is recorded that was not served, and
     nothing is served that was not recorded (services/pact_holdings.py). Either failure
-    refuses the read with a PACT error (section 4.13.1) and serves nothing."""
+    refuses the read with a PACT error (section 4.13.1) and serves nothing. `render` uses
+    Starlette's own JSONResponse (`_ExactJSON`): a partner's document is served exactly as
+    stored or not at all, never with a figure nulled as the app's own JSONResponse does."""
     from sqlalchemy.exc import SQLAlchemyError
     from .services import pact_holdings
     from .services.pact_host import error
@@ -4156,7 +4158,7 @@ def pact_get_footprint(footprint_id: str, request: Request,
         return JSONResponse(error("NotFound", f"no footprint with id {footprint_id}"),
                             status_code=404)
     return _pact_hand_over(request, db, auth, [row], via="get",
-                           render=lambda: JSONResponse({"data": served_document(row)}))
+                           render=lambda: _ExactJSON({"data": served_document(row)}))
 
 
 @app.post("/3/events")
