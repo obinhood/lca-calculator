@@ -35,7 +35,7 @@ from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
 )
-from .reports.summary import summary
+from .reports.summary import RunNotFound, summary
 from .reports.secr import secr_report
 from .reports.sb253 import sb253_report
 from .reports.esrs_e1 import esrs_e1_report
@@ -501,6 +501,16 @@ async def _on_http_exception(request: Request, exc: StarletteHTTPException):
     return JSONResponse(_error_body(exc.status_code, message, context=context),
                         status_code=exc.status_code,
                         headers=getattr(exc, "headers", None))
+
+
+@app.exception_handler(RunNotFound)
+async def _on_run_not_found(request: Request, exc: RunNotFound):
+    # Raised by the shared run resolver behind every report that takes a `run_id`, so
+    # each of them answers another tenant's run — and one that exists nowhere — with the
+    # one 404 `/runs/{id}/lineage` gives, instead of a 200 saying no run exists.
+    return await _on_http_exception(
+        request, StarletteHTTPException(status_code=404,
+                                        detail="run not found for this organisation"))
 
 
 @app.get("/healthz")

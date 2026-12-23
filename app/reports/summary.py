@@ -13,18 +13,29 @@ from ..services.calc import (
 from ..services.frozen import parse_detail, parse_list
 
 
+class RunNotFound(LookupError):
+    """An explicit run id that is not a run of this organisation. The API answers it
+    404 'run not found for this organisation', exactly as `/runs/{id}/lineage` does."""
+
+
 def _resolve_run(db: Session, organisation_id: Optional[int], run_id: Optional[int]):
     """Resolve a run, ALWAYS scoped by organisation.
 
     A supplied ``run_id`` is filtered by ``organisation_id`` too, so a caller can
-    never read another tenant's run by guessing an id (IDOR). A run belonging to a
-    different org simply resolves to ``None`` (reported as "no run").
+    never read another tenant's run by guessing an id (IDOR). Such an id — or one that
+    exists nowhere — raises ``RunNotFound``: it used to resolve to ``None``, and every
+    report built on this then told the caller "no calculation run exists" for an
+    organisation that had runs. ``None`` now means only what it says: no ``run_id``
+    was given and this organisation has no run yet.
     """
     q = db.query(CalculationRun)
     if organisation_id is not None:
         q = q.filter(CalculationRun.organisation_id == organisation_id)
     if run_id is not None:
-        return q.filter(CalculationRun.id == run_id).first()
+        run = q.filter(CalculationRun.id == run_id).first()
+        if run is None:
+            raise RunNotFound(run_id)
+        return run
     return q.order_by(CalculationRun.id.desc()).first()
 
 
