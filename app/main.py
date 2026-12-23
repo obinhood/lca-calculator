@@ -37,6 +37,7 @@ from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
+from .services.register_numbers import NumberRefused as _NumberRefused
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.pact_validity import LIST_FOOTPRINTS_CONTRACT
 from .services.uncertainty import (
@@ -725,6 +726,11 @@ def _report(key: str, db: Session, org: Organisation, **inputs) -> dict:
 @app.exception_handler(NotFoundForThisOrganisation)    # services.tenant_ids, before a write
 async def _on_not_found_for_this_organisation(request: Request, exc: LookupError):
     return await _on_http_exception(request, StarletteHTTPException(404, detail=str(exc)))
+
+
+@app.exception_handler(_NumberRefused)                  # services.register_numbers
+async def _on_number_refused(request: Request, exc: _NumberRefused):
+    return await _on_http_exception(request, StarletteHTTPException(400, detail=str(exc)))
 
 
 @app.get("/healthz")
@@ -2357,8 +2363,13 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
     reported separately from gross emissions and never netted into the total. Permanence
     metadata is disclosed as recorded; a land-based removal without monitoring and
     reversal accounting blocks the disclosure (it is not reportable).
+
+    `uncertainty_pct` and `buffer_pct` are 0 to 100; `expected_durability_years` and
+    `monitoring_period_years` 0 or more; `vintage_year` 1990 to this year; `as_of_date`
+    one day, YYYY-MM-DD.
     """
     from .models import RemovalRecord, ReportingEntity
+    from .services import register_numbers
     from .services.calc import _utcnow_iso
     if removal_category not in ("technological", "land_based"):
         raise HTTPException(status_code=400, detail="removal_category must be technological|land_based")
@@ -2369,10 +2380,14 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
     if quantification_method not in ("stock_difference", "gain_loss", "metered"):
         raise HTTPException(status_code=400,
                             detail="quantification_method must be stock_difference|gain_loss|metered")
-    if not math.isfinite(quantity_tco2e) or quantity_tco2e <= 0:
-        raise HTTPException(status_code=400, detail="quantity_tco2e must be finite > 0")
-    if as_of_date is not None and _parse_iso_date(as_of_date) is None:
-        raise HTTPException(status_code=400, detail="as_of_date must be an ISO date")
+    register_numbers.quantity("quantity_tco2e", quantity_tco2e)
+    now = _utcnow_iso()
+    as_of_date = register_numbers.iso_day("as_of_date", as_of_date)
+    register_numbers.removal_numbers(
+        uncertainty_pct=uncertainty_pct, buffer_pct=buffer_pct,
+        expected_durability_years=expected_durability_years,
+        monitoring_period_years=monitoring_period_years, vintage_year=vintage_year,
+        this_year=int(now[:4]))
     _own_records(db, org.id, (ReportingPeriod, reporting_period_id), (ReportingEntity, entity_id),
                  (RemovalRecord, reverses_record_id))     # each one this org's own, or 404
     r = RemovalRecord(organisation_id=org.id, entity_id=entity_id,
@@ -2386,7 +2401,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
                       reversal_accounting=reversal_accounting, attribute_retained=attribute_retained,
                       credit_registry=credit_registry, credit_serial_if_sold=credit_serial_if_sold,
                       uncertainty_pct=uncertainty_pct, buffer_pct=buffer_pct,
-                      vintage_year=vintage_year, as_of_date=as_of_date, created_at=_utcnow_iso())
+                      vintage_year=vintage_year, as_of_date=as_of_date, created_at=now)
     db.add(r); db.commit(); db.refresh(r)
     return {"id": r.id, "removal_category": r.removal_category, "record_kind": r.record_kind,
             "quantity_tco2e": r.quantity_tco2e,
@@ -5531,6 +5546,8 @@ def create_target(name: str = Query(...), target_type: str = Query(...),
                             detail="scope_coverage must combine scopes 1/2/3 (e.g. '1+2', '1+2+3')")
     if not (0.0 <= target_reduction_pct <= 1.0):
         raise HTTPException(status_code=400, detail="target_reduction_pct must be in [0, 1]")
+    from .services.register_numbers import target_years
+    target_years(base_year=base_year, target_year=target_year)      # 1990..2100, or 400
     if target_year <= base_year:
         raise HTTPException(status_code=400, detail="target_year must be after base_year")
     base = db.query(CalculationRun).filter(CalculationRun.id == base_run_id,
@@ -5561,18 +5578,22 @@ def add_credit(registry: str = Query(...), quantity_tco2e: float = Query(...),
                serial_number: Optional[str] = None, vintage_year: Optional[int] = None,
                ccp_approved: bool = False, vcmi_claim: Optional[str] = None,
                org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+    """Register a carbon credit held by the organisation. `vintage_year` is 1990 to this
+    year."""
     from .models import CarbonCredit
     from .services.calc import _utcnow_iso
+    from .services.register_numbers import quantity, vintage
     if credit_type not in ("removal", "reduction", "avoidance"):
         raise HTTPException(status_code=400, detail="credit_type must be removal|reduction|avoidance")
-    if not math.isfinite(quantity_tco2e) or quantity_tco2e <= 0:
-        raise HTTPException(status_code=400, detail="quantity_tco2e must be a finite number > 0")
+    quantity("quantity_tco2e", quantity_tco2e)
+    now = _utcnow_iso()
+    vintage("vintage_year", vintage_year, int(now[:4]))
     from sqlalchemy.exc import IntegrityError
     c = CarbonCredit(organisation_id=org.id, registry=registry, project_id=project_id,
                      serial_number=serial_number, vintage_year=vintage_year,
                      quantity_tco2e=quantity_tco2e, credit_type=credit_type,
                      ccp_approved=ccp_approved, vcmi_claim=vcmi_claim,
-                     created_at=_utcnow_iso())
+                     created_at=now)
     db.add(c)
     try:
         db.commit()
