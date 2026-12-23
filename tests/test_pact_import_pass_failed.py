@@ -118,8 +118,8 @@ def test_a_pass_that_deprecated_and_then_failed_reports_what_it_deprecated(
 def test_a_holder_never_told_is_not_reported_as_no_notice_due(file_env, monkeypatch):
     """A partner holds d0. N names d0, its own look for partners misses the holding (a
     hand-over committing meanwhile) and the look after the commit fails: 0 said "no partner
-    holds anything N replaces" while one did, and was never told. So it does again on an
-    identical re-import whose look fails; the one whose look completes tells it."""
+    holds anything N replaces" while one did, and was never told. An identical re-import
+    whose look fails again says so again; the one whose look completes tells the partner."""
     fe, p = file_env, file_env["creds"]
     d0 = fe["docs"][0]["id"]
     assert _get(fe, p, d0).status_code == 200

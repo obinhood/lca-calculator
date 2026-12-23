@@ -52,7 +52,8 @@ def report_pass(out: dict, again: dict, *, first: Optional[dict] = None,
     """Say what supersession and the notices did. `again` is the pass after the commit;
     a figure it did not determine is None. `first` is the look the import made in its own
     transaction, committed with it: None for an identical re-import, which stored nothing
-    and names a list only when it has something, or nothing, to say."""
+    and names a list only when there is something to say of it: what the pass found, or
+    that it did not finish looking."""
     stored = first is not None
     first = first or {"deprecated": [], "superseded_by": []}
     if again["deprecated"] is None:          # supersession never committed: both lists
