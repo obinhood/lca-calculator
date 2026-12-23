@@ -300,15 +300,21 @@ def test_each_input_is_seen_by_the_route_in_this_fixture(w):
 
 def test_the_spa_s_own_requests_are_answered_alike(w):
     """The page's code builds and sends the requests (tests/spa_report_requests.mjs),
-    with the form's defaults and the ids a preparer types; each is replayed here as sent,
-    and the export and checklist must agree with the report it generated."""
+    from the untouched form (its defaults and the ids a preparer types) and from a form
+    with every input filled in; each is replayed here as sent, and the export and
+    checklist must agree with the report it generated."""
     from tests.test_spa_report_requests import _record
     typed = {"sbti": {"target_id": str(w.target)}, "csddd": {"target_id": str(w.target)},
              "iso_14064_2": {"baseline_run_id": str(w.r24), "project_run_id": str(w.r25)}}
-    cases = _record({"baseUrl": "http://testserver", "apiKey": "ka", "runId": w.r25,
-                     "assessmentId": str(w.assessment),
-                     "cases": [{"key": k, "vals": typed.get(k, {})} for k in sorted(BUILDERS)]})
-    assert sorted(c["key"] for c in cases) == sorted(BUILDERS)
+    filled = {k: {n: str(w.values[n]) for n in _declared(k) if n in w.values} | typed.get(k, {})
+              | (_narrative(k) or {}) for k in BUILDERS}
+    plan = {"baseUrl": "http://testserver", "apiKey": "ka", "runId": w.r25,
+            "assessmentId": str(w.assessment)}
+    cases = [*_record({**plan, "cases": [{"key": k, "vals": typed.get(k, {})}
+                                         for k in sorted(BUILDERS)]}),
+             *_record({**plan, "cases": [{"key": k, "vals": filled[k]}
+                                         for k in sorted(BUILDERS)]})]
+    assert sorted(c["key"] for c in cases) == sorted([*BUILDERS, *BUILDERS])
     failures = []
     for case in cases:
         answers = {}
@@ -441,11 +447,17 @@ def test_the_filed_pdf_prints_text_as_text(w):
     assert printed >= 5, printed          # the guard: text inputs do reach the PDF
 
 
-def test_the_spa_opens_every_choice_on_the_api_s_own_default():
-    """A select is a choice a preparer may never open, so the form opens it on what the
-    API assumes when it is not told. SB 253's assurance level opened on "limited": every
-    filing generated from the form asserted an assurance engagement nobody had stated,
-    where the API's default, and the truth until someone says otherwise, is "none"."""
+def test_the_spa_opens_every_input_on_the_api_s_own_default():
+    """A form a preparer never touches sends what the API assumes when it is not told,
+    and nothing else: an input the API assumes nothing for opens empty. SB 253's
+    assurance level opened on "limited", so every filing generated from the untouched
+    form asserted an assurance engagement nobody had stated. Text fields did the same
+    with figures: an intensity denominator of 1.0 "unit" over 365 days filed CDP, GRI
+    and EcoVadis documents stamped DISCLOSURE-READY on a ratio nobody supplied, a
+    leakage of 0 told ISO 14064-2 an assessment had found none, a CBAM price of 80 and
+    a revenue of 10 million cleared gates that ask for the preparer's own figure, and a
+    "false" high-income country answered SBTi v2's question for the preparer."""
+    from fastapi.dependencies.utils import request_params_to_args
     from tests.test_spa_report_requests import _record
     plan = {"baseUrl": "http://testserver", "apiKey": "k", "runId": 1, "assessmentId": "1"}
     keys = [c["key"] for c in _record({**plan, "cases": "*"})]
@@ -455,15 +467,20 @@ def test_the_spa_opens_every_choice_on_the_api_s_own_default():
     for case in _record({**plan, "cases": [{"key": k, "vals": {}} for k in keys]}):
         route = routes.get(case["path"]) or routes.get(case["path"] + "/{assessment_id}")
         declared = {f.name: f for f in _fields(route)} if route else {}
-        for name in case["choices"]:
-            field = declared.get(name)
-            if field is None or field.required or field.default is None:
+        for name in case["params"]:
+            field, opens = declared.get(name), case["vals"][name]
+            # A narrative input is no GET's (its body model defaults it to nothing), and
+            # a required one (a year, a target) is the question the form must ask.
+            if field is None or field.required:
                 continue
-            api = str(field.default).lower() if isinstance(field.default, bool) \
-                else str(field.default)
             compared += 1
-            if case["vals"][name] != api:
-                failures.append(f"{case['key']}.{name}: the form opens on "
-                                f"{case['vals'][name]!r}, the API assumes {api!r}")
-    assert compared >= 10, compared
+            if name in case["choices"] and opens not in case["choices"][name]:
+                failures.append(f"{case['key']}.{name}: opens on {opens!r}, not a choice")
+            if opens == "":                 # the page sends nothing: the API's default
+                continue
+            values, errors = request_params_to_args([field], {name: opens})
+            if errors or values[name] != field.default:
+                failures.append(f"{case['key']}.{name}: the form opens on {opens!r}, "
+                                f"the API assumes {field.default!r}")
+    assert compared >= 45, compared
     assert failures == [], "\n".join(failures)

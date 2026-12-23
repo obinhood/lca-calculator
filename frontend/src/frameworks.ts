@@ -5,7 +5,11 @@
 export type Param = {
   name: string;                 // query-param name sent to the backend
   label: string;
-  def: string;                  // default value
+  // What the form opens on: the API's own default, or "" (sent as nothing) where the
+  // API assumes nothing. A placeholder figure here is a figure the preparer never gave,
+  // filed in their name by anyone who does not touch the field.
+  // tests/test_exports_agree_with_reports.py holds every default to the API's.
+  def: string;
   options?: string[];           // present -> render a <select>
   // "run" -> render a <select> of this org's runs, labelled by reporting period. A run
   // id is not something a preparer can be expected to type, and the comparative param
@@ -76,17 +80,18 @@ export const FRAMEWORKS: Framework[] = [
     category: "Corporate reporting", needs: "run",
     blurb: "UK annual-report disclosure: energy use, Scope 1 & 2, and an intensity ratio.",
     path: "/reports/secr", params: [
-      { name: "intensity_denominator", label: "Intensity denominator", def: "1.0", width: 110,
+      { name: "intensity_denominator", label: "Intensity denominator", def: "", width: 110,
         help: "e.g. revenue in £m, or floor area" },
-      { name: "intensity_denominator_unit", label: "Unit", def: "£M revenue", width: 140 },
+      { name: "intensity_denominator_unit", label: "Unit", def: "", width: 140,
+        help: "e.g. £M revenue" },
       // The span the denominator covers. The gate that checks it against the run's own
       // period has existed since the intensity-ratio fix, but this client never sent
       // the field, so every UI-rendered SECR report was refused for a missing input the
       // form gave no way to supply.
       { name: "intensity_denominator_period_days", label: "Denominator period (days)",
-        def: "365", width: 110,
-        help: "days the denominator covers — annual revenue over a quarter's emissions "
-              + "is a ratio 4x too low" },
+        def: "", width: 110,
+        help: "days the denominator covers (365 for a year) — annual revenue over a "
+              + "quarter's emissions is a ratio 4x too low" },
       { name: "comparative_run_id", label: "Prior-year run", def: "", kind: "run",
         help: "the run holding the PREVIOUS period's figures; SECR requires them "
               + "beside the current year's" } ] },
@@ -94,13 +99,15 @@ export const FRAMEWORKS: Framework[] = [
     category: "Corporate reporting", needs: "run",
     blurb: "EU climate disclosure: gross Scopes 1/2/3, energy mix and intensity per revenue.",
     path: "/reports/esrs_e1", params: [
-      { name: "net_revenue_millions", label: "Net revenue (millions)", def: "10", width: 110 },
+      { name: "net_revenue_millions", label: "Net revenue (millions)", def: "", width: 110,
+        help: "the period's net revenue, in millions of the currency beside it" },
       { name: "revenue_currency", label: "Currency", def: "EUR", width: 90 },
       // Same omission as SECR's: E1-6's intensity gate asks for the revenue period and
       // the form never offered it, so the report was blocked on an unsuppliable input.
-      { name: "revenue_period_days", label: "Revenue period (days)", def: "365",
+      { name: "revenue_period_days", label: "Revenue period (days)", def: "",
         width: 110,
-        help: "days the revenue figure covers — must match the run's reporting period" },
+        help: "days the revenue figure covers (365 for a year) — must match the run's "
+              + "reporting period" },
       { name: "comparative_run_id", label: "Prior-year run", def: "", kind: "run",
         help: "the run holding the PREVIOUS period's figures (ESRS 1 ¶78 comparatives)" } ] },
   { key: "issb_s2", label: "ISSB IFRS S2", full: "IFRS S2 Climate-related Disclosures",
@@ -116,23 +123,27 @@ export const FRAMEWORKS: Framework[] = [
       { name: "base_run_id", label: "Base run ID (for 305-5 reductions)", def: "", width: 130,
         help: "optional — an earlier run to compare against; must share this run's period "
               + "length, GWP set, consolidation approach and entity population" },
-      { name: "intensity_denominator", label: "Intensity denominator", def: "1.0", width: 110 },
-      { name: "intensity_denominator_unit", label: "Unit", def: "unit", width: 110 },
+      { name: "intensity_denominator", label: "Intensity denominator", def: "", width: 110 },
+      { name: "intensity_denominator_unit", label: "Unit", def: "", width: 110,
+        help: "e.g. EUR m revenue, FTE, m² floor area" },
       { name: "intensity_denominator_period_days", label: "Denominator period (days)",
-        def: "365", width: 130,
-        help: "the span the denominator covers — must match the run's reporting period, "
-              + "or the intensity ratio is out by the ratio of the two spans" } ] },
+        def: "", width: 130,
+        help: "the span the denominator covers (365 for a year) — must match the run's "
+              + "reporting period, or the intensity ratio is out by the ratio of the two "
+              + "spans" } ] },
   { key: "cdp", label: "CDP Climate", full: "CDP Climate Change questionnaire",
     category: "Corporate reporting", needs: "run",
     blurb: "Export shaped for the CDP questionnaire (emissions, breakdowns, energy, verification).",
     path: "/reports/cdp", params: [
-      { name: "intensity_denominator", label: "Intensity denominator", def: "1.0", width: 110 },
-      { name: "intensity_denominator_unit", label: "Unit", def: "unit", width: 110 },
+      { name: "intensity_denominator", label: "Intensity denominator", def: "", width: 110 },
+      { name: "intensity_denominator_unit", label: "Unit", def: "", width: 110,
+        help: "e.g. EUR m revenue, FTE" },
       // C6.10's intensity gate asks for the span the denominator covers, and the form
       // never offered it: every CDP report generated here was blocked on that input.
       { name: "intensity_denominator_period_days", label: "Denominator period (days)",
-        def: "365", width: 130,
-        help: "the span the denominator covers — must match the run's reporting period" },
+        def: "", width: 130,
+        help: "the span the denominator covers (365 for a year) — must match the run's "
+              + "reporting period" },
       { name: "verification_status", label: "Verification status", def: "no_third_party_verification",
         options: ["no_third_party_verification", "third_party_limited", "third_party_reasonable"] } ] },
   { key: "sb253", label: "California SB 253", full: "Climate Corporate Data Accountability Act",
@@ -178,8 +189,8 @@ export const FRAMEWORKS: Framework[] = [
     blurb: "Importer declaration of embedded emissions for steel, cement, aluminium and more.",
     path: "/reports/cbam", runScoped: false, params: [
       { name: "year", label: "Reporting year", def: "2026", width: 100 },
-      { name: "ets_price_eur_per_t", label: "EU ETS price (EUR/t) — placeholder",
-        def: "80", width: 210 } ] },
+      { name: "ets_price_eur_per_t", label: "EU ETS price (EUR/t)", def: "", width: 210,
+        help: "the allowance price the certificate estimate uses" } ] },
   { key: "ets_mrv", label: "EU / UK ETS", full: "Emissions Trading System — MRV",
     category: "Compliance & carbon pricing", needs: "run",
     blurb: "Monitoring, reporting & verification for installations under an ETS.",
@@ -230,7 +241,8 @@ export const FRAMEWORKS: Framework[] = [
     path: "/reports/iso_14064_2", runScoped: false, params: [
       { name: "baseline_run_id", label: "Baseline run ID", def: "", width: 130 },
       { name: "project_run_id", label: "Project run ID", def: "", width: 130 },
-      { name: "leakage_tco2e", label: "Leakage (tCO₂e)", def: "0", width: 120 },
+      { name: "leakage_tco2e", label: "Leakage (tCO₂e)", def: "", width: 120,
+        help: "from a documented leakage assessment; 0 only if one found none" },
       { name: "baseline_justification", label: "Baseline justification", def: "", width: 320,
         help: "why this is what would have happened without the project", narrative: true },
       { name: "project_name", label: "Project name", def: "", width: 160, narrative: true } ],
@@ -276,12 +288,13 @@ export const FRAMEWORKS: Framework[] = [
     blurb: "The evidence pack an EcoVadis assessor looks for, plus your gaps.",
     path: "/reports/ecovadis", params: [
       { name: "baseline_run_id", label: "Baseline run ID", def: "", width: 130 },
-      { name: "intensity_denominator", label: "Intensity denominator", def: "1.0", width: 110 },
+      { name: "intensity_denominator", label: "Intensity denominator", def: "", width: 110 },
       // Likewise for EcoVadis, whose route did not even take it until the same fix.
       { name: "intensity_denominator_period_days", label: "Denominator period (days)",
-        def: "365", width: 130,
-        help: "the span the denominator covers — must match the run's reporting period" },
-      { name: "denominator_unit", label: "Unit", def: "unit", width: 100 },
+        def: "", width: 130,
+        help: "the span the denominator covers (365 for a year) — must match the run's "
+              + "reporting period" },
+      { name: "denominator_unit", label: "Unit", def: "revenue", width: 100 },
       { name: "has_environmental_policy", label: "Environmental policy", def: "false",
         options: ["false", "true"] },
       { name: "iso_14001_certified", label: "ISO 14001 certified", def: "false",
@@ -349,8 +362,10 @@ export const FRAMEWORKS: Framework[] = [
         help: "consolidated group, two-year average" },
       { name: "fte", label: "FTE", def: "", width: 90 },
       { name: "balance_sheet_eur", label: "Balance sheet (EUR)", def: "", width: 140 },
-      { name: "high_income_country", label: "High-income country", def: "false", width: 110,
-        options: ["false", "true"] } ] },
+      // Blank is "not stated", which the API keeps apart from "false": an undeclared
+      // country is not a low-income one.
+      { name: "high_income_country", label: "High-income country", def: "", width: 110,
+        options: ["", "false", "true"], help: "blank: not stated" } ] },
 
 ];
 
