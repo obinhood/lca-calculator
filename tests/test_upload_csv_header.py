@@ -239,12 +239,43 @@ def test_a_header_naming_thousands_of_columns_twice_is_refused_in_a_few_lines(ap
     assert len(r.content) < 16_000, f"answered {len(r.content):,} bytes"
     detail, context = r.json()["detail"], _context(r)
     assert detail.index("Name each column once") < detail.index("'n0'"), detail
-    assert "'n0' (2 columns, written 'n0' and 'N0')" in detail, detail
+    assert "'n0' (2 columns: E and F, written 'n0' and 'N0')" in detail, detail
     assert "and 1,990 more" in detail, detail
     assert context.get("duplicated_columns") == 2000, context
     assert len(context.get("duplicated") or {}) == SHOWN, context
-    assert context["duplicated"]["n0"] == ["n0", "N0"], context
+    assert context["duplicated"][0] == {"name": "n0", "columns": ["E", "F"],
+                                        "written": ["n0", "N0"]}, context
     assert _stored_activities(path) == []
+
+
+def test_long_names_cut_alike_are_told_apart_by_their_columns(api):
+    """Two names, each written twice, that differ after the 40 characters a refusal
+    quotes: each is its own entry, at its own columns (found by the second verifier:
+    one key for two names, and two entries the message could not tell apart)."""
+    client, hdr, path = api
+    one, two = "A" * 50 + "1", "A" * 50 + "2"
+    header = f"date,category,quantity,unit,{one},{one},{two},{two}\n"
+    r = _acts(client, hdr, (header + "2025-05-01,diesel,5,L,1,1,2,2\n").encode())
+    assert r.status_code == 400, r.text[:300]
+    detail, context = r.json()["detail"], _context(r)
+    cut, written = "a" * 40 + "...", "A" * 40 + "..."
+    assert context.get("duplicated_columns") == 2, context
+    assert context.get("duplicated") == [
+        {"name": cut, "columns": ["E", "F"], "written": [written]},
+        {"name": cut, "columns": ["G", "H"], "written": [written]}], context
+    assert (f"{cut!r} (2 columns: E and F, written {written!r}); "
+            f"{cut!r} (2 columns: G and H, written {written!r})") in detail, detail
+
+
+def test_a_name_written_in_many_columns_lists_a_few_of_them(api):
+    client, hdr, path = api
+    header = "date,category,quantity,unit" + ",x" * 3000 + "\n"
+    r = _acts(client, hdr, (header + "2025-05-01,diesel,5,L" + ",1" * 3000 + "\n").encode())
+    assert r.status_code == 400, r.text[:300]
+    assert len(r.content) < 4_000, f"answered {len(r.content):,} bytes"
+    assert "'x' (3,000 columns: E, F, G and 2,997 more)" in r.json()["detail"], r.json()
+    assert _context(r)["duplicated"] == [{"name": "x", "columns": ["E", "F", "G"],
+                                          "written": ["x"]}], _context(r)
 
 
 # --- BND-10: the header is read once, and validated ---------------------------------------
@@ -261,7 +292,7 @@ def test_an_activity_file_naming_a_column_twice_is_refused(api, header, row, nam
     assert r.status_code == 400, r.text
     assert "more than once" in r.json()["detail"] and repr(named) in r.json()["detail"], \
         r.json()
-    assert named in _context(r)["duplicated"], _context(r)
+    assert named in [d["name"] for d in _context(r)["duplicated"]], _context(r)
     assert _stored_activities(path) == []
 
 

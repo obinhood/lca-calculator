@@ -136,24 +136,28 @@ def read_upload_csv(raw: bytes, *, text_columns: Iterable[str], required: Iterab
             f"stored. {_delimiter_hint(written)} Its header reads as "
             f"{_columns(len(written))}: {_quoted(written)}.", missing=missing,
             columns=len(written), header=[cut_text(w) for w in written[:_SHOWN]])
-    spellings = {}
-    for n, w in zip(names, written):
-        spellings.setdefault(n, []).append(w)
-    duplicated = [(n, s) for n, s in spellings.items() if len(s) > 1]
+    columns = {}
+    for i, n in enumerate(names):
+        columns.setdefault(n, []).append(i)
+    duplicated = [(n, at) for n, at in columns.items() if len(at) > 1]
     if duplicated:
-        shown = [(n, list(dict.fromkeys(s))) for n, s in duplicated[:_SHOWN]]
+        shown = [(n, at, list(dict.fromkeys(written[i] for i in at)))
+                 for n, at in duplicated[:_SHOWN]]
         said = "; ".join(
-            f"{cut_text(n)!r} ({len(spellings[n]):,} columns"
+            f"{cut_text(n)!r} ({len(at):,} columns: {_letters_of(at)}"
             + (f", written {_quoted(s, _SHOWN_SPELLINGS)})" if s != [n] else ")")
-            for n, s in shown)
+            for n, at, s in shown)
         more = f", and {len(duplicated) - _SHOWN:,} more" if len(duplicated) > _SHOWN else ""
-        # `duplicated` maps each name shown to its distinct spellings, both cut.
+        # Each name shown, cut, with the spreadsheet letters of its first columns and its
+        # distinct spellings: two names cut alike are told apart by where they are.
         raise UploadRefused(
             f"the header names a column more than once, so which of its figures to keep "
             f"would be a guess: nothing in this file was stored. Name each column once. "
             f"Named more than once: {said}{more}.", duplicated_columns=len(duplicated),
-            duplicated={cut_text(n): [cut_text(w) for w in s[:_SHOWN_SPELLINGS]]
-                        for n, s in shown})
+            duplicated=[{"name": cut_text(n),
+                         "columns": [_letters(i) for i in at[:_SHOWN_SPELLINGS]],
+                         "written": [cut_text(w) for w in s[:_SHOWN_SPELLINGS]]}
+                        for n, at, s in shown])
     wanted = {c.strip().lower() for c in text_columns}
     text = [n for n in names if n in wanted]
     blank = sorted(PANDAS_DEFAULT_NA)
@@ -227,6 +231,24 @@ def _quoted(names, limit: int = _SHOWN) -> str:
 
 def _columns(count: int) -> str:
     return f"{count:,} column" + ("" if count == 1 else "s")
+
+
+def _letters(index: int) -> str:
+    """The letters a spreadsheet gives the column at 0-based `index`: A, ..., Z, AA."""
+    letters, index = "", index + 1
+    while index:
+        index, last = divmod(index - 1, 26)
+        letters = chr(ord("A") + last) + letters
+    return letters
+
+
+def _letters_of(at) -> str:
+    """The letters of at most _SHOWN_SPELLINGS of the columns `at` (two or more), then
+    how many more."""
+    shown = [_letters(i) for i in at[:_SHOWN_SPELLINGS]]
+    if len(at) > len(shown):
+        return f"{', '.join(shown)} and {len(at) - len(shown):,} more"
+    return f"{', '.join(shown[:-1])} and {shown[-1]}"
 
 
 def _delimiter_hint(written) -> str:
