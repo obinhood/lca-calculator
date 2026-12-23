@@ -1134,7 +1134,6 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
     ) if org is not None else None
 
     from .erasure_record import EXPORT_NOTE, redaction_counts
-    redacted, erased = redaction_counts(db, organisation_id)
 
     notes = [
         "Credential columns are omitted ({}): they are secrets, not inventory, and "
@@ -1169,8 +1168,7 @@ def export_tenant(db: Session, organisation_id: int, now: str, *,
         "exported_at": now,
         "organisation": org_row,
         "counts": counts,
-        "redacted_activities": redacted,
-        "erased_activities": erased,
+        **redaction_counts(db, organisation_id),     # redacted_activities, erased_activities
         "excluded": {**EXPORT_EXCLUDED, **withheld},
         "notes": notes,
         "data": data,

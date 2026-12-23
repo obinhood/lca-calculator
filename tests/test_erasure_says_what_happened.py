@@ -82,7 +82,8 @@ def env(migrated, tmp_path):
         held = next(a["id"] for a in acts if a["description"])
         bare = next(a["id"] for a in acts if not a["description"])
         assert c.post("/calculate/run", headers=hdr).status_code == 200   # freezes both
-        yield SimpleNamespace(c=c, hdr=hdr, held=held, bare=bare)
+        yield SimpleNamespace(c=c, hdr=hdr, held=held, bare=bare, Session=Session,
+                              org_id=made["id"])
     finally:
         main_mod.app.dependency_overrides.pop(main_mod.get_db, None)
         engine.dispose()
@@ -142,3 +143,53 @@ def test_the_export_counts_as_erased_only_the_rows_a_redaction_erased(env):
     assert named and all(body.get(k) == len(tombstoned) for k in named), (
         named, {k: body.get(k) for k in named}, body["notes"])
     assert body.get("erased_activities") == 1
+
+
+def _counts(env):
+    body = env.c.get("/organisations/export", headers=env.hdr).json()
+    return body, (body["redacted_activities"], body["erased_activities"],
+                  body.get("erased_activities_unknown_reason", "the key is missing"))
+
+
+def test_a_row_that_held_only_its_file_name_counts_as_erased(env):
+    """A row uploaded with no description holds one piece of free text, its file's name,
+    and a redaction erases it: the tombstone is in source_file alone, and the row is
+    counted as erased like one whose description was erased."""
+    up = env.c.post("/activities/upload_csv", headers=env.hdr, files={"file": (
+        "only-its-name.csv", io.BytesIO(CSV.replace(b"HQ meter - contact Dana Whitfield",
+                                                    b"")), "text/csv")})
+    assert up.status_code == 200, up.text
+    named = next(a for a in env.c.get("/activities", headers=env.hdr).json()["items"]
+                 if a["source_file"] == "only-its-name.csv")
+    assert not named["description"]
+    r = env.c.delete(f"/activities/{named['id']}", headers=env.hdr,
+                     params={"mode": "redact"})
+    assert (r.status_code, r.json()["fields_cleared"]) == (200, ["source_file"]), r.text
+    body, counts = _counts(env)
+    row = next(a for a in body["data"]["activities"] if a["id"] == named["id"])
+    assert row["source_file"].startswith("[redacted ") and not row["description"]
+    assert counts == (1, 1, None)
+
+
+def test_a_row_redacted_before_tombstones_named_their_activity_is_not_counted(env):
+    """Before tombstones named their activity a redaction wrote [redacted <time> -
+    <reason>] over both fields, whether or not they held text, so a row it redacted cannot
+    say whether free text was erased from it. Counted as erased, the export asserts an
+    erasure that may never have happened; as not erased, that there was nothing to erase.
+    erased_activities is null with the reason, which the note names. The control is the
+    same export before that row exists."""
+    _erase(env, env.held)
+    assert _counts(env)[1] == (1, 1, None)                       # the control
+    mark = "[redacted 2026-11-10T12:00:00+00:00 - erasure_request]"
+    with env.Session() as s:                    # as redact_activity wrote it at 591fa94
+        s.add(ActivityRecord(organisation_id=env.org_id, date="2024-06-01",
+                             category="electricity", subcategory="", description=mark,
+                             source_file=mark, quantity=3.0, unit="kWh", geo="GB",
+                             mapping_status="auto", redacted_at="2026-11-10T12:00:00+00:00",
+                             redaction_reason="erasure_request"))
+        s.commit()
+    body, (redacted, erased, why) = _counts(env)
+    assert (redacted, erased) == (2, None), body
+    assert why and "1 redacted row(s)" in why and "1 other row(s)" in why, why
+    note = next(n for n in body["notes"] if "erased_activities counts them" in n)
+    assert "[redacted <time> - <reason>]" in note and "erased_activities_unknown_reason" in note
