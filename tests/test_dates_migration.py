@@ -25,7 +25,7 @@ from tests.postgres_util import BACKENDS
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 # Upgraded TO, never to head: a later revision is head in its turn.
-MIGRATION, PREVIOUS = "91a6b71f09e4", "d41c7a9e2b10"
+MIGRATION, PREVIOUS = "91a6b71f09e4", "3f311891de35"
 EXCLUSION = ("The group grants no franchises anywhere, so category 14 has no emissions "
              "source to report.")
 _N = itertools.count(1)

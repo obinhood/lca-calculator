@@ -128,6 +128,23 @@ def _high_income_category_a_reasons(
     return []
 
 
+def check_company_inputs(*, turnover_eur: Optional[float] = None,
+                         fte: Optional[int] = None,
+                         balance_sheet_eur: Optional[float] = None) -> None:
+    """Refuse (ValueError) a size figure that is not a figure.
+
+    Every A.1 test is `value >= threshold`, and NaN >= anything is False, so a NaN
+    turnover read as a small company: determinable Category B on a number that says
+    nothing, and beside 300 FTE it silently failed the high-income size test it stood
+    in for. A negative turnover, balance sheet or headcount is no size either.
+    """
+    for name, v in (("turnover_eur", turnover_eur), ("fte", fte),
+                    ("balance_sheet_eur", balance_sheet_eur)):
+        if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                  and math.isfinite(v) and v >= 0):
+            raise ValueError(f"{name} must be a finite figure of zero or more; got {v!r}")
+
+
 def company_category(*, turnover_eur: Optional[float] = None,
                      fte: Optional[int] = None,
                      scope12_tco2e: Optional[float] = None,
@@ -143,6 +160,8 @@ def company_category(*, turnover_eur: Optional[float] = None,
     cannot_determine, because defaulting to B would let a large company past the
     Category A criteria that only apply to it.
     """
+    check_company_inputs(turnover_eur=turnover_eur, fte=fte,
+                         balance_sheet_eur=balance_sheet_eur)
     supplied = [v for v in (turnover_eur, fte, scope12_tco2e, balance_sheet_eur)
                 if v is not None]
     if not supplied:
@@ -205,10 +224,25 @@ def company_category(*, turnover_eur: Optional[float] = None,
     }
 
 
+def _unplaced_reason(unplaced: dict) -> str:
+    """The refusal for Scope 3 tonnes with no category: how much, and where it could go."""
+    where = "; ".join(
+        f"{ac}: one of categories {c}" if c else f"{ac}: no candidate category recorded"
+        for ac, c in sorted((unplaced.get("candidates") or {}).items()))
+    return (f"{float(unplaced.get('tco2e') or 0.0):,.6g} tCO2e of scope 3 on "
+            f"{unplaced.get('line_count')} line(s) carries no GHGP category "
+            f"({dict(unplaced.get('by_activity_category') or {})}), so it is in the "
+            f"inventory and in none of categories 1-14. Left out of the denominator it "
+            f"would inflate every share it was not counted in, and it may itself belong "
+            f"to a significant category ({where}). Assign the category (POST "
+            f"/activities/ghgp-categories) and recompute.")
+
+
 def significance(category_emissions_tco2e: dict, *,
                  outside_minimum_boundary_tco2e: Optional[dict] = None,
                  wtw_uplift_tco2e: Optional[dict] = None,
-                 inventoried: Optional[set] = None) -> dict:
+                 inventoried: Optional[set] = None,
+                 unassigned: Optional[dict] = None) -> dict:
     """Which Scope 3 categories are significant under C5.7 / C14.1.
 
     `category_emissions_tco2e` maps GHGP Scope 3 category number to tCO2e as
@@ -217,6 +251,13 @@ def significance(category_emissions_tco2e: dict, *,
     denominator. `wtw_uplift_tco2e` is the well-to-wheel/well-to-wake transport
     uplift, which C5.6.a makes mandatory and fn21 KEEPS in the denominator — the
     one asymmetry in the rule.
+
+    `unassigned` is the Scope 3 the inventory holds on lines with NO GHGP category
+    (`tco2e`, `line_count`, `lines_with_tonnage`, `by_activity_category`, `by_source`,
+    `candidates`). Those tonnes are in the inventory and in none of categories 1-14, so
+    while any carries a non-zero figure the denominator is short by an amount that may
+    belong to a significant category: the answer is undeterminable, and says how much
+    and where it could go. A line at zero cannot move any share and is not asked about.
     """
     outside = outside_minimum_boundary_tco2e or {}
     wtw = wtw_uplift_tco2e or {}
@@ -248,18 +289,34 @@ def significance(category_emissions_tco2e: dict, *,
         if above:
             excluded_above_boundary[cat] = above
 
-    if not_inventoried:
-        return {
+    unplaced = unassigned if (unassigned or {}).get("lines_with_tonnage") else None
+    if not_inventoried or unplaced:
+        reasons = []
+        if not_inventoried:
+            reasons.append(
+                f"scope 3 categories {not_inventoried} have not been inventoried, "
+                f"so the categories-1-14 denominator is incomplete. Every share "
+                f"computed against it would be overstated, and a category that was "
+                f"never measured cannot be shown to sit below 5%. Screen them "
+                f"(quantified, or declared not-applicable with a justification) "
+                f"and recompute.")
+        out = {
             "determinable": False,
-            "reason": f"scope 3 categories {not_inventoried} have not been inventoried, "
-                      f"so the categories-1-14 denominator is incomplete. Every share "
-                      f"computed against it would be overstated, and a category that was "
-                      f"never measured cannot be shown to sit below 5%. Screen them "
-                      f"(quantified, or declared not-applicable with a justification) "
-                      f"and recompute.",
             "categories_not_inventoried": not_inventoried,
             "denominator_tco2e": None, "significant": [], "shares": {},
         }
+        if unplaced:
+            reasons.append(_unplaced_reason(unplaced))
+            out.update({
+                "unassigned_scope3_tco2e": round(float(unplaced.get("tco2e") or 0.0), 6),
+                "unassigned_scope3_lines": unplaced.get("line_count"),
+                "unassigned_scope3_by_activity_category":
+                    dict(unplaced.get("by_activity_category") or {}),
+                "unassigned_scope3_by_source": dict(unplaced.get("by_source") or {}),
+                "unassigned_scope3_candidates": dict(unplaced.get("candidates") or {}),
+            })
+        out["reason"] = " ".join(reasons)
+        return out
 
     denominator = sum(in_denominator.values())
     if denominator <= 0:
@@ -342,6 +399,14 @@ def target_boundary(significance_result: dict, exclusions: Optional[list] = None
 
     Covers at least every significant category, minus any conformant C14.2
     exclusion. A non-conformant exclusion does NOT remove its category.
+
+    `covered_categories=None` means no target boundary was supplied, which is not a
+    target covering nothing: `set(None or [])` used to turn "no target was read" into
+    "the target misses every significant category", a non-conformance found without
+    reading a target. `[]` is a real statement (the targets cover no Scope 3 category)
+    and is judged. With None the verdict is given only where the boundary cannot change
+    it: a non-conformant exclusion fails whatever is covered, and with nothing required
+    there is nothing to miss. Otherwise it is undeterminable.
     """
     if not significance_result.get("determinable"):
         return {"conformant": False, "determinable": False,
@@ -353,13 +418,45 @@ def target_boundary(significance_result: dict, exclusions: Optional[list] = None
                for e in (exclusions or [])]
     bad = [c for c in checked if not c["conformant"]]
 
-    covered = set(covered_categories or [])
     # Only a CONFORMANT exclusion excuses a category.
     excused = set()
     for e, c in zip(exclusions or [], checked):
         if c["conformant"] and isinstance(e.get("category"), int):
             excused.add(e["category"])
 
+    if covered_categories is None:
+        required = sorted(significant - excused)
+        if required and not bad:
+            return {
+                "conformant": False, "determinable": False,
+                "reason": f"no Scope 3 target boundary was supplied, and categories "
+                          f"{required} are significant. Pass target_id (a near-term "
+                          f"target held by this organisation) or "
+                          f"scope3_target_categories (comma-separated GHGP categories "
+                          f"the near-term targets cover, or 'none') to have it judged. "
+                          f"An unread target is not a target that covers nothing.",
+                "significant_categories": sorted(significant),
+                "covered_categories": None,
+                "excused_by_conformant_exclusion": sorted(excused),
+                "missing_categories": None,
+                "non_conformant_exclusions": bad,
+            }
+        return {
+            "determinable": True,
+            "conformant": not bad,
+            "significant_categories": sorted(significant),
+            "covered_categories": None,
+            "excused_by_conformant_exclusion": sorted(excused),
+            "missing_categories": None if bad else [],
+            "non_conformant_exclusions": bad,
+            "note": ("A non-conformant exclusion fails the boundary whatever the target "
+                     "covers, so no target was needed for this verdict."
+                     if bad else
+                     "No category is required, so no target boundary was needed for "
+                     "this verdict."),
+        }
+
+    covered = set(covered_categories)
     missing = sorted(significant - covered - excused)
     return {
         "determinable": True,
@@ -383,9 +480,23 @@ def recalculation_triggers(base_significance: dict, current_significance: dict,
     significance once at validation will miss: a category NEWLY crossing or
     falling below the 5% line is itself a trigger, separate from the per-scope
     variation test.
+
+    Three-valued, because the triggers are independent: one that fires requires a
+    recalculation whatever the others found, and the answer is False only when every
+    test RAN and none fired. The crossing test needs both significance sets. Where
+    either is not determinable that test alone is withheld (`significance_crossing`
+    says why), so a per-scope trigger still decides, and with nothing firing the answer
+    is None, never "no recalculation is due". A Scope 3 MEASURED at zero over a screen
+    that decided every category (`denominator_tco2e` 0.0, not None) has no significant
+    category, which is a set the test can compare.
     """
     triggers = []
-    if base_significance.get("determinable") and current_significance.get("determinable"):
+    untested = [f"{label} run: Scope 3 significance is not determinable — "
+                f"{s.get('reason')}"
+                for label, s in (("base", base_significance),
+                                 ("current", current_significance))
+                if not s.get("determinable") and s.get("denominator_tco2e") != 0.0]
+    if not untested:
         was, now = set(base_significance["significant"]), set(current_significance["significant"])
         crossed_up, crossed_down = sorted(now - was), sorted(was - now)
         if crossed_up:
@@ -405,18 +516,32 @@ def recalculation_triggers(base_significance: dict, current_significance: dict,
         if variation is None:
             continue
         if abs(variation) >= RECALCULATION_SCOPE_VARIATION:
+            # A scope that was zero in the base year and is not now has varied without
+            # bound. That must trigger, and an infinite percentage is not a number a
+            # payload can carry, so it is stated in words instead.
+            finite = math.isfinite(variation)
             triggers.append({
                 "trigger": "scope_variation",
                 "scope": scope,
-                "variation_pct": round(variation * 100, 4),
+                "variation_pct": round(variation * 100, 4) if finite else None,
+                **({} if finite else {"variation_basis": (
+                    "the scope was zero in the base year and is not now — a change from "
+                    "zero has no finite percentage, and exceeds any threshold")}),
                 "criterion": f"C8.3 — cumulative changes varying total emissions of "
                              f"any individual scope by "
                              f">= {RECALCULATION_SCOPE_VARIATION:.0%} in the target "
                              f"base year"})
 
-    return {"recalculation_required": bool(triggers), "triggers": triggers,
-            "note": "The significance set is NOT frozen at validation. An engine that "
-                    "tests significance once will miss the crossing trigger entirely."}
+    required = True if triggers else (None if untested else False)
+    out = {"recalculation_required": required, "determinable": required is not None,
+           "triggers": triggers, "blockers": untested if required is None else [],
+           "significance_crossing": {"tested": not untested, "blockers": untested},
+           "note": "The significance set is NOT frozen at validation. An engine that "
+                   "tests significance once will miss the crossing trigger entirely."}
+    if required is None:
+        out["reason"] = ("no trigger fired, and the category-crossing test could not be "
+                         "run, so whether a recalculation is due is not determined")
+    return out
 
 
 def lce_threshold(year: int) -> float:
@@ -461,8 +586,29 @@ def scope2_target_conformance(target_types: list, *,
     location-based-plus-market-based PAIR that circulated widely was in the
     consultation drafts and did not survive into the final text. Requiring both
     would reject conformant companies.
+
+    AN INPUT NOT GIVEN IS NOT A PASS. `coverage_pct=None` used to skip the C12.2 100%
+    test, and C12.4 ran only when BOTH the category and the growth were given, so a
+    caller who left either out was told C12.4 did not apply. Where an unknown input
+    can change the verdict the verdict is undeterminable (`conformant: None`) and the
+    inputs are named; a definite problem stands whatever else is unknown; and an
+    unknown that cannot change the verdict is not asked for — C12.4 only demands an
+    absolute reduction target, so holding one settles it. Non-finite and impossible
+    values are refused (ValueError) rather than compared: NaN < 100 is False, so a NaN
+    coverage passed the 100% test.
     """
-    problems, warnings = [], []
+    if coverage_pct is not None and not (
+            isinstance(coverage_pct, (int, float)) and math.isfinite(coverage_pct)
+            and 0.0 <= coverage_pct <= 100.0):
+        raise ValueError(f"coverage_pct must be a finite percentage from 0 to 100; got "
+                         f"{coverage_pct!r}")
+    growth = projected_electricity_growth
+    if growth is not None and not (
+            isinstance(growth, (int, float)) and math.isfinite(growth) and growth >= -1.0):
+        raise ValueError(f"projected_electricity_growth must be a finite annual fraction "
+                         f"of -1.0 or more (0.35 means 35% a year); got {growth!r}")
+
+    problems, warnings, missing = [], [], []
     unknown = [t for t in target_types if t not in SCOPE2_TARGET_TYPES]
     if unknown:
         problems.append(f"unknown Scope 2 target type(s) {unknown}; C12.2 permits "
@@ -470,24 +616,55 @@ def scope2_target_conformance(target_types: list, *,
     if not target_types:
         problems.append("at least one Scope 2 near-term target is required (C12.1)")
 
-    if coverage_pct is not None and coverage_pct < 100.0:
+    if coverage_pct is None:
+        missing.append("coverage_pct")
+    elif coverage_pct < 100.0:
         problems.append(f"Scope 2 targets must cover 100% of Scope 2; "
                         f"{coverage_pct}% declared (C12.2)")
 
-    forced = False
-    if (company_cat == "A" and projected_electricity_growth is not None
-            and projected_electricity_growth > SCOPE2_HIGH_GROWTH_THRESHOLD):
+    # C12.4 binds a Category A company with growth above the threshold: True when both
+    # are known to hold, False when either is known not to, None when that is open.
+    high = None if growth is None else growth > SCOPE2_HIGH_GROWTH_THRESHOLD
+    if company_cat == "B" or high is False:
+        forced = False
+    elif company_cat == "A" and high:
         forced = True
-        if "ABSOLUTE_EMISSIONS_REDUCTION" not in target_types:
-            problems.append(
-                f"C12.4 — Category A with projected average annual electricity growth "
-                f"of {projected_electricity_growth:.0%} (above "
-                f"{SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
-                f"ABSOLUTE_EMISSIONS_REDUCTION; an LCE alignment target may only be "
-                f"additional")
+    else:
+        forced = None
+    absolute = "ABSOLUTE_EMISSIONS_REDUCTION" in target_types
+    if forced and not absolute:
+        problems.append(
+            f"C12.4 — Category A with projected average annual electricity growth "
+            f"of {growth:.0%} (above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
+            f"ABSOLUTE_EMISSIONS_REDUCTION; an LCE alignment target may only be "
+            f"additional")
+    elif forced is None and not absolute:
+        missing.extend(name for name, v in (("company_category", company_cat),
+                                            ("projected_electricity_growth", growth))
+                       if v is None)
+
+    determinable = bool(problems) or not missing
+    reason = None
+    if not determinable:
+        parts = []
+        if "coverage_pct" in missing:
+            parts.append("C12.2 requires the Scope 2 targets to cover 100% of Scope 2, "
+                         "and coverage_pct was not given")
+        c124 = [m for m in missing if m != "coverage_pct"]
+        if c124:
+            parts.append(f"C12.4 requires ABSOLUTE_EMISSIONS_REDUCTION of a Category A "
+                         f"company whose projected average annual electricity growth is "
+                         f"above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}, and "
+                         f"{' and '.join(c124)} {'was' if len(c124) == 1 else 'were'} "
+                         f"not given")
+        reason = ("; ".join(parts) + ". An input not given is not a pass: supply "
+                  + " and ".join(missing) + " and ask again.")
 
     return {
-        "conformant": not problems,
+        "conformant": (not problems) if determinable else None,
+        "determinable": determinable,
+        "missing_inputs": missing,
+        "reason": reason,
         "problems": problems, "warnings": warnings,
         "target_types": target_types,
         "absolute_reduction_forced_by_growth": forced,

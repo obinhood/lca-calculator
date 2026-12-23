@@ -1,7 +1,7 @@
 """dates: store the YYYY-MM-DD each stored date names, where no filed run has read it
 
 Revision ID: 91a6b71f09e4
-Revises: d41c7a9e2b10
+Revises: 3f311891de35
 Create Date: 2026-12-23 14:00:00.000000
 
 The writers of these columns now accept only YYYY-MM-DD and store the date they read
@@ -47,7 +47,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = '91a6b71f09e4'
-down_revision: str = 'd41c7a9e2b10'
+down_revision: str = '3f311891de35'
 branch_labels = None
 depends_on = None
 

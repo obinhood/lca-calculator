@@ -21,7 +21,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import main as main_mod
 from app.database import Base
-from app.models import FinancedPosition, ReportingPeriod
+from app.models import ActivityRecord, FinancedPosition, ReportingPeriod
 
 EXCLUSION = ("The group grants no franchises anywhere, so category 14 has no emissions "
              "source to report.")
@@ -171,6 +171,30 @@ def test_the_series_screen_refuses_a_period_whose_dates_cannot_be_read(env):
         "current_period_id": cur, "baseline_period_id": base}).json()
     assert (scr["available"], scr["status"]) == (False, "period_not_dated"), scr
     assert not scr.get("findings")
+
+
+def test_the_series_screen_places_an_undated_row_by_its_window_as_the_run_does(env):
+    """A row with no date but a consumption window is placed by the window in a run
+    (compute_co2e counts it, not a data_error), so the screen places it the same way:
+    the March 2025 reading of 1200 kWh, declared for 2025-03-01..2025-03-31, is FY25's.
+    100 kWh (2024) to 1200 kWh (2025) is a ratio of 12, past the 3x backstop."""
+    body = ("date,category,subcategory,description,quantity,unit,geo\n"
+            "2024-03-01,electricity,,HQ 2024,100,kWh,GB\n")
+    assert env.c.post("/activities/upload_csv", headers=env.h, files={
+        "file": ("hq.csv", body.encode(), "text/csv")}).status_code == 200
+    _plant(env, ActivityRecord(organisation_id=env.org, date=None, category="electricity",
+                               subcategory="", description="HQ 2025", quantity=1200.0,
+                               unit="kWh", geo="GB", coverage_start="2025-03-01",
+                               coverage_end="2025-03-31"))
+    assert env.c.post("/activities/series_key", headers=env.h, params={
+        "series_key": "hq-electricity", "category": "electricity"}).status_code == 200
+    base = _period(env, "2024-01-01", "2024-12-31", "FY24").json()["id"]
+    cur = _period(env, "2025-01-01", "2025-12-31", "FY25").json()["id"]
+    scr = env.c.get("/reports/series_screen", headers=env.h, params={
+        "current_period_id": cur, "baseline_period_id": base}).json()
+    assert scr["status"] == "screened", scr
+    [f] = scr["findings"]
+    assert (f["baseline_quantity"], f["current_quantity"], f["ratio"]) == (100.0, 1200.0, 12.0)
 
 
 # --- financed emissions: the run's cutoff, the position's date, the PCAF cutoff --------

@@ -342,9 +342,16 @@ def test_a_complete_period_reports_the_same_certificate_figures_as_before(db):
     assert (r["deliverability"]["rejected_undeliverable_kwh"],
             r["deliverability"]["cross_region_matched_kwh"]) == (40.0, 0.0)
     assert r["certificates"]["excluded"] == {
-        "retired_for_another_period": 0, "unparseable_window": 0, "outside_period": 0,
-        "apportioned_multi_hour": 0}
+        "retired_for_another_period": 0, "unparseable_window": 0, "outside_period": 0}
     assert r["emissions"]["hourly_market_based_kg_co2e"] == 910.0
+    # No certificate here spans more than one hour, so matching without them changes
+    # nothing: both sides of the comparison are the headline.
+    a = r["certificates"]["apportioned"]
+    assert (a["certificates"], a["kwh_in_period"], a["matched_kwh"], a["listed"]) == (
+        0, 0.0, 0.0, [])
+    side = {"cfe_score_pct": 25.0, "matched_kwh": 600.0, "hourly_market_based_kg_co2e": 910.0}
+    assert a["with_apportioned_matching"] == side
+    assert a["without_apportioned_matching"] == {**side, "withheld_reason": None}
 
 
 def test_a_complete_period_has_nothing_unscored_and_reconciles(db):

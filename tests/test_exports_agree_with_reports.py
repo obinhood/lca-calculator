@@ -66,6 +66,7 @@ _VALUES = {
     "credits_as_of": "2025-12-31T00:00:00+00:00", "assurance_level": "reasonable",
     "jurisdiction": "UK_SRS", "jurisdiction_reference": "California SB 261",
     "verification_status": "third_party_limited", "current_year": "2025",
+    "submission_year": "2025",
     "basis": "market", "scheme": "UK ETS", "verified": "true", "reporting_year": "2025",
     "year": "2027", "ets_price_eur_per_t": "80", "denominator_unit": "FTE",
     "has_environmental_policy": "true", "iso_14001_certified": "true",

@@ -53,10 +53,13 @@ _METHOD_RELIABILITY = {
     "average_data": 3,
     "spend_based": 5,
 }
-# Resolver mapping basis -> technological representativeness.
+# Resolver mapping basis -> technological representativeness. A year fallback is the
+# same identity in another vintage, so it scores as its identity does: the year gap is
+# the TEMPORAL indicator's to score. A supplier footprint is the supplier's own product.
 _BASIS_TECH = {
     "exact": 1, "exact_global": 2, "fuzzy_subcategory": 3,
     "category_geo": 4, "category_only": 5,
+    "year_fallback": 1, "global_year_fallback": 2, "supplier_footprint": 1,
 }
 
 _MISSING = 5  # conservative default for any indicator we cannot actually score
@@ -98,6 +101,16 @@ def completeness_score(has_gas_breakdown: bool, has_date: bool,
 
 
 def technological_score(mapping_basis: Optional[str], mapping_status: Optional[str]) -> int:
+    # The resolver appends '+vintage_fallback' to the basis of a match it found under
+    # another GWP vintage. That names the vintage searched, not how well the factor's
+    # technology fits the activity, so the match scores as the basis it is. Unknown to
+    # the table, it fell to the human default (2), better than the same match found
+    # within the vintage. No further penalty: GWP vintage is not one of the five
+    # pedigree indicators (ecoinvent v3 data quality guideline, Weidema et al. 2013),
+    # the engine prices an aggregate factor only under its own vintage (calc.py's
+    # gwp_mismatch exclusion), and the factor's age is already scored as temporal.
+    if mapping_basis:
+        mapping_basis = mapping_basis.split("+", 1)[0]
     if mapping_basis in _BASIS_TECH:
         return _BASIS_TECH[mapping_basis]
     if mapping_status in ("approved", "overridden"):
@@ -196,4 +209,15 @@ def line_dq(factor, activity, mapping_basis: Optional[str],
         completeness=completeness,
         mapping_status=getattr(activity, "mapping_status", None),
     )
-    return score(ind, category=getattr(activity, "category", None))
+    return _declared_score(factor, ind, getattr(activity, "category", None))
+
+
+def _declared_score(factor, ind: dict, category: Optional[str]) -> dict:
+    """`score`, with a PACT footprint's own declared data-quality ratings bounding the
+    indicators they rate (services/pact_quality), and the block saying how attached."""
+    from .pact_quality import compose
+    ind, supplier_declared = compose(factor, ind)
+    out = score(ind, category=category)
+    if supplier_declared is not None:
+        out["supplier_declared"] = supplier_declared
+    return out

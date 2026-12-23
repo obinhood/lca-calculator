@@ -27,6 +27,7 @@ from ..models import CalculationRun, EmissionsTarget, MarketInstrument, Assuranc
 from ..services.boundary import boundary_completeness, boundary_comparable
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import residual_mix_comparable
+from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (period_comparable, period_payload,
                                       cross_run_gates,
                                       denominator_period_comparable)
@@ -75,7 +76,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — {s['partial_reasons']}")
     if s["coverage"]["stale"]:
-        blockers.append("run is STALE — recompute before submitting evidence")
+        blockers.append(stale_run_blocker(db, run))
     # EcoVadis evidence rests on consolidated emissions — an unresolved boundary
     # means the figures in the evidence pack are not disclosable.
     blockers.extend(boundary_completeness(db, run).get("blockers", []))
@@ -171,10 +172,12 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # Measured reduction vs a baseline run (the strongest Actions evidence) — and the
     # single figure in this pack most likely to be quoted back as an achievement. It is
     # the same two-immutable-runs subtraction GRI 305-5 makes, so it carries the same
-    # comparability gates: a "reduction" that spans a GWP vintage, a residual-mix
-    # methodology change, or a shorter reporting period is an artefact of the method, and
+    # comparability gates: a "reduction" that spans a GWP vintage, a boundary change, a
+    # stale baseline or a shorter reporting period is an artefact of the method, and
     # submitting it as evidence of action is a misrepresentation, not a weak KPI. Each is
-    # a blocker on the pack, not a gap in a pillar.
+    # a blocker on the pack, not a gap in a pillar. The trend is built from the
+    # LOCATION-based totals alone (`total_co2e`), which no residual mix moves, so the
+    # residual-mix gate is not asked: it refused a trend it could not change.
     trend = None
     trend_comparability = None
     if baseline_run_id is not None:
@@ -187,7 +190,8 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             blockers.extend(cross_run_gates(
                 db, base, run, label_a="baseline", label_b="current",
                 quantity="the trend", measures="a measured reduction",
-                prefix="trend_vs_baseline: "))
+                prefix="trend_vs_baseline: ", market_based=False,
+                select_a="baseline_run_id"))
             trend_comparability = period_payload(
                 db, base, run, key_a="baseline", key_b="current",
                 note="A trend is only evidence of action if the two runs cover the same "
@@ -204,11 +208,13 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                 "direction": "reduction" if delta < 0 else ("increase" if delta > 0 else "flat"),
                 "baseline_gwp_set": base.gwp_set,
                 "current_gwp_set": run.gwp_set,
-                "comparability_note": "Valid only where the two runs share a GWP set, a "
-                                      "residual-mix methodology, an organisational "
-                                      "boundary and a comparable period length — each "
-                                      "gated as a blocker; read `blockers` before "
-                                      "quoting this as evidence.",
+                "comparability_note": "Valid only where the two runs are each sound "
+                                      "and current, and share a GWP set, an "
+                                      "organisational boundary and a comparable period "
+                                      "length — each gated as a blocker; read "
+                                      "`blockers` before quoting this as evidence. "
+                                      "Location-based totals: no residual-mix pricing "
+                                      "change moves them.",
             }
             if delta < 0:
                 actions_evidence.append(

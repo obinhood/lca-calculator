@@ -1,10 +1,11 @@
 """SBTi-style target maths: linear pathways and minimum-ambition assessment.
 
-A near-term 1.5C-aligned target requires a minimum linear annual reduction of
-4.2% of base-year emissions (SBTi Corporate Net-Zero Standard); well-below-2C
-uses ~2.5%. The pathway is a straight line from the base year to the target
-year; trajectory tracking compares an actual run's scoped emissions to the
-pathway value for that year.
+The pathway is a straight line from the base year to the target year; trajectory
+tracking compares an actual run's scoped emissions to the pathway value for that year.
+The criteria a target is judged against are in app/services/sbti_criteria.py, clause by
+clause. The SBTi criteria print no annual rate: the 4.2%/yr (1.5°C) and ~2.5%/yr
+(well-below 2°C) linear floors below are this platform's approximations of the scenario
+minima the clauses refer to.
 """
 from typing import Optional
 
@@ -136,29 +137,23 @@ def implied_annual_rate(target_reduction_pct: float, base_year: int,
 
 
 def assess_ambition(target_reduction_pct: float, base_year: int, target_year: int,
-                    ambition: Optional[str], target_type: str = "near_term") -> dict:
-    """Assess a target against the SBTi criterion for its TYPE.
+                    ambition: Optional[str], target_type: str = "near_term", *,
+                    scope_coverage: Optional[str] = None,
+                    submission_year: Optional[int] = None,
+                    scope3_evidence: Optional[dict] = None) -> dict:
+    """Assess a target against every SBTi criterion for its TYPE, one by one.
 
-    Near-term targets use the linear annual-reduction floor (4.2% for 1.5C,
-    2.5% for WB2C). Long-term/net-zero targets are judged against the ~90%
-    absolute-reduction requirement, NOT the annual floor (a long horizon
-    legitimately dilutes the yearly rate below 4.2%).
+    This used to be one test, the linear rate against the floor of the ambition LABEL,
+    so a well-below-2°C Scope 1+2 target, a 3- or 20-year near-term target, a 2010 base
+    year, a long-term target to 2060 and a Scope 3-heavy company with a Scope 1+2 target
+    alone all met the minimum. Each criterion is now a named result with its clause
+    (app/services/sbti_criteria.py), and `meets_minimum` is False when any fails and None
+    when any that could decide it is unknown. `scope_coverage`, `submission_year` and
+    `scope3_evidence` (sbti_criteria.scope3_evidence) are what those criteria read;
+    without them the criteria they decide are undetermined, never passed.
     """
-    rate = implied_annual_rate(target_reduction_pct, base_year, target_year)
-    out = {
-        "target_type": target_type,
-        "ambition": ambition,
-        "implied_annual_linear_rate": round(rate, 4) if rate is not None else None,
-    }
-    if target_type in ("long_term", "net_zero"):
-        out["criterion"] = f">= {int(NET_ZERO_MIN_REDUCTION * 100)}% absolute reduction (net-zero)"
-        out["minimum_reduction_pct"] = NET_ZERO_MIN_REDUCTION
-        out["meets_minimum"] = target_reduction_pct + 1e-9 >= NET_ZERO_MIN_REDUCTION
-    else:
-        minimum = SBTI_MIN_ANNUAL_RATE.get(ambition or "")
-        out["criterion"] = (f">= {minimum:.1%}/yr linear (near-term {ambition})"
-                            if minimum else "near-term ambition not recognised")
-        out["minimum_annual_rate"] = minimum
-        out["meets_minimum"] = (rate + 1e-9 >= minimum) if (rate is not None
-                                                            and minimum is not None) else None
-    return out
+    from .sbti_criteria import assess_criteria
+    return assess_criteria(target_reduction_pct, base_year, target_year, ambition,
+                           target_type, scope_coverage=scope_coverage,
+                           submission_year=submission_year,
+                           scope3_evidence=scope3_evidence)

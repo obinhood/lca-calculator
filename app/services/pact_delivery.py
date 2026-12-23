@@ -1,4 +1,4 @@
-"""Delivering the PACT outbox: one attempt per due row, every attempt recorded.
+"""Delivering the PACT outbox: one attempt per due row, every attempt recorded on its row.
 
 `deliver_due(db, now, transport)` is the whole worker. `scripts/deliver_pact_events.py`
 runs it from cron with the real `HttpsTransport`; tests run it with a fake one, so no test
@@ -116,6 +116,18 @@ A worker that dies after sending but before recording leaves the row to fall due
 when the lease lapses, and it is sent a second time with the SAME `id` and the same bytes —
 which is what the stable CloudEvents id is for.
 
+A ROW IS READ BACK AS THE ROW IT WAS WHEN CLAIMED
+------------------------------------------------
+The attempt's transaction ends before its network I/O, so nothing pins the row while the
+partner is waited on, and its tenant can delete itself meanwhile (DELETE
+/organisations/self), taking the row. Read back by bare id, a vanished row raised and
+stopped the run, every due row behind it waiting for the next; and on SQLite, where the
+next outbox row inserted reuses the highest deleted id, another tenant's NEW row was read,
+and the deleted tenant's attempt written into that tenant's permanent delivery log. So a
+row is claimed, re-read and moved by its id AND what no row taking the id shares, its
+organisation and CloudEvents id (`_Claimed`): one gone is counted `row_gone`, and its
+attempt is recorded nowhere, since what it would be recorded against was deleted.
+
 NOTHING SECRET LEAVES THIS MODULE: no secret, token, header or response body is logged
 or written to an attempt. `detail` is text composed here, with at most a redirect's host,
 or a token answer's media type and a short token_type.
@@ -123,7 +135,7 @@ or a token answer's media type and a short token_type.
 import logging
 import time
 from datetime import datetime, timedelta
-from typing import Callable, List, Optional
+from typing import Callable, List, NamedTuple, Optional
 
 from sqlalchemy.orm import Session
 
@@ -151,6 +163,33 @@ HELD_REASON = ("held, nothing sent: this organisation's access is revoked (POST 
                "/organisations/revoke_key). It goes once that is lifted, or is abandoned "
                "72 hours after acceptance.")
 EVENT_CONTENT_TYPE = "application/cloudevents+json; charset=UTF-8"
+
+
+class _Claimed(NamedTuple):
+    """A due row as the run read it: its id, and what no row that later takes the id
+    shares — its organisation, and its CloudEvents id (a uuid4 per event)."""
+    id: int
+    organisation_id: int
+    event_id: str
+    next_attempt_at: str
+
+
+def _this_row(c: _Claimed) -> tuple:
+    return (PactOutboundEvent.id == c.id,
+            PactOutboundEvent.organisation_id == c.organisation_id,
+            PactOutboundEvent.event_id == c.event_id)
+
+
+def _held(db: Session, c: _Claimed, *, lock: bool = False) -> Optional[PactOutboundEvent]:
+    """The claimed row, or None once it is gone, whatever row holds its id now. `lock`
+    pins it to this transaction (FOR UPDATE; on SQLite the write already taken does)."""
+    q = db.query(PactOutboundEvent).filter(*_this_row(c))
+    return (q.with_for_update() if lock else q).first()
+
+
+def _lost(db: Session, c: _Claimed) -> str:
+    """Why a compare-and-set on the claimed row moved nothing."""
+    return "row_gone" if _held(db, c) is None else "lease_lost"
 
 
 def _token_key(ep: PactRecipientEndpoint) -> tuple:
@@ -236,19 +275,23 @@ def _attempt(db: Session, row: PactOutboundEvent, transport, resolver, environ,
     return resp.status, getattr(resp, "body_error", None)
 
 
-def _record(db: Session, row_id: int, lease: str, *, started: datetime, ended: datetime,
+def _record(db: Session, c: _Claimed, lease: str, *, started: datetime, ended: datetime,
             stage: str, outcome: str, status_code: Optional[int],
             error_class: Optional[str], detail: Optional[str],
             endpoint_version: Optional[int]) -> str:
     """Append the attempt and, IF THIS WORKER STILL HOLDS THE LEASE, move the row on.
 
     `endpoint_version` is the configuration the attempt read (`_attempt`), None if it
-    stopped before reading one. Returns the row's new status, or "lease_lost" when the row
-    was no longer ours to move.
+    stopped before reading one. Returns the row's new status, "lease_lost" when the row
+    was no longer ours to move, or "row_gone" when it no longer exists: then nothing is
+    written, to it or to whichever row has its id now.
     """
-    row = db.get(PactOutboundEvent, row_id)
+    row = _held(db, c)
+    if row is None:
+        db.rollback()
+        return "row_gone"
     n_prior = db.query(PactDeliveryAttempt).filter(
-        PactDeliveryAttempt.outbound_event_id == row_id).count()
+        PactDeliveryAttempt.outbound_event_id == c.id).count()
     count = (row.attempt_count or 0) + 1
     ended_iso = iso(ended)
     values = {"attempt_count": count, "last_attempt_at": iso(started),
@@ -266,27 +309,31 @@ def _record(db: Session, row_id: int, lease: str, *, started: datetime, ended: d
         values.update(status="pending", next_attempt_at=iso(
             ended + timedelta(seconds=BACKOFF_SECONDS[count - 1])))
     n = db.query(PactOutboundEvent).filter(
-        PactOutboundEvent.id == row_id,
+        *_this_row(c),
         PactOutboundEvent.status == "pending",
         PactOutboundEvent.next_attempt_at == lease,
     ).update({getattr(PactOutboundEvent, k): v for k, v in values.items()},
              synchronize_session=False)
     if n != 1:
+        if _held(db, c, lock=True) is None:     # deleted since the read above
+            db.rollback()
+            return "row_gone"
         detail = ((detail + " | ") if detail else "") + (
             "recorded after this worker's lease was lost; the row was left to the "
             "worker that holds it")
     db.add(PactDeliveryAttempt(
-        outbound_event_id=row_id, attempt_no=n_prior + 1, attempted_at=iso(started),
+        outbound_event_id=c.id, attempt_no=n_prior + 1, attempted_at=iso(started),
         stage=stage, outcome=outcome, status_code=status_code,
         error_class=error_class, detail=detail))
     db.commit()
     return values["status"] if n == 1 else "lease_lost"
 
 
-def _claim(db: Session, row_id: int, seen_next: str, lease: str) -> bool:
-    """Compare-and-set: take the row only if nobody has moved it since it was read."""
+def _claim(db: Session, row_id: int, seen_next: str, lease: str, *same) -> bool:
+    """Compare-and-set: take the row only if nobody has moved it since it was read. `same`
+    are further criteria the row must meet: `_this_row`, so that it is still that row."""
     n = db.query(PactOutboundEvent).filter(
-        PactOutboundEvent.id == row_id,
+        PactOutboundEvent.id == row_id, *same,
         PactOutboundEvent.status == "pending",
         PactOutboundEvent.next_attempt_at == seen_next,
     ).update({PactOutboundEvent.next_attempt_at: lease}, synchronize_session=False)
@@ -307,7 +354,7 @@ def _abandon_after(row: PactOutboundEvent) -> Optional[str]:
     return iso(created + timedelta(seconds=ABANDON_AFTER_SECONDS))
 
 
-def _abandon(db: Session, row_id: int, lease: str, at: datetime,
+def _abandon(db: Session, c: _Claimed, lease: str, at: datetime,
              was_held: bool = False) -> str:
     at_iso = iso(at)
     why = ("abandoned unsent: not delivered within 72 hours of acceptance (PACT v3 "
@@ -315,7 +362,7 @@ def _abandon(db: Session, row_id: int, lease: str, at: datetime,
     if was_held:
         why += " It was held: this organisation's access was revoked (revoke_key)."
     n = db.query(PactOutboundEvent).filter(
-        PactOutboundEvent.id == row_id,
+        *_this_row(c),
         PactOutboundEvent.status == "pending",
         PactOutboundEvent.next_attempt_at == lease,
     ).update({PactOutboundEvent.status: "dead", PactOutboundEvent.closed_at: at_iso,
@@ -324,7 +371,7 @@ def _abandon(db: Session, row_id: int, lease: str, at: datetime,
               PactOutboundEvent.last_error: why},
              synchronize_session=False)
     db.commit()
-    return "dead" if n == 1 else "lease_lost"
+    return "dead" if n == 1 else _lost(db, c)
 
 
 def _organisation_suspended(db: Session, row: PactOutboundEvent) -> bool:
@@ -332,12 +379,12 @@ def _organisation_suspended(db: Session, row: PactOutboundEvent) -> bool:
     return not organisation_accepts_credentials(db.get(Organisation, row.organisation_id))
 
 
-def _hold(db: Session, row_id: int, lease: str, at: datetime, limit_at: str) -> str:
+def _hold(db: Session, c: _Claimed, lease: str, at: datetime, limit_at: str) -> str:
     """Keep the row pending and unattempted (no attempt row, no count); due again in
     HOLD_RECHECK_SECONDS, or at `abandon_after` if sooner. CAS on the lease."""
     recheck = min(iso(at + timedelta(seconds=HOLD_RECHECK_SECONDS)), limit_at)
     n = db.query(PactOutboundEvent).filter(
-        PactOutboundEvent.id == row_id,
+        *_this_row(c),
         PactOutboundEvent.status == "pending",
         PactOutboundEvent.next_attempt_at == lease,
     ).update({PactOutboundEvent.next_attempt_at: recheck,
@@ -345,7 +392,7 @@ def _hold(db: Session, row_id: int, lease: str, at: datetime, limit_at: str) -> 
               PactOutboundEvent.last_error: HELD_REASON},
              synchronize_session=False)
     db.commit()
-    return "held" if n == 1 else "lease_lost"
+    return "held" if n == 1 else _lost(db, c)
 
 
 def deliver_due(db: Session, now: datetime, transport, *,
@@ -370,7 +417,8 @@ def deliver_due(db: Session, now: datetime, transport, *,
         def clock():
             return now + timedelta(seconds=time.monotonic() - t0)
     now_iso = iso(now)
-    due = db.query(PactOutboundEvent.id, PactOutboundEvent.next_attempt_at).filter(
+    due = db.query(PactOutboundEvent.id, PactOutboundEvent.organisation_id,
+                   PactOutboundEvent.event_id, PactOutboundEvent.next_attempt_at).filter(
         PactOutboundEvent.status == "pending",
         PactOutboundEvent.next_attempt_at.isnot(None),
         PactOutboundEvent.next_attempt_at <= now_iso,
@@ -378,25 +426,29 @@ def deliver_due(db: Session, now: datetime, transport, *,
 
     summary = {"attempted": 0, "delivered": 0, "retry_scheduled": 0, "failed": 0,
                "dead": 0, "undeliverable": 0, "abandoned": 0, "held": 0, "lease_lost": 0,
-               "skipped_claimed_elsewhere": 0}
+               "row_gone": 0, "skipped_claimed_elsewhere": 0}
     tokens = Tokens()
-    for row_id, seen_next in due:
+    for c in (_Claimed(*d) for d in due):
         started = clock()
         lease = iso(started + timedelta(seconds=LEASE_SECONDS))
-        if not _claim(db, row_id, seen_next, lease):
-            summary["skipped_claimed_elsewhere"] += 1
+        if not _claim(db, c.id, c.next_attempt_at, lease, *_this_row(c)):
+            gone = _held(db, c) is None
+            summary["row_gone" if gone else "skipped_claimed_elsewhere"] += 1
             continue
-        row = db.get(PactOutboundEvent, row_id)
+        row = _held(db, c)
+        if row is None:                     # gone between its claim and this read
+            summary["row_gone"] += 1
+            continue
         limit_at = _abandon_after(row)
         if limit_at is None or iso(started) > limit_at:
-            status = _abandon(db, row_id, lease, started,
+            status = _abandon(db, c, lease, started,
                               was_held=row.last_error_class == HELD_ERROR_CLASS)
             summary["abandoned" if status == "dead" else status] += 1
             if status == "dead":
                 summary["dead"] += 1
             continue
         if _organisation_suspended(db, row):
-            summary[_hold(db, row_id, lease, started, limit_at)] += 1
+            summary[_hold(db, c, lease, started, limit_at)] += 1
             continue
         summary["attempted"] += 1
         used = {}
@@ -404,23 +456,22 @@ def deliver_due(db: Session, now: datetime, transport, *,
             code, body_error = _attempt(db, row, transport, resolver, environ, tokens,
                                         clock, used)
             status = _record(
-                db, row_id, lease, started=started, ended=clock(), stage="event",
+                db, c, lease, started=started, ended=clock(), stage="event",
                 outcome="delivered", status_code=code, error_class=None,
                 detail=(f"delivered; the response body then failed ({body_error}) and "
                         f"was not needed") if body_error else None,
                 endpoint_version=used.get("endpoint_version"))
         except _Stop as stop:
-            status = _record(db, row_id, lease, started=started, ended=clock(),
+            status = _record(db, c, lease, started=started, ended=clock(),
                              stage=stop.stage, outcome=stop.outcome,
                              status_code=stop.status_code, error_class=stop.error_class,
                              detail=stop.detail,
                              endpoint_version=used.get("endpoint_version"))
         summary["retry_scheduled" if status == "pending" else status] += 1
-        row = db.get(PactOutboundEvent, row_id)
+        row = _held(db, c)                  # None once gone: never another row's figures
         log.info("pact outbound attempt", extra={"fields": {
-            "outbound_event_id": row_id, "status": status,
-            "attempt_count": row.attempt_count,
-            "last_status_code": row.last_status_code,
-            "last_error_class": row.last_error_class}})
+            "outbound_event_id": c.id, "status": status,
+            **{k: getattr(row, k, None) for k in ("attempt_count", "last_status_code",
+                                                   "last_error_class")}}})
     summary["at"] = now_iso
     return summary

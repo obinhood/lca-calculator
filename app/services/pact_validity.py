@@ -41,6 +41,7 @@ must lie in.
 """
 import calendar
 import re
+from types import SimpleNamespace
 from typing import NamedTuple, Optional
 
 # A RequestCreatedEvent data field / ListFootprints parameter -> the `matches` argument.
@@ -74,6 +75,13 @@ def _days_from_civil(year: int, month: int, day: int) -> int:
     return era * 146097 + yoe * 365 + yoe // 4 - yoe // 100 + doy - 719468
 
 
+def _real(year: int, month: int, day: int, hour: int = 0, minute: int = 0,
+          second: int = 0) -> bool:
+    """A day the month has, at a time the day has: hour 24 and second 60 are refused."""
+    return (1 <= month <= 12 and 1 <= day <= calendar.monthrange(2000 + year % 400, month)[1]
+            and hour <= 23 and minute <= 59 and second <= 59)
+
+
 def _fields(value, pattern) -> Optional[tuple]:
     """(year, month, day, hour, minute, second, fraction digits, offset minutes) of a
     date-time `pattern` matches whole, or None. A day the month does not have, hour 24 and
@@ -84,8 +92,7 @@ def _fields(value, pattern) -> Optional[tuple]:
     year, month, day, hour, minute, second, frac, zulu, sign, off_h, off_m = match.groups()
     year, month, day, hour, minute, second = (
         int(v) for v in (year, month, day, hour, minute, second))
-    if not (1 <= month <= 12 and 1 <= day <= calendar.monthrange(2000 + year % 400, month)[1]
-            and hour <= 23 and minute <= 59 and second <= 59):
+    if not _real(year, month, day, hour, minute, second):
         return None
     offset = 0
     if not zulu:
@@ -176,6 +183,61 @@ def valid_for(row, *, valid_on: Optional[Instant] = None,
     if valid_after is not None and not (start is not None and start > valid_after):
         return False
     return valid_before is None or (end is not None and end < valid_before)
+
+
+# A DOCUMENT'S date-time property, as the import accepts one: a stored bound's grammar with
+# its zone optional, or a date alone. A time with no zone and a date alone name no instant,
+# so a validity bound written either way is UNDETERMINED (above), but each is a real date.
+# Anything else (month 13, 30 February, hour 24, prose after a date) is no date-time at all.
+# The validator once looked at the first ten characters only, so it passed what this module
+# could not read: one rule now, for the validator and the filters both.
+_NO_ZONE = re.compile(_DATE_TIME)
+_DATE_ALONE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
+
+
+def is_date_time(value) -> bool:
+    """Whether a PACT document's date-time property is one, by this module's grammar and
+    calendar: a real date, alone or at a real time of day, with or without its zone."""
+    if _fields(value, _STORED) is not None:
+        return True
+    match = isinstance(value, str) and (_NO_ZONE.fullmatch(value)
+                                         or _DATE_ALONE.fullmatch(value))
+    return bool(match) and _real(*(int(g) for g in match.groups()[:6]))
+
+
+def stored_instant(value) -> Optional[Instant]:
+    """The instant a stored date-time names, or None when it names none (see above)."""
+    fields = _fields(value, _STORED)
+    return None if fields is None else _instant(fields)
+
+
+def undetermined_bound_warnings(doc: dict) -> list:
+    """A warning for each date-time a published footprint's validity period is read from
+    that names no instant: /3 then matches the footprint against no date filter needing
+    that bound (`valid_for`). Read as `validity_period` reads the row the import stores,
+    since the row holds these properties verbatim. One that is no date-time at all is the
+    validator's error, not a warning here."""
+    cf = doc.get("pcf") if isinstance(doc.get("pcf"), dict) else {}
+    start, end = validity_period(SimpleNamespace(
+        validity_period_start=doc.get("validityPeriodStart"),
+        validity_period_end=doc.get("validityPeriodEnd"),
+        reference_period_end=cf.get("referencePeriodEnd")))
+    decided = {}                         # (field, value) -> the bounds it leaves undetermined
+    for bound, which, own in ((start, "start", "validityPeriodStart"),
+                              (end, "end", "validityPeriodEnd")):
+        field, value = ((own, doc[own]) if doc.get(own) is not None
+                        else ("pcf.referencePeriodEnd", cf.get("referencePeriodEnd")))
+        if bound is None and is_date_time(value):
+            decided.setdefault((field, value), []).append(which)
+    filters = {"start": "validAfter", "end": "validBefore"}
+    return [{"field": field, "severity": "warning",
+             "message": f"{field.split('.')[-1]} {value!r} names no single instant: it has "
+                        f"no time of day or no zone. So the validity period's "
+                        f"{' and '.join(bounds)} it decides is undetermined, and a partner's "
+                        f"validOn or {' or '.join(filters[b] for b in bounds)} filter "
+                        f"(ListFootprints, RequestCreatedEvent) will not match this "
+                        f"footprint. Write it with its zone, such as 2027-01-01T00:00:00Z."}
+            for (field, value), bounds in decided.items()]
 
 
 # What `GET /3/footprints` serves as its description in the OpenAPI document: the contract a
