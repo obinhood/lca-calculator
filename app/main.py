@@ -30,7 +30,7 @@ from .services import applicability
 from .services.ingestion import CoverageWindowRefused, parse_csv
 from .services.qa import check_records
 from .services.resolver import auto_map_activity
-from .services.calc import compute_co2e, ReportingPeriodError, _parse_iso_date
+from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
@@ -1214,20 +1214,25 @@ def seed_demo_data(org: Organisation = Depends(current_org), db: Session = Depen
     # intensity gates landed, an unscoped run would make SECR, CDP, ESRS E1 and EcoVadis
     # all refuse, which is a worse advert than no demo at all.
     from .services.demo_seed import seed_all
-    from .services.pact_withdrawal import release_withdrawn_bindings
-    release_withdrawn_bindings(db, org.id)      # as POST /calculate/run: before it computes
-    # Screen-then-compute, which is the realistic workflow: a first pass shows which
-    # Scope 3 categories actually carry lines, the screen is declared against that, and
-    # the final run freezes the screen. Guessing the set instead produced a category
-    # declared "included" with no lines — the demo shipping the defect the product
-    # exists to catch.
-    first_pass = compute_co2e(db, org.id, gwp_set="AR6")
-    extras = seed_all(db, org.id, run=first_pass)
+    # As POST /calculate/run: each run releases lines resting on a withdrawn PACT figure
+    # first, and looks again as it commits (services/pact_withdrawal.compute_current).
+    from .services.pact_withdrawal import WithdrawnMeanwhile, compute_current
+    try:
+        # Screen-then-compute, which is the realistic workflow: a first pass shows which
+        # Scope 3 categories actually carry lines, the screen is declared against that,
+        # and the final run freezes the screen. Guessing the set instead produced a
+        # category declared "included" with no lines — the demo shipping the defect the
+        # product exists to catch.
+        first_pass = compute_current(db, org.id, gwp_set="AR6")
+        extras = seed_all(db, org.id, run=first_pass)
 
-    # Always (re)compute so a run exists for the reports to read — now SCOPED to the
-    # demo reporting period, which is what every intensity ratio needs.
-    run = compute_co2e(db, org.id, gwp_set="AR6",
-                       reporting_period_id=extras["reporting_period"]["id"])
+        # Always (re)compute so a run exists for the reports to read — now SCOPED to the
+        # demo reporting period, which is what every intensity ratio needs.
+        run = compute_current(db, org.id, gwp_set="AR6",
+                              reporting_period_id=extras["reporting_period"]["id"])
+    except WithdrawnMeanwhile as exc:
+        db.rollback()
+        _refuse(503, str(exc), withdrawn=exc.withdrawn)
     return JSONResponse({
         "seeded_activities": seeded,
         "already_had_activities": existing > 0,
@@ -1506,16 +1511,20 @@ def run_calculation(gwp_set: str = Query("AR6"),
     if financed_as_of is not None and _parse_iso_date(financed_as_of) is None:
         raise HTTPException(status_code=400, detail="financed_as_of must be an ISO date")
     # A line still resting on a PACT figure its supplier has withdrawn goes to review
-    # before the run counts it. Uncommitted: it commits with the run, or not at all.
-    from .services.pact_withdrawal import release_withdrawn_bindings
-    release_withdrawn_bindings(db, org.id)
+    # before the run counts it, and the run looks again as it commits: one that priced a
+    # figure withdrawn meanwhile is computed again (services/pact_withdrawal).
+    from .services.pact_withdrawal import WithdrawnMeanwhile, compute_current
     try:
-        run = compute_co2e(db, org.id, gwp_set=gwp_set, reporting_period_id=reporting_period_id,
-                           include_financed=include_financed, financed_as_of=financed_as_of,
-                           financed_include_scope3=financed_include_scope3)
+        run = compute_current(db, org.id, gwp_set=gwp_set,
+                              reporting_period_id=reporting_period_id,
+                              include_financed=include_financed, financed_as_of=financed_as_of,
+                              financed_include_scope3=financed_include_scope3)
     except ReportingPeriodError as exc:
-        db.rollback()                   # the release above goes with the refused run
+        db.rollback()                   # the release goes with the refused run
         raise HTTPException(status_code=400, detail=str(exc))
+    except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
+        db.rollback()
+        _refuse(503, str(exc), withdrawn=exc.withdrawn)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))
 
 

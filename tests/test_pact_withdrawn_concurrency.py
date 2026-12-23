@@ -16,7 +16,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import main as main_mod
 from app.database import Base, SessionLocal
-from app.models import ActivityRecord, MappingAuditEvent, Organisation
+from app.models import ActivityRecord, CalculationRun, MappingAuditEvent, Organisation
 from tests.test_pact_factor import _activity, _doc
 
 UNHELD = "ffffffff-0000-4000-8000-000000000000"     # a footprint this tenant never held
@@ -51,16 +51,17 @@ def live(tmp_path):
 
 
 @contextmanager
-def before_first(engine, starts, action, *, has=(), lacks=()):
+def before_first(engine, starts, action, *, has=(), lacks=(), when=lambda: True):
     """Run `action` once, just before the first statement that starts with `starts` (a
     string, or a tuple of them), contains every string in `has` and none in `lacks`
-    (whitespace-folded, upper case). Yields a list holding what `action` returned."""
+    (whitespace-folded, upper case), once `when()` holds. Yields a list holding what
+    `action` returned."""
     fired = []
 
     def hook(conn, cursor, statement, params, context, executemany):
         s = " ".join(statement.split()).upper()
         if (not fired and s.startswith(starts) and all(h in s for h in has)
-                and not any(x in s for x in lacks)):
+                and not any(x in s for x in lacks) and when()):
             fired.append(None)                      # before acting: the action's own SQL
             fired[0] = action()                     # must not fire the hook again
 
@@ -265,3 +266,98 @@ def test_the_look_under_a_write_share_locks_the_footprint_on_postgresql(live):
             looks[lock] = [s for s in seen if "product_footprints" in s]
     assert looks[True] and all(s.rstrip().endswith("FOR SHARE") for s in looks[True]), looks
     assert looks[False] and not any("FOR SHARE" in s for s in looks[False]), looks
+
+
+# --- the run's last look -------------------------------------------------------------------
+
+COMPUTE_READ = dict(has=("FROM ACTIVITIES",), lacks=("EMISSION_FACTORS", "PRODUCT_FOOTPRINTS"))
+
+
+@pytest.mark.parametrize("superseded", [True, False], ids=["superseded", "control"])
+def test_a_run_never_prices_a_binding_that_landed_after_its_release_looked(live, superseded):
+    """The run releases, then reads its activities. A binding committed in between (here
+    written straight to the table: any writer that got past every look) is read by the
+    run and was never released. The run looks again as it commits, finds the withdrawn
+    figure, and computes again after releasing it. Control: A is still Active, and the
+    run prices the binding as the supplier-specific figure it is."""
+    a, fa = _materialised(live)
+    _import(live, _correction(a, superseded))
+    aid, _ = _purchase(live)
+    with before_first(live["engine"], "SELECT", lambda: _left_bound(live, aid, fa),
+                      **COMPUTE_READ) as fired:
+        run = _post(live, "/calculate/run")
+    assert fired, "the binding never landed"
+    assert run.status_code == 200, run.text
+    if not superseded:
+        assert _priced_by_supplier(run.json()) == pytest.approx(420.0)
+        assert _row(live, aid)[0] == fa
+        return
+    assert _priced_by_supplier(run.json()) is None, run.json()["method_split"]
+    assert run.json()["total_co2e"] == pytest.approx(0.0)
+    assert _row(live, aid) == (None, "needs_review", "pact_footprint_withdrawn")
+    assert [e for e in _journal(live, aid) if e[0] == "unmapped"] == [
+        ("unmapped", fa, None, "overridden", "engine")]
+    with live["Session"]() as db:           # one run was written: the one that looked last
+        assert db.query(CalculationRun).count() == 1
+
+
+def test_a_bind_an_import_and_a_run_racing_never_price_the_withdrawn_figure(live):
+    """The review's interleaving, end to end: the bind looks while A is Active; the
+    correction commits and its release finds nothing; a run starts and its release finds
+    nothing; the bind writes; the run reads its activities."""
+    import threading
+    a, fa = _materialised(live)
+    aid, _ = _purchase(live)
+    run_reading, bind_done, st = threading.Event(), threading.Event(), {}
+
+    def run_thread():
+        st["run"] = _post(live, "/calculate/run")
+
+    def correction_then_run():
+        st["import"] = _import(live, _correction(a))
+        st["thread"] = threading.Thread(target=run_thread)
+        st["thread"].start()
+        assert run_reading.wait(30), "the run never reached its activity read"
+
+    def hold_the_run():
+        run_reading.set()
+        assert bind_done.wait(30), "the bind never finished"
+
+    with before_first(live["engine"], FIRST_WRITE, correction_then_run):
+        # Armed once the run has started: the bind reads its activities too.
+        with before_first(live["engine"], "SELECT", hold_the_run, when=lambda: "thread" in st,
+                          **COMPUTE_READ):
+            bind = _post(live, f"/pact/factors/{fa}/bind", activity_ids=str(aid))
+            bind_done.set()
+            st["thread"].join(60)
+    assert st["import"]["bindings_released"] == 0
+    assert st["run"].status_code == 200, st["run"].text
+    assert _priced_by_supplier(st["run"].json()) is None, st["run"].json()["method_split"]
+    assert _row(live, aid)[0] != fa
+    assert bind.status_code == 409, bind.text           # and the person is told why
+
+
+@pytest.mark.parametrize("path", ["/calculate/run", "/demo/seed"])
+def test_a_run_that_keeps_meeting_withdrawals_writes_nothing_and_says_so(live, monkeypatch,
+                                                                        path):
+    """Bounded: when every attempt finds a withdrawn figure priced, the run answers 503 and
+    nothing of any attempt is written. The demo computes through the same wrapper."""
+    from app.services import pact_withdrawal
+    a, fa = _materialised(live)
+    _import(live, _correction(a))
+    aid, _ = _purchase(live)
+    _left_bound(live, aid, fa)
+    tries = []
+
+    def always(db, organisation_id, run_ids):
+        tries.append(run_ids)
+        return [{"factor_id": fa, "pf_id": a["pf_id"], "reason": "withdrawn meanwhile"}]
+
+    monkeypatch.setattr(pact_withdrawal, "_withdrawn_lines", always)
+    r = _post(live, path)
+    assert r.status_code == 503, r.text
+    assert len(tries) == pact_withdrawal.ATTEMPTS
+    assert r.json()["error"]["context"]["withdrawn"][0]["pf_id"] == a["pf_id"]
+    with live["Session"]() as db:
+        assert db.query(CalculationRun).count() == 0
+    assert _row(live, aid)[0] == fa and _journal(live, aid) == []

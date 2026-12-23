@@ -1,12 +1,31 @@
-"""What a supplier's withdrawal does to the lines resting on its footprint.
+"""What a supplier's withdrawal does to the lines and the runs resting on its footprint.
 
 `pact_factor.withdrawn_footprint` is the rule: a PACT footprint its author has superseded
-(Deprecated), or one this tenant does not hold, prices nothing new, and every path that
-binds asks it. This module handles what was bound BEFORE the withdrawal.
-"""
-from sqlalchemy.orm import Session
+(Deprecated), or one this tenant does not hold, prices nothing new. Every path that binds
+asks it, under its own write. This module handles the rest.
 
-from ..models import EmissionFactor
+THE RELEASE (`release_withdrawn_bindings`). A line bound while its footprint was Active is
+unbound for review and journalled: once the correction's import has committed, and again
+before every run.
+
+THE RUN'S LAST LOOK (`compute_current`). The release before a run cannot see a binding that
+commits after it looked and before the run reads its activities: a writer that looked while
+the footprint was Active and wrote after the correction committed. So every run is computed
+under a look taken as it commits. If a line it priced rests on a footprint withdrawn by
+then, nothing is committed, and the release and the run are done again. Deprecated is
+terminal, so a footprint still Active at that look was Active when the run read the line:
+whatever a run commits, its supplier stood behind when the run priced it. calc.py stays free
+of PACT: the look is a commit hook set on the session, around the call, by this module.
+"""
+import json
+from contextlib import contextmanager
+
+from sqlalchemy import event, select, update
+from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
+
+from ..models import (ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
+                      factor_visible_to)
 from .pact_factor import PACT_FACTOR_SOURCE, _held_and_active, withdrawn_footprint
 
 # The mapping_basis of an activity released for review, so the queue says why it is there.
@@ -21,8 +40,15 @@ def reproposable():
     replace it with whatever happened to match — an industry average, at basis exact — and
     empty the queue the release put it in. It waits for a person, as the bind did.
     """
-    from ..models import ActivityRecord
     return ActivityRecord.mapping_basis.is_distinct_from(WITHDRAWN_BASIS)
+
+
+def _withdrawn_factors(organisation_id: int):
+    """SQL: the PACT factors this tenant may bind whose footprint is withdrawn. The SQL form
+    of `withdrawn_footprint`, which confirms each before anything acts on it."""
+    return select(EmissionFactor.id).where(
+        EmissionFactor.source == PACT_FACTOR_SOURCE,
+        factor_visible_to(organisation_id), ~_held_and_active())
 
 
 # What a released line becomes: written by the release's conditional UPDATE, then set on
@@ -60,17 +86,11 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
     releases racing journalled one release twice. A line that moved is not chased: it moved
     by a decision made after this look, and the next look sees wherever it went.
     """
-    from sqlalchemy import update
-    from sqlalchemy.orm.attributes import set_committed_value
-
-    from ..models import ActivityRecord, factor_visible_to
     from .mapping_audit import record as _audit
-    withdrawn_factors = db.query(EmissionFactor.id).filter(
-        EmissionFactor.source == PACT_FACTOR_SOURCE,
-        factor_visible_to(organisation_id), ~_held_and_active())
     acts = db.query(ActivityRecord).filter(
         ActivityRecord.organisation_id == organisation_id,
-        ActivityRecord.factor_id.in_(withdrawn_factors)).order_by(ActivityRecord.id).all()
+        ActivityRecord.factor_id.in_(_withdrawn_factors(organisation_id))
+    ).order_by(ActivityRecord.id).all()
     why, released = {}, []
     for a in acts:
         fid, before = a.factor_id, a.mapping_status
@@ -99,3 +119,91 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
                note=f"binding released for review: {w['reason']}", commit=False)
         released.append({"activity_id": a.id, "factor_id": fid, "pf_id": w["pf_id"]})
     return released
+
+
+# --- the run's last look ---------------------------------------------------------------
+
+# How many times a run is computed again before it gives up: each retry needs a supplier
+# withdrawal to land inside the previous attempt, so a third is already a pathology.
+ATTEMPTS = 3
+
+
+class WithdrawnMeanwhile(Exception):
+    """Lines of the run rest on footprints withdrawn while it computed. `withdrawn` holds
+    `withdrawn_footprint`'s answer for each."""
+
+    def __init__(self, withdrawn: list):
+        self.withdrawn = withdrawn
+        super().__init__(
+            f"a supplier withdrew {', '.join(w['pf_id'] for w in withdrawn)} while this "
+            f"run was computing, on each of {ATTEMPTS} attempts, and the run had priced it: "
+            f"nothing was written. Run it again: lines resting on a withdrawn footprint are "
+            f"released for review before the run computes.")
+
+
+def _withdrawn_lines(db: Session, organisation_id: int, run_ids: list) -> list:
+    """`withdrawn_footprint`'s answer for every factor a line of these runs was priced by
+    whose footprint is withdrawn now, or [] if there is none.
+
+    Read from the lines themselves (the factor id each froze), because the activity may
+    have been released since the run read it: its binding now says nothing about what the
+    run priced. Parsed only when the tenant has a withdrawn PACT factor at all.
+    """
+    withdrawn = set(db.scalars(_withdrawn_factors(organisation_id)))
+    if not withdrawn:
+        return []
+    priced = set()
+    for (details,) in db.query(EmissionLineItem.details).filter(
+            EmissionLineItem.run_id.in_(run_ids)):
+        fid = json.loads(details).get("factor_id")
+        if fid in withdrawn:
+            priced.add(fid)
+    found = (withdrawn_footprint(db, db.get(EmissionFactor, fid)) for fid in sorted(priced))
+    return [w for w in found if w is not None]
+
+
+@contextmanager
+def _last_look(db: Session, organisation_id: int):
+    """While open, committing `db` with a run whose lines rest on a withdrawn footprint
+    raises WithdrawnMeanwhile instead, and compute_co2e rolls the run back."""
+    runs = []
+
+    def persisted(session, obj):
+        if isinstance(obj, CalculationRun):
+            runs.append(obj.id)
+
+    def look(session):
+        if runs:
+            session.flush()
+            found = _withdrawn_lines(session, organisation_id, runs)
+            if found:
+                raise WithdrawnMeanwhile(found)
+
+    event.listen(db, "pending_to_persistent", persisted)
+    event.listen(db, "before_commit", look)
+    try:
+        yield
+    finally:
+        event.remove(db, "pending_to_persistent", persisted)
+        event.remove(db, "before_commit", look)
+
+
+def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationRun:
+    """`calc.compute_co2e`, so that no line of the run rests on a withdrawn PACT figure.
+
+    The release runs first, uncommitted: it commits with the run, or not at all. The run
+    is computed under the last look; a run that priced a figure withdrawn meanwhile is
+    discarded whole by compute_co2e's rollback, release included, and both are done again.
+    After ATTEMPTS such runs it raises WithdrawnMeanwhile, and nothing has been written.
+    Anything else compute_co2e raises (a ReportingPeriodError) reaches the caller as before,
+    with the release uncommitted for the caller to roll back.
+    """
+    from .calc import compute_co2e
+    for _ in range(ATTEMPTS):
+        release_withdrawn_bindings(db, organisation_id)
+        try:
+            with _last_look(db, organisation_id):
+                return compute_co2e(db, organisation_id, **kwargs)
+        except WithdrawnMeanwhile as exc:
+            found = exc.withdrawn
+    raise WithdrawnMeanwhile(found)

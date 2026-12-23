@@ -321,29 +321,39 @@ def test_an_lca_report_excludes_an_item_whose_footprint_was_withdrawn_since(env)
 
 # --- every caller that computes a run looks first --------------------------------------
 
-def test_every_caller_that_computes_a_run_releases_withdrawn_bindings_first():
-    """compute_co2e itself must stay free of PACT (test_pact_factor pins that), so the
-    release lives in its callers. One added later that computes a run without it would
-    put the withdrawn figure straight back into the inventory: this pins every caller,
-    in the application and in its scripts."""
+def _callers(name):
+    """Every function in the application and its scripts that calls `name`, with the
+    names of everything it calls, each at its first line."""
     import ast
-    callers, guarded = set(), set()
+    out = {}
     for path in sorted([*(ROOT / "app").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]):
         for fn in ast.walk(ast.parse(path.read_text())):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
-            names = [getattr(n.func, "id", getattr(n.func, "attr", None)) for n in calls]
-            if "compute_co2e" not in names:
-                continue
-            where = f"{path.relative_to(ROOT)}::{fn.name}"
-            callers.add(where)
-            first = min(n.lineno for n, nm in zip(calls, names) if nm == "compute_co2e")
-            if any(nm == "release_withdrawn_bindings" and n.lineno < first
-                   for n, nm in zip(calls, names)):
-                guarded.add(where)
-    assert callers >= {"app/main.py::run_calculation", "app/main.py::seed_demo_data"}, callers
-    assert guarded == callers, f"computes a run without releasing first: {callers - guarded}"
+            calls = {}
+            for n in sorted((n for n in ast.walk(fn) if isinstance(n, ast.Call)),
+                            key=lambda n: n.lineno):
+                calls.setdefault(getattr(n.func, "id", getattr(n.func, "attr", None)),
+                                 n.lineno)
+            if name in calls:
+                out[f"{path.relative_to(ROOT)}::{fn.name}"] = calls
+    return out
+
+
+def test_every_caller_that_computes_a_run_releases_withdrawn_bindings_first():
+    """compute_co2e itself must stay free of PACT (test_pact_factor pins that), so the
+    release, and the run's last look as it commits, live around it, in ONE wrapper:
+    pact_withdrawal.compute_current. A caller added later that computed a run without it
+    would put the withdrawn figure straight back into the inventory: this pins that
+    nothing in the application or its scripts calls compute_co2e but the wrapper, that
+    the wrapper releases before it computes, and that both run routes use it."""
+    engine = _callers("compute_co2e")
+    assert set(engine) == {"app/services/pact_withdrawal.py::compute_current"}, set(engine)
+    calls = engine["app/services/pact_withdrawal.py::compute_current"]
+    assert calls["release_withdrawn_bindings"] < calls["compute_co2e"], calls
+    assert "_last_look" in calls, calls
+    assert set(_callers("compute_current")) >= {
+        "app/main.py::run_calculation", "app/main.py::seed_demo_data"}
 
 
 # --- one rule, in Python and in SQL ---------------------------------------------------------
