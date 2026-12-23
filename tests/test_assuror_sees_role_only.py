@@ -42,6 +42,8 @@ FREE_RESOLUTION = "Answered by mail to auditor@elsewhere.test"
 # The declarations a line rests on, by the file its activity came from.
 DECLARED = {"m.csv": MEMBER, "l.csv": SUSPENDED, "t.csv": TOKEN, "k.csv": ORG_KEY,
             "e.csv": ENGINE, "n.csv": None}
+COA = "CHART_OF_ACCOUNTS"
+RETIRED_WHY = "loaded from the wrong ledger extract: see the FY25 close notes"
 
 
 def _upload(e, hdr, name):
@@ -67,7 +69,8 @@ def _activity(e, name):
 def filed(env):
     """A filed engagement whose every actor field is set, by every kind of actor: a
     member, an admin, an owner, a person since suspended, a token naming no user, the
-    organisation key and the engine; and one declaration with no actor recorded."""
+    organisation key and the engine; one declaration with no actor recorded; and a line
+    whose chain is pinned to a crosswalk version the member retired."""
     e = env
     e.owner_user = {H: _person(e.db, e.org, "owner@acme.test", "owner", "own", "admin")[0]}
     leaver, e.leaver_id = _person(e.db, e.org, "leaver@acme.test", "member", "lvr", "write")
@@ -84,6 +87,20 @@ def filed(env):
         a.scope = "2"
         stamp_declaration(a, "scope", who, _iso(T0) if who[0] else None)
         e.db.commit()                   # before the next lookup expires the session
+    # A chain pinned to a version of the tenant's own crosswalk that a PERSON retired: #150
+    # froze who retired it inside the hop's reason, which the reducer did not read.
+    xw = e.c.post("/crosswalks/own", headers=e.member, params={
+        "from_scheme": COA, "to_scheme": "UNSPSC", "source": "our ledger",
+        "table_version": "fy25"}).json()["id"]
+    for path, body in ((f"/crosswalks/own/{xw}/mappings",
+                        [{"from_code": "6100", "to_code": "43211500"}]),
+                       (f"/crosswalks/own/{xw}/retire", {"reason": RETIRED_WHY}),
+                       ("/activities/crosswalk_chain", [{
+                           "from_scheme": COA, "from_code": "6100", "to_scheme": "UNSPSC",
+                           "table_version": "fy25"}])):
+        r = e.c.post(path, headers=e.member, json=body, params={"source_file": "m.csv"}
+                     if path.startswith("/activities") else None)
+        assert r.status_code == 200, r.text
     run = e.c.post("/calculate/run", headers=e.owner).json()["run"]["id"]
     e.eng = e.c.post("/assurance/engagements", headers=e.owner,
                      params={"run_id": run, "standard": "ISSA_5000",
@@ -177,6 +194,7 @@ def test_the_assuror_is_not_shown_a_persons_id(filed):
     for hdr, present in ((filed.assuror, False), (filed.owner, True)):
         keys = {p[-1] for r in _lineage_pages(filed, hdr) for p, _ in _leaves(r.json())}
         assert ("actor_user_id" in keys) is present
+        assert ("retired_actor_user_id" in keys) is present
 
 
 # --- 2. each actor kind has its label --------------------------------------------------------
@@ -194,6 +212,25 @@ def test_every_declaration_of_the_lineage_is_shown_as_a_role(filed):
     An activity declared before deciders were recorded stays NULL: never given one."""
     expected = sorted((name, who) for name, who in DECLARED.items() for _ in range(2))
     assert _declared(_lineage_pages(filed, filed.assuror)) == expected
+
+
+def _retired_hops(pages):
+    return [h for p in pages for li in p.json()["line_items"]
+            for h in ((li["detail"].get("crosswalk") or {}).get("hops") or [])
+            if "was retired at" in (h.get("unresolved_reason") or "")]
+
+
+def test_who_retired_a_pinned_crosswalk_version_is_shown_as_a_role(filed):
+    """Both lines of m.csv rest on the chain pinned to the version the member retired. The
+    assuror reads who as a role, the tenant as recorded; the reason, when and why, alike."""
+    ass, own = (_retired_hops(_lineage_pages(filed, h)) for h in (filed.assuror, filed.owner))
+    assert len(ass) == len(own) == 2
+    assert [h.get("retired_actor") for h in ass] == [MEMBER] * 2
+    assert [h.get("retired_actor") for h in own] == ["user:member@acme.test"] * 2
+    for a, o in zip(ass, own):
+        assert a["unresolved_reason"] == o["unresolved_reason"]
+        assert (a.get("retirement_reason"), a.get("retired_at")) == (
+            RETIRED_WHY, o.get("retired_at"))
 
 
 @pytest.mark.parametrize("actor,label", [
@@ -272,10 +309,15 @@ def test_the_reducer_touches_only_actors(filed):
 
     own_pages = _lineage_pages(filed, filed.owner)
     ass_pages = _lineage_pages(filed, filed.assuror)
+    touched = set()
     for own, ass in zip(own_pages, ass_pages):
         changed, dropped, added = diff(own.json(), ass.json())
-        assert all(p[-1] == "actor" for p in changed) and all(
-            p[-1] == "actor_user_id" for p in dropped) and added == {"actor_roles"}
+        assert {p[-1] for p in changed} <= {"actor", "retired_actor"} and {
+            p[-1] for p in dropped} <= {"actor_user_id", "retired_actor_user_id"} and \
+            added == {"actor_roles"}
+        touched |= {p[-1] for p in changed | dropped}
+    # The retirement's actor is a key like any other, and the fixture does carry one.
+    assert {"retired_actor", "retired_actor_user_id"} <= touched
 
     view = _view(filed, filed.assuror).json()
     assert [f["description"] for f in view["findings"]][2] == FREE_DESCRIPTION
@@ -311,6 +353,52 @@ def test_the_reducer_inherits_a_field_it_does_not_name_and_spares_text(db):
     db.commit()
     with pytest.raises(ValueError, match="share a role"):
         assuror_body(db, org.id, {"by": {"user:a@t.test": 1, "user:b@t.test": 2}})
+
+
+def _as_150(version, actor, why):
+    """A hop reason as #150 froze it, who retired the version written into the prose."""
+    return (f"version {version!r} of this organisation's own {COA} -> UNSPSC table was "
+            f"retired at 2026-12-22T23:05:38.331396+00:00 by {actor}: {why}. A retired "
+            f"table answers no new lookup and no other table is substituted: pin a live "
+            f"version")
+
+
+def test_the_actor_a_frozen_hop_reason_names_is_reduced_exactly_and_nothing_else(db):
+    """Only the slot #150 wrote the actor into is reduced, by the actor grammar: an address
+    another extends, one holding ': ', a person since suspended, one not on the user table,
+    a token, the key. The ':' after the actor and the tenant's version and reason, which
+    may hold "user:" text of their own, are kept exactly. Under any other key, or in an
+    xw-v4 sentence whose reason opens with "by ...", the same text is the tenant's."""
+    org = Organisation(name="T", api_key_hash="x")
+    db.add(org); db.commit()
+    for email, role, status in (("jo@t.test", "admin", "active"),
+                                ("jo@t.test.uk", "owner", "active"),
+                                ("a: b@t.test", "auditor", "active"),
+                                ("gone@t.test", "member", "suspended")):
+        db.add(User(organisation_id=org.id, email=email, role=role, status=status))
+    db.commit()
+    why = "loaded twice: ask user:jo@t.test or user:cfo@elsewhere.test"
+    fake = "fy25's table was retired at 5 by user:jo@t.test: "
+    cases = [("fy25", "user:jo@t.test", ADMIN),
+             ("fy25", "user:jo@t.test.uk", OWNER),
+             ("fy25", "user:a: b@t.test", "tenant auditor"),
+             ("fy25", "user:gone@t.test", SUSPENDED),
+             ("fy25", "user:nobody@else.test", assurance_mod.UNRESOLVED_LABEL),
+             ("fy25", "token:17", TOKEN),
+             ("fy25", "org_key", ORG_KEY),
+             (fake, "user:jo@t.test", ADMIN)]
+    for version, actor, label in cases:
+        frozen = _as_150(version, actor, why)
+        out = assurance_mod.assuror_body(db, org.id, {"hops": [{"unresolved_reason": frozen,
+                                                                "note": frozen}]})
+        hop = out["hops"][0]
+        assert hop["unresolved_reason"] == _as_150(version, label, why), (actor, hop)
+        assert hop["note"] == frozen                              # tenant text, as typed
+    now = ("version 'fy25' of this organisation's own CHART_OF_ACCOUNTS -> UNSPSC table was "
+           "retired at 2026-12-22T23:05:38.331396+00:00: by user:jo@t.test: twice. A retired "
+           "table answers no new lookup and no other table is substituted: pin a live version")
+    out = assurance_mod.assuror_body(db, org.id, {"unresolved_reason": now})
+    assert out["unresolved_reason"] == now
 
 
 # --- 6. render time only ---------------------------------------------------------------------

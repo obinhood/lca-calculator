@@ -188,6 +188,23 @@ _ACTOR_KEYS = frozenset(("actor", "concluded_by", "raised_by", "resolved_by",
 # "user:" or "@" (a finding description, a file name) is the tenant's and is left alone.
 _PERSON_ACTOR = re.compile(r"user:\S+@\S+")
 _TOKEN_ACTOR = re.compile(r"token:[0-9]+")
+# The one ENGINE sentence that ever embedded an actor. #150 wrote a hop pinned to a retired
+# crosswalk version as "version <repr> of this organisation's own <A> -> <B> table was
+# retired at <when> by <actor>: <why>. ...", and lines frozen before crosswalk xw-v4 keep
+# those bytes as the hop's `unresolved_reason`. Only that actor is shown as its role: the
+# version and the reason around it are the tenant's text. Matched from the start, the
+# version as the repr() it was written with, so nothing the tenant typed is taken for the
+# slot; `<when>` is an ISO instant ending in a digit, so an xw-v4 sentence ("retired at
+# <when>: <why>") never matches, even when the tenant's reason opens with "by ".
+_ENGINE_PROSE_KEYS = frozenset(("unresolved_reason",))
+_RETIRED_BY = re.compile(r"version (?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\") of this "
+                         r"organisation's own [A-Z_]+ -> [A-Z_]+ table was retired at "
+                         r"\S*[0-9] by ")
+# An actor ended by the ": " that follows it there, when it names nobody on the user table.
+# A person's address cannot be delimited by pattern (one may hold ':' or a space), so a
+# person this tenant knows is matched against its own addresses first (_actor_opening).
+_OTHER_ACTOR_OPENING = re.compile(r"(?:token:[0-9]+|org_key|engine|user:[^@]+@.+?)(?=: )",
+                                  re.S)
 
 
 def _is_actor_key(key) -> bool:
@@ -224,6 +241,26 @@ def actor_role_label(actor: str, people: dict) -> str:
     return UNRECOGNISED_LABEL
 
 
+def _actor_opening(text: str, people: dict) -> Optional[str]:
+    """The recorded actor `text` opens with, up to the ": " written after it, or None. A
+    person of this tenant is matched by their own address, longest first, so neither that
+    ':' nor a colleague whose address extends theirs is read as part of it."""
+    for email in sorted(people, key=len, reverse=True):
+        if text.startswith(f"user:{email}: "):
+            return f"user:{email}"
+    m = _OTHER_ACTOR_OPENING.match(text)
+    return m.group(0) if m else None
+
+
+def _prose_reduced(text: str, people: dict) -> str:
+    """Engine prose with the actor it embedded shown as a role (see _RETIRED_BY)."""
+    m = _RETIRED_BY.match(text)
+    actor = _actor_opening(text[m.end():], people) if m else None
+    if actor is None:
+        return text
+    return text[:m.end()] + actor_role_label(actor, people) + text[m.end() + len(actor):]
+
+
 def _reduced(node, people: dict):
     if isinstance(node, dict):
         out = {}
@@ -237,6 +274,8 @@ def _reduced(node, people: dict):
                                      "and two of its actors share a role")
             if isinstance(value, str) and _is_actor_key(key):
                 out[key] = actor_role_label(value, people)
+            elif isinstance(value, str) and key in _ENGINE_PROSE_KEYS:
+                out[key] = _prose_reduced(value, people)
             else:
                 out[key] = _reduced(value, people)
         return out
