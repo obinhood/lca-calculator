@@ -67,3 +67,32 @@ def test_a_report_with_no_run_yet_still_gives_its_verdict(w):  # noqa: F811
                 failures.append(f"{key}: {k} is True with no run")
     assert compared >= 15, compared
     assert failures == [], "\n".join(failures)
+
+
+def test_another_organisation_s_object_answers_404_like_a_missing_one(w):  # noqa: F811
+    """A report about one object, asked for another organisation's or one that does not
+    exist, answers 404, the same answer on its route, its export and its checklist,
+    as LCA's did and every run id does (tests/test_tenant_id_reads_404.py). EPD, RICS
+    and PEF answered a 200 whose body said "assessment not found", and SBTi one that
+    said "target not found": a status a client reads as success, and a checklist
+    graded against a payload about nothing."""
+    from tests.test_exports_agree_with_reports import HF, _ask
+    ids = {"lca": "assessment_id", "epd": "assessment_id", "rics": "assessment_id",
+           "pef": "assessment_id", "sbti": "target_id"}
+    assert {k for k in BUILDERS if {"assessment_id", "target_id"} & set(_declared(k))
+            and _declared(k).get(ids.get(k, "")) is True} == set(ids)
+    failures = []
+    for key, name in sorted(ids.items()):
+        what = name.split("_")[0]
+        own = w.values[name]
+        for case, hdr, oid in (("another organisation's", HF, own),
+                               ("a missing", H, 999999)):
+            route, export, check = _ask(w, key, {name: oid}, None, hdr=hdr)
+            said = {(r.status_code, r.json().get("detail") if "json" in
+                     r.headers.get("content-type", "") else r.text[:60])
+                    for r in (route, export, check)}
+            if said != {(404, f"{what} not found for this organisation")}:
+                failures.append(f"{key} for {case} {name}: {sorted(map(str, said))}")
+        if _ask(w, key, {name: own}, None, hdr=H)[0].status_code != 200:
+            failures.append(f"{key}: the owner's own {name} is refused")
+    assert failures == [], "\n".join(failures)

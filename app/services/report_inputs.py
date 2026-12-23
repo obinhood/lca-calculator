@@ -96,6 +96,16 @@ def read_inputs(key: str, params: Mapping[str, Any]) -> Dict[str, Any]:
     return values
 
 
+def owned(db, model, object_id, organisation_id: int, what: str):
+    """The organisation's own `model` row `object_id`, or `ReportObjectNotFound` (404):
+    another organisation's id answers exactly like one that does not exist."""
+    found = db.query(model).filter(model.id == object_id,
+                                   model.organisation_id == organisation_id).first()
+    if found is None:
+        raise ReportObjectNotFound(f"{what} not found for this organisation")
+    return found
+
+
 def require_finite_positive(value: Optional[float], message: str) -> None:
     """Refuse a supplied number that is not finite and > 0 (absent is not refused here:
     the renderer reports an absent input as a blocker)."""

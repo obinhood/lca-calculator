@@ -21,7 +21,7 @@ from xml.sax.saxutils import escape as _escape
 
 from sqlalchemy.orm import Session
 
-from ..services.report_inputs import (ReportInputError, ReportObjectNotFound, read_inputs,
+from ..services.report_inputs import (ReportInputError, owned, read_inputs,
                                       require_finite_positive, require_one_of)
 
 # ---------------------------------------------------------------------------------------
@@ -111,7 +111,9 @@ def _b_sfdr(db, org, a):
     return sfdr_pai_report(db, org, **a)
 
 def _b_sbti(db, org, a):
+    from ..models import EmissionsTarget
     from .sbti import sbti_report
+    owned(db, EmissionsTarget, a["target_id"], org, "target")
     return sbti_report(db, org, **a)
 
 def _b_14064_2(db, org, a):
@@ -179,25 +181,29 @@ def _b_sbtn(db, org, a):
     from ..services.nature import sbtn_report
     return sbtn_report(db, org)
 
-def _b_lca(db, org, a):
+# An assessment's reports answer another organisation's id, or a missing one, with the
+# 404 LCA's does: EPD, RICS and PEF answered a 200 whose body said "not found".
+def _assessment(db, org, a):
     from ..models import LcaAssessment
+    return owned(db, LcaAssessment, a["assessment_id"], org, "assessment")
+
+def _b_lca(db, org, a):
     from ..services.lca import compute_assessment
-    found = db.query(LcaAssessment).filter(LcaAssessment.id == a["assessment_id"],
-                                           LcaAssessment.organisation_id == org).first()
-    if found is None:
-        raise ReportObjectNotFound("assessment not found for this organisation")
-    return compute_assessment(db, found)
+    return compute_assessment(db, _assessment(db, org, a))
 
 def _b_epd(db, org, a):
     from .epd import epd_report
+    _assessment(db, org, a)
     return epd_report(db, org, **a)
 
 def _b_rics(db, org, a):
     from .rics import rics_report
+    _assessment(db, org, a)
     return rics_report(db, org, **a)
 
 def _b_pef(db, org, a):
     from .pef import pef_report
+    _assessment(db, org, a)
     return pef_report(db, org, **a)
 
 
