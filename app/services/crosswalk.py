@@ -71,10 +71,18 @@ from .crosswalk_chain import (MalformedChain, chain_uncertainty, pinned_version,
 # xw-v4: a pin is read as registration stores it (stripped, so ' fy27 ' resolves; a blank
 # pin is malformed, never unpinned); a malformed hop, text the database cannot store
 # included, names its index and key; and every verdict carries this stamp.
-CROSSWALK_VERSION = "xw-v4"
+# xw-v5: a hop pinned to a version the organisation retired freezes when, by whom and why
+# as structured keys (FROZEN_RETIREMENT_KEYS). Its unresolved_reason no longer names who:
+# xw-v3 and xw-v4 wrote the retiring `user:<email>` into that prose, out of the assuror's
+# reducer.
+CROSSWALK_VERSION = "xw-v5"
 # The keys that freeze them: what attribution_crosswalk.answering_rows returns, named here
 # so that importing this module does not import that one.
 FROZEN_ROW_KEYS = ("answering_rows", "answering_rows_cut", "answering_rows_note")
+# A retired pinned version, keyed as the table's own columns: the actor as recorded with its
+# user id beside it, like every frozen actor, so assurance.assuror_body shows a role.
+FROZEN_RETIREMENT_KEYS = ("retired_at", "retired_actor", "retired_actor_user_id",
+                          "retirement_reason")
 
 SCHEMES = ("UNSPSC", "CPC", "CPA", "ISIC", "NAICS", "NACE", "BEA", "USEEIO",
            "CHART_OF_ACCOUNTS")
@@ -213,13 +221,14 @@ def resolve(db: Session, *, from_scheme: str, from_code: str, to_scheme: str,
     """
     from .crosswalk_tenant import OWNER_ORGANISATION, select_table
     a, b, code = _norm(from_scheme), _norm(to_scheme), _norm(from_code)
-    xw, owner, why = select_table(db, a, b, table_version, org_id)
+    retired = {}
+    xw, owner, why = select_table(db, a, b, table_version, org_id, retired)
     head = {"from_scheme": a, "from_code": code, "to_scheme": b,
             "requested_table_version": table_version or None, "table_owner": owner,
             "table_id": xw.id if xw is not None else None,
             "table_version": xw.table_version if xw is not None else None}
     if xw is None:
-        return {"resolved": False, **head, "reason": why,
+        return {"resolved": False, **head, "reason": why, **retired,
                 "candidates": [], "cardinality": 0}
 
     rows = db.query(CrosswalkMapping).filter(
@@ -443,7 +452,8 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
         # Each hop names the table that answered it, owner included, so a filed line
         # says whether the preparer's own chart-of-accounts table or a platform
         # concordance carried it. An unresolved hop keeps why. A hop the organisation's
-        # own table answered also freezes who added each row that answered it.
+        # own table answered also freezes who added each row that answered it; one pinned
+        # to a version it retired, who retired it, in keys and never in the reason's prose.
         "hops": [{
             "from_scheme": h.get("from_scheme"), "from_code": h.get("from_code"),
             "to_scheme": h.get("to_scheme"), "table_version": h.get("table_version"),
@@ -451,6 +461,6 @@ def activity_verdict(db: Session, activity) -> Optional[dict]:
             "cardinality": h.get("cardinality"), "sigma": h.get("sigma"),
             "uncitable": h.get("uncitable"),
             "unresolved_reason": None if h.get("resolved") else h.get("reason"),
-            **{k: h[k] for k in FROZEN_ROW_KEYS if k in h},
+            **{k: h[k] for k in FROZEN_ROW_KEYS + FROZEN_RETIREMENT_KEYS if k in h},
         } for h in out["hops"]],
     }

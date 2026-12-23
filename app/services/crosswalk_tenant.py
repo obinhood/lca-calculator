@@ -33,10 +33,10 @@ THE RULES, each enforced here or by the schema:
     organisation's newest table, so a version registered by mistake would otherwise answer
     every unpinned chain for good. A retired table answers no new lookup: an unpinned hop
     takes the newest LIVE version; a hop pinned to the retired version is unresolved,
-    naming when, by whom and why; an organisation whose every version for the pair is
-    retired gets unresolved, never a platform table. The table keeps its id and rows
-    because frozen lines name it, takes no more rows, and is not reinstated: a mistaken
-    retirement is undone by registering a new version.
+    naming when and why, and by whom in keys of its own (`select_table`); an organisation
+    whose every version for the pair is retired gets unresolved, never a platform table.
+    The table keeps its id and rows because frozen lines name it, takes no more rows, and
+    is not reinstated: a mistaken retirement is undone by registering a new version.
 """
 import unicodedata
 from typing import Optional
@@ -45,7 +45,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..models import Crosswalk, CrosswalkMapping
-from .crosswalk import SCHEMES, _norm, hop_family_verdict
+from .crosswalk import FROZEN_RETIREMENT_KEYS, SCHEMES, _norm, hop_family_verdict
 from .lifecycle import paginate, safe_row
 
 TENANT_FROM_SCHEME = "CHART_OF_ACCOUNTS"
@@ -71,12 +71,18 @@ class CrosswalkRefused(Exception):
 # --- which table a hop resolves against -------------------------------------------------
 
 def select_table(db: Session, from_scheme: str, to_scheme: str,
-                 table_version: Optional[str], org_id: Optional[int]):
+                 table_version: Optional[str], org_id: Optional[int],
+                 retired: Optional[dict] = None):
     """(table or None, owner or None, reason when None). Schemes arrive normalised.
 
     The ONE place resolution decides whose table answers. Platform reads always carry
     `organisation_id IS NULL`, so a caller with no organisation, or a hop not from the
     chart of accounts, can never reach a tenant's table.
+
+    A hop pinned to a version the organisation retired is unresolved, and its reason says
+    when and why but never WHO: prose is frozen onto lines that the external assuror reads,
+    and the reducer that shows it a role reads keys, not sentences. Who goes into `retired`
+    when the caller passes a dict: crosswalk.FROZEN_RETIREMENT_KEYS, from the same row.
     """
     if from_scheme == TENANT_FROM_SCHEME and org_id is not None:
         own = db.query(Crosswalk).filter(Crosswalk.organisation_id == org_id,
@@ -92,10 +98,12 @@ def select_table(db: Session, from_scheme: str, to_scheme: str,
                         f"substituted for an organisation's own: register that version, "
                         f"or pin one it has")
                 if xw.retired_at is not None:
+                    if retired is not None:
+                        retired.update({k: getattr(xw, k) for k in FROZEN_RETIREMENT_KEYS})
                     return None, OWNER_ORGANISATION, (
                         f"version {table_version!r} of this organisation's own "
                         f"{from_scheme} -> {to_scheme} table was retired at "
-                        f"{xw.retired_at} by {xw.retired_actor}: "
+                        f"{xw.retired_at}: "
                         f"{xw.retirement_reason}. A retired table answers no new lookup "
                         f"and no other table is substituted: pin a live version")
                 return xw, OWNER_ORGANISATION, None

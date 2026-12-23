@@ -13,6 +13,7 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
 from sqlalchemy import create_engine, text
 
 from app.models import Crosswalk, CrosswalkMapping, EmissionLineItem
@@ -60,10 +61,134 @@ def test_a_hop_pinned_to_a_retired_version_is_unresolved_and_nothing_is_substitu
     assert pinned["resolved"] is False and pinned["candidates"] == []
     assert pinned.get("table_owner") == "organisation" and pinned.get("table_id") is None
     assert "retired" in pinned["reason"] and WHY in pinned["reason"]
-    assert f"user:{PREPARER}" in pinned["reason"]
+    # Who retired it is the tenant's to read, in its key; never in the reason's prose.
+    assert pinned.get("retired_actor") == f"user:{PREPARER}"
+    assert PREPARER not in pinned["reason"]
     _, _, details = _run_line(env, env.a, env.hdr_a, _hop("fy27"))
     hop = json.loads(details)["crosswalk"]["hops"][0]
     assert WHY in (hop.get("unresolved_reason") or "")
+
+
+# --- who retired it: the tenant reads the person, the external assuror a role ----------------
+#
+# #150 wrote "... retired at <when> by user:<email>: <why> ..." as the reason, and the run froze
+# it as the hop's `unresolved_reason`. The assuror's lineage reduces actor KEYS to a role and
+# leaves prose alone, so the retiring person's email reached the external assuror on every
+# line pinned to the version (the product owner's decision of 9 December: role only).
+
+RETIRED_KEYS = ("retired_at", "retired_actor", "retired_actor_user_id", "retirement_reason")
+# The tenant's reason holds a ':' and an address that is no user of the tenant: its text,
+# which the assuror reads as typed.
+WHY_150 = "loaded from the wrong extract: ask user:cfo@elsewhere.test"
+A = "X-Assurance-Token"
+
+
+def test_who_retired_a_pinned_version_is_frozen_in_keys_under_a_new_stamp(env):
+    fy27 = _table(env, env.preparer, "fy27", [("6100", "U3")])
+    _retire(env, env.preparer, fy27)
+    table = _view(env, fy27)["crosswalk"]
+    want = {k: table.get(k) for k in RETIRED_KEYS}
+    assert (want["retired_actor"], want["retired_actor_user_id"]) == (
+        f"user:{PREPARER}", env.user.id)
+    pinned = _resolve(env, env.hdr_a, version="fy27")
+    chained = env.c.post("/crosswalks/chain", headers=env.hdr_a, json=_hop("fy27")).json()
+    for hop in (pinned, chained["hops"][0]):
+        assert f"was retired at {want['retired_at']}: {WHY}." in hop["reason"], hop["reason"]
+        assert "user:" not in hop["reason"]
+        assert {k: hop.get(k) for k in RETIRED_KEYS} == want
+    _, _, details = _run_line(env, env.a, env.hdr_a, _hop("fy27"))
+    frozen = json.loads(details)["crosswalk"]
+    hop = frozen["hops"][0]
+    assert hop["unresolved_reason"] == pinned["reason"]
+    assert {k: hop.get(k) for k in RETIRED_KEYS} == want
+    # A changed frozen shape is a new stamp: xw-v3 is the one that wrote who into prose.
+    assert frozen["version"] != "xw-v3"
+    # A hop that resolved, or failed for another reason, carries no retirement at all.
+    _table(env, env.preparer, "fy28", [("6100", "U1")])
+    for hop in (_resolve(env, env.hdr_a), _resolve(env, env.hdr_a, version="fy99")):
+        assert not set(hop) & set(RETIRED_KEYS), hop
+
+
+def _engagement_lineage(e, run_id, hdr):
+    eid = e.c.post("/assurance/engagements", headers=e.hdr_a, params={
+        "run_id": run_id, "standard": "ISSA_5000", "level": "limited"}).json()["id"]
+    if hdr is None:
+        hdr = {A: e.c.post(f"/assurance/engagements/{eid}/grant_access",
+                           headers=e.hdr_a).json()["assurance_token"]}
+    r = e.c.get(f"/assurance/engagements/{eid}/lineage", headers=hdr)
+    assert r.status_code == 200 and r.json()["page"]["has_more"] is False, r.text
+    hops = [h for li in r.json()["line_items"]
+            for h in ((li["detail"].get("crosswalk") or {}).get("hops") or [])]
+    assert hops, r.text
+    return r.text, hops
+
+
+def _as_frozen_by_150(e, run_id, xw, pin):
+    """The run's lines as #150 froze them for a chain pinned with `pin`: who retired the
+    version INSIDE the reason, and no retirement keys, under crosswalk xw-v3."""
+    s = e.Session()
+    for li in s.query(EmissionLineItem).filter(EmissionLineItem.run_id == run_id):
+        d = json.loads(li.details)
+        if not d.get("crosswalk"):
+            continue
+        d["crosswalk"]["version"] = "xw-v3"
+        for hop in d["crosswalk"]["hops"]:
+            for k in RETIRED_KEYS:
+                hop.pop(k, None)
+            hop["unresolved_reason"] = (
+                f"version {pin!r} of this organisation's own "
+                f"{xw['from_scheme']} -> {xw['to_scheme']} table was retired at "
+                f"{xw['retired_at']} by {xw['retired_actor']}: {xw['retirement_reason']}. "
+                f"A retired table answers no new lookup and no other table is substituted: "
+                f"pin a live version")
+        li.details = json.dumps(d)
+    s.commit(); s.close()
+
+
+# #150 took a hop's pin from the chain's JSON as it came and wrote it as its repr(): quoted
+# only for a string. On SQLite a JSON number or boolean pin matched the version holding its
+# text (True as '1'), so a retired one froze it bare: "version 2027 of this ...".
+PINS_150 = [("fy27", "fy27"), ("2027", 2027), ("2027.5", 2027.5), ("1", True)]
+
+
+@pytest.mark.parametrize("version,pin", PINS_150, ids=["string", "int", "float", "bool"])
+def test_the_assuror_reads_who_retired_it_as_a_role_on_lines_frozen_before_and_after(
+        env, version, pin):
+    """A line frozen now carries who in `retired_actor`, which the assuror reads as a role.
+    A line #150 froze keeps the email in its bytes: the assuror is shown the role in its
+    place and the tenant's own words around it exactly. The tenant reads both as stored."""
+    fy = _table(env, env.preparer, version, [("6100", "U3")])
+    _retire(env, env.preparer, fy, reason=WHY_150)
+    xw = _view(env, fy)["crosswalk"]
+    now_run, _, _ = _run_line(env, env.a, env.hdr_a, _hop(version))
+    old_run = env.c.post("/calculate/run", headers=env.hdr_a).json()["run"]["id"]
+    _as_frozen_by_150(env, old_run, xw, pin)
+
+    def stored():
+        s = env.Session()
+        try:
+            return [li.details for li in s.query(EmissionLineItem).order_by(EmissionLineItem.id)]
+        finally:
+            s.close()
+    before = stored()
+
+    text, (hop,) = _engagement_lineage(env, now_run, None)
+    assert PREPARER not in text and "retired_actor_user_id" not in hop
+    assert (hop.get("retired_actor"), hop.get("retirement_reason")) == ("tenant member",
+                                                                        WHY_150)
+    own_text, (own,) = _engagement_lineage(env, now_run, env.hdr_a)
+    assert (own.get("retired_actor"), own.get("retired_actor_user_id")) == (
+        f"user:{PREPARER}", env.user.id)
+    assert hop["unresolved_reason"] == own["unresolved_reason"]
+
+    text, (hop,) = _engagement_lineage(env, old_run, None)
+    own_text, (own,) = _engagement_lineage(env, old_run, env.hdr_a)
+    slot = f" by user:{PREPARER}: "
+    assert slot in own["unresolved_reason"] and PREPARER in own_text       # as stored
+    assert PREPARER not in text, hop["unresolved_reason"]
+    assert hop["unresolved_reason"] == own["unresolved_reason"].replace(
+        slot, " by tenant member: ")
+    assert stored() == before                                    # read, never rewritten
 
 
 def test_every_version_retired_is_unresolved_never_the_platform(env):
