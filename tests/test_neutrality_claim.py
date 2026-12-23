@@ -239,6 +239,27 @@ def test_a_credit_retired_for_another_period_or_no_period_does_not_count(api):
                for w in u["claim_warnings"]), u["claim_warnings"]
 
 
+def test_esrs_e1_7_counts_the_credits_the_neutrality_claim_counts(api):
+    """One FY25 with two current runs, AR6 with 1.0 t retired against it and AR5 with
+    1.5 t. The claim over either run counted the period's 2.5 t while ESRS E1-7 counted
+    1.0 and 1.5 by run id: two disclosures of one ledger disagreeing with no
+    recomputation involved."""
+    o = api.org("TwoGwpRunsOnePeriod")
+    fy = o.period(*FY25)
+    o.upload([("2025-06-01", "gas", "", 10_000, "kWh", "GB")])
+    ar6 = o.post("/calculate/run", reporting_period_id=fy, gwp_set="AR6")["run"]["id"]
+    ar5 = o.post("/calculate/run", reporting_period_id=fy, gwp_set="AR5")["run"]["id"]
+    o.retire_credit(ar6, 1.0, serial="PURO-G-6")
+    o.retire_credit(ar5, 1.5, serial="PURO-G-5")
+    for run in (ar6, ar5):
+        n = o.get("/reports/neutrality", run_id=run)
+        e7 = o.get("/reports/esrs_e1", run_id=run, net_revenue_millions=10,
+                   revenue_period_days=365)["e1_7_removals_and_credits"]
+        assert n["credits_applied_tco2e"] == pytest.approx(2.5), n
+        assert e7["credits_retired_total_tco2e"] == pytest.approx(2.5), (run, e7)
+        assert e7["purchased_credits"]["credit_count"] == 2, e7
+
+
 def test_a_missing_vintage_refusal_does_not_send_the_preparer_to_a_dead_end(api):
     """The refusal said a vintage is recorded 'when it is registered: POST /credits with
     vintage_year'. For a credit already registered and retired, that call cannot help:

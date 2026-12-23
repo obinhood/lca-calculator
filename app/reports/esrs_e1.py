@@ -52,21 +52,16 @@ NOT_COVERED = [
 
 
 def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict:
-    """E1-7 removals & carbon credits, from the retired-credit register applied
-    to this run (was hardcoded 'none' before the credits module existed).
+    """E1-7 removals & carbon credits, from the retired-credit register: the credits the
+    ISO 14068 claim over this run counts (`neutrality.claim_credits`), so the two never
+    disagree over one ledger (was hardcoded 'none' before the credits module existed).
 
     The credits ledger is live, so an ``as_of`` cutoff (retirement_date <= as_of)
     makes a filed disclosure reproducible — re-pulling the same run + as_of
     returns the same figures even after later retirements. Stamped in output.
     """
-    from ..models import CarbonCredit
-    q = db.query(CarbonCredit).filter(
-        CarbonCredit.organisation_id == run.organisation_id,
-        CarbonCredit.retired.is_(True),
-        CarbonCredit.applied_to_run_id == run.id)
-    if as_of is not None:
-        q = q.filter(CarbonCredit.retirement_date <= as_of)
-    applied = q.all()
+    from ..services.neutrality import claim_credits
+    applied = claim_credits(db, run.organisation_id, run, as_of=as_of)
     removals = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
     credits = sum(c.quantity_tco2e for c in applied)
 
@@ -102,8 +97,10 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
             "credits_retired_total_tco2e": round(credits, 6),
             "credit_count": len(applied),
             "as_of": as_of,
-            "note": "PURCHASED credits retired against this run (ISO 14068). A removal-type "
-                    "credit is a market instrument, distinct from an inventory removal above.",
+            "note": "PURCHASED credits retired for this run's claim period (ISO 14068): "
+                    "against any run of the same reporting period, or this run if it is "
+                    "unscoped. A removal-type credit is a market instrument, distinct from "
+                    "an inventory removal above.",
         },
         # Back-compat keys (purchased credits), retained so existing consumers don't break.
         "removals_retired_tco2e": round(removals, 6),

@@ -1,7 +1,7 @@
 """ISO 14068-1 carbon-neutrality accounting over the credits register.
 
 Only RETIRED credits count toward neutrality, and only those retired for the claim's
-period: against this run or another run of the same reporting period (`_claim_credits`).
+period: against this run or another run of the same reporting period (`claim_credits`).
 The residual after retirement decides ARITHMETIC neutrality. Whether that arithmetic can
 carry a CLAIM is a separate question, answered in `blockers`, because each of these was
 once answered "yes" by default:
@@ -119,9 +119,12 @@ def _vintage_findings(credits, period: Optional[dict]) -> tuple:
     return blockers, warnings, (False if after else None if unknown else True)
 
 
-def _claim_credits(db: Session, organisation_id: int, run: CalculationRun) -> list:
+def claim_credits(db: Session, organisation_id: int, run: CalculationRun, *,
+                  as_of: Optional[str] = None) -> list:
     """The retired credits this run's claim counts: those retired against ANY run of the
     same organisation and reporting period, or against this run alone if it is unscoped.
+    With `as_of`, only those retired on or before it (a filed disclosure's cutoff).
+    ESRS E1-7 states the same set, so the two never disagree over one ledger.
 
     A retirement is made for a claim period, and the run it names is that period's
     footprint as computed at the time. Counted by run id, the credits were stranded the
@@ -138,6 +141,8 @@ def _claim_credits(db: Session, organisation_id: int, run: CalculationRun) -> li
         q = q.filter(CarbonCredit.applied_to_run_id.in_(same_period))
     else:
         q = q.filter(CarbonCredit.applied_to_run_id == run.id)
+    if as_of is not None:
+        q = q.filter(CarbonCredit.retirement_date <= as_of)
     return q.order_by(CarbonCredit.id).all()
 
 
@@ -200,7 +205,7 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
             db, run).get("blockers", [])
     blockers += residual_blockers
 
-    applied = _claim_credits(db, organisation_id, run)
+    applied = claim_credits(db, organisation_id, run)
     applied_total = sum(c.quantity_tco2e for c in applied)
     removals_total = sum(c.quantity_tco2e for c in applied if c.credit_type == "removal")
     vintage_blockers, vintage_warnings, vintage_ok = _vintage_findings(applied, claim_period)
