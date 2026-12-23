@@ -160,6 +160,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         "basis": energy["basis"],
         "carriers_reported": energy["carriers_reported"],
         "carriers_omitted": energy.get("carriers_omitted"),
+        # Why `complete` is null when it is: the lines whose category is unclassified.
+        "carriers_unclassified": energy.get("carriers_unclassified"),
         "complete": energy["complete"],
         "determinable": energy["determinable"],
         "notes": energy["notes"],

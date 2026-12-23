@@ -171,3 +171,42 @@ def test_a_reported_carrier_the_build_cannot_convert_is_omitted_not_complete(api
     assert esos["report_ready"] is False
     e = org.report("secr", run_id=run)["energy_use_kwh"]
     assert e["complete"] is False and e["carriers_omitted"] == {"gas": 1}
+
+
+def test_every_own_operations_energy_figure_names_the_line_it_cannot_classify(api):  # noqa: F811
+    """ESRS E1-5 and GRI 302-1 publish the own-operations (Scope 1/2) energy figure with
+    `complete` null when a Scope 1/2 line's category is unclassified. Without the line's
+    name beside it, the null named nothing, where SECR and EcoVadis name it.
+
+    wood_pellets is not a category this build classifies; 20 t declared Scope 1 is priced
+    at the loaded 50 kg/t, so Scope 1 = 20 x 50 = 1,000 kg. Energy: 2 x 10,000 kWh of
+    electricity = 20 MWh."""
+    api.load_factors("category,subcategory,unit,value,geography,year,gwp_set\n"
+                     "wood_pellets,,t,50,GB,2024,AR6\n")
+    org = api.org("Pellets")
+    org.consolidate()
+    org.upload([("2025-01-15", "electricity", "", "e1", 10000, "kWh", "GB"),
+                ("2025-04-15", "electricity", "", "e4", 10000, "kWh", "GB"),
+                ("2025-05-20", "wood_pellets", "", "boiler pellets", 20, "t", "GB")])
+    org.ok(org.post("/activities/scope", scope="1", category="wood_pellets"))
+    p = org.period()
+    org.screen(p)
+    run = org.run(p)
+    _assert_priced(org, run, 3)
+    s = org.ok(org.get("/results/summary", run_id=run))
+    assert {b["scope"]: b["co2e"] for b in s["by_scope"]}["1"] == pytest.approx(1000.0)
+    esrs = org.report("esrs_e1", run_id=run, net_revenue_millions=10,
+                      revenue_period_days=365)["e1_5_energy_consumption"]
+    gri = org.report("gri", run_id=run, intensity_denominator=4,
+                     intensity_denominator_period_days=365)
+    assert esrs["total_mwh"] == pytest.approx(20.0)
+    assert gri["gri_302_1_energy"]["total_mwh"] == pytest.approx(20.0)
+    assert gri["gri_302_3_energy_intensity"]["mwh_per_unit"] == pytest.approx(20.0 / 4)
+    for name, e in (("E1-5", esrs), ("302-1", gri["gri_302_1_energy"]),
+                    ("302-3", gri["gri_302_3_energy_intensity"])):
+        assert (e["complete"], e["determinable"]) == (None, True), (name, e)
+        assert e["carriers_omitted"] is None, (name, e)
+        assert e.get("carriers_unclassified") == {"wood_pellets": 1}, (name, e)
+    # The same verdict as the figures that already named it.
+    assert org.report("secr", run_id=run)["energy_use_kwh"]["carriers_unclassified"] == \
+        {"wood_pellets": 1}

@@ -298,6 +298,8 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         "complete": energy_kwh["complete"],
         "determinable": energy_kwh["determinable"],
         "carriers_omitted": energy_kwh.get("carriers_omitted"),
+        # Why `complete` is null when it is: the lines whose category is unclassified.
+        "carriers_unclassified": energy_kwh.get("carriers_unclassified"),
         "basis": "entity-share weighted (GHG Protocol Ch.3), the same basis as total_mwh "
                  "and the E1-6 emissions — so the renewable share reconciles",
         "renewable_lines_without_frozen_share": renew["lines_without_share"],
