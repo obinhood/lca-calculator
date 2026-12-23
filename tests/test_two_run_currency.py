@@ -194,6 +194,24 @@ def test_a_stale_reporting_run_is_refused_once_with_a_call_that_clears_it(api, r
     assert not [b for b in _BLOCKERS[report](o, fresh, base) if "STALE" in b]
 
 
+@pytest.mark.parametrize("late_bill", [True, False], ids=["stale_base", "control"])
+def test_the_checklist_does_not_pass_a_report_its_renderer_refuses(api, late_bill):
+    """GET /reports/gri refused a reduction over a stale base, and GET /compliance/gri with
+    the same parameters said 'All required data fields are present and every threshold
+    is met', with nothing about the refusal: the checklist read the payload's fields and
+    never its own verdict."""
+    o, fy25, base, cur = _two_years(api, f"Checklist{late_bill}", late_bill=late_bill)
+    params = dict(run_id=cur, base_run_id=base, intensity_denominator=1,
+                  intensity_denominator_period_days=365)
+    g = o.get("/reports/gri", **params)
+    assert g["disclosure_ready"] is (not late_bill), g["blockers"]
+    chk = o.get("/compliance/gri", **params)
+    assert chk.get("report_ready") is g["disclosure_ready"], chk
+    assert chk.get("report_blockers") == g["blockers"], chk
+    assert chk["data_complete"] is (not late_bill), chk["verdict"]
+    assert ("not ready" in chk["verdict"]) is late_bill, chk["verdict"]
+
+
 # --- What is offered as a comparative ----------------------------------------------------
 
 def test_a_stale_prior_run_is_not_offered_but_its_recomputation_is(api):

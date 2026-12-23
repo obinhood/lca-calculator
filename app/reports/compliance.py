@@ -211,8 +211,28 @@ def _evaluate_threshold(payload: dict, spec: dict) -> dict:
     return row
 
 
+# Every WHOLE-DOCUMENT readiness key a renderer publishes, in the order they are read.
+# Not `endswith("_ready")`: tcfd.py and pef.py publish top-level SUB-verdicts (one
+# criterion each), which must not stand for a whole document.
+READINESS_KEYS = ("disclosure_ready", "filing_ready", "report_ready", "declaration_ready",
+                  "assessment_ready", "submission_ready", "ok")
+
+
+def report_readiness(payload: dict) -> Optional[bool]:
+    """The report's own verdict on itself: True, False, or None when it publishes none."""
+    for k in READINESS_KEYS:
+        if isinstance((payload or {}).get(k), bool):
+            return payload[k]
+    return None
+
+
 def evaluate(framework_key: str, payload: dict) -> dict:
-    """Required-data checklist + threshold gaps for one report."""
+    """Required-data checklist + threshold gaps for one report.
+
+    A report its own renderer refuses (readiness False, or any blocker listed) is never
+    'complete' here: the checklist read only the payload's fields, and said "every
+    threshold is met" over a GRI 305-5 reduction refused on a stale base run.
+    """
     # Assurance requirements are resolved against the PERIOD BEING ASSURED, which
     # the readiness payload carries; every other framework's list is static and
     # requirements_for() returns it unchanged.
@@ -252,8 +272,11 @@ def evaluate(framework_key: str, payload: dict) -> dict:
     # A threshold we could not evaluate is NOT a pass. Previously these were silently excluded,
     # so a report could read "every threshold is met" while a required check never ran.
     unknown = [t for t in thresholds if t["status"] == "not_assessable"]
+    report_ready = report_readiness(payload)
+    report_blockers = list((payload or {}).get("blockers") or [])
+    refused = report_ready is False or bool(report_blockers)
 
-    data_complete = missing == 0 and not short and not unknown
+    data_complete = missing == 0 and not short and not unknown and not refused
     return {
         "assessable": True,
         "framework_key": framework_key,
@@ -271,8 +294,12 @@ def evaluate(framework_key: str, payload: dict) -> dict:
         "assurance_items_outstanding": assurance,
         "requirements": fields,
         "thresholds": thresholds,
+        # The report's own verdict, beside the checklist and never overridden by it.
+        "report_ready": report_ready,
+        "report_blockers": report_blockers,
         "verdict": _verdict(data_complete, pct, missing, short, unknown, advisory,
-                            preparer, assurance),
+                            preparer, assurance,
+                            report_blockers=report_blockers if refused else None),
         "scope_note": (
             "This is a DATA-COMPLETENESS check against the framework's required disclosures, "
             "not a compliance opinion. Filing additionally requires the preparer-supplied "
@@ -282,10 +309,22 @@ def evaluate(framework_key: str, payload: dict) -> dict:
 
 
 def _verdict(data_complete, pct, missing, short, unknown, advisory,
-             preparer, assurance) -> str:
-    """One sentence a preparer can act on: what's missing, and by how much."""
+             preparer, assurance, *, report_blockers=None) -> str:
+    """One sentence a preparer can act on: what's missing, and by how much.
+
+    `report_blockers` is the report's own refusal (None when it is not refused)."""
+    refusal = None
+    if report_blockers is not None:
+        n = len(report_blockers)
+        refusal = ("the report itself is not ready" + (
+            f" — {n} blocker{'s' if n != 1 else ''}, the first: {report_blockers[0]}"
+            if n else ""))
     if data_complete:
         head = "All required data fields are present and every threshold is met."
+    elif refusal and not missing and not short and not unknown:
+        head = ("All required data fields are present and every threshold is met, but "
+                + refusal + ".")
+        refusal = None
     elif not missing and not short and unknown:
         head = ("All required data fields are present, but "
                 + "; ".join(t["metric"] + " could not be checked" for t in unknown)
@@ -300,7 +339,7 @@ def _verdict(data_complete, pct, missing, short, unknown, advisory,
     else:
         head = ("All required data fields are present, but "
                 + "; ".join(t["metric"] + " " + t["explanation"] for t in short) + ".")
-    tail = []
+    tail = [refusal] if refusal else []
     if unknown and (missing or short):
         tail.append(f"{len(unknown)} threshold{'s' if len(unknown) != 1 else ''} could not be checked")
     if advisory:
