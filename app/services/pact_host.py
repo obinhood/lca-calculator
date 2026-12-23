@@ -51,6 +51,7 @@ from sqlalchemy.orm import Session
 
 from ..models import (Organisation, PactClient, PactToken, ProductFootprint,
                       organisation_accepts_credentials)
+from .pact import _UUID_RE  # one rule for what an id is: the whole string
 
 PACT_API_VERSION = "3"
 TOKEN_TTL_SECONDS = 3600
@@ -72,9 +73,6 @@ EVENT_TYPES = {
 }
 CLOUDEVENTS_MEDIA_TYPE = "application/cloudevents+json"
 BASE_EVENT_REQUIRED = ("type", "specversion", "id", "source", "time", "data")
-
-_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
 
 def error(code: str, message: str) -> dict:

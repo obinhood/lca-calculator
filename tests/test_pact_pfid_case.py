@@ -12,6 +12,10 @@ footprint, but the two unique keys compared bytes:
   * emission_factors. One factor per footprint was keyed on `version` byte-wise, so a
     footprint whose factor was held under another spelling was materialised again. The
     look and the key now both compare lower(version).
+  * The validator matched an id with `$`, which also matches before a trailing newline.
+    Such an id was stored, its identical re-import was a 500 (an IntegrityError nothing
+    caught), and the id without the newline was stored beside it. An id is now the whole
+    string, or it is refused.
 
 The races run the real app under uvicorn on SQLite files built from the models AND by the
 migrations. The migration itself is pinned on databases it upgrades: `alembic check`
@@ -35,7 +39,8 @@ from sqlalchemy.schema import CreateIndex
 from app import main as main_mod
 from app.database import Base, SessionLocal, _make_engine
 from app.models import EmissionFactor, Organisation, ProductFootprint
-from tests.pact_outbound_util import env  # noqa: F401  (env is a fixture)
+from app.services.pact_host import EVENT_TYPES
+from tests.pact_outbound_util import env, _send  # noqa: F401  (env is a fixture)
 from tests.test_duplicate_writes_in_flight import (
     _count, _import, _import_while_another_stores,
 )
@@ -199,6 +204,37 @@ def test_a_footprint_whose_factor_is_held_under_another_case_is_not_materialised
     assert m.json()["factor_id"] == twin.id
     db.expire_all()
     assert [f.id for f in db.query(EmissionFactor).filter_by(source="PACT")] == [twin.id]
+
+
+# --- an id is the whole string -----------------------------------------------------------------
+
+@pytest.mark.parametrize("field", ["id", "precedingPfIds"])
+def test_an_id_with_a_newline_after_it_is_refused_and_nothing_is_stored(env, field):
+    d, named = _doc(), _doc()["id"]
+
+    def with_ids(own, preceding):
+        return dict(d, id=own, **({"precedingPfIds": [preceding]} if preceding else {}))
+    bad = (with_ids(d["id"] + "\n", None) if field == "id"
+           else with_ids(d["id"], named + "\n"))
+    r = env["client"].post("/pact/footprints/import", headers=env["hdr"],
+                           params={"direction": "received"}, json=bad)
+    assert r.status_code == 422, r.text
+    assert [e["field"] for e in r.json()["errors"]] == [field]
+    assert env["client"].get("/pact/footprints", headers=env["hdr"],
+                             params={"direction": "received"}).json()["data"] == []
+    # Control: the same document, each id the whole string, in any letter case, is stored.
+    ok = env["client"].post("/pact/footprints/import", headers=env["hdr"],
+                            params={"direction": "received"},
+                            json=with_ids(d["id"].upper(),
+                                          None if field == "id" else named.upper()))
+    assert ok.status_code == 200 and ok.json()["stored"], ok.text
+
+
+def test_a_published_event_naming_an_id_with_a_newline_after_it_is_refused(env):
+    pf_id = env["docs"][0]["id"]
+    bad = _send(env, EVENT_TYPES["published"], {"pfIds": [pf_id + "\n"]})
+    assert bad.status_code == 400 and "UUID" in bad.json()["message"], bad.text
+    assert _send(env, EVENT_TYPES["published"], {"pfIds": [pf_id.upper()]}).status_code == 200
 
 
 # --- a published id held in upper case, on every path ------------------------------------------
