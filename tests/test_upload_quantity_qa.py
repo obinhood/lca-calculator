@@ -86,3 +86,30 @@ def test_the_other_quantities_are_reported_as_they_always_were(api, quantity, is
     assert (issue in upload["issues"]) if issue else upload["issues"] == [], upload["issues"]
     assert _sql(path, "SELECT quantity FROM activities ORDER BY id") == [(stored,), (5.0,)]
 
+
+def test_a_quantity_whose_conversion_overflows_is_a_data_error_not_a_failed_run(api):
+    """1e308 MWh is a finite quantity, but 1e311 kWh is not a double: convert() returned
+    infinity, the engine wrote a NaN into a NOT NULL column, and POST /calculate/run
+    answered 500 for the whole tenant."""
+    from app.services.units import QuantityError, convert
+    client, hdr, path = api
+    body = ("date,category,subcategory,description,quantity,unit,geo\n"
+            "2025-03-01,electricity,,meter A,1e308,MWh,GB\n"
+            "2025-03-02,electricity,,meter B,5,kWh,GB\n")
+    r = client.post("/activities/upload_csv", headers=hdr,
+                    files={"file": ("big.csv", body.encode(), "text/csv")})
+    assert r.status_code == 200, r.text
+    run = client.post("/calculate/run", headers=hdr)
+    assert run.status_code == 200, run.text[:300]
+    # Only meter B is priced: 5 kWh x 0.170 = 0.85 kg; meter A is a data error.
+    assert run.json()["total_co2e"] == pytest.approx(5 * ELECTRICITY, rel=1e-9), run.json()
+    assert run.json()["coverage"]["data_errors"] == 1, run.json()["coverage"]
+    error = run.json()["exclusions"][0]["error"]
+    assert "not a finite number" in error, error
+    # Directly: refused by type, and the control just below the limit still converts.
+    try:
+        convert(1e308, "MWh", "kWh")
+        raise AssertionError("an overflowing conversion was returned")
+    except QuantityError:
+        pass
+    assert convert(1e300, "MWh", "kWh") == pytest.approx(1e303, rel=1e-12)

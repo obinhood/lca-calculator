@@ -267,11 +267,17 @@ def _convert(quantity, from_unit, to_unit, refuse_traps: bool) -> float:
     if fu == tu:
         return q
     try:
-        return float(_UREG.Quantity(q, fu).to(tu).magnitude)
+        result = float(_UREG.Quantity(q, fu).to(tu).magnitude)
     except Exception as exc:  # DimensionalityError, UndefinedUnitError, TokenError, etc.
         raise UnitConversionError(
             f"cannot convert {from_unit!r} -> {to_unit!r}: {exc.__class__.__name__}"
         ) from exc
+    # A finite quantity can still overflow: 1e308 MWh is 1e311 kWh, which no double
+    # holds. Returned, the infinity reached the run and failed it for the whole tenant.
+    if not math.isfinite(result):
+        raise QuantityError(f"{quantity!r} {from_unit!r} in {to_unit!r} is not a finite "
+                            f"number: the converted quantity overflows")
+    return result
 
 
 def are_compatible(from_unit: str, to_unit: str) -> bool:
