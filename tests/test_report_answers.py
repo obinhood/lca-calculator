@@ -183,14 +183,17 @@ def test_the_filed_pdf_states_the_report_s_verdict_and_every_reason_it_gives(w):
     CSDDD and TCFD (whose blockers sit in a section) were stamped INFORMATION REPORT
     with no outstanding item; neutrality's "NOT neutral" claim warning and every nested
     warning (SB 253's residual mix, ISO 14064-2's double counting) were never printed;
-    a neutrality tolerance of 1e-09 tCO2e printed as 0."""
+    a neutrality tolerance of 1e-09 tCO2e printed as 0. The assurance cases include a
+    run that fails its checks, so a Checks table that says "Pass" of a failed one shows."""
     from app.services.filed_document import reasons
     from tests.test_exports_agree_with_reports import HF, _ask
     squash = lambda s: "".join(str(s).split()).lower()  # noqa: E731
-    failures = []
+    failures, judged = [], set()
+    partial, run, _ = _run_of(w, "kq", "unobtainium")
     for key, hdr, query, banner in (
             ("assurance_readiness", H, {"run_id": w.r25}, None),
             ("assurance_readiness", HF, {}, None),
+            ("assurance_readiness", partial, {"run_id": run}, None),
             ("csddd", HF, {}, "draft—notdisclosure-ready"),
             ("tcfd", HF, {}, "draft—notdisclosure-ready"),
             ("neutrality", H, {"run_id": w.r25}, None),
@@ -204,9 +207,11 @@ def test_the_filed_pdf_states_the_report_s_verdict_and_every_reason_it_gives(w):
                              else ("notreadyforassurance", "informationreport"))
         if banner and (banner not in text or wrong in text):
             failures.append(f"{key}: banner {banner!r} not printed, or {wrong!r} is")
-        if key == "assurance_readiness" and payload.get("checks"):
-            failures += [f"{key}: check {c['check']!r} not printed"
-                         for c in payload["checks"] if squash(c["detail"])[:40] not in text]
+        for c in payload.get("checks") or []:      # each says whether it passed
+            judged.add(bool(c["pass"]))
+            said = squash(f"{'Pass' if c['pass'] else 'FAIL'} — {c['detail']}")[:40]
+            if said not in text:
+                failures.append(f"{key}: check {c['check']!r} is not printed as {said!r}")
         said = [*reasons(payload)[0], *reasons(payload)[1]]
         if not said and not payload.get("checks"):
             failures.append(f"{key}: the case gives no reason to print")
@@ -217,6 +222,7 @@ def test_the_filed_pdf_states_the_report_s_verdict_and_every_reason_it_gives(w):
     if tolerance["neutrality_tolerance_tco2e"] and "tolerancetco2e0" in shown:
         failures.append(f"neutrality: a tolerance of {tolerance['neutrality_tolerance_tco2e']} "
                         f"printed as 0")
+    assert judged == {True, False}, judged     # a passed check and a failed one were read
     assert failures == [], "\n".join(failures)
 
 
