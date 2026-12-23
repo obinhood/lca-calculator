@@ -138,6 +138,7 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
     not make this one idempotent: only platform rows are compared.
     """
     from .calc import _utcnow_iso
+    from .crosswalk_tenant import platform_table
     a, b = _norm(from_scheme), _norm(to_scheme)
     if a not in SCHEMES or b not in SCHEMES:
         return {"registered": False,
@@ -152,10 +153,7 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
                                  licence=licence, url=url)
     if problem:
         return {"registered": False, "reason": problem}
-    existing = db.query(Crosswalk).filter(
-        Crosswalk.organisation_id.is_(None),
-        Crosswalk.from_scheme == a, Crosswalk.to_scheme == b,
-        Crosswalk.table_version == table_version).first()
+    existing = platform_table(db, a, b, table_version)
     if existing is not None:
         return {"registered": False, "idempotent": True, "id": existing.id,
                 "reason": "this table version is already registered"}

@@ -6,6 +6,8 @@ An adversarial verifier reproduced, by execution:
     every calculation run of the organisation with a 500.
   * A whitespace-only pinned table_version silently became unpinned, and the same stored
     chains froze different verdicts under the unchanged stamp xw-v3.
+  * A platform table stored with a padded version, as platform registration once stored
+    it, could no longer be pinned at all.
 
 Each test drives the real app over HTTP and FAILS by assertion on the tree before these
 fixes. Hop text the database cannot store is sent as JSON's own escapes, so no client
@@ -15,7 +17,8 @@ import json
 
 import pytest
 
-from app.models import ActivityRecord, Crosswalk, EmissionFactor, EmissionLineItem
+from app.models import (ActivityRecord, Crosswalk, CrosswalkMapping, EmissionFactor,
+                        EmissionLineItem)
 from tests.test_crosswalk_propagation import _activity
 from tests.test_tenant_crosswalks import (  # noqa: F401  (env is a fixture)
     COA, UNSPSC, _add, _register, env)
@@ -194,5 +197,38 @@ def test_a_verdict_that_changed_for_the_same_stored_chain_carries_a_new_stamp(en
     assert resolved["hops"][0].get("table_id") == xw
     assert resolved.get("version") not in (None, "xw-v3"), resolved.get("version")
     assert _frozen(env, run_id, bad).get("version") == resolved.get("version")
+
+
+# --- a platform version stored padded is still pinned -----------------------------------
+
+def test_a_platform_table_stored_with_a_padded_version_is_still_pinned(env):
+    """Platform registration stored ' 2.1 ' as sent until it stripped the version."""
+    s = env.Session()
+    legacy = Crosswalk(from_scheme="UNSPSC", to_scheme="CPC", source="operator",
+                       table_version=" 2.1 ", uncitable=False)
+    s.add(legacy)
+    s.commit()
+    s.add(CrosswalkMapping(crosswalk_id=legacy.id, from_code="44121600", to_code="C1",
+                           partial=False))
+    s.commit()
+    lid = legacy.id
+    s.close()
+    hop = {"from_scheme": "UNSPSC", "from_code": "44121600", "to_scheme": "CPC"}
+    for pin in (" 2.1 ", "2.1"):
+        r = env.c.get("/crosswalks/resolve", headers=env.hdr_a,
+                      params={**hop, "table_version": pin}).json()
+        assert (r.get("resolved"), r.get("table_id")) == (True, lid), (pin, r)
+    # Registering the version again is the same table, not a second, empty, newer one
+    # that every unpinned hop would then resolve against.
+    r = env.c.post("/crosswalks", headers=env.admin, params={
+        "from_scheme": "UNSPSC", "to_scheme": "CPC", "source": "operator",
+        "table_version": "2.1"})
+    assert r.status_code == 200 and r.json().get("id") == lid, r.text[:300]
+    assert env.db.query(Crosswalk).filter(Crosswalk.to_scheme == "CPC").count() == 1
+    # A version registered now is stored stripped.
+    r = env.c.post("/crosswalks", headers=env.admin, params={
+        "from_scheme": "UNSPSC", "to_scheme": "CPC", "source": "operator",
+        "table_version": " 2.2 "})
+    assert r.status_code == 200 and r.json().get("table_version") == "2.2", r.text[:300]
 
 

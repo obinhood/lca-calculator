@@ -107,16 +107,29 @@ def select_table(db: Session, from_scheme: str, to_scheme: str,
                     f"{to_scheme} table is retired. A platform table is never "
                     f"substituted for an organisation's own: register a new version")
             return xw, OWNER_ORGANISATION, None
-    q = db.query(Crosswalk).filter(Crosswalk.organisation_id.is_(None),
-                                   Crosswalk.from_scheme == from_scheme,
-                                   Crosswalk.to_scheme == to_scheme)
-    if table_version:
-        q = q.filter(Crosswalk.table_version == table_version)
-    xw = q.order_by(Crosswalk.id.desc()).first()
+    xw = platform_table(db, from_scheme, to_scheme, table_version)
     if xw is None:
         return None, None, (f"no registered {from_scheme} -> {to_scheme} crosswalk"
                             f"{f' at version {table_version}' if table_version else ''}")
     return xw, OWNER_PLATFORM, None
+
+
+def platform_table(db: Session, from_scheme: str, to_scheme: str,
+                   table_version: Optional[str]) -> Optional[Crosswalk]:
+    """The newest PLATFORM table for the pair, at `table_version` (stripped) if given.
+
+    A stored version is read as a pin is (crosswalk_chain.pinned_version). Platform
+    registration stored the version as sent until it stripped it, so a table stored as
+    ' 2.1 ' could otherwise be pinned by no hop, and registering '2.1' again would add a
+    second, empty table that every unpinned hop then resolved against."""
+    from .crosswalk_chain import pinned_version
+    q = db.query(Crosswalk).filter(Crosswalk.organisation_id.is_(None),
+                                   Crosswalk.from_scheme == from_scheme,
+                                   Crosswalk.to_scheme == to_scheme) \
+        .order_by(Crosswalk.id.desc())
+    if not table_version:
+        return q.first()
+    return next((t for t in q if pinned_version(t.table_version) == table_version), None)
 
 
 # --- rows: validated as a batch, added once ---------------------------------------------
