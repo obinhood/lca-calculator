@@ -5,8 +5,8 @@ because pint's default for each is a trap. Every other spelling of the same unit
 through and was priced at pint's default: 'gals' and 'kgal' as US gallons, 'bbl' and
 'barrels' as pint's 31.5 US gallon barrel, 'kiloton' as 1,000 US short tons, 'cwt' as the
 US hundredweight, 'pint' as the US pint, 'nm' as the nanometre and 'MBtu' as a million
-Btu. End to end, 100 gals of UK diesel was 1,012.98 kg (100 x 3.785411784 L x 2.676)
-where 100 imperial gallons is 1,216.53 kg, and the run said complete with no unit error.
+Btu. End to end, 100 gals of UK diesel was priced as 378.54 L (100 US gallons) where 100
+imperial gallons is 454.61 L, 20% more, and the run said complete with no unit error.
 
 Reference definitions, by hand. US customary from the inch (0.0254 m exactly) and the
 avoirdupois pound (0.45359237 kg exactly); imperial from the gallon (4.54609 L exactly,
@@ -259,7 +259,6 @@ def test_a_unit_pint_cannot_read_still_matches_only_itself():
 
 # --- end to end: upload, auto-map, run ----------------------------------------------------
 
-DIESEL, WASTE, CAR = 2.676, 0.480, 0.171      # demo catalogue, kg CO2e per L / kg / km
 ROWS = [  # (description, quantity, unit, category, subcategory)
     ("100 gals of diesel", 100, "gals", "diesel", ""),
     ("1 bbl of diesel", 1, "bbl", "diesel", ""),
@@ -297,6 +296,22 @@ def _activities(client, hdr):
     return {a["description"]: a for a in page["items"]}
 
 
+def _demo_figures(client, hdr):
+    """The demo catalogue's GB diesel, landfill waste and car figures (kg CO2e per L, kg
+    and km), as GET /factors lists them. Read, not copied: re-keying the catalogue (its
+    combustion CH4 at the non-fossil GWP, say) moves them, and a copy then fails the tests
+    that price a line, for a reason none of them tests."""
+    factors = client.get("/factors", headers=hdr).json()["factors"]
+
+    def figure(category, subcategory, unit):
+        found = [f["value"] for f in factors if (f["cat"], f["subcat"] or "", f["geo"],
+                                                 f["unit"]) == (category, subcategory, "GB", unit)]
+        assert len(found) == 1, (category, found)
+        return found[0]
+    return figure("diesel", "", "L"), figure("waste", "landfill_msw", "kg"), \
+        figure("car", "average", "km")
+
+
 def test_an_upload_in_a_trap_unit_is_never_priced_at_pints_default(api):
     client, hdr = api
     upload = _upload(client, hdr, ROWS)
@@ -304,11 +319,12 @@ def test_an_upload_in_a_trap_unit_is_never_priced_at_pints_default(api):
     status = {d: a["mapping_status"] for d, a in _activities(client, hdr).items()}
     assert [status[d] for d, *_ in ROWS[:4]] == ["unmapped"] * 4, status
     run = client.post("/calculate/run", headers=hdr).json()
-    # Only the four controls are priced:
-    #   100 x 4.54609 L x 2.676          =   1,216.533684 kg
-    #   2 x 42 x 3.785411784 L x 2.676   =     850.900002 kg
-    #   1000 t x 1000 kg x 0.480         = 480,000.000000 kg
-    #   1852 km x 0.171                  =     316.692000 kg
+    # Only the four controls are priced, each at its demo factor:
+    #   100 imperial gallons             = 100 x 4.54609 L        of diesel
+    #   2 oil barrels of 42 US gallons   = 2 x 42 x 3.785411784 L of diesel
+    #   1000 tonnes                      = 1000 x 1000 kg         of landfill waste
+    #   1852 km                          = 1852 km                by car
+    DIESEL, WASTE, CAR = _demo_figures(client, hdr)
     expected = (100 * IMP_GAL * DIESEL + 2 * 42 * US_GAL * DIESEL
                 + 1000 * 1000 * WASTE + 1852 * CAR)
     assert run["total_co2e"] == pytest.approx(expected, rel=1e-6)
@@ -341,7 +357,8 @@ def test_a_run_frozen_before_keeps_its_energy_figure(api, monkeypatch):
     _upload(client, hdr, ROWS[:1])
     old = client.post("/calculate/run", headers=hdr).json()
     monkeypatch.undo()
-    assert old["total_co2e"] == pytest.approx(100 * US_GAL * DIESEL, rel=1e-9)
+    diesel, _waste, _car = _demo_figures(client, hdr)
+    assert old["total_co2e"] == pytest.approx(100 * US_GAL * diesel, rel=1e-9)
     assert _refusal(1.0, "gals", "L") is not None, "the judgement was not restored"
 
     secr = client.get("/reports/secr", headers=hdr,
