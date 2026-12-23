@@ -545,15 +545,38 @@ def erase_hourly_loads_of_meter(db: Session, organisation_id: int, metering_poin
 
 # --- retention --------------------------------------------------------------------------
 
+# A period is a number of days a cutoff can be computed from: at most 100 years. Unbounded,
+# 10**9 days was stored with a 200 and every preview of it was a 500 (timedelta refuses
+# it; 2**31 does not fit a C int; 739973 days reaches back past 0001-01-01).
+RETENTION_DAYS_MAX = 36500
+
+
+def check_retention_days(days: int) -> int:
+    """`days`, or ValueError naming the bound: the one rule the write, preview and apply
+    share, so a period stored before the bound is refused with a remedy the API takes."""
+    if not 1 <= days <= RETENTION_DAYS_MAX:
+        raise ValueError(
+            f"retention_days {days} is outside 1..{RETENTION_DAYS_MAX} (at most 100 "
+            f"years): pass a period inside it, or set this organisation's period again "
+            f"with POST /organisations/retention?retention_days=<1..{RETENTION_DAYS_MAX}>")
+    return days
+
+
 def _cutoff(retention_days: int, as_of: str) -> str:
     """The ISO date on/before which an activity is out of retention."""
     from datetime import date, timedelta
     from .calc import _parse_iso_date
+    check_retention_days(retention_days)
     d = _parse_iso_date(as_of)
     if d is None:
         raise ValueError("as_of must be an ISO date (YYYY-MM-DD)")
     if isinstance(d, date):
-        return (d - timedelta(days=retention_days)).isoformat()
+        try:
+            return (d - timedelta(days=retention_days)).isoformat()
+        except OverflowError:
+            raise ValueError(
+                f"as_of {as_of} minus {retention_days} days is before 0001-01-01, the "
+                f"earliest date a cutoff can be: pass a later as_of")
     raise ValueError("as_of must be an ISO date (YYYY-MM-DD)")
 
 

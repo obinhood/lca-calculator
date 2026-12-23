@@ -103,3 +103,21 @@ def stored(e, sql: str, **params):
     from sqlalchemy import text
     with e.Session() as s:
         return s.execute(text(sql), params).fetchall()
+
+
+def detail(r) -> str:
+    """A response's refusal message, or its raw text: a 500 is not JSON, and a test that
+    parsed it would error where it must fail by assertion."""
+    try:
+        body = r.json()
+    except ValueError:
+        return r.text
+    return str(body.get("detail", "")) if isinstance(body, dict) else r.text
+
+
+def body(r):
+    """A response's JSON, or None when it is not JSON (a 500's plain text)."""
+    try:
+        return r.json()
+    except ValueError:
+        return None

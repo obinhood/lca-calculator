@@ -6388,9 +6388,10 @@ def set_retention(retention_days: Optional[int] = Query(None),
             raise HTTPException(
                 status_code=400,
                 detail="pass retention_days, or clear=true to keep data indefinitely")
-        if retention_days < 1:
-            raise HTTPException(status_code=400, detail="retention_days must be >= 1")
-        org.retention_days = retention_days
+        try:
+            org.retention_days = _lifecycle.check_retention_days(retention_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
     db.commit()
     return {"organisation_id": org.id, "retention_days": org.retention_days,
             "note": ("NULL means keep indefinitely. Nothing is deleted until "
@@ -6416,8 +6417,6 @@ def preview_retention(as_of: Optional[str] = Query(None),
             detail=("no retention period set for this organisation; POST "
                     "/organisations/retention first, or pass retention_days to preview "
                     "a hypothetical one"))
-    if days < 1:
-        raise HTTPException(status_code=400, detail="retention_days must be >= 1")
     try:
         return _lifecycle.retention_candidates(db, org.id, days,
                                                as_of or _lc_now()[:10])
