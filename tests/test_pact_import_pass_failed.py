@@ -12,9 +12,9 @@ not. The answer is a 503 either way: the document is stored, and an identical re
 runs the pass again.
 
 The failures are a real statement failing on a FILE database (tests/
-test_pact_withdrawn_concurrency.py), or the look for partners failing (as tests/
-test_pact_published_chain.py fails it), each paired with a control that differs in the
-cause alone.
+test_pact_withdrawn_concurrency.py), the look for partners failing (as tests/
+test_pact_published_chain.py fails it), or a step's own COMMIT failing, each paired with a
+control that differs in the cause alone.
 """
 from contextlib import contextmanager
 
@@ -189,6 +189,93 @@ def test_an_identical_re_import_whose_pass_failed_reports_neither_list(file_env,
     assert _not_determined(body, "deprecated_on_arrival")
     assert body["published_events_queued"] == (None if replaces else 0), body
     assert _not_determined(body, "published_events_queued") is replaces
+
+
+# --- a step looked and then its own commit failed ----------------------------------------------
+
+@contextmanager
+def _commit_fails(fe, when):
+    """The first commit for which `when()` holds fails, as a lost connection fails it.
+    Yields a dict whose "fired" turns True once it has."""
+    state = {"fired": False}
+
+    def fail(session):
+        if not state["fired"] and when():
+            state["fired"] = True
+            raise OperationalError("COMMIT", {}, Exception("disk I/O error"))
+    event.listen(fe["Session"], "before_commit", fail)
+    try:
+        yield state
+    finally:
+        event.remove(fe["Session"], "before_commit", fail)
+
+
+def test_a_pass_whose_deprecation_did_not_commit_reports_neither_list(file_env):
+    """As in the first test, N2's pass finds N1 committed meanwhile and deprecates it, but
+    here that commit fails (the first test fails the step after it): N1 is still Active,
+    so naming it as deprecated was false. The identical re-import deprecates it."""
+    fe = file_env
+    n1 = _doc()
+    n2 = _doc(precedingPfIds=[n1["id"]])
+    with _once_committed(fe, n2["id"], lambda: _commit_blind(fe, n1)) as landed, \
+            _commit_fails(fe, lambda: landed["done"]) as failed:
+        r = _import(fe, n2)
+    assert landed["done"] and failed["fired"]
+    assert r.status_code == 503 and r.json()["stored"] is True, r.text
+    body = r.json()
+    assert _status(fe, n1["id"]) == "Active"
+    assert body["deprecated_superseded"] is None, body
+    assert "Deprecated with the import itself: none." in body["deprecated_superseded_note"]
+    assert body["deprecated_on_arrival_by"] is None and body["published_events_queued"] is None
+    retry = _import(fe, n2)
+    assert retry.status_code == 200 and retry.json()["deprecated_superseded"] == [n1["id"]]
+    assert _status(fe, n1["id"]) == "Deprecated"
+
+
+def test_a_pass_whose_notice_did_not_commit_reports_no_count(file_env, monkeypatch):
+    """A partner holds d0, and N names d0. N's own look misses the holding (a hand-over
+    committing meanwhile), the pass's look finds it and queues the notice, and that commit
+    fails: nobody was told, so 1 was false. The identical re-import tells the partner."""
+    fe, p = file_env, file_env["creds"]
+    d0 = fe["docs"][0]["id"]
+    assert _get(fe, p, d0).status_code == 200
+    real, calls = H.notify_lineage, []
+
+    def notify(db, **kw):                         # the import's own look blind, the pass's real
+        calls.append(kw["pf_id"])
+        return real(db, **kw) if len(calls) > 1 else 0
+    monkeypatch.setattr(H, "notify_lineage", notify)
+    n = _doc(precedingPfIds=[d0])
+    with _commit_fails(fe, lambda: len(calls) == 2) as failed:
+        r = _import(fe, n)
+    assert failed["fired"] and len(calls) == 2
+    assert r.status_code == 503 and r.json()["stored"] is True, r.text
+    body = r.json()
+    assert body["published_events_queued"] is None, body
+    assert "0 events were queued with the import itself" in body["published_events_queued_note"]
+    assert (body["deprecated_superseded"], body["bindings_released"]) == ([d0], 0)
+    assert _told(fe) == {}
+    monkeypatch.undo()
+    again = _import(fe, n)
+    assert again.status_code == 200 and again.json()["published_events_queued"] == 1
+    assert _told(fe) == {p["client_id"]: [[n["id"]]]}
+
+
+def test_a_count_not_determined_says_what_the_import_itself_queued(file_env, monkeypatch):
+    """N's own look queues the notice to the partner holding d0, committed with N; the look
+    after the commit fails. Not determined, the count is null, and the note says the one
+    event that was queued, of which the partner is told once."""
+    fe, p = file_env, file_env["creds"]
+    d0 = fe["docs"][0]["id"]
+    assert _get(fe, p, d0).status_code == 200
+    calls = _notify_fails(monkeypatch)
+    n = _doc(precedingPfIds=[d0])
+    r = _import(fe, n)
+    assert len(calls) == 2 and r.status_code == 503, r.text
+    assert r.json()["published_events_queued"] is None, r.json()
+    assert "1 event was queued with the import itself" in \
+        r.json()["published_events_queued_note"]
+    assert _told(fe) == {p["client_id"]: [[n["id"]]]}
 
 
 # --- controls: the cause alone ----------------------------------------------------------------
