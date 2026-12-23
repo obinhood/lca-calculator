@@ -16,6 +16,7 @@ import pathlib
 import re
 import subprocess
 import sys
+from fnmatch import fnmatch
 from xml.etree import ElementTree
 
 import pytest
@@ -93,10 +94,19 @@ def _takes_the_server_url(tree) -> bool:
                and ast.unparse(n.value) in bound for n in ast.walk(tree))
 
 
+# Where pytest, run from the repository's root as CI runs it, never looks: its default
+# norecursedirs. Everywhere else it may load a module, a conftest.py first of all, and
+# one at the root is loaded before any test.
+_NOT_WALKED = ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv",
+               "{arch}")
+
+
 def _readers(root) -> list:
-    return sorted(p.relative_to(root).as_posix()
-                  for tree in ("tests", "app", "scripts", "migrations")
-                  for p in (root / tree).rglob("*.py")
+    found = []
+    for at, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not any(fnmatch(d, p) for p in _NOT_WALKED)]
+        found += [pathlib.Path(at, f) for f in files if f.endswith(".py")]
+    return sorted(p.relative_to(root).as_posix() for p in found
                   if _takes_the_server_url(ast.parse(p.read_text(), str(p))))
 
 
@@ -112,6 +122,7 @@ def test_one_module_reads_TEST_POSTGRES_URL():
 
 # Each a module that could take the server's URL without require_server, which fails
 # under CI: so each could skip there. Then modules that do not take it.
+_GETENV = 'import os\nURL = os.getenv("TEST_POSTGRES_URL")\n'
 _TAKES = {
     "tests/test_getenv.py": 'import os\nURL = os.getenv("TEST_POSTGRES_URL")\n',
     "tests/test_bare_getenv.py": 'from os import getenv\nURL = getenv("TEST_POSTGRES_URL")\n',
@@ -131,6 +142,8 @@ _TAKES = {
         'import pytest\nimport tests.postgres_util\n'
         'needs = pytest.mark.skipif(not tests.postgres_util.URL, reason="no server")\n'),
     "app/somewhere.py": 'import os\nURL = os.getenv("TEST_POSTGRES_URL")\n',
+    "conftest.py": _GETENV,
+    "docs/conftest.py": 'import os\nURL = os.environ.get("TEST_POSTGRES_URL")\n',
 }
 _TAKES_NOT = {
     "tests/test_fixtures.py": (
@@ -142,6 +155,9 @@ _TAKES_NOT = {
     "tests/test_other_url.py": (
         'from sqlalchemy.engine import URL\nfrom tests import postgres_util\n'
         'u = URL.create("sqlite")\nb = postgres_util.BACKENDS\n'),
+    # Where pytest never looks: an installed package may read what it likes.
+    ".venv/lib/site-packages/somewhere.py": _GETENV,
+    "frontend/node_modules/x/somewhere.py": _GETENV,
 }
 
 
