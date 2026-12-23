@@ -146,8 +146,9 @@ def statement(scale: str, marker: Optional[str], lines: list) -> dict:
             "carries a pedigree score: it predates pedigree scoring and froze no sigma on "
             f"any compilation. A band on this run samples each of its {unscored} line(s) "
             f"at the all-indicators-poor sigma {PEDIGREE_METHOD} gives a line of the "
-            f"category it records ({_applied(lines)}), as services/dq.py scores a line "
-            "about which nothing is known. " if lines else
+            "category it records, or of the default category where it records none "
+            f"({_applied(lines)}), as services/dq.py scores a line about which nothing "
+            "is known. " if lines else
             "This run carries no pedigree compilation marker and froze no emission line, "
             "so it carries no pedigree score on any compilation and no band can be drawn "
             "on it. ") + (
@@ -171,8 +172,8 @@ def statement(scale: str, marker: Optional[str], lines: list) -> dict:
                      "froze, not rescaled")
     if unscored:
         parts.append(f"its {unscored} unscored line(s) at the superseded compilation's "
-                     f"all-indicators-poor sigma for the category each records "
-                     f"({_applied(lines)})")
+                     "all-indicators-poor sigma for the category each records, or the "
+                     f"default category where it records none ({_applied(lines)})")
     out["pedigree_method_warning"] = head + (
         "A band on this run samples " + ", and ".join(parts) + ". " if parts else "") + (
         "The shared comparability gates (comparability.pedigree_comparable) refuse to "
