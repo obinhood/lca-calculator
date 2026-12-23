@@ -1,9 +1,10 @@
-"""A withdrawn PACT figure under concurrency: what the sequential tests cannot reach.
+"""A withdrawn PACT figure under concurrency and failure: what sequential tests cannot reach.
 
 tests/test_pact_withdrawn_footprint.py pins every path one request at a time. These run
 the real app on a FILE database, where every session is its own connection, and force
 the interleavings the review found: a statement hook runs a competing request at the
 moment one is about to write, and that request commits as a concurrent client's would.
+The same hook fails a chosen statement, for an import whose post-commit pass failed.
 
 Each case is paired with its control, which differs in the CAUSE alone.
 """
@@ -361,3 +362,71 @@ def test_a_run_that_keeps_meeting_withdrawals_writes_nothing_and_says_so(live, m
     with live["Session"]() as db:
         assert db.query(CalculationRun).count() == 0
     assert _row(live, aid)[0] == fa and _journal(live, aid) == []
+
+
+# --- an import whose post-commit pass failed ----------------------------------------------
+
+def _import_raw(live, doc, **params):
+    return live["client"].post("/pact/footprints/import", headers=live["hdr"], json=doc,
+                               params=params or None)
+
+
+def _injected():
+    """The error a lost connection surfaces as, through SQLAlchemy."""
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+    raise OperationalError("SELECT", {}, sqlite3.OperationalError("disk I/O error"))
+
+
+def test_an_import_whose_release_never_ran_does_not_report_none_released(live):
+    """The correction is stored, then its post-commit pass fails as the release reads the
+    bound lines. Nothing shows whether any line needed releasing, so the answer says it
+    was not determined (null, and a note), not 0, which reads as "nothing rested on it".
+    The note says the next run releases the line first, and it does."""
+    a, fa = _materialised(live)
+    aid, _ = _purchase(live)
+    _left_bound(live, aid, fa)
+    with before_first(live["engine"], "SELECT", _injected,
+                      has=("FROM ACTIVITIES", "PRODUCT_FOOTPRINTS")) as fired:
+        r = _import_raw(live, _correction(a))
+    assert fired, "the release never read"
+    assert r.status_code == 503, r.text
+    body = r.json()
+    assert body["holder_check_completed"] is False
+    assert body["bindings_released"] is None, body
+    assert "not determined" in (body["bindings_released_note"] or ""), body
+    assert _row(live, aid)[0] == fa and _journal(live, aid) == []
+    run = _post(live, "/calculate/run")
+    assert run.status_code == 200 and _priced_by_supplier(run.json()) is None, run.text
+    assert _row(live, aid) == (None, "needs_review", "pact_footprint_withdrawn")
+
+
+def test_an_import_that_failed_after_its_release_committed_reports_what_it_released(
+        live, monkeypatch):
+    """Control: the same kind of failure, after the release has committed (the look for
+    partners to notify, the pass's last step). What it released is known, and reported."""
+    from sqlalchemy.exc import OperationalError
+
+    from app.services import pact_holdings
+    a, fa = _materialised(live)
+    _import(live, _correction(a))                   # A withdrawn; nothing was bound to it
+    aid, _ = _purchase(live)
+    _left_bound(live, aid, fa)                      # a binding no release has seen
+    calls = []
+
+    def notify(db, **kw):                           # the in-transaction look, then the
+        calls.append(kw)                            # post-commit one, which fails
+        if len(calls) > 1:
+            raise OperationalError("notify_lineage", {}, Exception("injected"))
+        return 0
+
+    monkeypatch.setattr(pact_holdings, "notify_lineage", notify)
+    own = _doc(precedingPfIds=[UNHELD])             # the tenant's own, so it notifies
+    r = _import_raw(live, own, direction="published")
+    assert len(calls) == 2, calls
+    assert r.status_code == 503, r.text
+    body = r.json()
+    assert body["holder_check_completed"] is False
+    assert body["bindings_released"] == 1, body
+    assert _row(live, aid) == (None, "needs_review", "pact_footprint_withdrawn")

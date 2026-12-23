@@ -157,18 +157,21 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
     Active has its hand-over committed by then (services/pact_holdings.py, "WHY TWO
     LOOKS"). On a database error nothing is raised — the footprint is already stored — and
     `failed` says so; the caller answers non-2xx, and an identical re-import runs this
-    again.
+    again. `released` is then what the release COMMITTED, or None when it never did: an
+    empty list would say no line rested on the withdrawn footprint, which nobody looked.
     """
     from . import pact_holdings as _H
     from .pact_withdrawal import release_withdrawn_bindings
+    released = None                     # not determined until the release has committed
     try:
         row = db.get(ProductFootprint, row_id)
         res = _supersede(db, organisation_id, row)
         if res["changed"]:
             db.commit()
-        res["released"] = release_withdrawn_bindings(db, organisation_id)
-        if res["released"]:
+        found = release_withdrawn_bindings(db, organisation_id)
+        if found:
             db.commit()
+        res["released"] = released = found
         res["queued"] = _H.notify_lineage(db, organisation_id=organisation_id,
                                           pf_id=row.pf_id, source=source) if notify else 0
         if res["queued"]:
@@ -181,7 +184,7 @@ def _after_commit(db: Session, organisation_id: int, row_id: int, *, notify: boo
         except SQLAlchemyError:
             pass
         return {"deprecated": [], "superseded_by": [], "warnings": [], "changed": False,
-                "released": [], "queued": 0, "failed": type(exc).__name__}
+                "released": released, "queued": 0, "failed": type(exc).__name__}
 
 
 def _merge(*lists) -> list:
@@ -193,9 +196,17 @@ def _merge(*lists) -> list:
     return out
 
 
-def _report_released(out: dict, released: list) -> dict:
+def _report_released(out: dict, released: Optional[list]) -> dict:
     """Say what the post-commit pass unbound. A count: the activities are in the review
-    queue, under the basis that says why."""
+    queue, under the basis that says why. None when the pass failed before its release
+    committed: unknown, said so, never 0."""
+    if released is None:
+        out["bindings_released"] = None
+        out["bindings_released_note"] = (
+            "not determined: the pass that releases activities bound to a footprint its "
+            "supplier has withdrawn did not complete. Re-importing the identical document "
+            "runs it again, and every calculation run releases them before it computes.")
+        return out
     n = len(released)
     out["bindings_released"] = n
     out["bindings_released_note"] = (
