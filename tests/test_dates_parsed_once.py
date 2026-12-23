@@ -298,6 +298,24 @@ def test_a_position_with_no_date_is_named_undated_not_unreadable(env):
             ) == ([], [])
 
 
+def test_the_spa_asks_for_the_pcaf_cutoff_in_the_form_the_report_accepts(env):
+    """The SPA's PCAF form asked for 'As of (ISO timestamp)', which the report refuses
+    with a 400 now that its cutoff is a date. The label names the form the API takes."""
+    import pathlib
+    import re
+    src = (pathlib.Path(__file__).resolve().parents[1] / "frontend" / "src"
+           / "frameworks.ts").read_text()
+    block = src[src.index('key: "pcaf"'):]
+    block = block[:block.index("{ key:", 1)]
+    label = re.search(r'\{ name: "as_of", label: "([^"]*)"', block).group(1)
+    assert "YYYY-MM-DD" in label and "timestamp" not in label, label
+    assert _position(env, "2024-06-30").status_code == 200
+    q = env.c.get("/reports/pcaf", headers=env.h, params={"as_of": "2024-06-30"})
+    assert q.status_code == 200 and q.json()["positions"] == 1
+    assert env.c.get("/reports/pcaf", headers=env.h, params={
+        "as_of": "2024-06-30T00:00:00+00:00"}).status_code == 400
+
+
 # --- a run's cutoffs, read from a period whose text a filed run kept -------------------
 
 def _removal(e, pid, as_of_date, tonnes):
