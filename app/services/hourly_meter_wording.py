@@ -17,9 +17,9 @@ NO_METER_IN_PERIOD = "no_registered_meter_in_period"
 
 # The way out for load under a metering point the register refuses: registering it, or
 # correcting a registration onto it, is refused, so neither is offered for it.
-_RELOAD = ("delete its rows (DELETE /hourly/loads?metering_point=<the point as stored, "
-           "URL-encoded>) and upload them again under a metering point the register "
-           "accepts")
+DELETE_LOAD = "DELETE /hourly/loads?metering_point=<the point as stored, URL-encoded>"
+_RELOAD = (f"delete its rows ({DELETE_LOAD}) and upload them again under a metering point "
+           f"the register accepts")
 
 SET_NOTE = {
     NOT_VERIFIED: (

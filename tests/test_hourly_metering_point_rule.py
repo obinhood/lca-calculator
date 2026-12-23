@@ -177,6 +177,65 @@ def test_the_report_names_the_way_out_for_load_already_stored_under_such_a_point
         "verified_against_register"
 
 
+def _stored_before_the_rule(env, raw, metering_point=None):
+    """A file's hours stored as main stored them, with no metering-point rule: the
+    parser's own rows, under the names and source it gives them. Returns that name."""
+    from app.services.green_button import SOURCE_FORMAT, parse_green_button
+    rows = parse_green_button(raw, metering_point)["rows"]
+    with env["Session"]() as s:
+        s.add_all(HourlyLoad(
+            organisation_id=env["org_id"], metering_point=r["metering_point"],
+            hour_start=r["hour_start"], kwh=r["kwh"], grid_region="GB",
+            source_file="gb.xml", source_format=SOURCE_FORMAT, source_ref=r["source_ref"],
+            estimated_kwh=r["estimated_kwh"]) for r in rows)
+        s.commit()
+    (point,) = {r["metering_point"] for r in rows}
+    return point
+
+
+@pytest.mark.parametrize("up_id, named", [("L" * 1000, None), ("UPX", "HOME\x01")],
+                         ids=["derived_name_too_long", "callers_name_with_control_char"])
+def test_a_usage_point_stored_under_such_a_point_before_this_rule_is_told_the_way_out(
+        env, up_id, named):
+    """Hours main stored under a point the register refuses: a usage point's 1,083
+    character href, or a caller's name holding a control character. Before this fix
+    every refusal sent the caller to another refusal: the import as it was (422) said to
+    import under another name; that (422) said to import under the stored name, as a
+    second copy would count it twice; and that answered 400, naming a point the register
+    refuses. None named the way out, which the API accepts: delete those hours, then
+    import again. Each refusal now names it, and following it stores the hours once."""
+    raw = feed(_day(up_id))
+    stored = _stored_before_the_rule(env, raw, named)
+    as_named = _gb(env, raw, metering_point=stored)
+    assert as_named.status_code == 400 and RULE in as_named.json()["detail"]
+    for refusal in (_gb(env, raw), _gb(env, raw, metering_point="HOME")):
+        assert refusal.status_code == 422, refusal.text
+        detail = refusal.json()["detail"]
+        assert "DELETE /hourly/loads?metering_point=" in detail, detail
+        assert f"metering_point='{stored}'" not in detail
+        assert f"metering_point={stored!r}" not in detail
+    assert _stored_points(env, env["org_id"]) == [stored]
+    gone = env["client"].delete("/hourly/loads", headers=env["hdr"],
+                                params={"metering_point": stored})
+    assert gone.status_code == 200 and gone.json()["deleted"] == 24, gone.text
+    again = _gb(env, raw, metering_point="HOME")
+    assert again.status_code == 200 and again.json()["accepted"] == 24, again.text
+    assert _stored_points(env, env["org_id"]) == ["HOME"]
+
+
+def test_a_usage_point_with_nothing_stored_is_not_told_to_delete_anything(env):
+    """The control: the same refused href with no hours stored before. There is nothing to
+    delete, so none is named, and the advice it gives, a name the register accepts, is
+    taken as it stands."""
+    raw = feed(_day("L" * 1000))
+    refusal = _gb(env, raw)
+    assert refusal.status_code == 422, refusal.text
+    assert "DELETE" not in refusal.json()["detail"]
+    assert "metering_point=<a name the register accepts>" in refusal.json()["detail"]
+    again = _gb(env, raw, metering_point="HOME")
+    assert again.status_code == 200 and again.json()["accepted"] == 24, again.text
+
+
 def test_a_registrable_unregistered_point_is_still_told_to_register(env):
     """The control: the same report over a point the register accepts keeps the remedy it
     always gave, and names no deletion."""
