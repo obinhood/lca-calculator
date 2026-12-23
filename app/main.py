@@ -1577,13 +1577,13 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     a = _get_own_activity(db, org, activity_id, to_decide=True)
     factor = _visible_factor(db, org, factor_id)
     from .services.mapping_audit import record as _audit
-    from .services.pact_withdrawal import WITHDRAWN_BASES
+    from .services.mapping_decision import override_basis
     prev_factor, prev_status = a.factor_id, a.mapping_status
+    basis = override_basis(a, factor.id)        # read off the binding it replaces
     a.factor_id = factor.id
     a.mapping_status = "overridden"
     a.mapping_confidence = 1.0   # human decision
-    if a.mapping_basis in WITHDRAWN_BASES:  # why it was queued, not how this factor matched
-        a.mapping_basis = None
+    a.mapping_basis = basis
     _refuse_a_withdrawn_footprint(db, factor)
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
@@ -5490,10 +5490,11 @@ def get_uncertainty_report(run_id: Optional[int] = None,
                            correlation: str = DEFAULT_CORRELATION,
                            iterations: int = DEFAULT_ITERATIONS,
                            confidence: float = 0.95,
+                           top_n: int = 10,
                            include_crosswalk: bool = False,
                            org: Organisation = Depends(current_org),
                            db: Session = Depends(get_db)):
-    """Run-scoped alias of /runs/{run_id}/uncertainty, include_crosswalk included.
+    """Run-scoped alias of /runs/{run_id}/uncertainty, top_n and include_crosswalk included.
 
     Same payload and parameters; `run_id` moves from the path to a query parameter so the
     registry-driven report UI can call it like every other report instead of
@@ -5509,7 +5510,7 @@ def get_uncertainty_report(run_id: Optional[int] = None,
     if run is None:
         raise HTTPException(status_code=404, detail="run not found for this organisation")
     result = propagate(db, run.id, method=method, correlation=correlation,
-                       iterations=iterations, confidence=confidence,
+                       iterations=iterations, confidence=confidence, top_n=top_n,
                        include_crosswalk=include_crosswalk)
     if not result.get("available") and "run_id" not in result:
         raise HTTPException(status_code=400, detail=result.get("reason", "invalid request"))
