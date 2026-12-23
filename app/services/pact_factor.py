@@ -37,8 +37,10 @@ FOUR REFUSALS, because a factor is a live input to every future run:
 AND A FACTOR MINTED BEFORE ITS FOOTPRINT WAS SUPERSEDED PRICES NOTHING NEW. Refusing at
 materialisation alone left the factor minted from the old footprint usable: bound by
 POST /pact/factors/{id}/bind, by POST /mappings/{id}/override, by approving a suggestion
-made while it was Active, and automatically by an upload's exact match, since the
+made while it was Active, and then automatically by an upload's exact match, since the
 resolver excluded only catalogue supersession (`supersedes_id`), which PACT never sets.
+(Uploads no longer bind a footprint at all: a row naming its supplier is offered it for
+review, services/resolver_rules.supplier_footprints.)
 `withdrawn_footprint` is the one rule every one of those paths asks, and
 `usable_factor_clause` is the same rule in SQL for the resolver. A line bound while the
 footprint was Active is released for review (`pact_withdrawal`) rather than left to

@@ -2,7 +2,7 @@ import json
 import math
 import hashlib
 from datetime import date as date_cls, datetime, timezone
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from sqlalchemy.orm import Session
 from . import sectors
 from ..models import (
@@ -30,6 +30,8 @@ from .crosswalk import activity_verdict as crosswalk_verdict
 from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
+from .energy_carrier import ELECTRICITY, carrier as energy_carrier
+from .resolver_rules import location_refusal
 from .biogenic import factor_biogenic
 
 # GHG Protocol scope by activity category. Purchased energy carriers (electricity,
@@ -41,6 +43,9 @@ SCOPE_RULES = {
     # Scope 2 — purchased/network-supplied energy
     "electricity": "2", "heat": "2", "steam": "2", "cooling": "2",
     "district_heat": "2", "district_heating": "2", "purchased_heat": "2",
+    # Purchased electricity by its other names, and the grid the resolver already treats
+    # as grid energy: Scope 3 by default left each one's supplier rate free to bind it.
+    "grid": "2", "power": "2", "purchased_electricity": "2", "purchased_power": "2",
     # Scope 1 — direct combustion + fugitive/process
     "gas": "1", "natural_gas": "1", "diesel": "1", "petrol": "1", "gasoline": "1",
     "lpg": "1", "fuel_oil": "1", "oil": "1", "coal": "1",
@@ -48,7 +53,33 @@ SCOPE_RULES = {
     # Scope 3 — value chain
     "flight": "3", "train": "3", "car": "3", "waste": "3", "spend": "3",
     "business_travel": "3", "commuting": "3", "freight": "3", "water": "3",
+    # DESNZ/DEFRA conversion-factor tables by their Level-1 names, as an upload stores
+    # them (lowercased), each under the scope DESNZ publishes it in. Without them a file
+    # in DESNZ's own vocabulary put its fuels and its electricity in Scope 3 (CC-08).
+    "fuels": "1", "bioenergy": "1", "refrigerant & other": "1",
+    "passenger vehicles": "1", "delivery vehicles": "1",
+    "uk electricity": "2", "uk electricity for evs": "2", "heat and steam": "2",
+    "wtt- fuels": "3", "wtt- bioenergy": "3", "wtt- heat and steam": "3",
+    "transmission and distribution": "3", "water supply": "3", "water treatment": "3",
+    "material use": "3", "waste disposal": "3", "business travel- air": "3",
+    "wtt- business travel- air": "3", "business travel- sea": "3",
+    "wtt- business travel- sea": "3", "business travel- land": "3",
+    "wtt- pass vehs & travel- land": "3", "freighting goods": "3",
+    "wtt- delivery vehs & freight": "3", "hotel stay": "3", "homeworking": "3",
+    "managed assets- electricity": "3", "managed assets- vehicles": "3",
 }
+
+
+def scope_of(declared: Optional[str], category: Optional[str]) -> Tuple[str, str]:
+    """(scope, scope_source) for an activity: the preparer's declaration, else the
+    category's rule, else Scope 3 flagged as assumed. The one rule the run and the
+    resolver (which must know Scope 2 energy before it binds) both read."""
+    cat = (category or "").lower()
+    if declared:
+        return declared, "explicit"
+    if cat in SCOPE_RULES:
+        return SCOPE_RULES[cat], "category_rule"
+    return "3", "assumed_scope3"
 
 class ReportingPeriodError(ValueError):
     """Invalid reporting period for a calculation (wrong org, frozen, or missing)."""
@@ -338,6 +369,11 @@ class _InstrumentPool:
         # year's volume, is within the annual total and over-declares its month many
         # times over.
         self.eligible_kwh = {}
+        # Scope 2 lines whose energy carrier nothing identifies, and the contractual
+        # instruments eligible for them (note_unidentified).
+        self.unidentified = set()
+        self.unidentified_eligible = set()
+        self.unidentified_residual = set()
         self.skipped_vintage = sorted({
             i.id for i in self.instruments
             if i.gwp_set and run_gwp_set and i.gwp_set != run_gwp_set})
@@ -366,6 +402,25 @@ class _InstrumentPool:
             if end and adate > end:
                 return False
         return True
+
+    def note_unidentified(self, activity_id: int, activity_date: Optional[str],
+                          activity_market: Optional[str], residual_mix: bool) -> None:
+        """A Scope 2 line no name identifies as electricity (energy_carrier.carrier None).
+
+        It is never offered to the pool, so an instrument that would have covered it was
+        absent from the statement below: a certificate for the whole load, held against
+        'UK electricity', surfaced nowhere and the market figure repeated the location
+        one (CC-05). Recorded by the same eligibility test allocation uses. So is a
+        residual mix that would price it as electricity (`residual_mix`, the caller's
+        reference-table verdict, or the org's own residual_mix instrument): with no
+        instrument held, its market figure was the location one all the same."""
+        self.unidentified.add(activity_id)
+        eligible = [i for i in self.instruments
+                    if self._applies(i, activity_date, activity_market)]
+        self.unidentified_eligible.update(
+            i.id for i in eligible if i.instrument_type != "residual_mix")
+        if residual_mix or any(i.instrument_type == "residual_mix" for i in eligible):
+            self.unidentified_residual.add(activity_id)
 
     def coverage_statement(self) -> dict:
         """Declared contractual volume against the load it was offered.
@@ -432,6 +487,15 @@ class _InstrumentPool:
             "over_declared": over,
             "over_declared_kwh": (round(max(declared - load, excess_eligible), 6) if over
                                   else (0.0 if determinable else None)),
+            # Instruments eligible ONLY for Scope 2 load whose carrier nothing identified:
+            # declared, offered to no electricity, compared with nothing above.
+            "unidentified_carrier": {
+                "activity_ids": sorted(self.unidentified),
+                "instruments_not_applied": sorted(
+                    self.unidentified_eligible - self.applicable_ids),
+                # ...and those a residual mix would have priced, as electricity.
+                "residual_mix_not_applied": sorted(self.unidentified_residual),
+            },
             "reason": (
                 "a contractual instrument declares no coverage_kwh, so the volume "
                 "claimed over this inventory is unbounded and cannot be compared with "
@@ -737,6 +801,12 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 run.data_errors += 1
                 errors.append({"activity_id": a.id, "error": "negative quantity"})
                 continue
+            # Location-based Scope 2 is the grid average, however the line was bound (CC-06).
+            _refused = location_refusal(a, scope_of(a.scope, a.category)[0])
+            if _refused:
+                run.data_errors += 1
+                errors.append({"activity_id": a.id, "error": _refused})
+                continue
 
             _pdate = _parse_iso_date(_eff_date)
             spend_steps = None
@@ -917,13 +987,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # assumed-scope caveat disappeared from the summary (a reader could no longer
             # tell a preparer's declaration from a machine guess), and no later
             # SCOPE_RULES entry could ever reach the activity again.
-            _cat = (a.category or "").lower()
-            if a.scope:
-                scope, scope_source = a.scope, "explicit"
-            elif _cat in SCOPE_RULES:
-                scope, scope_source = SCOPE_RULES[_cat], "category_rule"
-            else:
-                scope, scope_source = "3", "assumed_scope3"
+            scope, scope_source = scope_of(a.scope, a.category)
             detail["scope_source"] = scope_source
             # IFRS S2 ¶29(a)(iv) per-entity Scope 1 / Scope 2 split. Uses the same
             # WEIGHTED (consolidated) co2e that feeds `total` — the location basis, to
@@ -998,7 +1062,11 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 market_detail.pop("biogenic_co2e", None)
                 market_detail.pop("biogenic_co2e_gross", None)
                 market_detail.pop("biogenic_co2e_reason", None)
-                is_electricity = (a.category or "").lower() == "electricity"
+                # Electricity by what prices it: the activity's category, or the bound
+                # factor's identity (services/energy_carrier.py). The literal category
+                # 'electricity' alone left 'UK electricity' and a grid-factor line out.
+                _carrier = energy_carrier(a.category, a.factor.category, a.factor.subcategory)
+                is_electricity = _carrier == ELECTRICITY
                 # NOT `and instruments`: an org holding ZERO contractual instruments is
                 # exactly the population whose ENTIRE market figure was the location
                 # figure, and the residual mix has to reach them or the fix is dead code
@@ -1103,11 +1171,25 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                         market_detail["method_basis"] = "grid_average_fallback"
                         market_detail["fallback_reason"] = str(exc)
                         _b["unpriceable_lines"] += 1
+                elif _carrier is None:
+                    # Not "not electricity": nothing names this line's carrier. Priced at
+                    # the grid average as before, but said so, and any instrument that
+                    # would have covered it is reported (pool.note_unidentified).
+                    market_detail["method_basis"] = "grid_average_fallback"
+                    market_detail["fallback_reason"] = (
+                        "scope 2 energy carrier not identified: neither the activity "
+                        "category nor the bound factor names electricity, heat, steam, "
+                        "cooling or a fuel, so no electricity instrument was applied")
+                    # As electricity it would take the residual mix where one is published,
+                    # and where its market or year is unknown that cannot be ruled out.
+                    _adate = _parse_iso_date(_eff_date)
+                    _mk, _yr = market_key(a.geo), (_adate.year if _adate else None)
+                    pool.note_unidentified(a.id, _eff_date, a.geo, not (_mk and _yr) or (
+                        _residual_for(_mk, _yr).get("rate") is not None))
                 else:
                     market_detail["method_basis"] = "grid_average_fallback"
-                    if not is_electricity:
-                        market_detail["fallback_reason"] = \
-                            "non-electricity scope 2: electricity instruments not applicable"
+                    market_detail["fallback_reason"] = \
+                        "non-electricity scope 2: electricity instruments not applicable"
                 market_co2e = market_co2e_gross * _w
                 market_detail["consolidation"] = {
                     **detail["consolidation"],

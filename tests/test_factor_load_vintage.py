@@ -238,13 +238,16 @@ def test_a_load_under_the_reserved_pact_label_is_refused(env, capsys):
     assert _rows(env, source="PACT", organisation_id=None) == []
     assert _rows(env, supersedes_id=own) == []
 
-    # A still binds its own supplier figure: 100 kg x 0.9 = 90.0 kg. B, which holds no
-    # footprint, binds the platform average: 100 kg x 0.50 = 50.0 kg.
-    assert _upload(env, hdr_a, "a-skip", category="waste", subcategory="landfill_msw",
-                   qty=100, unit="kg")[2] == pytest.approx(0.9)
-    assert _run_total(env, hdr_a) == pytest.approx(100 * 0.9)
-    assert _upload(env, hdr_b, "b-skip", category="waste", subcategory="landfill_msw",
-                   qty=100, unit="kg") == ("2025.1", 2025, 0.50)
+    # A's supplier figure is still its own, at 0.9, and nothing supersedes it. An upload
+    # binds the reference factor published under its key, for A as for B, which holds no
+    # footprint: a footprint's factor is bound only by request, and holding one never takes
+    # an exact reference factor off a line (services/resolver_rules.pact_only). 100 kg x
+    # 0.50 = 50.0 kg each.
+    assert [r[3] for r in _rows(env, id=own)] == [pytest.approx(0.9)]          # its value
+    for hdr, tag in ((hdr_a, "a-skip"), (hdr_b, "b-skip")):
+        assert _upload(env, hdr, tag, category="waste", subcategory="landfill_msw",
+                       qty=100, unit="kg") == ("2025.1", 2025, 0.50)
+        assert _run_total(env, hdr) == pytest.approx(100 * 0.50)
 
 
 @pytest.mark.parametrize("label", ["PACT", " pact "])

@@ -122,6 +122,31 @@ def _materialised(live, **params):
     return a, m.json()["factor_id"]
 
 
+# A purchase naming A's supplier, the only kind of row an upload offers a footprint to
+# (resolver_rules.supplier_footprints): for review, never bound.
+NAMED = "2027-03-01,polymer,Acme Chemicals GmbH,named PP purchase,100,kg,GB"
+
+
+@contextmanager
+def _as_uploads_once_bound_footprints():
+    """The pass as it was before uploads stopped binding footprints (pact-numbers-02): a
+    row naming the supplier was bound to its footprint's factor at basis exact. Such
+    bindings are still in inventories, and a withdrawal releases them as the engine's."""
+    from app.services import resolver
+    real = resolver.propose_mapping
+
+    def propose(*args, **kw):
+        hit = real(*args, **kw)
+        if hit and hit[1] == "supplier_footprint":
+            return hit[0], "exact", resolver.CONFIDENCE["exact"]
+        return hit
+    resolver.propose_mapping = propose
+    try:
+        yield
+    finally:
+        resolver.propose_mapping = real
+
+
 def _correction(a, superseded=True):
     """A's correction (3.8 kg/kg), or, for a control, a correction of an unheld footprint."""
     return _doc(precedingPfIds=[a["pf_id"] if superseded else UNHELD],
@@ -291,27 +316,27 @@ def test_a_persons_binding_released_mid_pass_still_waits_for_a_person(live, monk
     factor are what the pass read; the suggestion and the basis are not. The pass must not
     swap the person's supplier figure for the average. Control: all of it lands first."""
     a, fa = _materialised(live, category="polymer")
-    _upload(live, "R", "2027-03-01,polymer,,coarse PP purchase,100,kg,GB")
-    assert _row(live, "coarse PP purchase")["suggested"] == fa
-    aid = _id(live, "coarse PP purchase")
+    _upload(live, "R", NAMED)
+    assert _row(live, "named PP purchase")["suggested"] == fa
+    aid = _id(live, "named PP purchase")
 
     def decided_then_withdrawn():
         assert _post(live, f"/mappings/{aid}/approve").status_code == 200
         assert _import(live, _correction(a))["bindings_released"] == 1
-        return _add_factor(live, "polymer", "GB", "kg", 1.5)
+        return _add_factor(live, "polymer", "GB", "kg", 1.5, "Acme Chemicals GmbH")
 
     line = "2027-04-01,steel,,P purchase,5,kg,GB"
     if racing:
-        with parked(monkeypatch, "coarse PP purchase", decided_then_withdrawn) as fired:
+        with parked(monkeypatch, "named PP purchase", decided_then_withdrawn) as fired:
             p = _upload(live, "P", line)
         assert fired, "the approval never ran inside the pass"
     else:
         decided_then_withdrawn()
         p = _upload(live, "P", line)
-    assert _row(live, "coarse PP purchase") == {
+    assert _row(live, "named PP purchase") == {
         "factor_id": None, "status": "needs_review", "basis": "pact_footprint_withdrawn",
         "confidence": None, "suggested": None}
-    assert [e[0] for e in _journal(live)["coarse PP purchase"]] == [
+    assert [e[0] for e in _journal(live)["named PP purchase"]] == [
         "suggested", "approved", "unmapped"]
     assert aid in _queue(live)
     assert p["mapping"] == {"auto": 0, "needs_review": 0, "unmapped": 1}, p
@@ -320,12 +345,13 @@ def test_a_persons_binding_released_mid_pass_still_waits_for_a_person(live, monk
 # --- the factor withdrawn between the proposal and the write -------------------------------
 
 @pytest.mark.parametrize("superseded", [True, False], ids=["superseded", "control_still_active"])
-def test_no_automatic_binding_is_written_on_a_footprint_withdrawn_mid_pass(
+def test_no_suggestion_is_written_on_a_footprint_withdrawn_mid_pass(
         live, monkeypatch, superseded):
-    """The pass proposes the supplier's factor (an exact match) while A is Active; A's
-    correction commits before the pass writes, and its release finds nothing bound. The
-    write takes effect only while the factor is still usable. Control: the second import
-    corrects a footprint this tenant never held, so A stays Active and the line binds."""
+    """The pass proposes the supplier's factor for review (the row names the supplier)
+    while A is Active; A's correction commits before the pass writes, and its release finds
+    nothing to release. The write takes effect only while the factor is still usable.
+    Control: the second import corrects a footprint this tenant never held, so A stays
+    Active and the line waits for review with A's factor suggested. No upload binds it."""
     a, fa = _materialised(live, category="polymer")
     line = "2027-03-01,polymer,Acme Chemicals GmbH,new PP purchase,100,kg,DE"
     with parked(monkeypatch, "new PP purchase",
@@ -335,8 +361,9 @@ def test_no_automatic_binding_is_written_on_a_footprint_withdrawn_mid_pass(
     assert fired[0]["bindings_released"] == 0       # it looked before the binding existed
     row = _row(live, "new PP purchase")
     if not superseded:
-        assert (row["factor_id"], row["status"], row["basis"]) == (fa, "auto", "exact")
-        assert body["mapping"] == {"auto": 1, "needs_review": 0, "unmapped": 0}
+        assert (row["factor_id"], row["suggested"], row["status"], row["basis"]) == (
+            None, fa, "needs_review", "supplier_footprint"), row
+        assert body["mapping"] == {"auto": 0, "needs_review": 1, "unmapped": 0}
         return
     assert row["factor_id"] != fa and row["suggested"] != fa, row
     assert "new PP purchase" not in _journal(live), _journal(live)
@@ -353,11 +380,12 @@ def test_no_automatic_binding_is_written_on_a_footprint_withdrawn_mid_pass(
 
 def _bound_by(live, binder, fa):
     """A line bound to A's factor by `binder`: its description."""
-    if binder == "auto":                # an exact match: the engine binds it
-        _upload(live, "B", "2027-03-01,polymer,Acme Chemicals GmbH,the line,100,kg,DE")
+    if binder == "auto":                # bound by an upload, as uploads did before
+        with _as_uploads_once_bound_footprints():
+            _upload(live, "B", "2027-03-01,polymer,Acme Chemicals GmbH,the line,100,kg,DE")
         assert _row(live, "the line")["status"] == "auto"
         return
-    _upload(live, "B", "2027-03-01,polymer,,the line,100,kg,GB")    # suggested only
+    _upload(live, "B", "2027-03-01,polymer,Acme Chemicals GmbH,the line,100,kg,GB")
     aid = _id(live, "the line")
     assert _row(live, "the line")["suggested"] == fa
     r = {"approved": lambda: _post(live, f"/mappings/{aid}/approve"),
@@ -372,7 +400,10 @@ def test_a_released_binding_no_person_made_is_proposed_again_and_a_persons_waits
         live, binder):
     """A's correction releases the line, whoever bound it. Then the correction's factor is
     materialised and another file is uploaded. A binding the engine made is the engine's to
-    make again; one a person approved, overrode or bound waits for a person."""
+    make again; one a person approved, overrode or bound waits for a person. The engine
+    makes it only on a reference factor: the correction's is a footprint, which prices only
+    what its buyer binds (pact-numbers-02), so an upload leaves the line as released, and
+    only an exact reference factor, once there, brings the engine's binding back."""
     a, fa = _materialised(live, category="polymer")
     _bound_by(live, binder, fa)
     assert _row(live, "the line")["factor_id"] == fa
@@ -386,6 +417,13 @@ def test_a_released_binding_no_person_made_is_proposed_again_and_a_persons_waits
     assert aid in _queue(live)
 
     nxt = _upload(live, "U", "2027-04-01,steel,,unrelated purchase,5,kg,DE")
+    assert (_row(live, "the line"), _journal(live)["the line"]) == (released, before)
+    assert aid in _queue(live) and fb not in (released["factor_id"], released["suggested"])
+    assert nxt["mapping"] == {"auto": 0, "needs_review": int(binder == "auto"),
+                              "unmapped": 1}, nxt
+
+    ref = _add_factor(live, "polymer", "DE", "kg", 1.5, "Acme Chemicals GmbH")   # exact
+    again = _upload(live, "V", "2027-04-02,steel,,another purchase,5,kg,DE")
     row, journal = _row(live, "the line"), _journal(live)["the line"]
     if binder != "auto":
         assert row == released == {"factor_id": None, "status": "needs_review",
@@ -393,15 +431,15 @@ def test_a_released_binding_no_person_made_is_proposed_again_and_a_persons_waits
                                    "confidence": None, "suggested": None}
         assert journal == before
         assert aid in _queue(live)
-        assert nxt["mapping"] == {"auto": 0, "needs_review": 0, "unmapped": 1}, nxt
+        assert again["mapping"] == {"auto": 0, "needs_review": 0, "unmapped": 2}, again
         return
-    assert released["basis"] != "pact_footprint_withdrawn", released
-    assert (row["factor_id"], row["status"], row["basis"]) == (fb, "auto", "exact"), row
-    assert journal == before + [("auto_mapped", "needs_review", fb)]
+    assert released["basis"] == "pact_footprint_withdrawn_auto", released
+    assert (row["factor_id"], row["status"]) == (ref, "auto"), row
+    assert journal == before + [("auto_mapped", "needs_review", ref)]
     assert aid not in _queue(live)
-    assert nxt["mapping"] == {"auto": 1, "needs_review": 0, "unmapped": 1}, nxt
-    run = _post(live, "/calculate/run").json()
-    assert run["method_split"]["co2e_by_method"]["supplier_specific"] == pytest.approx(380.0)
+    assert again["mapping"] == {"auto": 1, "needs_review": 0, "unmapped": 2}, again
+    run = _post(live, "/calculate/run").json()          # 100 kg x 1.5, nothing supplier's
+    assert run["method_split"]["co2e_by_method"] == {"average_data": pytest.approx(150.0)}
 
 
 @pytest.mark.parametrize("binder", ["auto", "pact_bound"])
@@ -418,6 +456,8 @@ def test_a_person_meets_a_released_automatic_binding_as_a_released_one(live, bin
     detail = r.json()["detail"]
     assert "no suggestion to approve" in detail and "withdrawn" in detail, detail
     assert ("next upload's mapping pass" in detail) is (binder == "auto"), detail
+    # ...and promises only what the pass does: a reference factor, never a footprint's.
+    assert ("bound only by request" in detail) is (binder == "auto"), detail
     industry = _add_factor(live, "polymer", "GB", "kg", 1.5)
     r = _post(live, f"/mappings/{aid}/override", factor_id=industry)
     assert r.status_code == 200, r.text
