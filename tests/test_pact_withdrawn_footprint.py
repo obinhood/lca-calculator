@@ -261,7 +261,7 @@ def test_the_demo_seed_never_computes_over_a_supplier_figure(env):
     r = env["client"].post("/demo/seed", headers=env["hdr"])
     assert r.status_code == 409, r.text
     held = r.json()["error"]["context"]["own_data"]
-    assert held["activities"] >= 1 and held["emission_factors (its own)"] >= 1, held
+    assert held["activities"] >= 1 and held.get("emission_factors (its own)", 0) >= 1, held
     assert _activity_row(env, aid)["factor_id"] == fp["fid"]
     assert env["client"].get("/runs", headers=env["hdr"]).json()["runs"] == []
 
