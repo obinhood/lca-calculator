@@ -14,8 +14,8 @@ EACH WRITE NAMES WHAT IT READ: ``UPDATE ... WHERE id = ? AND`` every column the 
 replaces or was computed from ``IS`` what the pass read. The status alone is not enough: a
 needs_review row keeps its status when it is re-proposed, and so does a line the release
 put back in the queue. A row that changed meanwhile is skipped, neither written, journalled
-nor counted: it was another writer's decision, and that writer journalled it. Only a write
-that took is journalled, as in `pact_withdrawal.release_withdrawn_bindings`.
+nor counted: it was another writer's decision. Only a write that took is journalled, as
+in `pact_withdrawal.release_withdrawn_bindings`.
 
 AND ONLY WHILE ITS FACTOR IS USABLE. The proposal read the factor as usable; a supplier's
 correction committing before the write left an automatic binding on the withdrawn figure,
@@ -48,6 +48,9 @@ READ_COLUMNS = MAPPING_COLUMNS + INPUT_COLUMNS
 _RESTS_ON = {"auto_mapped": "factor_id", "suggested": "suggested_factor_id"}
 
 _CHUNK = 500
+
+# How many skipped rows the upload's note names.
+_NAMED = 20
 
 
 def read_state(activity: ActivityRecord) -> dict:
@@ -161,11 +164,12 @@ def map_pending(db: Session, organisation_id: int, gwp_set: str = "AR6") -> dict
     are unmapped or awaiting review, and were not released for a person to rebind
     (`pact_withdrawal.reproposable`): exact matches bind, coarser ones are suggested.
 
-    Returns ``{"mapping": {status: count}, "skipped": count}``. `mapping` counts the rows
-    this pass decided, by the status it left them in: each it wrote, and each it found
-    already as the policy leaves it and, read again after its writes, still so. `skipped`
-    counts the rest: rows that changed after the pass read them, or whose proposed factor
-    was withdrawn meanwhile. Uncommitted: the caller commits, or rolls back.
+    Returns ``{"mapping": {status: count}, "skipped": [activity id, ...]}``. `mapping`
+    counts the rows this pass decided, by the status it left them in: each it wrote, and
+    each it found already as the policy leaves it and, read again after its writes, still
+    so. `skipped` names the rest, in id order: rows that changed after the pass read them,
+    or whose proposed factor was withdrawn meanwhile. Uncommitted: the caller commits, or
+    rolls back.
     """
     from . import resolver
     from .pact_withdrawal import reproposable
@@ -183,15 +187,28 @@ def map_pending(db: Session, organisation_id: int, gwp_set: str = "AR6") -> dict
     for status in left.values():
         if status is not None:
             counts[status] += 1
-    return {"mapping": counts, "skipped": sum(s is None for s in left.values())}
+    return {"mapping": counts, "skipped": sorted(a for a, s in left.items() if s is None)}
 
 
-def skipped_note(n: int) -> str:
-    """What an upload says of the rows its pass left alone (`map_pending`'s `skipped`)."""
-    one = n == 1
-    return (f"{n} {'row was' if one else 'rows were'} not mapped by this upload's mapping "
-            f"pass: each changed after the pass read it (another upload's pass, or a "
-            f"person, got there first), or its supplier withdrew the factor proposed for "
-            f"it meanwhile. {'It is' if one else 'They are'} not counted in `mapping`. "
-            f"Whoever changed a row journalled it (GET /mappings/audit), and a row still "
-            f"unmapped or awaiting review is proposed again by the next upload's pass.")
+def skipped_note(ids: list) -> str:
+    """What an upload says of the rows its pass left alone (`map_pending`'s `skipped`).
+
+    Only what holds for every one of them. It said the next upload's pass proposes for
+    each again, which a line released for a person to rebind never is, and that whoever
+    changed a row journalled it, which an erasure does not."""
+    n = len(ids)
+    named = ", ".join(str(i) for i in ids[:_NAMED]) + (
+        f", and {n - _NAMED} more" if n > _NAMED else "")
+    if n == 1:
+        return (f"1 row was left as it is by this upload's mapping pass and is not counted "
+                f"in `mapping`: activity {named}. After the pass read it, another writer "
+                f"changed or erased it (another mapping pass, a person's decision, "
+                f"a supplier correction's release, or an erasure), or its supplier "
+                f"withdrew the factor the pass proposed for it. GET /mappings/audit?"
+                f"activity_id={ids[0]} shows its mapping journal while it exists.")
+    return (f"{n} rows were left as they are by this upload's mapping pass and are not "
+            f"counted in `mapping`: activities {named}. After the pass read them, another "
+            f"writer changed or erased each (another mapping pass, a person's decision, "
+            f"a supplier correction's release, or an erasure), or its supplier "
+            f"withdrew the factor the pass proposed for it. GET /mappings/audit?"
+            f"activity_id=<id> shows the mapping journal of each that still exists.")
