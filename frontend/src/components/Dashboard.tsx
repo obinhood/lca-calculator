@@ -29,6 +29,11 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const [busy, setBusy] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Why the latest run is on screen when another was picked: the pick was refused (404).
+  // Not kept in `error`, which nothing clears on a later load: this describes what is
+  // shown, so picking a run ends it, and it is never shown beside a picked run.
+  const [fallback, setFallback] = useState<string | null>(null);
+  useEffect(() => { if (runId !== undefined) setFallback(null); }, [runId]);
   const [periods, setPeriods] = useState<ReportingPeriod[]>([]);
   // "" = nothing chosen yet, which DISABLES the run button. Deliberately not
   // pre-selected: silently choosing for the preparer is how the unscoped run became
@@ -59,7 +64,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
         // a 404 now, where it used to be an empty summary shown as "No emissions inventory
         // yet". Drop the pick and show the latest run, saying so.
         if (e?.status === 404 && runId !== undefined) {
-          setError(`${e.message} — showing the latest run instead.`);
+          setFallback(`${e.message} — showing the latest run instead.`);
           onSelectRun(undefined);
           return;
         }
@@ -180,6 +185,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             period's.
           </p>
         )}
+        {fallback && runId === undefined && <p className="warn">⚠ {fallback}</p>}
         {error && <p className="bad">{error}</p>}
       </div>
 
