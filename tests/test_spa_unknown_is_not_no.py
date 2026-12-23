@@ -21,6 +21,8 @@ read as it took the next write to ask again, those resets read as facts:
   out, and Audit trail after it had answered.
 * The sector card's "unlisted" and "no jurisdiction" saved nothing: api.ts dropped the ""
   the card sends for them.
+* The sector card's Check again threw away the lists read from the same server, and a
+  failed read of the vocabulary hid the jurisdiction and listing controls unsaid.
 
 Each fact is now null until its own read answers, every page gives unknown wording of its
 own, a failed read is asked again when a page opens, and a run's period is named from what
@@ -451,11 +453,37 @@ def test_the_stored_industry_is_called_missing_from_the_list_only_once_one_was_r
               "from the server\" : \"the industry list has not been read\"}) </option>")
     assert card.count(option) == 1, card
     assert card.count("not in the industry list") == 1
-    effect = [flat(e) for e in calls(source("components/SectorCard.tsx"), "useEffect")
-              if "api.sectors(" in e]
-    assert len(effect) == 1, effect
-    reset = effect[0].find("setCat(null); setVocab(null);")
-    assert -1 < reset < effect[0].find("api.sectors("), effect[0]
+    effects = [flat(e) for e in calls(source("components/SectorCard.tsx"), "useEffect")]
+    reset = "(() => { setCat(null); setVocab(null); }, [settings.baseUrl, settings.apiKey])"
+    read = [e for e in effects if "api.sectors(" in e]
+    assert reset in effects and len(read) == 1, effects
+    assert effects.index(reset) < effects.index(read[0]), effects
+
+
+def test_the_sector_card_keeps_the_lists_it_read_when_it_asks_again():
+    """Check again threw away the industry, jurisdiction and market lists already read
+    from the same server: with their re-read failing, the stored industry was said to come
+    from a list "not read", and the jurisdiction and listing controls went without a word,
+    as the vocabulary read's failure was swallowed (reproduced). The lists go with the
+    server they were read from, so only a new base URL or key drops them, and a failed read
+    of the vocabulary says so where its controls would be."""
+    src = source("components/SectorCard.tsx")
+    effects = [flat(e) for e in calls(src, "useEffect")]
+    reset = [e for e in effects if "setCat(null)" in e or "setVocab(null)" in e]
+    assert reset == ["(() => { setCat(null); setVocab(null); }, "
+                     "[settings.baseUrl, settings.apiKey])"], reset
+    read = [e for e in effects if "api.sectors(" in e]
+    assert len(read) == 1 and effects.index(reset[0]) < effects.index(read[0]), effects
+    vocab = read[0].find("api.applicabilityVocab(")
+    assert -1 < read[0].find("setVocabError(null);") < vocab, read[0]
+    assert calls(read[0][vocab:], ".catch")[0] == (
+        "((e) => { if (live) setVocabError(String(e.message || e)); })"), read[0]
+    card = flat(src)
+    said = ("{!vocab && vocabError && ( <div className=\"notice warn\" style={{ marginTop: 14 "
+            "}}> Could not read the lists of jurisdictions and listing markets, so where you "
+            "operate and whether you are listed cannot be shown or changed here: {vocabError} "
+            "</div> )}")
+    assert -1 < card.find("<fieldset") < card.find(said) < card.find("</fieldset>"), card
 
 
 def test_the_sector_card_records_unlisted_and_no_jurisdiction(env):

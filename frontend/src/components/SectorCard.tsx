@@ -41,6 +41,7 @@ export default function SectorCard({ settings, onSaved, access }:
   const [touchedMkt, setTouchedMkt] = useState(false);
   const [vocab, setVocab] = useState<{ jurisdictions: Record<string, string>;
                                        listing_markets: Record<string, string> } | null>(null);
+  const [vocabError, setVocabError] = useState<string | null>(null);
   // The form shows the STORED profile, so it is shown, and can be saved, only once that
   // profile has been read. A blank field means "unanswered"; before the read answers, or
   // after it failed, a blank form would say that of values that are stored, and a save
@@ -53,19 +54,22 @@ export default function SectorCard({ settings, onSaved, access }:
   // business: it must not say "Saved" under the one now shown.
   const saveAsk = useRef(0);
 
+  // The lists go with the server they were read from: kept, a list read from the URL left
+  // behind stood in for this URL's, even after this URL's read of it failed. Asked again
+  // on the same server (Check again), they stay until the new read answers.
+  useEffect(() => { setCat(null); setVocab(null); }, [settings.baseUrl, settings.apiKey]);
+
   useEffect(() => {
     // This card sits on the page where the base URL is edited, so an answer from a URL
     // (or a key) already left behind must not fill the form for the current one.
     let live = true;
     saveAsk.current += 1;
     setSaved(null); setErr(null); setBusy(false);
-    setProfileRead(false); setProfileError(null);
-    // The lists too: kept, a list read from the URL left behind stood in for this URL's,
-    // even after this URL's read of it failed.
-    setCat(null); setVocab(null);
+    setProfileRead(false); setProfileError(null); setVocabError(null);
     api.sectors(settings).then((c) => { if (live) setCat(c); })
       .catch((e) => { if (live) setErr(String(e.message || e)); });
-    api.applicabilityVocab(settings).then((v) => { if (live) setVocab(v); }).catch(() => {});
+    api.applicabilityVocab(settings).then((v) => { if (live) setVocab(v); })
+      .catch((e) => { if (live) setVocabError(String(e.message || e)); });
     // Load what is ALREADY saved. Rendering an empty form over a stored profile tells
     // the user nothing is set when something is — and they would then have to retype
     // values they already gave us, or leave fields blank and lose them. Every field is set
@@ -260,6 +264,12 @@ export default function SectorCard({ settings, onSaved, access }:
             </div>
           </div>
         </>
+      )}
+      {!vocab && vocabError && (
+        <div className="notice warn" style={{ marginTop: 14 }}>
+          Could not read the lists of jurisdictions and listing markets, so where you
+          operate and whether you are listed cannot be shown or changed here: {vocabError}
+        </div>
       )}
       </fieldset>
       )}
