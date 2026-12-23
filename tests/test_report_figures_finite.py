@@ -8,7 +8,8 @@
   500 and the export printed 'embedded_total_t,inf'. The line is now unresolvable with
   the reason, as a line with no factor already was, and the declaration is not ready.
 - 3.5953862697246315e307 outstanding makes the PCAF data-quality weighting overflow:
-  /reports/pcaf answered 500. The figure is now null and the report says why.
+  /reports/pcaf answered 500. The score is now the weighted mean it is; a financed figure
+  that is itself not finite is null, and the report says why.
 """
 import pytest
 
@@ -111,17 +112,39 @@ def test_a_cbam_line_whose_embedded_emissions_overflow_is_unresolvable_with_the_
     assert out.status_code == 200 and _inf_tokens(out.text) == []
 
 
-def test_a_pcaf_figure_that_overflows_is_null_and_the_report_says_why(fenv):
-    r = fenv.c.post("/finance/positions", headers=fenv.hdr, params={
+def _position(e, outstanding, denominator):
+    r = e.c.post("/finance/positions", headers=e.hdr, params={
         "investee_name": "Huge", "asset_class": "listed_equity", "currency": "EUR",
-        "outstanding_amount": 3.5953862697246315e307, "attribution_denominator": 100,
-        "investee_scope1_tco2e": 100})
+        "outstanding_amount": outstanding, "attribution_denominator": denominator,
+        "investee_scope1_tco2e": 100})                 # data_quality_score defaults to 5
     assert r.status_code == 200, r.text
+
+
+def test_a_pcaf_score_whose_weighting_overflows_is_still_the_weighted_mean(fenv):
+    """3.5953862697246315e307 outstanding over 100, at 100 t, finances a finite
+    3.595386269724632e307 t (the division rounds up); weighting it by its score of 5
+    overflowed (past 1.797e308) and /reports/pcaf answered 500. One position's weighted
+    mean is its own score."""
+    _position(fenv, 3.5953862697246315e307, 100)
+    financed = 3.5953862697246315e307 / 100 * 100
+    assert financed == 3.595386269724632e307 and financed * 5 == float("inf")
+    r = fenv.c.get("/reports/pcaf", headers=fenv.hdr)
+    assert r.status_code == 200, r.text[:300]
+    rep = r.json()
+    assert rep["weighted_data_quality_score"] == 5.0 and "non_finite_figures" not in rep
+    assert rep["financed_emissions_tco2e"]["total"] == financed
+
+
+def test_a_pcaf_figure_that_overflows_is_null_and_the_report_says_why(fenv):
+    """1e308 outstanding over 1, at 100 t, finances 1e310 t: not a finite number. The
+    report answers 200 with it null and the reason a blocker; no export prints inf."""
+    _position(fenv, 1e308, 1)
     rep = fenv.c.get("/reports/pcaf", headers=fenv.hdr)
     assert rep.status_code == 200, rep.text[:300]
     assert _inf_tokens(rep.text) == []
     lost = body(rep)["non_finite_figures"]
-    assert lost["count"] >= 1 and lost["reason"] in body(rep)["blockers"]
+    assert "financed_emissions_tco2e.total" in lost["paths"]
+    assert lost["reason"] in body(rep)["blockers"]
     out = fenv.c.get("/export/pcaf", headers=fenv.hdr, params={"format": "csv"})
     assert out.status_code == 200
     assert "non_finite_figures" in out.text and _inf_tokens(out.text) == []
