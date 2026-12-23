@@ -36,6 +36,11 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
   const [busy, setBusy] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Why the latest run is on screen when another was picked: the pick was refused (404).
+  // Not kept in `error`, which nothing clears on a later load: this describes what is
+  // shown, so picking a run ends it, and it is never shown beside a picked run.
+  const [fallback, setFallback] = useState<string | null>(null);
+  useEffect(() => { if (runId !== undefined) setFallback(null); }, [runId]);
   const [periods, setPeriods] = useState<ReportingPeriod[]>([]);
   // Whether `periods` was READ: until then an empty list says nothing about the workspace.
   const [periodsRead, setPeriodsRead] = useState(false);
@@ -62,7 +67,18 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
     api.runs(settings).then((r) => { if (live) setRuns(r.runs); })
       .catch((e) => { if (live) setError(e.message); });
     api.summary(settings, runId).then((s) => { if (live) setSummary(s); })
-      .catch((e) => { if (live) setError(e.message); });
+      .catch((e) => {
+        if (!live) return;
+        // The picked run is not this organisation's (a run chosen under another key, say):
+        // a 404 now, where it used to be an empty summary shown as "No emissions inventory
+        // yet". Drop the pick and show the latest run, saying so.
+        if (e?.status === 404 && runId !== undefined) {
+          setFallback(`${e.message} — showing the latest run instead.`);
+          onSelectRun(undefined);
+          return;
+        }
+        setError(e.message);
+      });
     api.reportingPeriods(settings)
       .then((r) => { if (live) { setPeriods(r.items); setPeriodsRead(true); } })
       .catch((e) => { if (live) setError(e.message); });
@@ -196,6 +212,7 @@ export default function Dashboard({ settings, runId, onSelectRun, version, onCha
             period's.
           </p>
         )}
+        {fallback && runId === undefined && <p className="warn">⚠ {fallback}</p>}
         {error && <p className="bad">{error}</p>}
       </div>
 

@@ -36,6 +36,17 @@ jobs:
           # it is cleanliness, not correctness, and some of those imports exist for
           # their registration side effect. Clean the backlog, then add F401 here.
           ruff check --select E9,F63,F7,F82 --statistics app/ scripts/ tests/
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install the SPA's toolchain for the suite
+        # tests/test_spa_report_requests.py runs the Reports page's own request code
+        # under node, compiled by the project's TypeScript. Under CI it FAILS rather
+        # than skips without this step: a pin that skips where it runs is no pin.
+        working-directory: frontend
+        run: npm ci
       - name: Run test suite
         run: python -m pytest -q
       - name: Migration chain sanity (fresh DB via alembic + seed)

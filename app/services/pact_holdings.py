@@ -56,8 +56,9 @@ Deprecated.
     again, and does. A row that is pending, in flight or delivered counts as told. A DEAD
     LETTER told nobody, and the next pass that wants that pair judges it by why it died
     (`_queue`): `dead` (transient failures) is revived; `undeliverable` (configuration)
-    only once the partner's endpoint has been configured since; `failed` (the partner
-    refused the event) never — an admin's requeue is the way to send it again.
+    only once the partner's endpoint is no longer the configuration its attempt used;
+    `failed` (the partner refused the event) never — an admin's requeue is the way to
+    send it again.
 
 WHY TWO LOOKS, EACH AFTER A COMMIT
 ----------------------------------
@@ -235,12 +236,22 @@ def _live_holdings(db: Session, organisation_id: int, pf_ids) -> Dict[int, set]:
     return out
 
 
-def _revivable(status: str, closed_at: Optional[str],
-               configured_at: Optional[str]) -> bool:
-    """Whether a dead letter wanted again is worth sending again. See `_queue`."""
+def _revivable(status: str, closed_at: Optional[str], used: Optional[int],
+               endpoint: Optional[tuple]) -> bool:
+    """Whether a dead letter wanted again is worth sending again. See `_queue`.
+
+    `used` is the endpoint version the attempt that closed the row read (0: none was
+    configured; None: not recorded, as before versions existed). `endpoint` is the
+    partner's endpoint now, as (config_version, updated_at), or None if there is none.
+    """
     if status == "dead":                    # transient: the partner may answer now
         return True
     if status == "undeliverable":           # configuration: only if it has changed since
+        if endpoint is None:                # nothing to send with: it would fail again
+            return False
+        version, configured_at = endpoint
+        if used is not None:
+            return version != used
         return bool(closed_at and configured_at and configured_at > closed_at)
     return False                            # failed: the partner refused this very event
 
@@ -257,36 +268,42 @@ def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
 
       dead           retries exhausted, or abandoned 72 hours after acceptance: every
                      failure was transient, so it is REVIVED.
-      undeliverable  blocked on configuration (no endpoint, rejected credentials, a
-                     redirect, a token endpoint that issued no usable token). Sent
-                     again unchanged it fails again, so it is revived
-                     only if the partner's recipient endpoint was configured
-                     (`PactRecipientEndpoint.updated_at`, written by every PUT) AFTER the
-                     row closed. A fix this database cannot see — the encryption key set
-                     in the worker's environment, the partner re-authorising our
-                     credentials on its side — is an admin's requeue.
-      failed         the partner refused THIS event (a 4xx), or its credentials were
-                     revoked. The same bytes would be refused again, so it
-                     is NOT revived; it stays in the dead-letter queue with its evidence
-                     until an admin requeues it. A newer head is a different notice, with
-                     a row of its own.
+      undeliverable  blocked on configuration (no endpoint, rejected credentials, a token
+                     endpoint that refuses the token request or issued no usable token, a
+                     redirect). Sent again unchanged it fails again, so it is revived only
+                     once the partner's recipient endpoint is no longer the configuration
+                     the attempt that closed it read: the row's `endpoint_version` differs
+                     from the endpoint's `config_version`, which every PUT bumps — a fix
+                     landing while that attempt was in flight, or in the second it closed,
+                     counts. A row whose attempt recorded no version (written before the
+                     column) is judged as it always was: configured (`updated_at`) AFTER
+                     the row closed. A fix this database cannot see — the encryption key
+                     set in the worker's environment, the partner re-authorising our
+                     credentials on its side — is a re-save of the endpoint, or an
+                     admin's requeue.
+      failed         the partner refused THIS event (a 4xx from its events endpoint), or
+                     its credentials were revoked. The same bytes would be refused again,
+                     so it is NOT revived; it stays in the dead-letter queue with its
+                     evidence until an admin requeues it. A newer head is a different
+                     notice, with a row of its own.
 
     REVIVED is `pact_outbound.rearm_values`, exactly as an admin's requeue: back to
     pending, due now, a fresh retry budget and abandonment window. The row's last error is
     kept until its next attempt replaces it, and every attempt is in
-    `pact_delivery_attempts`. Compare-and-set on the status and `closed_at` it was judged
-    by, so two readers revive it once, and a row the worker or an admin's requeue moved
-    meanwhile — even one that died again since — is left alone.
+    `pact_delivery_attempts`. Compare-and-set on the status, `closed_at` and
+    `endpoint_version` it was judged by, so two readers revive it once, and a row the
+    worker or an admin's requeue moved meanwhile — even one that died again since, on the
+    configuration that is current now — is left alone.
     """
     from .pact_host import build_published_event
     pairs = {(c, h) for c, hs in wants.items() for h in hs}
     if not pairs:
         return 0
     told, dead = set(), []
-    for rid, c, h, status, closed in db.query(
+    for rid, c, h, status, closed, used in db.query(
             PactOutboundEvent.id, PactOutboundEvent.pact_client_id,
             PactOutboundEvent.published_pf_id, PactOutboundEvent.status,
-            PactOutboundEvent.closed_at).filter(
+            PactOutboundEvent.closed_at, PactOutboundEvent.endpoint_version).filter(
             PactOutboundEvent.pact_client_id.in_({c for c, _ in pairs}),
             PactOutboundEvent.published_pf_id.in_({h for _, h in pairs})).order_by(
             PactOutboundEvent.id).all():
@@ -294,20 +311,23 @@ def _queue(db: Session, organisation_id: int, wants: Dict[int, List[str]],
             continue
         told.add((c, h))
         if status in _outbound.DEAD_LETTER_STATUSES:
-            dead.append((rid, c, h, status, closed))
-    blocked = {c for _, c, _, status, _ in dead if status == "undeliverable"}
-    configured = dict(db.query(PactRecipientEndpoint.pact_client_id,
-                               PactRecipientEndpoint.updated_at).filter(
-        PactRecipientEndpoint.pact_client_id.in_(blocked))) if blocked else {}
+            dead.append((rid, c, h, status, closed, used))
+    blocked = {c for _, c, _, status, _, _ in dead if status == "undeliverable"}
+    configured = {c: (version, at) for c, version, at in db.query(
+        PactRecipientEndpoint.pact_client_id, PactRecipientEndpoint.config_version,
+        PactRecipientEndpoint.updated_at).filter(
+        PactRecipientEndpoint.pact_client_id.in_(blocked))} if blocked else {}
     now = _outbound.utcnow()
     now_iso, until = _outbound.iso(now), _outbound.abandon_after(now)
     revived = 0
-    for rid, c, h, status, closed in dead:
-        if not _revivable(status, closed, configured.get(c)):
+    for rid, c, h, status, closed, used in dead:
+        if not _revivable(status, closed, used, configured.get(c)):
             continue
         n = db.query(PactOutboundEvent).filter(
             PactOutboundEvent.id == rid, PactOutboundEvent.status == status,
-            PactOutboundEvent.closed_at == closed).update(
+            PactOutboundEvent.closed_at == closed,
+            PactOutboundEvent.endpoint_version.is_(None) if used is None
+            else PactOutboundEvent.endpoint_version == used).update(
             _outbound.rearm_values(now), synchronize_session=False)
         if n:
             revived += 1

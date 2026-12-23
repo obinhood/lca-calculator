@@ -197,7 +197,7 @@ def test_the_unknown_key_wording_matches_what_the_api_answers(client):
     assert (old.status_code, old.json().get("detail")) == (401, m.group(1))
     # A revoked TOKEN is told apart, so it is shown as the server words it.
     new_key = rotated.json()["api_key"]
-    tok = client.post("/tokens", params={"label": "t", "scopes": "read"},
+    tok = client.post("/tokens", params={"scopes": "read"}, json={"label": "t"},
                       headers={"X-API-Key": new_key})
     assert tok.status_code == 200, tok.text
     client.post(f"/tokens/{tok.json()['id']}/revoke", headers={"X-API-Key": new_key})
@@ -217,7 +217,8 @@ def test_the_revoked_organisation_wording_matches_what_the_api_answers(client):
     org = {"X-API-Key": key}
 
     def token(scopes):
-        t = client.post("/tokens", params={"label": scopes, "scopes": scopes}, headers=org)
+        t = client.post("/tokens", params={"scopes": scopes}, json={"label": scopes},
+                        headers=org)
         assert t.status_code == 200, t.text
         return {"X-API-Key": t.json()["api_key"]}
 
@@ -231,10 +232,11 @@ def test_the_revoked_organisation_wording_matches_what_the_api_answers(client):
     # Its administrator can neither issue a credential that works nor lift the revocation:
     # the admin token cannot mint one, and the organisation key, refused like an unknown
     # one, cannot rotate itself back.
-    minted = client.post("/tokens", params={"label": "again", "scopes": "read"}, headers=admin)
+    minted = client.post("/tokens", params={"scopes": "read"}, json={"label": "again"},
+                         headers=admin)
     assert (minted.status_code, minted.json().get("detail")) == (401, m.group(1))
     for path in ("/organisations/rotate_key", "/tokens"):
-        r = client.post(path, params={"label": "x", "scopes": "read"}, headers=org)
+        r = client.post(path, params={"scopes": "read"}, json={"label": "x"}, headers=org)
         assert (r.status_code, r.json().get("detail")) == (401, unknown), path
 
 

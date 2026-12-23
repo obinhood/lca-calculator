@@ -145,10 +145,11 @@ def test_each_branch_describes_credentials_that_do_what_it_says(client):
                             headers=org)
             assert u.status_code == 200, u.text
             uid = u.json()["id"]
-        params = {"label": f"{role}-{scopes}", "scopes": scopes}
+        params = {"scopes": scopes}
         if uid:
             params["user_id"] = uid
-        t = client.post("/tokens", params=params, headers=org)
+        t = client.post("/tokens", params=params, json={"label": f"{role}-{scopes}"},
+                        headers=org)
         assert t.status_code == 200, t.text
         return {"X-API-Key": t.json()["api_key"]}
 

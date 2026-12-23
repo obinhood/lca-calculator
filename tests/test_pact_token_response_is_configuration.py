@@ -11,7 +11,7 @@ answer refuses the event. Once the admin corrected `token_url`, every notice the
 had touched stayed dead until each was found and requeued by hand.
 
 Now it is CONFIGURATION: `undeliverable`, `token_response_invalid`, revived like any
-`undeliverable` row once the endpoint has been configured since it closed. What the admin
+`undeliverable` row once the endpoint has been re-saved since its attempt. What the admin
 needs is recorded — the status, the media type, the length and what was missing — and the
 body, which could carry anything, never is; nor is a token. A body that FAILED to arrive
 (`token_response_incomplete`) is still retried. Here the worker really runs, against a
@@ -331,8 +331,12 @@ def test_an_expires_in_past_any_datetime_never_stops_the_run(env, expires_in, he
 
 
 @pytest.mark.parametrize("code,status", [(400, "undeliverable"), (401, "undeliverable"),
-                                         (503, "pending"), (404, "failed")])
-def test_a_non_2xx_token_answer_is_classified_as_before(env, code, status):
+                                         (503, "pending"), (408, "pending"),
+                                         (429, "pending"), (404, "undeliverable")])
+def test_a_non_2xx_token_answer_is_classified(env, code, status):
+    """A 4xx from the token endpoint is configuration, like an unusable 2xx: no event was
+    sent, and the token is per recipient. It was `failed` — "the partner refused this
+    event" — for any code but 400 and 401 (pact-2; test_pact_token_endpoint_refusal)."""
     _queued(env)
     _deliver(env, Partner(token_status=code))
     assert _rows(env)[0].status == status

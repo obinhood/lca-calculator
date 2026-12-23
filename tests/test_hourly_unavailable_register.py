@@ -21,13 +21,14 @@ import json
 import pytest
 
 from app.models import HourlyLoad, ReportingPeriod
-from tests.meter_register_util import api, register, report
+from tests.meter_register_util import api, register, report, retire
 from tests.test_hourly_unavailable_controls import AMBIGUOUS_REASON
 
 NO_LOAD = ("no hourly load data for this period; an hourly Scope 2 figure cannot be "
            "derived from annual consumption.")
 VERIFIED, INCOMPLETE, NOT_VERIFIED = (
     "verified_against_register", "register_incomplete", "not_verified")
+NO_METER = "no_registered_meter_in_period"
 H = [f"2027-01-01T{h:02d}:00:00" for h in range(24)]
 
 
@@ -100,6 +101,41 @@ def test_a_withdrawn_meter_is_not_expected_in_a_period_with_no_load(env):
     assert "'B'" not in body["reason"]
     reg = _coverage(body).get("meter_register") or {}
     assert (reg.get("registered_meters"), reg.get("expected_in_period")) == (2, 1)
+
+
+@pytest.mark.parametrize("how", ["starts_after_the_period", "retired_before_the_period"])
+def test_a_register_with_no_meter_active_in_the_period_is_not_read_as_verified(env, how):
+    """The register holds meter A, but A starts after D1 or was retired before it, and D1
+    has no load: nothing was expected and nothing sent load, so nothing was checked. On
+    main both read verified_against_register, "every registered meter active in the period
+    is counted", over zero meters. Nor is it not_verified, which says there is no register
+    at all: the register is there and holds no meter for the period ([] is not NULL)."""
+    if how == "starts_after_the_period":
+        a = register(env, "A", active_from="2027-01-02")
+    else:
+        a = register(env, "A")
+        retire(env, a["id"], "2026-12-31")
+    body = report(env, env["d1"])
+    reg = _coverage(body)["meter_register"]
+    assert body["available"] is False and body["reason"] == NO_LOAD
+    assert (reg["registered_meters"], reg["expected_in_period"],
+            reg["with_load_not_in_register_count"],
+            reg["unreadable_load_not_in_register_count"]) == (1, 0, 0, 0)
+    for where in (body, _coverage(body)):
+        assert where.get("meter_set") not in (VERIFIED, NOT_VERIFIED, None)
+        assert where["meter_set"] == reg["status"] == NO_METER
+        assert where["meter_set_note"].startswith(
+            "not verified: the meter register has no meter active in this period")
+    assert reg["note"].startswith("No registered meter was active during any part of this "
+                                  "period, and no meter has load in it")
+    # The control varies the cause, not a label: once A is withdrawn there is no
+    # register at all, and the same period reads not_verified.
+    r = env["client"].post(f"/hourly/meters/{a['id']}/withdraw", headers=env["hdr"],
+                           json={"reason": "never this organisation's meter"})
+    assert r.status_code == 200, r.text
+    body = report(env, env["d1"])
+    assert body["meter_set"] == _coverage(body)["meter_set"] == NOT_VERIFIED
+    assert _coverage(body)["meter_register"]["registered_meters"] == 0
 
 
 def test_with_no_register_the_no_load_report_says_not_verified_and_its_reason_is_unchanged(env):

@@ -17,7 +17,9 @@ from typing import Any, Callable, Dict, Optional
 from sqlalchemy.orm import Session
 
 # ---------------------------------------------------------------------------------------
-# Param coercion — query params arrive as strings.
+# Param coercion — params arrive as strings: from the query string, except a report's
+# narrative inputs (`services.report_narrative`), which only the POST form's JSON body may
+# carry. The routes refuse them in a URL before a builder sees the params.
 
 def _int(v):    return int(v) if v not in (None, "") else None
 def _float(v):  return float(v) if v not in (None, "") else None
