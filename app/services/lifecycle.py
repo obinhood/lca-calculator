@@ -672,7 +672,8 @@ def retention_apply(db: Session, organisation_id: int, retention_days: int,
 TENANT_DIRECT = (
     "activities", "activity_findings", "api_tokens", "assurance_engagements",
     "carbon_credits", "cbam_goods", "calculation_runs", "deliverability_links",
-    "emissions_targets", "financed_positions", "granular_certificates", "hourly_loads",
+    "emissions_targets", "financed_positions", "granular_certificates",
+    "granular_certificate_withdrawals", "hourly_loads",
     "hourly_meters", "hourly_meter_revisions",
     "lca_assessments", "mapping_audit_events", "market_instruments", "nature_sites",
     "nature_targets", "pact_clients", "pact_footprint_holdings", "pact_outbound_events",
@@ -994,6 +995,9 @@ EXPORT_TABLES = (
     "scope3_category_declarations", "assurance_engagements", "assurance_findings",
     "emissions_targets", "carbon_credits", "removal_records", "market_instruments",
     "granular_certificates", "hourly_loads", "deliverability_links",
+    # The certificates withdrawn as registered in error: what each was, who withdrew it and
+    # why. Their rows are gone, so this is the only record of them.
+    "granular_certificate_withdrawals",
     # The meters the tenant declared it has: what its hourly coverage is judged against.
     "hourly_meters",
     # Every change to those registrations, with who made it: the register is read live, so
