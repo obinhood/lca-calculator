@@ -69,10 +69,11 @@ def nothing_to_approve(activity: ActivityRecord) -> str:
                  "materialised." if activity.mapping_basis == WITHDRAWN_AUTO_BASIS else "")
         return (f"activity {aid} is awaiting review with no suggestion to approve: its "
                 f"binding was released because the PACT footprint it rested on was "
-                f"withdrawn by its supplier (GET /mappings/audit?activity_id={aid} names the "
-                f"footprint and what replaced it). Bind it to the current footprint's factor "
-                f"(POST /pact/factors/{{factor_id}}/bind) or choose a factor "
-                f"(POST /mappings/{aid}/override).{again}")
+                f"withdrawn by its supplier, or is not valid for the activity's date "
+                f"(GET /mappings/audit?activity_id={aid} names the footprint, and what "
+                f"replaced it or when it ceased to be valid). Bind it to the current "
+                f"footprint's factor (POST /pact/factors/{{factor_id}}/bind) or choose a "
+                f"factor (POST /mappings/{aid}/override).{again}")
     return (f"activity {aid} is awaiting review with no suggestion to approve: choose a "
             f"factor (POST /mappings/{aid}/override).")
 
@@ -121,7 +122,6 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
     releases racing journalled one release twice. A line that moved is not chased: it moved
     by a decision made after this look, and the next look sees wherever it went.
     """
-    from .mapping_audit import record as _audit
     acts = db.query(ActivityRecord).filter(
         ActivityRecord.organisation_id == organisation_id,
         ActivityRecord.factor_id.in_(_withdrawn_factors(organisation_id))
@@ -132,30 +132,42 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
         if fid not in why:
             why[fid] = withdrawn_footprint(db, db.get(EmissionFactor, fid))
         w = why[fid]
-        took, values = 0, {**_RELEASED, "mapping_basis": _released_basis(before)}
-        if w is not None:             # the two forms of the rule agree; never unbind on doubt
-            took = db.execute(
-                update(ActivityRecord)
-                .where(ActivityRecord.id == a.id, ActivityRecord.factor_id == fid,
-                       ActivityRecord.mapping_status.is_not_distinct_from(before))
-                .values(**values)
-                .execution_options(synchronize_session=False)).rowcount
-        if took != 1:
-            # Not released here, or it moved since it was read: whoever reads it next in
-            # this session (the run this release precedes) reads it as it is now.
+        if w is None:                 # the two forms of the rule agree; never unbind on doubt
             db.expire(a)
             continue
-        for column, value in values.items():
-            set_committed_value(a, column, value)
-        # The FK columns are cleared; a relationship loaded earlier in this session would
-        # still hand the run the withdrawn factor object.
-        db.expire(a, ["factor", "suggested_factor"])
-        again = (" Bound automatically, so the next mapping pass binds it again on an exact "
-                 "match." if values["mapping_basis"] == WITHDRAWN_AUTO_BASIS else "")
-        _audit(db, a, "unmapped", from_factor_id=fid, from_status=before, actor="engine",
-               note=f"binding released for review: {w['reason']}{again}", commit=False)
-        released.append({"activity_id": a.id, "factor_id": fid, "pf_id": w["pf_id"]})
+        if release_binding(db, a, fid, before, w["reason"]):
+            released.append({"activity_id": a.id, "factor_id": fid, "pf_id": w["pf_id"]})
     return released
+
+
+def release_binding(db: Session, a: ActivityRecord, fid: int, before, why: str) -> bool:
+    """Release one line, read bound to factor `fid` under status `before`, for review: the
+    one conditional write described above, journalled with `why` only if it took. The one
+    release of a line resting on a PACT figure it may not be priced by: withdrawn here, or
+    not valid for its date (`pact_expiry.release_expired_bindings`)."""
+    from .mapping_audit import record as _audit
+    values = {**_RELEASED, "mapping_basis": _released_basis(before)}
+    took = db.execute(
+        update(ActivityRecord)
+        .where(ActivityRecord.id == a.id, ActivityRecord.factor_id == fid,
+               ActivityRecord.mapping_status.is_not_distinct_from(before))
+        .values(**values)
+        .execution_options(synchronize_session=False)).rowcount
+    if took != 1:
+        # It moved since it was read: whoever reads it next in this session (the run this
+        # release precedes) reads it as it is now.
+        db.expire(a)
+        return False
+    for column, value in values.items():
+        set_committed_value(a, column, value)
+    # The FK columns are cleared; a relationship loaded earlier in this session would
+    # still hand the run the released factor object.
+    db.expire(a, ["factor", "suggested_factor"])
+    again = (" Bound automatically, so the next mapping pass binds it again on an exact "
+             "match." if values["mapping_basis"] == WITHDRAWN_AUTO_BASIS else "")
+    _audit(db, a, "unmapped", from_factor_id=fid, from_status=before, actor="engine",
+           note=f"binding released for review: {why}{again}", commit=False)
+    return True
 
 
 # --- the run's last look ---------------------------------------------------------------
@@ -226,7 +238,8 @@ def _last_look(db: Session, organisation_id: int):
 
 
 def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationRun:
-    """`calc.compute_co2e`, so that no line of the run rests on a withdrawn PACT figure.
+    """`calc.compute_co2e`, so that no line of the run rests on a withdrawn PACT figure, or
+    on one not valid for the line's date (`pact_expiry.release_expired_bindings`).
 
     Each attempt first waits for an unfinished load of the sample data (on PostgreSQL:
     demo_sample.wait_for_a_load), so that it reads what the load committed: a run that
@@ -242,9 +255,12 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
     """
     from .calc import compute_co2e
     from .demo_sample import wait_for_a_load
+    from .pact_expiry import release_expired_bindings
     for _ in range(ATTEMPTS):
         wait_for_a_load(db, organisation_id)
         release_withdrawn_bindings(db, organisation_id)
+        # And lines resting on a footprint not valid for their date (services/pact_expiry).
+        release_expired_bindings(db, organisation_id)
         try:
             with _last_look(db, organisation_id):
                 return compute_co2e(db, organisation_id, **kwargs)

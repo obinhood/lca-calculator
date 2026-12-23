@@ -141,6 +141,13 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
             f"which the temporal pedigree scores) cannot be read")
     geography = row.geography_value or "Global"
 
+    # Valid until validityPeriodEnd, or referencePeriodEnd + 3 years (sections 4.6.1, 7.3):
+    # an end that cannot be read shows the footprint valid for no date (services/pact_expiry).
+    from .pact_expiry import undetermined, validity
+    unreadable = undetermined(row)
+    if unreadable:
+        problems.append(unreadable)
+
     return {
         "can_materialise": not problems,
         "problems": problems,
@@ -158,6 +165,7 @@ def materialisation_verdict(db: Session, row: ProductFootprint) -> dict:
             "dimensionless": row.declared_unit in DIMENSIONLESS_UNITS,
         },
         "derivation": figures["derivation"],
+        "validity": None if unreadable else validity(row),
     }
 
 
@@ -243,6 +251,8 @@ def materialise(db: Session, row: ProductFootprint, *,
         },
         # How the figure was read from the document: a shown derivation that reproduces it.
         "derivation": verdict["derivation"],
+        # It prices no activity ending after this (services/pact_expiry).
+        "validity": verdict["validity"],
         "effect": {
             "method_type": "supplier_specific",
             "pedigree_reliability": 1,
@@ -298,8 +308,10 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     # them meanwhile waits for this decision, and the journal starts each from where the
     # line is (services/mapping_pass.read_to_decide).
     from .mapping_pass import read_to_decide
+    from .pact_expiry import footprint_of, outside_validity
     from .units import convert, UnitConversionError
     held = read_to_decide(db, organisation_id, activity_ids)
+    footprint = footprint_of(db, factor)
     chosen, skipped = [], []
     for aid in activity_ids:
         a = held.get(aid)
@@ -314,6 +326,13 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
             skipped.append({"activity_id": aid,
                             "reason": f"unit {a.unit!r} cannot convert to the "
                                       f"footprint's {factor.unit!r}: {exc}"})
+            continue
+        # And the footprint must be valid for it: valid until validityPeriodEnd, or three
+        # years after referencePeriodEnd (sections 4.6.1, 7.3, services/pact_expiry).
+        expired = outside_validity(footprint, a)
+        if expired is not None:
+            skipped.append({"activity_id": aid, "reason": expired["reason"],
+                            "valid_until": expired["valid_until"]})
             continue
         chosen.append(a)
     if skipped:
