@@ -24,6 +24,14 @@ An overwrite that updated `kwh` but left `source_file`, `source_format`, `source
 or `estimated_kwh` from the previous writer would describe a figure it no longer holds
 — a Green Button hour overwritten by a CSV row would keep claiming the utility had
 flagged it as estimated. So the upsert sets all of them together.
+
+ONE RULE FOR WHAT A METERING POINT MAY BE
+The meter register refuses a point longer than MAX_POINT_CHARS or holding a control
+character, and load was stored under one anyway: its period then read
+register_incomplete, and the remedy the report offered (register it) was refused. So
+`point_refusal` is the rule both apply: a row under such a point is refused here, and
+the register (hourly_meter_register.valid_point) refuses the same points, so every point
+load is stored under can be registered.
 """
 import math
 from typing import Optional
@@ -31,12 +39,25 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import HourlyLoad
+from .csv_identifiers import text_cell
 from .hourly_time import _hour_key, _parse_hour, _parse_instant, hour_start_key
 
 SOURCE_FORMAT_CSV = "csv"
+MAX_POINT_CHARS = 1024
+POINT_RULE = (f"metering_point must be at most {MAX_POINT_CHARS} characters with no "
+              f"control characters")
 
 
-def check_load_row(hour_start: str, kwh, grid_region: str) -> tuple:
+def point_refusal(metering_point) -> Optional[str]:
+    """POINT_RULE if `metering_point` breaks it, else None. Judged as the register and
+    the report read a point: stripped (hourly_inputs.meter_of)."""
+    point = text_cell(metering_point)
+    if len(point) > MAX_POINT_CHARS or any(ord(c) < 32 for c in point):
+        return POINT_RULE
+    return None
+
+
+def check_load_row(hour_start: str, kwh, grid_region: str, metering_point) -> tuple:
     """(kwh as float, canonical hour key, None) when the row may be stored, else
     (None, None, rejection).
 
@@ -54,6 +75,10 @@ def check_load_row(hour_start: str, kwh, grid_region: str) -> tuple:
         return None, None, {"reason": "kwh must be finite and >= 0"}
     if not grid_region:
         return None, None, {"reason": "missing grid_region"}
+    if point_refusal(metering_point):
+        return None, None, {"reason": (
+            f"{POINT_RULE}: the meter register refuses any other, so load stored under "
+            f"this one could never be checked against the register")}
     return value, key, None
 
 
@@ -78,7 +103,7 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
     hour by hour here: a per-hour rule refuses the colliding hours and keeps the rest,
     which interleaves two meters under one name. A CSV row names its own meter.
     """
-    value, key, rejection = check_load_row(hour_start, kwh, grid_region)
+    value, key, rejection = check_load_row(hour_start, kwh, grid_region, metering_point)
     if rejection is not None:
         return rejection, None
     if spellings is None:
@@ -151,7 +176,7 @@ def store_csv_rows(db: Session, organisation_id: int, records: list,
     """
     rejected, valid = [], []
     for row, hour_start, kwh, region, point in records:
-        _, key, rejection = check_load_row(hour_start, kwh, region)
+        _, key, rejection = check_load_row(hour_start, kwh, region, point)
         if rejection is not None:
             rejected.append({"row": row, **rejection})
         else:

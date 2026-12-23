@@ -225,11 +225,18 @@ def test_a_rejected_event_carries_a_default_error():
     assert out["type"] == EVENT_TYPES["request_rejected"]
 
 
-def test_status_is_a_scalar_in_the_query_and_an_array_in_the_event():
-    """The OpenAPI schema types them differently, so one parser cannot serve both."""
-    assert request_filters({"status": ["Active"]})["status"] == "Active"
-    assert request_filters({"status": "Active"})["status"] == "Active"
+def test_status_is_a_string_enum_in_the_event_as_in_the_query():
+    """PACT v3.0.3 section 5.8.1 types RequestCreatedEvent data.status as the same string
+    enum as the ListFootprints query, Active or Deprecated, in any case. A one-element array
+    was accepted, and still is; any non-empty array of those values matches ANY of them
+    (test_pact_request_filters.py). Absent or null is no filter."""
+    assert request_filters({"status": "Active"})["status"] == ["Active"]
+    assert request_filters({"status": "deprecated"})["status"] == ["Deprecated"]
+    assert request_filters({"status": ["Active"]})["status"] == ["Active"]
+    assert request_filters({"status": ["Deprecated", "active"]})["status"] == \
+        ["Deprecated", "Active"]
     assert request_filters({})["status"] is None
+    assert request_filters({"status": None})["status"] is None
 
 
 # --- endpoints ----------------------------------------------------------------

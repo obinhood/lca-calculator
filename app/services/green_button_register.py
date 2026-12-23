@@ -19,7 +19,9 @@ its standing relative to the hours stored there:
     period holding only such hours reads it so, and its meter set as register_incomplete;
   * not_registered.
 With a register, each point not registered on every day is named in a warning exactly as
-stored, with the two ways to register it.
+stored: one not registered with the two ways to register it, one registered for other
+dates with the call for the end its hours fall past (its first active day corrected, its
+last moved or cleared).
 
 `register_meters=true`
 Registers every stored point that is not yet registered: no entity, `active_from` as
@@ -55,8 +57,8 @@ from sqlalchemy.exc import IntegrityError
 from ..database import savepoint
 from .hourly_inputs import meter_of
 from .hourly_meter_register import (
-    NOT_REGISTERED, OTHER_DATES, RegisterRefused, _active_in, add, registered_meanwhile,
-    registered_rows, view,
+    NOT_REGISTERED, OTHER_DATES, RegisterRefused, _active_in, _parse_stored, add,
+    registered_meanwhile, registered_rows, view,
 )
 from .hourly_time import _parse_hour
 
@@ -225,11 +227,33 @@ def _other_dates_text(entries: list) -> Optional[str]:
         f"{e['registered_as']['active_from'] or 'from no recorded start'} to "
         f"{e['registered_as']['active_to'] or 'no end'}; "
         f"{e['hours_outside_active_dates']} of {e['hours_stored']} hours stored outside "
-        f"those dates)"))
+        f"those dates)" + _remedy(e)))
+    others = "" if len(entries) <= _NAMED else (
+        " For each of the others: for hours before its first active day, correct that day "
+        "(POST /hourly/meters/{id}/correct, active_from); for hours after its last active "
+        "day, move that day (POST /hourly/meters/{id}/retire) or, if it is still in "
+        "service, clear it (POST /hourly/meters/{id}/correct, active_to: null).")
     return (f"{len(entries)} metering point(s) this import stored are registered but not "
             f"active on every day stored for them: {named}. A period holding only hours "
-            f"outside a meter's active dates reads it as {OTHER_DATES}. If a last active "
-            f"day is wrong, correct it (POST /hourly/meters/{{id}}/retire).")
+            f"outside a meter's active dates reads it as {OTHER_DATES}.{others}")
+
+
+def _remedy(e: dict) -> str:
+    """The call for one point's hours outside its registration's active days. Which end
+    they fall past decides it: retiring moves the last day, never the first."""
+    m = e["registered_as"]
+    first, last = _parse_hour(e["first_hour"]), _parse_hour(e["last_hour"])
+    start, stop = _parse_stored(m["active_from"]), _parse_stored(m["active_to"])
+    calls = []
+    if first is not None and start is not None and first < start:
+        calls.append(f"for hours before {m['active_from']}, if it was in service then, "
+                     f"correct its first active day (POST /hourly/meters/{m['id']}/"
+                     f"correct, active_from)")
+    if last is not None and stop is not None and last >= stop + timedelta(days=1):
+        calls.append(f"for hours after {m['active_to']}, move its last active day (POST "
+                     f"/hourly/meters/{m['id']}/retire) or, if it is still in service, "
+                     f"clear it (POST /hourly/meters/{m['id']}/correct, active_to: null)")
+    return (": " + ", and ".join(calls)) if calls else ""
 
 
 def _no_start_text(entries: list) -> Optional[str]:

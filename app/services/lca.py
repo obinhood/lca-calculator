@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from ..models import LcaAssessment, LcaItem
 from .units import convert, UnitConversionError
 from .calc import compute_activity_co2e
+from .pact_factor import withdrawn_footprint
 
 STANDARDS = {"iso_14067", "iso_14040_44", "iso_14083", "en_15804", "en_15978"}
 
@@ -90,6 +91,13 @@ def compute_assessment(db: Session, assessment: LcaAssessment) -> dict:
         if it.factor is None:
             excluded.append({"item_id": it.id, "stage": it.stage,
                              "error": "no emission factor mapped"})
+            continue
+        # The assessment recomputes from live items, so an item added while its supplier's
+        # footprint was Active would carry the figure the supplier has since withdrawn.
+        withdrawn = withdrawn_footprint(db, it.factor)
+        if withdrawn is not None:
+            excluded.append({"item_id": it.id, "stage": it.stage,
+                             "error": withdrawn["reason"]})
             continue
         try:
             co2e = compute_activity_co2e(it.quantity, it.unit, it.factor, gwp_set=gwp) \

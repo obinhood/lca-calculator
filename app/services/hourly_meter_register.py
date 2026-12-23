@@ -29,8 +29,9 @@ Matched by (metering point, entity), exactly as coverage counts meters (hourly_i
 meter_of): load stored as "7" is not registered meter "007", and is flagged as such.
 
 CORRECTED, WITHDRAWN, AND READ AS IT STANDS NOW
-A registration is corrected or withdrawn by hourly_meter_corrections. A withdrawn meter
-was never the organisation's, or was registered in error: it is in no period's register.
+A registration is retired, corrected or withdrawn by hourly_meter_corrections, only as
+it was read. A withdrawn meter was never the organisation's, or was registered in
+error: it is in no period's register.
 Every read of the register goes through `registered_rows`, which leaves it out. Every
 change (register, retire, correct, withdraw) writes an append-only revision naming who
 made it and each changed field's value before and after. The hourly report is computed
@@ -40,9 +41,11 @@ changed.
 
 A REPORT THAT IS NOT AVAILABLE
 With no load scored in a period, the register is still checked for it: the reason names
-every registered meter it expected, and `meter_set` is labelled as it is elsewhere. A
-period with no hours (not found, no usable dates) cannot be scoped, so `meter_set` is
-null: unknown, never verified.
+every registered meter it expected, and `meter_set` is labelled as it is elsewhere. With
+no registered meter active in the period and no load, nothing was checked:
+`no_registered_meter_in_period`, never verified over zero meters, and never not_verified,
+which says there is no register. A period with no hours (not found, no usable dates)
+cannot be scoped, so `meter_set` is null: unknown, never verified.
 
 ONE LIVE REGISTRATION PER POINT
 The database refuses a second live registration of a (metering point, entity), with an
@@ -70,38 +73,22 @@ from sqlalchemy.orm import Session
 from ..models import HourlyMeter, HourlyMeterRevision, ReportingEntity
 from .csv_identifiers import DEFAULT_METER, text_cell
 from .hourly_inputs import meter_of, unplaced_meters
-from .hourly_meter_wording import _name, _outside_text, _silent_text, _unplaced_text
+from .hourly_load_store import point_refusal
+from .hourly_meter_wording import (
+    NO_METER_IN_PERIOD, NOT_VERIFIED, READ_NOTE, REGISTER_INCOMPLETE, SET_NOTE, VERIFIED,
+    _name, _outside_text, _silent_text, _unplaced_text, block_note,
+)
 
 log = logging.getLogger("app.hourly_meters")
-
-NOT_VERIFIED = "not_verified"
-REGISTER_INCOMPLETE = "register_incomplete"
-VERIFIED = "verified_against_register"
 
 # Per meter in hour_coverage.meters, only when the organisation has a register.
 EXPECTED = "expected"
 NOT_REGISTERED = "not_registered"
 OTHER_DATES = "registered_for_other_dates"
 
-MAX_POINT_CHARS = 1024
 MAX_LABEL_CHARS = 200
 _LISTED = 50
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-
-_SET_NOTE = {
-    NOT_VERIFIED: (
-        "not verified: this organisation has no meter register, so a meter with no load "
-        "rows in this period cannot be detected and its consumption would be missing "
-        "here without any sign; see hour_coverage.meter_register"),
-    REGISTER_INCOMPLETE: (
-        "not verified: meters with load in this period are not in the meter register "
-        "for it, so the register may also lack meters that sent nothing; see "
-        "hour_coverage.meter_register"),
-    VERIFIED: (
-        "checked against the meter register: every meter with load is registered, and "
-        "every registered meter active in the period is counted; see "
-        "hour_coverage.meter_register"),
-}
 
 
 class RegisterRefused(Exception):
@@ -138,16 +125,17 @@ def view(m: HourlyMeter) -> dict:
 
 def valid_point(metering_point: Optional[str]) -> str:
     """The metering point as the load rows store it: stripped, as the CSV upload strips
-    the cell. Required, bounded, no control characters."""
+    the cell. Required, and under the one rule load is stored by
+    (hourly_load_store.point_refusal), so every point load is stored under registers."""
     point = text_cell(metering_point)
     if not point:
         raise RegisterRefused(400, (
             f"metering_point is required: name the meter as its load rows store it "
             f"(the meter a CSV row with a blank metering_point cell goes to is "
             f"{DEFAULT_METER!r})"))
-    if len(point) > MAX_POINT_CHARS or any(ord(c) < 32 for c in point):
-        raise RegisterRefused(400, f"metering_point must be at most {MAX_POINT_CHARS} "
-                                   f"characters with no control characters")
+    refused = point_refusal(point)
+    if refused:
+        raise RegisterRefused(400, refused)
     return point
 
 
@@ -303,36 +291,6 @@ def add(db: Session, organisation_id: int, *, metering_point: Optional[str],
     return m
 
 
-def retire(db: Session, organisation_id: int, meter_id: int, *,
-           active_to: Optional[str], actor: str, actor_user_id: Optional[int],
-           now: str) -> dict:
-    """Set a meter's last active day. The row stays: earlier periods still expect it.
-
-    Calling it again moves the day (a correction) and returns the day it replaced. Each
-    call writes a `retired` revision with who moved it, and is logged."""
-    stop = parse_day(active_to, "active_to")
-    if stop is None:
-        raise RegisterRefused(400, "active_to is required: the last day the meter was "
-                                   "active, YYYY-MM-DD")
-    m = own_meter(db, organisation_id, meter_id)
-    refuse_if_withdrawn(m)
-    if m.active_from and stop < m.active_from:
-        raise RegisterRefused(400, f"active_to {stop} is before the meter's active_from "
-                                   f"{m.active_from}")
-    previous, previous_at = m.active_to, m.retired_at
-    m.active_to, m.retired_at = stop, now
-    rev = record(db, m, "retired", {
-        k: {"before": b, "after": a} for k, b, a in (
-            ("active_to", previous, stop), ("retired_at", previous_at, now)) if b != a},
-        reason=None, actor=actor, actor_user_id=actor_user_id, now=now)
-    db.commit()
-    db.refresh(m)
-    log.info("hourly meter retired", extra={"fields": {
-        "organisation_id": organisation_id, "hourly_meter_id": m.id, "actor": actor,
-        "active_to": stop, "previous_active_to": previous}})
-    return {**view(m), "previous_active_to": previous, "revision_id": rev.id}
-
-
 # --- what the hourly report expects ---------------------------------------------------
 
 def _active_in(m: HourlyMeter, start: datetime, end: datetime) -> bool:
@@ -388,13 +346,18 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
     doubtful = sorted((k for k in unplaced if k not in held), key=order)
 
     def listed(keys, of):
+        # A point the register refuses cannot be registered: the remedy differs.
         return [{"metering_point": p, "entity_id": e, "register": of(p, e),
                  **({"registered_as": view(registered[(p, e)])}
-                    if (p, e) in registered else {})} for p, e in keys]
+                    if (p, e) in registered else {}),
+                 **({"metering_point_refused": point_refusal(p)}
+                    if point_refusal(p) else {})} for p, e in keys]
     unregistered = listed(outside, lambda p, e: standing[(p, e)])
     unplaced_out = listed(doubtful, lambda p, e: OTHER_DATES if (p, e) in registered
                           else NOT_REGISTERED)
-    status = REGISTER_INCOMPLETE if outside or doubtful else VERIFIED
+    # Nothing expected and nothing outside is no check at all, not a verified one.
+    status = (REGISTER_INCOMPLETE if outside or doubtful
+              else VERIFIED if expected else NO_METER_IN_PERIOD)
     reason = _silent_text(silent, len(expected), unread) if silent else None
     return {"held": held, "status": status, "standing": standing,
             "block": _block(status, rows, expected, silent, unregistered, unplaced_out,
@@ -407,7 +370,7 @@ def check(db: Session, organisation_id: int, start: datetime, end: datetime,
 
 def labels(reg: dict) -> dict:
     """Spliced beside every statement of completeness in the hourly payload."""
-    return {"meter_set": reg["status"], "meter_set_note": _SET_NOTE[reg["status"]]}
+    return {"meter_set": reg["status"], "meter_set_note": SET_NOTE[reg["status"]]}
 
 
 def unavailable_coverage(reg: dict) -> dict:
@@ -441,6 +404,7 @@ def annotate(meters: list, reg: dict) -> None:
 
 
 def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> dict:
+    refused = sum(1 for u in unregistered + unplaced if "metering_point_refused" in u)
     return {
         "status": status,
         "registered_meters": len(rows),
@@ -451,48 +415,9 @@ def _block(status, rows, expected, silent, unregistered, unplaced, changed) -> d
         "with_load_not_in_register": unregistered[:_LISTED],
         "unreadable_load_not_in_register_count": len(unplaced),
         "unreadable_load_not_in_register": unplaced[:_LISTED],
-        "note": _NOTE[status](len(unregistered), len(unplaced)),
+        "note": block_note(status, len(unregistered), len(unplaced), refused),
         # The report is live: say which register it read, and when that last changed.
         "register_read_as": "as_it_stands_now",
         "register_last_changed_at": changed,
-        "register_read_note": _READ_NOTE,
+        "register_read_note": READ_NOTE,
     }
-
-
-_READ_NOTE = (
-    "The register is read as it stands now, not as it stood when the period ended or "
-    "when this report was last read: the hourly report is computed live, not frozen into "
-    "a run, so registering, retiring, correcting or withdrawing a meter changes this "
-    "report for every period that meter's days touch, past periods included. "
-    "register_last_changed_at is the latest such change (null: nothing was ever "
-    "registered); each meter's changes, with who made them, are at GET "
-    "/hourly/meters/{id}/history.")
-
-_NOTE = {
-    NOT_VERIFIED: lambda _n, _u: (
-        "This organisation has no meter register. Completeness is checked only against "
-        "the meters that reported: a meter with no load row in this period cannot be "
-        "detected, so every figure here, the total included, would leave its "
-        "consumption out without any sign. Registering every metering point (POST "
-        "/hourly/meters) enables the check: each registered meter active during the "
-        "period is then expected in every hour of it."),
-    REGISTER_INCOMPLETE: lambda n, u: " ".join(filter(None, (
-        f"{n} meter(s) with load in this period are not in the meter register for it "
-        f"(see with_load_not_in_register). Their load is real and is counted." if n
-        else None,
-        f"{u} meter(s) not in the register for this period have stored load rows whose "
-        f"hour cannot be read (see unreadable_load_not_in_register): their load may be "
-        f"this period's." if u else None))) + (
-        f" But a "
-        f"register that lacks a meter that reported may lack one that did not, so which "
-        f"meters exist is not verified: register each (POST /hourly/meters); or, where "
-        f"a registration was meant to match it, correct that registration's metering "
-        f"point or entity as the load stores them, or its active days (POST "
-        f"/hourly/meters/{{id}}/correct)."),
-    VERIFIED: lambda _n, _u: (
-        "Every meter with load in the period is in the meter register, and every "
-        "registered meter active during any part of it is expected in every hour of it "
-        "(see meters). The register is the organisation's own statement of which meters "
-        "it has; a meter left out of it is not seen."),
-}
-

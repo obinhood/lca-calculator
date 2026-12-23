@@ -1,9 +1,10 @@
 import os
 import sqlite3
+from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.orm import Session, sessionmaker, declarative_base
 
 
 def _normalise_url(url: str) -> str:
@@ -80,6 +81,63 @@ def savepoint(session):
     if isinstance(raw, sqlite3.Connection) and not raw.in_transaction:
         conn.exec_driver_sql("BEGIN")
     return session.begin_nested()
+
+
+def lock_organisation(session, organisation_id: int) -> None:
+    """Take the organisation's write lock, held until the session commits or rolls back.
+
+    For a write decided by a look: insert only if no such row is there yet. Two requests
+    in flight at once (on two workers, or on one now that every handler runs in the
+    threadpool) can each look before either commits, and both insert. Whichever asks
+    second waits here until the first's transaction ends, then looks at what it committed.
+
+    It is a WRITE that changes nothing, because every database locks what an UPDATE
+    touches: the organisation's row on PostgreSQL (FOR NO KEY UPDATE, which does not stop
+    the key-share locks that inserts referencing the organisation take), the whole
+    database on SQLite. So hold it only around the look and the write. `SELECT ... FOR
+    UPDATE` would say this more quietly on PostgreSQL and not at all on SQLite, whose
+    dialect drops the clause: a lock that silently is not one. `name`, not the key: on
+    SQLite an UPDATE that sets a parent key makes every foreign key that references it
+    scan its child table.
+    """
+    session.execute(text("UPDATE organisations SET name = name WHERE id = :id"),
+                    {"id": organisation_id})
+
+
+@contextmanager
+def one_transaction(session):
+    """A Session for work that must land whole or not at all, though what it calls
+    commits along the way.
+
+    `savepoint` cannot hold such work together: in SQLAlchemy 2.0 `Session.commit()`
+    commits the OUTERMOST transaction, savepoints or not, and the engine's
+    `compute_co2e` commits. The Session yielded here shares `session`'s connection with
+    join_transaction_mode="create_savepoint", so each of its commits only releases a
+    savepoint and each rollback returns to one, inside ONE transaction of that
+    connection. It is committed when the block exits normally and rolled back when the
+    block raises.
+
+    On SQLite that transaction is opened explicitly, as `savepoint` does and for the same
+    reason (a SAVEPOINT that opens the transaction commits when released), and IMMEDIATE:
+    the work reads before it writes, and a reader upgrading its lock while another
+    connection commits is refused at once, where IMMEDIATE waits for the writer instead.
+    """
+    conn = session.connection()
+    raw = conn.connection.dbapi_connection
+    if isinstance(raw, sqlite3.Connection) and not raw.in_transaction:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+    inner = Session(bind=conn, join_transaction_mode="create_savepoint",
+                    autoflush=session.autoflush,
+                    expire_on_commit=session.expire_on_commit)
+    try:
+        yield inner
+        inner.commit()
+        inner.close()
+        session.commit()
+    except BaseException:
+        inner.close()
+        session.rollback()
+        raise
 
 
 @event.listens_for(Engine, "connect")

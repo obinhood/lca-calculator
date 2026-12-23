@@ -31,9 +31,12 @@ FOUR PLACES THE PROSE WILL MISLEAD YOU
    or minting a fresh UUID leaves the test hanging in PENDING rather than failing
    loudly.
 
-One more asymmetry worth stating: `status` is a SCALAR enum on the ListFootprints
-query and an ARRAY on RequestCreatedEvent. Sharing one parser between the sync
-filter and the async one breaks on exactly that field.
+One more asymmetry worth stating: the ListFootprints filters arrive as query strings,
+which can only ever be strings, but a RequestCreatedEvent's arrive as JSON, which can
+be any type. So the event's are type-checked (`request_filters`, called by
+`validate_event`) and a malformed one is refused before anything is queued. `status` is
+the SAME string enum, Active or Deprecated, in both (v3.0.3 section 5.8.1); a note here
+used to say the event's was an array, and the code read only an array's first element.
 """
 import base64
 import hashlib
@@ -202,8 +205,13 @@ def _row_geographies(row: ProductFootprint) -> set:
 def matches(row: ProductFootprint, *, product_ids=None, company_ids=None,
             geographies=None, classifications=None, status=None,
             valid_on=None, valid_after=None, valid_before=None) -> bool:
-    """OR within a criterion, AND between criteria. Values compare case-insensitively."""
-    if status and (row.status or "").strip().lower() != status.strip().lower():
+    """OR within a criterion, AND between criteria. Values compare case-insensitively.
+
+    `status` is one value (the ListFootprints query) or a list of them (a
+    RequestCreatedEvent's, see `request_filters`): a row matches ANY of them, as for every
+    other criterion."""
+    if status and (row.status or "").strip().lower() not in _lower_set(
+            [status] if isinstance(status, str) else status):
         return False
     if product_ids and not (_lower_set(json.loads(row.product_ids or "[]"))
                             & _lower_set(product_ids)):
@@ -343,31 +351,87 @@ def validate_event(body) -> dict:
                     "message": "RequestRejectedEvent requires error.code and "
                                "error.message"}
 
+    if etype == EVENT_TYPES["request_created"]:
+        # Its filters are part of the event: one the spec types otherwise is an invalid
+        # event (section 5.8: "MUST validate the event and return an HTTP 4xx"), refused
+        # here, before the client, its endpoint or any prior answer is looked at.
+        try:
+            request_filters(data)
+        except ValueError as exc:
+            return {"valid": False, "code": "BadRequest", "message": str(exc)}
+
     return {"valid": True, "event_type": etype, "data": data}
 
 
-def request_filters(data: dict) -> dict:
-    """Filters from a RequestCreatedEvent.
+# RequestCreatedEvent data (section 5.8.1) -> the `matches` argument each filter becomes.
+_ARRAY_FILTERS = (("productId", "product_ids"), ("companyId", "company_ids"),
+                  ("geography", "geographies"), ("classification", "classifications"))
+_DATE_TIME_FILTERS = (("validOn", "valid_on"), ("validAfter", "valid_after"),
+                      ("validBefore", "valid_before"))
+_STATUSES = {"active": "Active", "deprecated": "Deprecated"}
+# The one date-time form `_lte` compares correctly, which takes its first 19 characters:
+# ISO 8601 extended format to the second. A fraction and a zone may follow; `t` and `z`
+# may be lower case (RFC 3339 section 5.6) and are upper-cased before comparing.
+_DATE_TIME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+                        r"(?:\.[0-9]+)?(?:Z|[+-]([0-9]{2}):([0-9]{2}))?", re.IGNORECASE)
 
-    `status` is an ARRAY here and a SCALAR on the ListFootprints query — the
-    OpenAPI schema types them differently, so they cannot share a parser.
+
+def _is_date_time(value) -> bool:
+    match = _DATE_TIME.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        return False
+    year, month, day, hour, minute, second, off_h, off_m = match.groups()
+    try:
+        datetime(int(year), int(month), int(day), int(hour), int(minute), int(second))
+    except ValueError:                                   # 2027-02-30, 24:00, :60
+        return False
+    return off_h is None or (int(off_h) <= 23 and int(off_m) <= 59)
+
+
+def request_filters(data: dict) -> dict:
+    """The `matches` filters of a RequestCreatedEvent's data, or ValueError naming the first
+    one that is not what PACT v3.0.3 section 5.8.1 types it as. A field that is absent or
+    null filters nothing.
+
+      productId, companyId,       an array of strings, matched case-insensitively, any of
+      geography, classification   them
+      validOn, validAfter,        a date-time string, ISO 8601 extended format to the
+      validBefore                 second: 2027-01-01T00:00:00Z
+      status                      a STRING, Active or Deprecated in any case: the same
+                                  enum as the ListFootprints query. A non-empty array of
+                                  those is accepted too (a one-element one always was),
+                                  and matches ANY of them; it used to be narrowed to its
+                                  first element.
+
+    Nothing else is read as a filter. A `status` of 5 or {} was dropped, answering the
+    request unfiltered; a bare-string `productId` was read as its characters, matching
+    nothing; `status` [1], or an array in a validity bound, raised inside `matches`.
     """
+    if not isinstance(data, dict):
+        raise ValueError("event data must be an object")
+    out = {}
+    for key, kw in _ARRAY_FILTERS:
+        value = data.get(key)
+        if value is not None and not (isinstance(value, list)
+                                      and all(isinstance(v, str) for v in value)):
+            raise ValueError(f"data.{key} must be an array of strings")
+        out[kw] = value
+    for key, kw in _DATE_TIME_FILTERS:
+        value = data.get(key)
+        if value is not None and not _is_date_time(value):
+            raise ValueError(f"data.{key} must be a date-time in ISO 8601 extended format, "
+                             f"to the second, such as 2027-01-01T00:00:00Z")
+        out[kw] = value.upper() if value is not None else None
     status = data.get("status")
-    scalar = None
-    if isinstance(status, list) and status:
-        scalar = status[0]
-    elif isinstance(status, str):
-        scalar = status
-    return {
-        "product_ids": data.get("productId"),
-        "company_ids": data.get("companyId"),
-        "geographies": data.get("geography"),
-        "classifications": data.get("classification"),
-        "status": scalar,
-        "valid_on": data.get("validOn"),
-        "valid_after": data.get("validAfter"),
-        "valid_before": data.get("validBefore"),
-    }
+    if status is not None:
+        given = status if isinstance(status, list) else [status]
+        if not given or not all(isinstance(s, str) and s.strip().lower() in _STATUSES
+                                for s in given):
+            raise ValueError("data.status must be Active or Deprecated: a string, as PACT "
+                             "v3 types it, or a non-empty array of those values")
+        status = [_STATUSES[s.strip().lower()] for s in given]
+    out["status"] = status
+    return out
 
 
 def build_response_event(kind: str, *, request_event_id: str, source: str,
