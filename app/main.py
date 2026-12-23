@@ -3805,7 +3805,8 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
 
     Filtering is OR within a criterion and AND between criteria, with values
     compared case-insensitively. Deprecated footprints are included unless
-    status=Active is explicitly requested.
+    status=Active is explicitly requested. A repeated `status` matches ANY of its
+    values, each of which must be Active or Deprecated.
     """
     from .services.pact_host import (
         error, link_header, list_footprints, resolve_token, served_document,
@@ -3821,8 +3822,10 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
                             status_code=400)
 
     q = request.query_params
-    status = q.get("status")
-    if status and status.strip().lower() not in ("active", "deprecated"):
+    # Every `status` given, each checked: q.get kept only the LAST of a repeated key and
+    # dropped the rest unchecked, the narrowing RequestCreatedEvent's status list had.
+    statuses = [s for s in q.getlist("status") if s]
+    if any(s.strip().lower() not in ("active", "deprecated") for s in statuses):
         return JSONResponse(error("BadRequest",
                                   "status must be Active or Deprecated"),
                             status_code=400)
@@ -3838,7 +3841,7 @@ def pact_list_footprints(request: Request, limit: int = 100, offset: int = 0,
         product_ids=q.getlist("productId"), company_ids=q.getlist("companyId"),
         geographies=q.getlist("geography"),
         classifications=q.getlist("classification"),
-        status=status, valid_on=q.get("validOn"),
+        status=statuses or None, valid_on=q.get("validOn"),
         valid_after=q.get("validAfter"), valid_before=q.get("validBefore"))
 
     headers = {}
@@ -3913,6 +3916,13 @@ def pact_events(request: Request, db: Session = Depends(get_db),
     * Authentication is the PACT bearer token from `/auth/token`. Anything invalid —
       credentials, media type, JSON, envelope, event data — is a 4xx with the spec's
       Error object `{code, message}`.
+    * A `RequestCreatedEvent`'s filters are checked as section 5.8.1 types them before
+      anything is queued: `productId`, `companyId`, `geography` and `classification` are
+      arrays of strings; `validOn`, `validAfter` and `validBefore` date-times in ISO 8601
+      extended format to the second (`2027-01-01T00:00:00Z`); `status` the string
+      `Active` or `Deprecated`, in any case — a non-empty array of those is accepted too,
+      and matches either. A filter that is absent or null filters nothing. Any other value
+      is answered `400` `BadRequest` naming the field, and nothing is queued.
     * An ACCEPTED event is answered `200` with an EMPTY body, for every event type. No
       body is returned at all; a client that read the former `callback` description will
       find nothing, and must wait for the event instead.
@@ -3925,7 +3935,11 @@ def pact_events(request: Request, db: Session = Depends(get_db),
       was already delivered. Resending the same request (same `id`, same client) is
       acknowledged again with 200 and is NOT answered a second time — except that if
       delivery of its answer had been given up on, the resend re-arms delivery of that
-      same answer (same CloudEvents `id`, same bytes).
+      same answer (same CloudEvents `id`, same bytes). A resend is checked first, like
+      any event: one that fails a check is answered `400` and re-arms nothing, even when
+      the request it repeats was accepted before that check existed (a validity bound
+      given as a date with no time, say). Resent under the same `id` with the field
+      corrected, it re-arms that same answer.
     * The answer is POSTed ASYNCHRONOUSLY, by a separate delivery worker, to the events
       URL the data owner configured for YOUR client (`PUT /pact/clients/{id}/recipient`)
       — never to the event's `source` or any other address taken from the event. The
@@ -4041,7 +4055,10 @@ def put_pact_recipient(client_id: str, body: PactRecipientBody,
     `token_url` its OAuth2 token endpoint (PACT puts it at `{auth-base}/auth/token`);
     `recipient_client_id` and `recipient_client_secret` are the credentials THE PARTNER
     issued to this tenant. Both URLs must be https with no credentials, query or
-    fragment; they are resolved and vetted again at every delivery.
+    fragment, and a host that is an IP literal or a valid DNS name (labels of 1-63
+    letters, digits, hyphens or underscores, 253 characters at most; an internationalised
+    name in its xn-- form): one no resolver could ever be asked for is refused with 400
+    here, not retried for two days. They are resolved and vetted again at every delivery.
 
     The secret is stored ENCRYPTED with the key in `PACT_OUTBOUND_SECRET_KEY`. Without a
     usable key this answers 503 and stores nothing. The secret is never returned — not

@@ -10,7 +10,10 @@ hardening, they are the condition for having the feature at all:
   1. HTTPS ONLY, and a URL is printable ASCII with no userinfo, query or fragment. A
      configured URL is an address, not a place to hide a credential, and a URL that
      http.client cannot put on the wire is refused when it is SAVED rather than retried for
-     two days and dead-lettered. (An internationalised host must be given in its xn-- form.)
+     two days and dead-lettered. So is one whose host no resolver could ever be asked for:
+     the host is an IP literal or a DNS name, labels of 1-63 letters, digits, hyphens or
+     underscores, 253 characters at most. (An internationalised host must be given in its
+     xn-- form.)
   2. The host is RESOLVED AT DELIVERY TIME, and EVERY address it resolves to must be
      globally routable. Loopback, private, link-local (169.254.169.254 is the cloud
      metadata endpoint), site-local, carrier-grade NAT, multicast, reserved and unspecified
@@ -130,6 +133,51 @@ def check_url_shape(url: str) -> Optional[str]:
         return "must not carry a query string or fragment"
     if port is not None and not (0 < port < 65536):
         return "has an invalid port"
+    return _host_problem(parts.hostname, parts.netloc)
+
+
+# DNS's own limits (RFC 1035 section 2.3.4): a label is 1-63 octets, a name at most 255 on
+# the wire, which is 253 characters written out without its trailing dot.
+MAX_DNS_LABEL_CHARS = 63
+MAX_DNS_NAME_CHARS = 253
+_DNS_LABEL = re.compile(r"[a-z0-9_-]+")
+NOT_A_DNS_NAME = "has a host that is not a valid DNS name"
+
+
+def _host_problem(host: str, netloc: str) -> Optional[str]:
+    """None if `host` — as urlsplit gives it: lowercased, out of any brackets — is an IP
+    literal or a name a resolver could be asked for; otherwise why not, worded to follow
+    the field's name.
+
+    Every name refused here can NEVER resolve, so left to delivery it was retried for two
+    days as a transient DNS failure and then dead-lettered (rule 1): an empty label (a
+    doubled dot) or one over 63 characters, which getaddrinfo's IDNA step refuses before any
+    query is sent; a name over 253 characters, which DNS cannot carry; a character no
+    hostname has, such as a comma typed for a dot or a percent escape. Underscores are
+    allowed, as resolvers allow them; where a hyphen falls is not policed. A bracketed host
+    must be an IPv6 literal: "[v1.x]" would otherwise be looked up as the name "v1.x".
+    """
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if "[" in netloc:
+        return (None if literal is not None and literal.version == 6
+                else f"{NOT_A_DNS_NAME}: a host in brackets must be an IPv6 address")
+    if literal is not None:
+        return None                     # its address is vetted at delivery (rule 2)
+    name = host[:-1] if host.endswith(".") else host     # one trailing dot: the root
+    labels = name.split(".")
+    if not all(labels):
+        return f"{NOT_A_DNS_NAME}: it has an empty label (two dots in a row, or a leading dot)"
+    if not all(_DNS_LABEL.fullmatch(label) for label in labels):
+        return (f"{NOT_A_DNS_NAME}: only letters, digits, hyphens and underscores may stand "
+                f"between its dots")
+    if any(len(label) > MAX_DNS_LABEL_CHARS for label in labels):
+        return (f"{NOT_A_DNS_NAME}: a label between its dots is longer than "
+                f"{MAX_DNS_LABEL_CHARS} characters")
+    if len(name) > MAX_DNS_NAME_CHARS:
+        return f"{NOT_A_DNS_NAME}: it is longer than {MAX_DNS_NAME_CHARS} characters"
     return None
 
 
@@ -157,10 +205,17 @@ def _forbidden(raw: str) -> bool:
 
 
 def default_resolver(host: str, port: int) -> List[str]:
-    """Every address `host` resolves to. Raises ResolutionFailed."""
+    """Every address `host` resolves to. Raises ResolutionFailed, or DestinationRefused for
+    a name the IDNA codec cannot encode for a query at all (a UnicodeError, raised before
+    any I/O): no retry changes that, so it is configuration, not a transient failure.
+    `vet_destination` never asks this for such a name: its shape check refuses the URL
+    first, one saved before PUT checked hosts included. This is for any other caller."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except (socket.gaierror, UnicodeError, OSError) as exc:
+    except UnicodeError:
+        raise DestinationRefused(f"{host} is not a valid DNS name: it cannot be encoded "
+                                 f"for a DNS query") from None
+    except (socket.gaierror, OSError) as exc:
         raise ResolutionFailed(f"{host} did not resolve ({type(exc).__name__})") from None
     return [info[4][0] for info in infos]
 
