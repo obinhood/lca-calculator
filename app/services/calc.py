@@ -1496,8 +1496,10 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         # occur WITHIN the boundary, so each is weighted by the SAME entity share the
         # emissions use (else net = consolidated emissions - gross removals mixes bases).
         from ..models import RemovalRecord, RunRemovalLine
+        # A VOIDED record was entered by mistake (POST /removals/{id}/void): in no run.
         rq = db.query(RemovalRecord).filter(
-            RemovalRecord.organisation_id == organisation_id)
+            RemovalRecord.organisation_id == organisation_id,
+            RemovalRecord.voided_at.is_(None))
         if reporting_period_id is not None:
             rq = rq.filter(RemovalRecord.reporting_period_id == reporting_period_id)
         rem = rq.order_by(RemovalRecord.id).all()
@@ -1506,10 +1508,10 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         if include_removals:
             run.removals_lsrg_version = LSRG_VERSION      # the dimension WAS evaluated
             from .dates import stored_day     # a kept legacy period end, as its day
+            from .removals import counted_by_as_of      # by day, as the gate's R5 reads it
             rem_as_of = removals_as_of or (stored_day(period.end_date) if period is not None
                                            else None)
-            included_rem = [r for r in rem
-                            if rem_as_of is None or (r.as_of_date or "") <= rem_as_of]
+            included_rem = counted_by_as_of(rem, rem_as_of)[0]
             if rem and not included_rem:
                 # FALSE-ZERO GUARD: an as_of that excludes every record must NOT freeze
                 # a fabricated clean zero. Leave None so the gate blocks (R2).

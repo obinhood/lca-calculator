@@ -14,11 +14,11 @@ asked the day it is added.
 """
 from sqlalchemy.orm import Session
 
-from ..models import RemovalRecord, ReportingEntity, ReportingPeriod
+from ..models import CarbonCredit, RemovalRecord, ReportingEntity, ReportingPeriod
 
 # What a refusal calls each record: the words the routes that already checked one use.
 _NAMES = {ReportingPeriod: "reporting period", ReportingEntity: "entity",
-          RemovalRecord: "removal record"}
+          RemovalRecord: "removal record", CarbonCredit: "credit"}
 
 # The widest integer SQLite stores. An id past it exists nowhere, but the driver will not
 # bind it (OverflowError, a 500) where any other id that exists nowhere is a miss.
@@ -36,8 +36,12 @@ def own(db: Session, organisation_id: int, *named) -> None:
     Any other id, another organisation's or one that exists nowhere, raises
     NotFoundForThisOrganisation, with the same sentence for both."""
     for model, record_id in named:
-        if record_id is None:
-            continue
-        row = db.get(model, record_id) if 0 < record_id <= _MAX_ID else None
-        if row is None or row.organisation_id != organisation_id:
+        if record_id is not None and own_row(db, organisation_id, model, record_id) is None:
             raise NotFoundForThisOrganisation(f"{_NAMES[model]} not found for this organisation")
+
+
+def own_row(db: Session, organisation_id: int, model, record_id: int):
+    """This organisation's row of `model` with this id, or None: another organisation's
+    row, an id that exists nowhere and one past the widest key alike."""
+    row = db.get(model, record_id) if 0 < record_id <= _MAX_ID else None
+    return row if row is not None and row.organisation_id == organisation_id else None

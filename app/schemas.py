@@ -153,6 +153,10 @@ class CrosswalkRetirementBody(NarrativeBody):
     reason: Optional[str] = None             # why the version was withdrawn; REQUIRED
 
 
+class RegisterVoidBody(NarrativeBody):
+    reason: Optional[str] = None             # why the credit or removal was a mistake; REQUIRED
+
+
 class CrosswalkRegistrationBody(NarrativeBody):
     """The narrative of an own crosswalk version (POST /crosswalks/own). The schemes and
     the version stay in the query: they are codes. `source` is REQUIRED, and checked by

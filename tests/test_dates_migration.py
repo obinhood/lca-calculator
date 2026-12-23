@@ -1,9 +1,13 @@
 """Revision 91a6b71f09e4: stored dates rewritten as the YYYY-MM-DD they name, except where a
 filed run has read their text.
 
-The database is built by the real chain to the revision before, the app writes through
-its API, legacy values are planted as the old writers stored them (the API no longer
-accepts them), then `alembic upgrade` runs. Each row left as it was has a twin, written
+The database is built by the real chain to head and stamped at the revision before: the
+app's models are head's, so a later revision's column (removal_records.submission_hash)
+made a database built only to the revision before a 500 for the app. The app writes
+through its API, legacy values are planted as the old writers stored them (the API no
+longer accepts them), then `alembic upgrade` to this revision runs this revision alone.
+It reads and writes reporting_periods, financed_positions, scope3_category_declarations
+and calculation_runs, which no later revision changes. Each row left as it was has a twin, written
 alike, that differs only in whether a run read it: the twin is rewritten, so what keeps
 a row is the run, not its spelling.
 """
@@ -54,7 +58,8 @@ class Env:
 
 @pytest.fixture
 def env(database_url):
-    _alembic(database_url, "upgrade", PREVIOUS)
+    _alembic(database_url, "upgrade", "head")
+    _alembic(database_url, "stamp", PREVIOUS)
     e = Env()
     e.url, e.engine = database_url, _make_engine(database_url)
     e.Session = sessionmaker(autocommit=False, autoflush=False, bind=e.engine)
