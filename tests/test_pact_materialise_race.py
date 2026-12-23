@@ -229,7 +229,9 @@ def test_the_upgrade_stops_over_stored_duplicates_names_them_and_changes_nothing
     # Resolved by hand, it goes through.
     with sqlite3.connect(db) as c:
         c.execute("DELETE FROM emission_factors WHERE id IN (2, 7)")
-    _alembic(db, "upgrade", "head")
+    # To this revision, not "head": a later revision is the head now, and this test is
+    # about this one.
+    _alembic(db, "upgrade", MIGRATION)
     assert _current(db) == [MIGRATION] and _ddl(db, INDEX) == WANT_DDL
 
 
@@ -249,7 +251,7 @@ def test_the_migration_downgrades_and_upgrades_again(tmp_path):
     assert _current(db) == [PREVIOUS] and _ddl(db, INDEX) is None
     assert "config_version" not in _columns(db, "pact_recipient_endpoints")
     assert "endpoint_version" not in _columns(db, "pact_outbound_events")
-    _alembic(db, "upgrade", "head")
+    _alembic(db, "upgrade", MIGRATION)
     assert _current(db) == [MIGRATION] and _ddl(db, INDEX) == WANT_DDL
     with sqlite3.connect(db) as c:                 # the endpoint kept is version 1 again
         assert c.execute("SELECT config_version FROM pact_recipient_endpoints").fetchall() \

@@ -669,6 +669,7 @@ TENANT_DIRECT = (
     "pact_recipient_endpoints", "pact_tokens", "product_footprints",
     "removal_records", "reporting_entities", "reporting_periods",
     "scope3_category_declarations", "taxonomy_activities", "users",
+    "screening_passes",
 )
 
 # TENANT_VIA: no organisation_id of its own; reached through a parent that has one.
@@ -1010,6 +1011,9 @@ EXPORT_TABLES = (
     # under own_crosswalks), each naming who added it. Scoped by the TENANT_VIA join, so a
     # platform concordance's rows stay out, as the platform tables do.
     "crosswalk_mappings",
+    # Each screen the tenant ran: when, at what materiality, over which data. What a run's
+    # frozen screening statement was judged against (models.ScreeningPass).
+    "screening_passes",
     # The tenant's own people. A churning customer must be able to see who had access and
     # with what role, and a data subject asking under Art. 15 is answered from here as
     # well as from `activities` — `users.email` and `users.name` are the only columns in
