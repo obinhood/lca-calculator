@@ -58,6 +58,29 @@ def test_the_engine_row_is_a_floor_that_holds():
     _floor_holds(_as_int(m.group(2)), len(modules), "modules")
 
 
+# Each place the README says a run freezes who added the crosswalk rows a hop rested on.
+FROZEN_ROW_CLAIMS = (
+    "who added each row that answered it",
+    "who added each crosswalk row a line's hop resolved through onto that hop",
+)
+
+
+def test_each_claim_that_a_run_freezes_who_added_each_row_states_the_cap():
+    """A run freezes who added at most MAX_FROZEN_ROWS_PER_HOP rows per hop; any beyond
+    count as no actor recorded, and the line and the evidence pack say so. A claim of
+    "each row" with no cap overstates what a filed run records about a wide mapping."""
+    from app.services.attribution_crosswalk import MAX_FROZEN_ROWS_PER_HOP
+    text = " ".join(README.read_text().split())
+    for claim in FROZEN_ROW_CLAIMS:
+        assert text.count(claim) == 1, (
+            f"the README no longer says {claim!r} once; if it was reworded, update this test")
+        after = text[text.index(claim) + len(claim):]
+        m = re.match(r", up to ([\d,]+) rows per hop\b(.{0,120})", after)
+        assert m, f"{claim!r} is not followed by the cap: {after[:120]!r}"
+        assert _as_int(m.group(1)) == MAX_FROZEN_ROWS_PER_HOP, m.group(0)
+        assert "no actor recorded" in m.group(2) and "say so" in m.group(2), m.group(0)
+
+
 def test_the_tests_row_is_a_floor_that_holds(request):
     collected = len(request.session.items)
     if collected < 100:

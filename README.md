@@ -99,9 +99,11 @@ produced.
   the product and NAICS the establishment. A tenant maps its own chart of accounts
   to UNSPSC, CPC or NAICS (`POST /crosswalks/own`): the table answers that
   organisation's lookups only, and every frozen line names the table each hop used
-  and, for the organisation's own table, who added each row that answered it. A
-  version registered by mistake is retired (`POST /crosswalks/own/{id}/retire`,
-  with a reason): unpinned hops take the newest live version, and no frozen run moves.
+  and, for the organisation's own table, who added each row that answered it, up to
+  100 rows per hop: any beyond count as no actor recorded, and the line and the
+  evidence pack say so. A version registered by mistake is retired
+  (`POST /crosswalks/own/{id}/retire`, with a reason): unpinned hops take the
+  newest live version, and no frozen run moves.
 - **Spend-based** normalisation with inflation and price-basis adjustment.
 
 ### Data quality and uncertainty
@@ -262,9 +264,10 @@ Stated plainly because a reader deciding whether to use this deserves them:
   organisation's own chart-of-accounts crosswalk record the authenticated
   principal that made them. Each run freezes who made the judgements it rests
   on — an activity's declarations onto its own lines, and who added each
-  crosswalk row a line's hop resolved through onto that hop — and its evidence
-  pack reports that, not today's records; a screening series is no part of a
-  run, so it is reported only as the records stand now. Platform concordance
+  crosswalk row a line's hop resolved through onto that hop, up to 100 rows per
+  hop (any beyond count as no actor recorded, and the line and the pack say so) —
+  and its evidence pack reports that, not today's records; a screening series is
+  no part of a run, so it is reported only as the records stand now. Platform concordance
   tables are reference data, not a tenant's judgement, and are never counted.
   Records made before this, including bindings approved before the journal
   existed and every activity declaration made before this change, carry no
