@@ -313,7 +313,7 @@ def auto_map_activity(db: Session, activity: ActivityRecord,
     """Apply the mapping policy (`proposed_state`) to one activity. Returns the status it
     leaves the activity in, or None when the activity was not this call's to decide: its
     row changed after it was read, or the factor proposed was withdrawn meanwhile
-    (services/mapping_pass.write_mapping). The activity is then expired, not written.
+    (services/mapping_pass.settle). The activity is then expired, not written.
 
     Safe to re-run on ``needs_review`` activities: the suggestion is refreshed,
     and upgrades to auto-bind if the catalog has since gained an exact match.

@@ -3,19 +3,24 @@
 tests/test_automap_transitions.py races the pass against the writers that land while it
 proposes. These pin what the first round of that left open: what the upload says of the
 rows its pass left alone; a binding the pass made, released by a supplier's withdrawal,
-with nothing as good to bind it to; and a person whose request read the line before a pass
-wrote it. Same harness: the real app, on a file database the migrations built, behind the
-engine the app builds. Where a case has a control, it differs in the cause alone.
+with nothing as good to bind it to; a person whose request read the line before a pass
+wrote it; how long the pass's writes keep SQLite's one writer to itself, and an erasure
+mid-pass; and on PostgreSQL, the order the pass and a person lock rows in. Same harness:
+the real app, on a file database the migrations built, behind the engine the app builds.
+Where a case has a control, it differs in the cause alone.
 """
+import math
 import re
 import sys
 import threading
+from contextlib import contextmanager
 
 import pytest
+from sqlalchemy import event
 
 from app import database
 from app import main as main_mod
-from app.models import MappingAuditEvent
+from app.models import ActivityRecord, MappingAuditEvent
 from app.services import units
 from tests.test_automap_transitions import (  # noqa: F401  (live, migrated: fixtures)
     X, Y, _add_factor, _correction, _id, _import, _materialised, _post, _queue, _row,
@@ -212,3 +217,132 @@ def test_a_persons_decision_reads_the_line_it_writes_over(live, monkeypatch, rac
     if how == "approve":                # the basis and confidence it was approved on
         assert (row["basis"], row["confidence"]) == (before["basis"], before["confidence"])
     assert p["mapping"] == {"auto": 0, "needs_review": 0, "unmapped": 1}, p
+
+
+# --- how long the pass keeps the one writer -----------------------------------------------
+
+@contextmanager
+def _updates_of_activities(live):
+    """The UPDATE activities statements the engine executes meanwhile."""
+    engine, seen = live["Session"].kw["bind"], []
+
+    def count(conn, cursor, statement, params, context, executemany):
+        if statement.lstrip().upper().startswith("UPDATE ACTIVITIES"):
+            seen.append(statement)
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        yield seen
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+
+def test_the_pass_writes_rows_read_and_proposed_alike_a_batch_at_a_time(live):
+    """SQLite admits one writer: from a pass's first write to its commit every other writer
+    waits, and gives up at the 5 s busy timeout. The base pass flushed its writes as one
+    executemany. A compare-and-set per row held the lock 2.7 times as long (20,000 rows:
+    1.61 s against 0.60 s), and a pass changing 100,000 rows past the timeout, so a request
+    to create an organisation failed meanwhile. Rows read alike and proposed alike are
+    written by one compare-and-set for each batch of them, each journalled by its own event,
+    and whatever can be done before the first write is done before it."""
+    n = 1201
+    steel = _add_factor(live, "steel", "GB", "kg", 2.0)
+    lines = [f"2025-01-15,electricity,,e{i},10,kWh,GB" if i % 2 else
+             f"2025-01-15,steel,,s{i},10,kg,GB" for i in range(n)]   # interleaved: two kinds
+    with _updates_of_activities(live) as updates:
+        body = _upload(live, "BIG", *lines)
+    assert body["mapping"] == {"auto": n, "needs_review": 0, "unmapped": 0}, body
+    assert len(updates) <= 2 * math.ceil(n / 500), len(updates)
+    with live["Session"]() as db:
+        events = [tuple(e) for e in db.query(MappingAuditEvent.action,
+                                                 MappingAuditEvent.from_status)]
+        bound = {f for (f,) in db.query(ActivityRecord.factor_id)}
+    assert sorted(events) == [("auto_mapped", "unmapped")] * n
+    assert steel in bound and len(bound) == 2
+
+
+# --- an erasure mid-pass ------------------------------------------------------------------
+
+@pytest.mark.parametrize("racing", [True, False], ids=["racing", "control_one_after_another"])
+def test_a_row_redacted_mid_pass_is_mapped_all_the_same(live, monkeypatch, racing):
+    """A redaction rewrites only the description, which a binding rests on nowhere, and
+    the pass's write after it leaves the row as the pass and then the redaction would.
+    Compared as an input, it made the pass skip a correct exact binding until the next
+    upload, if one came. Control: the redaction lands first."""
+    _upload(live, "S", "2025-01-01,steel,,old steel for Jane Doe,5,kg,GB")    # nothing fits
+    steel = _add_factor(live, "steel", "GB", "kg", 2.0)                         # now it does
+    sid = _id(live, "old steel for Jane Doe")
+
+    def redacted():
+        r = live["client"].delete(f"/activities/{sid}", headers=live["hdr"],
+                                  params={"mode": "redact"})
+        assert r.status_code == 200 and r.json()["action"] == "redacted", r.text
+
+    if racing:
+        with parked(monkeypatch, "old steel for Jane Doe", redacted) as fired:
+            body = _upload(live, "X", X[0])
+        assert fired, "the redaction never ran inside the pass"
+    else:
+        redacted()
+        body = _upload(live, "X", X[0])
+    with live["Session"]() as db:
+        row = db.get(ActivityRecord, sid)
+        assert "Jane Doe" not in row.description and row.redacted_at is not None
+        assert (row.factor_id, row.mapping_status, row.mapping_basis) == (steel, "auto",
+                                                                          "exact")
+    assert _events(live, sid) == [("auto_mapped", None, "unmapped", steel, "auto")]
+    assert body["mapping"] == {"auto": 2, "needs_review": 0, "unmapped": 0}, body
+    assert _skip_notes(body) == []
+
+
+# --- on PostgreSQL, the order rows are locked in ------------------------------------------
+
+@contextmanager
+def _as_postgresql_receives_them(live):
+    """The statements the app's sessions execute meanwhile, compiled for PostgreSQL."""
+    from sqlalchemy.dialects import postgresql
+    seen = []
+
+    def capture(state):
+        seen.append(" ".join(str(state.statement.compile(
+            dialect=postgresql.dialect())).split()))
+    event.listen(live["Session"], "do_orm_execute", capture)
+    try:
+        yield seen
+    finally:
+        event.remove(live["Session"], "do_orm_execute", capture)
+
+
+@pytest.mark.parametrize("on_postgresql", [True, False], ids=["postgresql", "control_sqlite"])
+def test_a_pass_and_a_decision_lock_their_rows_in_id_order_on_postgresql(live, monkeypatch,
+                                                                        on_postgresql):
+    """PostgreSQL locks rows as each statement reaches them. Written a group of alike rows
+    at a time, a pass takes its rows out of id order, and two passes could each hold a row
+    the other waits for. So each batch is locked in id order before it is written, as its
+    UPDATE would lock it (FOR NO KEY UPDATE: a run's lines referencing the rows need not
+    wait), and a person's decision locks the lines it reads the same way. SQLite admits
+    one writer and drops the clause: there the decision takes the organisation's lock.
+    Control: the dialect the suite runs on."""
+    from app.services import mapping_pass
+    _upload(live, "R", "2025-01-01,steel,,R one,5,kg,GB", "2025-01-01,steel,,R two,5,kg,GB")
+    steel, aid = _add_factor(live, "steel", "GB", "kg", 2.0), _id(live, "R one")
+    if on_postgresql:
+        monkeypatch.setattr(mapping_pass, "_postgresql", lambda db: True, raising=False)
+    with _as_postgresql_receives_them(live) as passed:
+        _upload(live, "P", "2025-02-01,steel,,P one,5,kg,GB")
+    with _as_postgresql_receives_them(live) as decided:
+        assert _post(live, f"/mappings/{aid}/override", factor_id=steel).status_code == 200
+    held = "ORDER BY activities.id FOR NO KEY UPDATE"
+    writes = [i for i, s in enumerate(passed) if s.startswith("UPDATE activities SET")]
+    locks = [i for i, s in enumerate(passed)
+             if s.startswith("SELECT activities.id FROM activities") and s.endswith(held)]
+    reads = [s for s in decided if s.startswith("SELECT activities.id AS activities_id")
+             and " FROM activities WHERE" in s and "AND activities.id IN (" in s]
+    org_lock = [s for s in decided if s.startswith("UPDATE organisations SET name = name")]
+    assert writes and reads, (passed, decided)
+    if on_postgresql:
+        assert locks and locks[0] < writes[0], passed
+        assert reads[0].endswith(held) and not org_lock, decided
+    else:
+        assert not locks, passed
+        assert not any(s.endswith(("FOR UPDATE", "UPDATE")) for s in reads), decided
+        assert org_lock, decided
