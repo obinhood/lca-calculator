@@ -33,6 +33,8 @@ from tests.test_pact_factor import _doc
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INDEX = "uq_factor_pact_footprint"
+# Upgraded TO, never to head: a later revision is head in its turn, and these tests read
+# this one's.
 MIGRATION, PREVIOUS = "c96455801a7e", "a3e1c07f5b92"
 WANT_DDL = (f"CREATE UNIQUE INDEX {INDEX} ON emission_factors "
             f"(organisation_id, source, version) WHERE source = 'PACT'")

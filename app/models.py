@@ -1692,6 +1692,9 @@ class HourlyLoad(Base):
     __table_args__ = (
         UniqueConstraint("organisation_id", "entity_id", "metering_point", "hour_start",
                          name="uq_hourly_load_point_hour"),
+        Index("uq_hourly_load_point_hour_no_entity", "organisation_id", "metering_point",
+              "hour_start", unique=True, sqlite_where=text("entity_id IS NULL"),
+              postgresql_where=text("entity_id IS NULL")),
         CheckConstraint("kwh >= 0", name="ck_hourly_load_nonneg"),
     )
     id = Column(Integer, primary_key=True)

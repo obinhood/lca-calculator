@@ -12,7 +12,8 @@ The unique index on (organisation, entity, point) sees two NULL entities as dist
 nothing at the database refused any of them.
 
 The tests below assert status codes and row counts, so on main they FAIL rather than
-error. The migration tests run the real chain with `alembic` in a subprocess.
+error. The migration tests run the real chain with `alembic` in a subprocess. The
+refusals that named the wrong reason are in test_hourly_register_refusal_reasons.py.
 """
 import json
 import os

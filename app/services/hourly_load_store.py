@@ -14,8 +14,9 @@ Every row is stored under `hourly_time.hour_start_key`: the canonical UTC hour, 
 "…T00:00:00Z", "…T00:00Z" and "…+00:00" upsert onto the "…T00:00:00" row instead of
 becoming three more rows the matcher would sum. A value that does not start a UTC hour
 is refused here, for every writer. Rows written before this rule may still hold an hour
-under another spelling, or hold it twice under the SAME spelling (a file naming the hour
-twice, stored without a flush between). A write into such an hour is refused
+under another spelling, or under two. (Twice under the SAME spelling — a file naming the
+hour twice, stored without a flush between — the database now refuses, and migration
+d41c7a9e2b10 resolved those stored.) A write into such an hour is refused
 (`hours_not_stored_once`): which stored row it would replace is unknown, and updating one
 of two leaves the other beside it — and the matcher withholds that hour.
 
@@ -32,10 +33,21 @@ register_incomplete, and the remedy the report offered (register it) was refused
 `point_refusal` is the rule both apply: a row under such a point is refused here, and
 the register (hourly_meter_register.valid_point) refuses the same points, so every point
 load is stored under can be registered.
+
+ONE ROW PER METER-HOUR, AT THE DATABASE TOO
+The store looks for the hour, then writes, so two uploads of one hour that both looked
+before either committed both inserted: the unique key treats a NULL entity as distinct,
+and no row stored here has one. The hour was then stored twice, and withheld. So the
+database refuses the second row (uq_hourly_load_point_hour_no_entity), and the rows a
+look found absent are inserted by `insert_new_rows`, which names each one the database
+held already: its hour holds the other upload's figure, and the caller reports it as
+already stored (`stored_meanwhile_reason`), never as stored, and never as a 500.
 """
 import math
 from typing import Optional
 
+from sqlalchemy import text
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 
 from ..models import HourlyLoad
@@ -46,6 +58,11 @@ SOURCE_FORMAT_CSV = "csv"
 MAX_POINT_CHARS = 1024
 POINT_RULE = (f"metering_point must be at most {MAX_POINT_CHARS} characters with no "
               f"control characters")
+
+# The insert that skips a row the database holds already, in each database it runs on,
+# and the key it skips by: uq_hourly_load_point_hour_no_entity, over rows with no entity.
+_SKIPPING_INSERT = {"postgresql": postgresql.insert, "sqlite": sqlite.insert}
+_METER_HOUR = ("organisation_id", "metering_point", "hour_start")
 
 
 def point_refusal(metering_point) -> Optional[str]:
@@ -86,8 +103,12 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
                    grid_region: str, metering_point: str, source_file: Optional[str],
                    source_format: str, estimated_kwh: Optional[float] = None,
                    source_ref: Optional[str] = None,
-                   spellings: Optional[dict] = None) -> tuple:
+                   spellings: Optional[dict] = None, new_rows: list) -> tuple:
     """Check one row and upsert it: (rejection or None, kWh it replaced or None).
+
+    An hour the meter does not hold yet is not inserted here: its row is appended to
+    `new_rows`, and the caller inserts them all with `insert_new_rows` before it reports
+    any as stored — another upload may store the hour first.
 
     `estimated_kwh` is the part of this hour the source FLAGGED as estimated. None means
     the source has no way to flag estimation (CSV) — unknown, which is not the same
@@ -124,11 +145,11 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
         HourlyLoad.hour_start == key,
         HourlyLoad.entity_id.is_(None)).first()
     if existing is None:
-        db.add(HourlyLoad(organisation_id=organisation_id, metering_point=metering_point,
-                          hour_start=key, kwh=value, grid_region=grid_region,
-                          source_file=source_file, source_format=source_format,
-                          source_ref=source_ref, estimated_kwh=estimated_kwh,
-                          created_at=_utcnow_iso()))
+        new_rows.append(dict(
+            organisation_id=organisation_id, entity_id=None, metering_point=metering_point,
+            hour_start=key, kwh=value, grid_region=grid_region, source_file=source_file,
+            source_format=source_format, source_ref=source_ref, estimated_kwh=estimated_kwh,
+            created_at=_utcnow_iso()))
         return None, None
     previous = existing.kwh
     existing.kwh, existing.grid_region = value, grid_region
@@ -137,6 +158,46 @@ def store_load_row(db: Session, organisation_id: int, *, hour_start: str, kwh,
     existing.source_ref = source_ref
     existing.estimated_kwh = estimated_kwh
     return None, previous
+
+
+def _meter_hour(row: dict) -> tuple:
+    return tuple(row[column] for column in _METER_HOUR)
+
+
+def insert_new_rows(db: Session, rows: list) -> set:
+    """Insert the rows store_load_row found absent, each meter-hour once: the indexes of
+    those the database held already, because another request stored their hour
+    meanwhile. Every other row is inserted; any other refusal is raised.
+
+    One statement, which skips a row whose meter-hour the database holds
+    (uq_hourly_load_point_hour_no_entity) and returns those it stored, so a row it did
+    not return is one refused. Never a savepoint per row: on PostgreSQL a savepoint
+    rolled back is never released, so each next one nests inside it, and the transaction
+    held a lock per refused row until a large file exhausted the server's lock table.
+
+    In one order, the meter's then the hour's, whatever order the file gave: two uploads
+    of overlapping hours in different orders each held what the other's next statement
+    needed, and PostgreSQL broke the deadlock by failing one. And before the hours an
+    upload replaces are written (with the commit), so an upload waiting here for another's
+    new hours holds no row that one may be waiting for."""
+    if not rows:
+        return set()
+    if len({_meter_hour(r) for r in rows}) < len(rows):
+        raise ValueError("insert_new_rows was given one meter-hour twice")
+    insert = _SKIPPING_INSERT[db.get_bind().dialect.name]
+    statement = insert(HourlyLoad.__table__).on_conflict_do_nothing(
+        index_elements=list(_METER_HOUR), index_where=text("entity_id IS NULL")
+    ).returning(*(HourlyLoad.__table__.c[column] for column in _METER_HOUR))
+    stored = {tuple(r) for r in db.execute(statement, sorted(rows, key=_meter_hour))}
+    return {i for i, row in enumerate(rows) if _meter_hour(row) not in stored}
+
+
+def stored_meanwhile_reason(again: str) -> str:
+    """The rejection of a row insert_new_rows reported refused; `again` is how its
+    writer replaces the hour (each path's own: an upload replaces the hour it names)."""
+    return ("this hour is already stored for this metering point: another upload stored "
+            "it while this one ran, so this figure was not stored, and the hour holds that "
+            f"upload's figure. {again}")
 
 
 def hours_not_stored_once(db: Session, organisation_id: int,
@@ -186,7 +247,7 @@ def store_csv_rows(db: Session, organisation_id: int, records: list,
         named.setdefault((point, key), []).append(row)
 
     accepted = replaced = read_as_utc = 0
-    spellings = {}
+    spellings, new_rows, inserting = {}, [], []
     for row, hour_start, kwh, region, point, key in valid:
         twins = named[(point, key)]
         if len(twins) > 1:
@@ -198,15 +259,27 @@ def store_csv_rows(db: Session, organisation_id: int, records: list,
             continue
         if point not in spellings:
             spellings[point] = hours_not_stored_once(db, organisation_id, point)
+        queued = len(new_rows)
         rejection, previous = store_load_row(
             db, organisation_id, hour_start=hour_start, kwh=kwh, grid_region=region,
             metering_point=point, source_file=source_file,
-            source_format=SOURCE_FORMAT_CSV, spellings=spellings[point])
+            source_format=SOURCE_FORMAT_CSV, spellings=spellings[point], new_rows=new_rows)
         if rejection is not None:
             rejected.append({"row": row, **rejection})
             continue
+        if len(new_rows) > queued:          # a new hour: counted once it is inserted
+            inserting.append((row, hour_start, key))
+            continue
         accepted += 1
         replaced += previous is not None
+        read_as_utc += not _parse_instant(hour_start)[1]
+    refused = insert_new_rows(db, new_rows)
+    for i, (row, hour_start, key) in enumerate(inserting):
+        if i in refused:
+            rejected.append({"row": row, "hour_start": key, "reason": stored_meanwhile_reason(
+                "Upload this row again to replace it.")})
+            continue
+        accepted += 1
         read_as_utc += not _parse_instant(hour_start)[1]
     rejected.sort(key=lambda r: r["row"])
     return {"accepted": accepted, "replaced": replaced, "rejected": rejected,
