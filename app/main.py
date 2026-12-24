@@ -166,6 +166,26 @@ def _hash_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+def _secret_matches(given: str, configured: str) -> bool:
+    """Whether a header holds a secret this deployment configured, compared in constant
+    time as the bytes each one is.
+
+    `hmac.compare_digest` takes two strings only when both are ASCII, and raised
+    TypeError otherwise: one byte past 0x7F in X-Admin-Key or X-Registration-Token
+    answered 500 where a wrong secret gets 401, and a secret configured past ASCII
+    answered 500 to every caller, the right one too. A header value arrives decoded as
+    Latin-1, which gives back each byte the client sent; the configured secret is the
+    bytes the environment holds, which `os.environ` decoded as UTF-8 (surrogateescape
+    restores any it could not). Text no header can carry matches nothing.
+    """
+    import hmac
+    try:
+        sent = given.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(sent, configured.encode("utf-8", "surrogateescape"))
+
+
 def _require_body(body, *fields: str):
     """A narrative body that MUST be present, refused with what to send.
 
@@ -303,9 +323,8 @@ def _engagement_reader_first(request: Request, db: Session = Depends(get_db)) ->
 def _require_registration_token(given: Optional[str]) -> None:
     """When REGISTRATION_TOKEN is configured, registration requires a matching
     X-Registration-Token (prevents open squatting/abuse)."""
-    import hmac
     reg_token = _os.environ.get("REGISTRATION_TOKEN")
-    if reg_token and not (given and hmac.compare_digest(given, reg_token)):
+    if reg_token and not (given and _secret_matches(given, reg_token)):
         raise HTTPException(status_code=401,
                             detail="registration requires a valid X-Registration-Token")
 
@@ -2043,7 +2062,6 @@ def require_admin(x_admin_key: Optional[str] = Header(None)) -> None:
     `Header(...)` it was request validation's refusal, so omitting the header produced a
     422 with an array body while sending a wrong one produced a 401 with a string.
     """
-    import hmac
     import os
     admin_key = os.environ.get("ADMIN_API_KEY")
     if not admin_key:
@@ -2053,7 +2071,7 @@ def require_admin(x_admin_key: Optional[str] = Header(None)) -> None:
     if not x_admin_key:
         raise HTTPException(status_code=401,
                             detail="missing admin key — send it in the X-Admin-Key header")
-    if not hmac.compare_digest(x_admin_key, admin_key):
+    if not _secret_matches(x_admin_key, admin_key):
         raise HTTPException(status_code=401, detail="invalid admin key")
 
 
