@@ -1,5 +1,8 @@
-"""API-key rotation, revocation, and gated registration."""
+"""API-key rotation, revocation, gated registration, and the two configured secrets."""
+import asyncio
 import os
+
+import httpx
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -66,3 +69,56 @@ def test_registration_gate(client, monkeypatch):
     ok = client.post("/organisations", params={"name": "GoodTok"},
                      headers={"X-Registration-Token": "s3cret"})
     assert ok.status_code == 200 and ok.json()["api_key"]
+
+
+# Header values past ASCII: UTF-8 é, a bare Latin-1 byte, and UTF-8 inside ASCII.
+NON_ASCII = ("é".encode("utf-8"), b"\xe9", b"abc\xc3\xa9def")
+FX = {"base_currency": "EUR", "quote_currency": "GBP", "year": 2021, "rate": 0.9}
+
+
+def _send(path: str, params: dict, header: str, value) -> httpx.Response:
+    """POST through httpx's own ASGI transport, which hands the app the bytes it is given.
+    Starlette's TestClient decodes each header value and encodes it again as UTF-8, so a
+    bare b"\\xe9" reached the app as b"\\xc3\\xa9", and Latin-1 could not be told from UTF-8."""
+    async def post():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main_mod.app),
+                                     base_url="http://testserver") as c:
+            return await c.post(path, params=params, headers={header: value})
+    return asyncio.run(post())
+
+
+def _admin(key):
+    return _send("/reference/fx_rates", FX, "X-Admin-Key", key)
+
+
+def _register(token):
+    return _send("/organisations", {"name": "N"}, "X-Registration-Token", token)
+
+
+@pytest.mark.usefixtures("client")      # the database the app is given
+@pytest.mark.parametrize("send", [_admin, _register], ids=["admin", "registration"])
+def test_a_secret_sent_past_ascii_is_refused_as_a_wrong_one(monkeypatch, send):
+    """`hmac.compare_digest` takes two strings only when both are ASCII. One byte past
+    0x7F in X-Admin-Key or X-Registration-Token raised TypeError, a 500 where a wrong
+    secret gets 401. Each is now that 401, in the same words."""
+    monkeypatch.setenv("ADMIN_API_KEY", "s3cret")
+    monkeypatch.setenv("REGISTRATION_TOKEN", "s3cret")
+    wrong = send("wrong")
+    assert wrong.status_code == 401
+    for sent in NON_ASCII:
+        r = send(sent)
+        assert (r.status_code, r.json()) == (401, wrong.json()), sent
+    assert send("s3cret").status_code == 200
+
+
+@pytest.mark.usefixtures("client")
+@pytest.mark.parametrize("send", [_admin, _register], ids=["admin", "registration"])
+def test_a_secret_configured_past_ascii_is_the_bytes_it_is(monkeypatch, send):
+    """A secret configured past ASCII answered 500 to every caller, the right one too.
+    It is the bytes the environment holds, UTF-8: a header carrying them is admitted,
+    and the same text in Latin-1 is other bytes, refused."""
+    monkeypatch.setenv("ADMIN_API_KEY", "clé-ß")
+    monkeypatch.setenv("REGISTRATION_TOKEN", "clé-ß")
+    assert send("wrong").status_code == 401
+    assert send("clé-ß".encode("latin-1")).status_code == 401
+    assert send("clé-ß".encode("utf-8")).status_code == 200
