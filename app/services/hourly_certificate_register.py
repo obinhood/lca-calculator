@@ -66,6 +66,9 @@ from .hourly_time import _parse_hour
 log = logging.getLogger("app.hourly_certificates")
 
 MAX_REASON_CHARS = 2000
+# Per identity part, as stored. Both parts share one unique index entry, which PostgreSQL
+# holds to 2,704 bytes: two of these at UTF-8's widest, 4 bytes a character, take 2,040.
+MAX_IDENTITY_CHARS = 255
 _STAMP = "%Y-%m-%dT%H:%M:%S"
 
 
@@ -81,13 +84,16 @@ class Refused(Exception):
 
 def identity_part(value: Optional[str], name: str) -> str:
     """One part of a certificate's identity as it is stored and compared: composed
-    (NFC) and stripped, and refused blank or holding a character that does not print
-    (str.isprintable: a control or format character, or a space other than U+0020, such
-    as a no-break space)."""
+    (NFC) and stripped, and refused blank, past MAX_IDENTITY_CHARS, or holding a
+    character that does not print (str.isprintable: a control or format character, or a
+    space other than U+0020, such as a no-break space)."""
     v = unicodedata.normalize("NFC", value or "").strip()
     if not v:
         raise Refused(400, f"{name} must not be blank: a certificate is known by its "
                            f"issuer and reference")
+    if len(v) > MAX_IDENTITY_CHARS:
+        raise Refused(400, f"{name} must be at most {MAX_IDENTITY_CHARS} characters, and "
+                           f"this one is {len(v):,}")
     if not v.isprintable():
         raise Refused(400, f"{name} {v!r} holds a character that does not print (a "
                            f"control or format character, or a space other than U+0020): "
