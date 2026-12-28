@@ -23,7 +23,7 @@ from .pact_factor import PACT_FACTOR_SOURCE
 from .units import _CURRENCIES
 
 
-def location_refusal(activity, scope: str) -> Optional[str]:
+def location_refusal(activity, scope: str, factor=None) -> Optional[str]:
     """Why the run cannot price `activity` location-based, or None when it can.
 
     The resolver never offers a contractual factor to Scope 2 energy, but a line reaches a
@@ -31,8 +31,11 @@ def location_refusal(activity, scope: str) -> Optional[str]:
     while the line was Scope 3 and declared Scope 2 later. Each priced the LOCATION figure
     from a supplier's rate (CC-06). The line is refused with the remedy instead: no other
     factor is picked for it, since binding is the preparer's decision.
+
+    The requests that leave a line so say it at once (mapping_decision.binding_warnings).
+    `factor` is the one being bound there, before `activity.factor` is read again.
     """
-    f = activity.factor
+    f = activity.factor if factor is None else factor
     if scope != "2" or f is None or not is_contractual(f.method_type):
         return None
     return (f"location-based Scope 2 is the grid average, and factor {f.id} states a "
