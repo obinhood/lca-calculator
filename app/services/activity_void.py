@@ -88,7 +88,7 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
         db.rollback()
         raise gone()
     # Stamped under the lock: a run whose line on this row the lock waited for was computed
-    # before this moment, which is how `stale_but_for_voids` tells the two apart.
+    # before this moment, which is how `voided_since` tells the two apart.
     took = row.filter(live()).update(
         _stamp(ActivityRecord, {}, why, actor, actor_user_id, _utcnow_iso()),
         synchronize_session=False)
@@ -179,11 +179,3 @@ def voided_since(db: Session, run: CalculationRun) -> List[ActivityRecord]:
         ActivityRecord.id).all()
     return covered_by([a for a in rows if (parse_instant(a.voided_at) or computed) > computed],
                       _period(db, run))
-
-
-def stale_but_for_voids(db: Session, run: CalculationRun) -> bool:
-    """Whether `run` would read as stale if no activity had been voided since it was
-    computed: whether anything BUT a void changed the data under it."""
-    from .calc import activities_fingerprint, activities_in_scope
-    now = activities_in_scope(db, run.organisation_id, _period(db, run))
-    return activities_fingerprint(now + voided_since(db, run)) != run.activities_fingerprint

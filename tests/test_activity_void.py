@@ -223,10 +223,9 @@ def test_a_filed_run_keeps_every_figure_and_its_stamp_when_a_row_it_froze_is_voi
 
 def _as_noted(body, run_id):
     """content_hash derived from the body served, reading section 7 and section 10 as the
-    pack's hash_note says to for a run that only a void made stale."""
+    pack's hash_note says to for a stale run."""
     import hashlib
-    assert "This run is stale only because an activity it covers was voided" in \
-        body["pack"]["hash_note"]
+    assert "This run is stale: the data under it changed" in body["pack"]["hash_note"]
     s = json.loads(json.dumps(body["sections"]))
     s["7_completeness_controls"]["stale"] = False
     ready = s["10_readiness_and_standard"]
@@ -243,19 +242,19 @@ def _as_noted(body, run_id):
                                      default=str).encode()).hexdigest()
 
 
-def test_any_other_change_beside_the_void_still_moves_the_stamp(api):
-    """The control: the stamp is held for a void alone. The right row uploaded after it is
-    new data under the filed run, which has always moved it."""
+def test_the_whole_correction_leaves_the_filed_stamp_where_it_was(api):
+    """Void the wrong row, upload the right one: the second step moved the stamp of the run
+    that had filed the first, since any upload after a run did."""
     o = api.org("Moved")
     (wrong,) = uploaded(o, WRONG)
     filed = o.run()
     was = pack(o, filed)["pack"]
     void(o, wrong)
-    assert pack(o, filed)["pack"]["content_hash"] == was["content_hash"]
     uploaded(o, RIGHT, name="corrected.csv")
-    now = pack(o, filed)["pack"]
-    assert now["content_hash"] != was["content_hash"]
-    assert "stale only because" not in now["hash_note"]
+    now = pack(o, filed)
+    assert now["pack"]["content_hash"] == was["content_hash"] == _as_noted(now, filed)
+    assert now["pack"]["current_state_hash"] != was["current_state_hash"]
+    assert now["current_state"]["run_is_stale"] is True
 
 
 # --- erasing one ------------------------------------------------------------------------------------

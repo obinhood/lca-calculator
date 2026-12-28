@@ -83,6 +83,10 @@ from ..models import (
 # evp-v13: section 7's Scope 3 completeness refuses a Cat 15 declared included that froze
 # no financed position, and section 9's B8 counts a routed category only when it holds a
 # figure, so both alter the content_hash of an unchanged run. Old packs keep evp-v12.
+# No bump for `_as_computed`: a run that is not stale has the hash it had, and a stale one
+# has again the hash it was filed with. A pack drawn under evp-v13 WHILE its run was stale
+# stamped the staleness too, so its hash differs from this assembler's; its own section 7
+# says `stale: true`.
 PACK_VERSION = "evp-v13"
 # evp-v14, for runs with NOTHING TO TAKE A SHARE OF only. Over no activity records, section
 # 7 states the coverage as null with the reason (it said 0.0, a measured share of nothing)
@@ -1013,19 +1017,22 @@ def _content_hash(sections: dict, gaps: list, run_id: int) -> str:
     the run: two calls years apart return the same value unless the run itself changed,
     and a run cannot change. See _FROZEN_SECTIONS for why the other four are excluded.
     """
-    return _hash_over(sections, _FROZEN_SECTIONS, run_id, extra=gaps)
+    return _hash_over(_as_computed(sections), _FROZEN_SECTIONS, run_id, extra=gaps)
 
 
-def _but_for_voids(sections: dict) -> dict:
-    """The sections as content_hash reads them for a run that only a void made stale.
+def _as_computed(sections: dict) -> dict:
+    """The sections as content_hash reads them: whether the run still matches the CURRENT
+    data is not part of what it froze.
 
-    Sections 7 and 10 state whether the run still matches the current data, which a void
-    changes, so voiding a mistyped row moved the stamp of the run that had filed it. The
-    pack SERVES what is true now, a stale run that is not ready; the stamp reads the three
-    answers as they stood before the void, which are a current run's: `stale` false, the
-    reproducibility check passed, and `ready` from the checks. Any other change to the data
-    still moves the stamp, as it always has, and a run under no void is stamped as before.
+    Sections 7 and 10 state it, so any row uploaded, voided or re-mapped after a run moved
+    the stamp of the run already filed, which the pack says nothing done after it does
+    (evp-v8). The pack SERVES what is true now, a stale run that is not ready; the stamp
+    reads the three answers as they were when the run was computed over the data it matched:
+    `stale` false, the reproducibility check passed, and `ready` from the checks. So a run
+    that is not stale is stamped as it always was, and a stale one as before it went stale.
     """
+    if sections.get("7_completeness_controls", {}).get("stale") is not True:
+        return sections
     ready = sections["10_readiness_and_standard"]
     checks = [dict(c, **{"pass": True, "detail": "stale=False"})
               if c["check"] == "reproducibility" else c for c in ready["checks"]]
@@ -1113,7 +1120,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # Shown, because an assuror needs to see what has changed since the run — and stamped
     # by current_state_hash, which is expected to move, never by content_hash.
     from ..models import ActivityRecord, MappingAuditEvent
-    from .activity_void import live, stale_but_for_voids, voided_since
+    from .activity_void import live, voided_since
     _bound = {a for (a,) in db.query(ActivityRecord.id).filter(
         ActivityRecord.organisation_id == run.organisation_id, live(),
         ActivityRecord.factor_id.isnot(None)).all()}
@@ -1147,11 +1154,14 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             f"{'was' if n == 1 else 'were'} voided after it was computed: no later run "
             f"counts {'it' if n == 1 else 'them'}, and this run's figures stay as they were "
             f"computed (GET /activities says who voided each, when and why)")
-    only_voids = bool(voids and sections["7_completeness_controls"]["stale"]
-                      and not stale_but_for_voids(db, run))
-
-    def stamped(secs):
-        return _but_for_voids(secs) if only_voids else secs
+    stale = sections["7_completeness_controls"]["stale"] is True
+    stale_note = None
+    if stale:
+        current_state["run_is_stale"] = True
+        stale_note = ("the activity data this run covers is no longer what it was computed "
+                      "from (a row was added, voided, erased, re-mapped or re-declared): its "
+                      "figures stay as they were computed, and sections 7 and 10 say it is "
+                      "stale")
 
     pack = {
         "pack": {
@@ -1159,7 +1169,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             "run_id": run.id,
             "organisation": {"id": org.id if org else run.organisation_id,
                              "name": org.name if org else None},
-            "content_hash": _content_hash(stamped(sections), gaps, run.id),
+            "content_hash": _content_hash(sections, gaps, run.id),
             "current_state_hash": _current_state_hash(sections, run.id, current_state),
             "generated_at": _utcnow_iso(),
             "hash_note": "TWO stamps, because the pack contains two kinds of thing. "
@@ -1177,19 +1187,20 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                          "two packs for one run is how you see that something moved "
                          "underneath a filed figure. generated_at is excluded from both — "
                          "a hash that moved on every render could verify nothing."
-                         + (" This run is stale only because an activity it covers was "
-                            "voided, which is not a change to the run, so content_hash is "
-                            "taken as before the void: to derive it from this body, read "
+                         + (" This run is stale: the data under it changed after it was "
+                            "computed, which is not a change to the run, so content_hash is "
+                            "taken as it was computed. To derive it from this body, read "
                             "section 7's stale as false, and section 10's reproducibility "
                             "check as passed with detail stale=False and its ready as "
-                            "whether every check then passes." if only_voids else ""),
+                            "whether every check then passes." if stale else ""),
             "hashed_sections": {"content_hash": list(_FROZEN_SECTIONS),
                                 "current_state_hash": list(_CURRENT_STATE_SECTIONS)},
             "section_order": list(_SECTION_ORDER),
             # The FIRST thing a reader sees, so a live change does not hide in
             # current_state. Plain statements, empty when nothing has changed; derived from
             # current_state (stamped by current_state_hash), never part of content_hash.
-            "changed_since_this_run": [d for d in (boundary_drift, void_note) if d],
+            "changed_since_this_run": [d for d in (stale_note, boundary_drift, void_note)
+                                       if d],
         },
         "sections": sections,
         "evidence_gaps": gaps,
@@ -1211,7 +1222,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     clean = sanitise(pack)
     if clean is not pack:
         clean["pack"]["content_hash"] = _content_hash(
-            stamped(clean["sections"]), clean["evidence_gaps"], run.id)
+            clean["sections"], clean["evidence_gaps"], run.id)
         clean["pack"]["current_state_hash"] = _current_state_hash(
             clean["sections"], run.id, clean["current_state"])
     return clean
