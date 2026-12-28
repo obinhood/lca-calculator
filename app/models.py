@@ -1713,6 +1713,10 @@ class GranularCertificate(Base):
         CheckConstraint("kwh > 0", name="ck_gc_kwh_pos"),
         CheckConstraint("kg_co2e_per_kwh >= 0", name="ck_gc_intensity_nonneg"),
         CheckConstraint("production_end > production_start", name="ck_gc_window"),
+        # SQLite gives a new row the highest id plus one, so a certificate registered after
+        # the highest was withdrawn took the id its withdrawal record names. AUTOINCREMENT
+        # never gives an id twice (migration e2b7c4a19f58); PostgreSQL's sequence never does.
+        {"sqlite_autoincrement": True},
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)

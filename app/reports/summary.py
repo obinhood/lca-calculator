@@ -9,8 +9,11 @@ from ..models import (
 )
 from ..services.activity_void import live
 from ..services.biogenic import run_pool as biogenic_pool
+from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.frozen import parse_detail, parse_list
-from ..services.run_integrity import run_staleness
+from ..services.method_shares import method_shares
+from ..services.run_coverage import coverage_share
+from ..services.run_integrity import recompute_remedy, run_staleness
 
 
 class RunNotFound(LookupError):
@@ -227,6 +230,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     # any other supplier-specific or hybrid line whole (services/pact_quality).
     from ..services.pact_quality import primary_fraction
     primary_kg = 0.0
+    respelled = {}      # a method the run froze in another spelling: how it is read
 
     def _bucket(cat, kg, assumed):
         cat = cat or "?"
@@ -237,8 +241,10 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     for details, line_co2e, activity_id in db.query(li.details, li.co2e, li.activity_id)\
             .filter(li.run_id == run.id, li.method == "location").all():
         d = parse_detail(details)
-        m = d.get("method_type") or "average_data"
+        m = method_of(d.get("method_type"))
         method_split[m] = method_split.get(m, 0.0) + (line_co2e or 0.0)
+        if line_co2e and reread(d.get("method_type")):
+            respelled[d["method_type"]] = m
         share = primary_fraction(d)
         if share:       # none of the line is primary: it adds none, even at inf (inf x 0 is nan)
             primary_kg += (line_co2e or 0.0) * share
@@ -382,10 +388,9 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "method_split": {
             "co2e_by_method": method_split,
-            "primary_data_share_pct": round(100.0 * primary_kg / total_methods, 2)
-                                      if total_methods else 0.0,
-            "spend_based_share_pct": round(100.0 * method_split.get("spend_based", 0.0)
-                                           / total_methods, 2) if total_methods else 0.0,
+            **method_shares(primary_kg, method_split.get(SPEND_BASED, 0.0), total_methods),
+            # Only of a run that froze one: its shares are not those it was filed with.
+            **({"method_types_reread": dict(sorted(respelled.items()))} if respelled else {}),
         },
         # GHG Protocol Ch.3 organisational boundary, from the run's FROZEN snapshot.
         "consolidation": _consolidation(db, run),
@@ -658,7 +663,8 @@ def coverage(db: Session, run: CalculationRun):
     Because the counters were fixed at compute time, this can never
     self-contradict later re-mapping (the failure mode a live-derived metric had).
     Staleness — new activities added to the org since the run — is surfaced
-    explicitly instead. ``coverage_pct`` is COUNT-based, not emissions-weighted
+    explicitly instead. ``coverage_pct`` is COUNT-based, null with its reason for a run
+    over no activity records (services/run_coverage), not emissions-weighted
     (that lands in Phase 2b); the largest unmapped activities are surfaced so a
     few big gaps can't hide behind a high count-based percentage (Gap 4).
     """
@@ -744,11 +750,11 @@ def coverage(db: Session, run: CalculationRun):
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
                         f"(now {n_activities_now} activities vs {n_total} at run time, "
-                        f"or an activity was re-mapped, edited or voided) — re-run "
-                        f"/calculate/run.")
+                        f"or an activity was re-mapped, edited or voided). "
+                        f"{recompute_remedy(db, run, select='run_id')}.")
     if not staleness_assessable:
-        warnings.append("Run predates the current fingerprint scheme — staleness cannot be "
-                        "assessed; recompute to enable reproducibility checking.")
+        warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "
+                        f"assessed. {recompute_remedy(db, run, select='run_id')}.")
     warnings.extend(factor_drift)
 
     return {
@@ -763,7 +769,7 @@ def coverage(db: Session, run: CalculationRun):
         "gwp_mismatch": run.gwp_mismatch,
         "activities_unmapped_now": n_unmapped_now,
         "stale": stale,
-        "coverage_pct": round(100.0 * n_calc / n_total, 2) if n_total else 0.0,
+        **coverage_share(n_calc, n_total),
         "coverage_basis": "activity_count",
         # Naming the LIMIT of this number is the point: it is coverage of the rows the
         # user uploaded, NOT coverage of the value chain. A firm uploading only

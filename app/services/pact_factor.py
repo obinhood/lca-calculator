@@ -373,9 +373,11 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     if withdrawn is not None:
         db.rollback()
         return _refused_as_withdrawn(withdrawn)
+    from .mapping_decision import bulk_binding_warnings
+    warned = bulk_binding_warnings(db, chosen)
     db.commit()
     return {"bound": len(bound), "activity_ids": bound,
-            "skipped": skipped,
+            "skipped": skipped, **warned,
             "note": "Binding is an explicit per-activity decision. Matching a "
                     "supplier's footprint to purchases by name would put someone "
                     "else's figure on a line with nothing in the result to reveal it."}

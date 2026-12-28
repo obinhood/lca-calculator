@@ -32,6 +32,7 @@ from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
 from .finite import guard_run
+from .calc_method import SPEND_BASED, method_of
 from .energy_carrier import ELECTRICITY, carrier as energy_carrier
 from .resolver_rules import location_refusal
 from .biogenic import factor_biogenic
@@ -841,7 +842,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 
             _pdate = _parse_iso_date(_eff_date)
             spend_steps = None
-            if (a.factor.method_type or "") == "spend_based":
+            if method_of(a.factor.method_type) == SPEND_BASED:
                 # Spend-based EEIO: normalize the amount to the factor's currency
                 # and base year (inflation + base-year FX), fail-closed on missing
                 # reference data, then apply the per-currency factor.
@@ -952,7 +953,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 # GHG Protocol Scope 3 method hierarchy + LCA system boundary —
                 # the lineage an assurer needs to check for double counting and
                 # to compute the primary-data share.
-                "method_type": a.factor.method_type or "average_data",
+                "method_type": method_of(a.factor.method_type),
                 "lca_boundary": a.factor.lca_boundary,
                 # ecoinvent pedigree data-quality score + lognormal uncertainty.
                 "data_quality": dq,
@@ -1222,6 +1223,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                     market_detail["method_basis"] = "grid_average_fallback"
                     market_detail["fallback_reason"] = \
                         "non-electricity scope 2: electricity instruments not applicable"
+                # What this line was priced as, None included: the energy figures count as
+                # electricity what the run did (services/run_electricity.py).
+                market_detail["scope2_carrier"] = _carrier
                 market_co2e = market_co2e_gross * _w
                 market_detail["consolidation"] = {
                     **detail["consolidation"],

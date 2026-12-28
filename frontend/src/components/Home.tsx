@@ -163,11 +163,14 @@ export default function Home({ settings, go, version, hasData, hasRun, reviewCou
               </div>
             ))}
             <div className="kpi">
-              <div className="v">{summary.coverage ? `${summary.coverage.coverage_pct}%` : "—"}</div>
+              <div className="v">{summary.coverage?.coverage_pct == null ? "—" : `${summary.coverage.coverage_pct}%`}</div>
               <div className="l">data coverage</div>
               <div className="bar"><div style={{ width: `${summary.coverage?.coverage_pct || 0}%` }} /></div>
             </div>
           </div>
+          {summary.coverage?.coverage_pct_reason && (
+            <p className="warn">⚠ Coverage not measured: {summary.coverage.coverage_pct_reason}.</p>
+          )}
         </div>
       )}
 

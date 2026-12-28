@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, inspect, text
 from tests.postgres_util import BACKENDS
 
 ROOT = Path(__file__).resolve().parents[1]
-PREVIOUS, MIGRATION = "6a0c3e1d9b42", "b7e2d94c1f60"
+PREVIOUS, MIGRATION = "e2b7c4a19f58", "b7e2d94c1f60"
 COLUMNS = {"voided_at", "void_reason", "voided_actor", "voided_actor_user_id"}
 
 

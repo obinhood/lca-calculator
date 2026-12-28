@@ -218,6 +218,14 @@ class WithdrawnMeanwhile(Exception):
             f"resting on a withdrawn footprint, or on one not valid for their date, are "
             f"released for review before the run computes.")
 
+    @property
+    def context(self) -> dict:
+        """What a 503 for this carries: every list its message can name. The two endpoints
+        that refuse with it wrote their own, and POST /demo/seed's left out
+        `outside_validity`."""
+        return {"withdrawn": self.withdrawn, "outside_validity": self.outside_validity,
+                "voided": self.voided}
+
 
 def _withdrawn_lines(db: Session, organisation_id: int, run_ids: list) -> list:
     """`withdrawn_footprint`'s answer for every factor a line of these runs was priced by

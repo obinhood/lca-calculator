@@ -182,8 +182,8 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None) -> str:
 
 def stale_run_blocker(db: Session, run, *, select: str = "run_id") -> str:
     """A report's refusal of its OWN run as stale (`summary.coverage`'s flag), with the
-    call that clears it. GRI, ESRS E1, SECR and EcoVadis printed "recompute first" and
-    named no period, no GWP set and nowhere to pass the result."""
+    call that clears it. Every report over one run asks it here: ten wrote "recompute
+    first" or less, naming no period, no GWP set and nowhere to pass the result."""
     return ("run is STALE relative to current activity data — "
             + recompute_remedy(db, run, select=select))
 

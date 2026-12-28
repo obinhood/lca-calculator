@@ -1,7 +1,7 @@
 """an activity entered by mistake can be voided
 
 Revision ID: b7e2d94c1f60
-Revises: 6a0c3e1d9b42
+Revises: e2b7c4a19f58
 Create Date: 2026-12-28 12:00:00
 
 A mistyped activity that a run had read could not be taken out of later runs: DELETE only
@@ -27,7 +27,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'b7e2d94c1f60'
-down_revision: Union[str, None] = '6a0c3e1d9b42'
+down_revision: Union[str, None] = 'e2b7c4a19f58'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

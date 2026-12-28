@@ -16,7 +16,7 @@ Three gates over one rule (`math.isfinite`):
 """
 import json
 import math
-from typing import Any, List
+from typing import Any, List, Optional
 
 from fastapi.responses import JSONResponse as _StarletteJSON
 from sqlalchemy import Float, Text, event, inspect
@@ -56,6 +56,31 @@ def _finite_float(text: str) -> float:
 def loads(text: str) -> Any:
     """`json.loads`, refusing NaN, Infinity and numbers that overflow to infinity."""
     return json.loads(text, parse_constant=_refuse_constant, parse_float=_finite_float)
+
+
+def _json_kind(value: Any) -> str:
+    for kind, name in ((bool, "a boolean"), (str, "a string"), (list, "a list")):
+        if isinstance(value, kind):
+            return name
+    return "a number"
+
+
+def loads_object(name: str, text: Optional[str]) -> Optional[dict]:
+    """The JSON object a write was given in the text field `name`, or ValueError saying what
+    was sent instead. None when nothing was: the field is absent or empty, or is `null`."""
+    if not text:
+        return None
+    try:
+        value = loads(text)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be valid JSON: {exc}")
+    except RecursionError:
+        raise ValueError(f"{name} must be valid JSON: it is nested too deeply to read")
+    if value is None or isinstance(value, dict):
+        return value
+    shown = text.strip()
+    raise ValueError(f"{name} must be a JSON object, and {_json_kind(value)} was sent: "
+                     f"{shown[:80]}{'...' if len(shown) > 80 else ''}")
 
 
 def _walk(obj: Any, path: str, found: List[str]) -> Any:
