@@ -21,19 +21,24 @@ def taxonomy_report(db: Session, organisation_id: int, reporting_year: int) -> d
         TaxonomyActivity.organisation_id == organisation_id,
         TaxonomyActivity.reporting_year == reporting_year).all()
 
-    def kpi(attr):
+    def kpi(attr, name):
         total = sum(getattr(a, attr) for a in acts)
         eligible = sum(getattr(a, attr) for a in acts if a.eligible)
         aligned = sum(getattr(a, attr) for a in acts
                       if a.eligible and a.substantial_contribution
                       and a.dnsh_pass and a.minimum_safeguards_pass)
-        return {
-            "total": round(total, 2),
-            "eligible": round(eligible, 2),
-            "aligned": round(aligned, 2),
-            "eligible_pct": round(100.0 * eligible / total, 2) if total else 0.0,
-            "aligned_pct": round(100.0 * aligned / total, 2) if total else 0.0,
-        }
+        amounts = {"total": round(total, 2), "eligible": round(eligible, 2),
+                   "aligned": round(aligned, 2)}
+        if not total:
+            # A share of nothing, not 0%: an organisation with no CapEx recorded was told
+            # that none of its CapEx is aligned. A zero amount and one never entered are
+            # stored alike, so the reason names both.
+            return {**amounts, "eligible_pct": None, "aligned_pct": None,
+                    "pct_reason": f"the {name} recorded for {reporting_year} totals 0, so "
+                                  f"there is nothing to take a share of; an activity "
+                                  f"recorded without a {name} amount counts as 0"}
+        return {**amounts, "eligible_pct": round(100.0 * eligible / total, 2),
+                "aligned_pct": round(100.0 * aligned / total, 2)}
 
     blockers = []
     if not acts:
@@ -45,9 +50,9 @@ def taxonomy_report(db: Session, organisation_id: int, reporting_year: int) -> d
         "disclosure_ready": not blockers,
         "blockers": blockers,
         "activities": len(acts),
-        "turnover": kpi("turnover"),
-        "capex": kpi("capex"),
-        "opex": kpi("opex"),
+        "turnover": kpi("turnover", "turnover"),
+        "capex": kpi("capex", "CapEx"),
+        "opex": kpi("opex", "OpEx"),
         "note": "Alignment = eligible AND substantial contribution AND DNSH AND "
                 "minimum safeguards. KPIs as % of turnover/CapEx/OpEx.",
     }

@@ -234,9 +234,13 @@ REQUIREMENTS: Dict[str, List[Req]] = {
         _a("ESOS reg. 29", "Review and sign-off by an approved ESOS lead assessor"),
     ],
     "eu_taxonomy": [
-        _p("Disclosures DA (EU) 2021/2178 Annex II", "Turnover KPI", "turnover")
-        ,_p("Disclosures DA (EU) 2021/2178 Annex II", "CapEx KPI", "capex")
-        ,_p("Disclosures DA (EU) 2021/2178 Annex II", "OpEx KPI", "opex"),
+        # Each KPI is a share. One whose total is 0 has none, and says so in `pct_reason`.
+        _p("Disclosures DA (EU) 2021/2178 Annex II", "Turnover KPI", "turnover",
+           unless="turnover.pct_reason"),
+        _p("Disclosures DA (EU) 2021/2178 Annex II", "CapEx KPI", "capex",
+           unless="capex.pct_reason"),
+        _p("Disclosures DA (EU) 2021/2178 Annex II", "OpEx KPI", "opex",
+           unless="opex.pct_reason"),
         _u("Taxonomy Reg. Art. 3(a)", "Substantial-contribution assessment per activity"),
         _u("Taxonomy Reg. Art. 17", "Do No Significant Harm (DNSH) assessment"),
         _u("Taxonomy Reg. Art. 18", "Minimum safeguards (OECD/UNGP) compliance"),

@@ -7,6 +7,10 @@ section 7 of the evidence pack. 0 of 0 is not a coverage of zero: nothing was th
 The method shares had the same shape: a run whose lines total 0 kgCO2e published 0.0% primary
 data and 0.0% spend-based, a finding about emissions there are none of.
 
+The EU Taxonomy report did it a third time: turnover, CapEx and OpEx KPIs whose total is 0
+were 0.0% eligible and 0.0% aligned, so an organisation with no CapEx recorded was told that
+none of its CapEx is aligned.
+
 The verdicts do not move. A run over nothing is refused by every report, fails the
 completeness check of readiness and is not "data complete", as before: a null that read as a
 pass would be worse than the 0.0. Nor does any figure or evidence-pack hash of a run that
@@ -230,3 +234,66 @@ def test_the_stamp_is_read_from_the_reason_not_from_a_null(one_of_two):
     sections = _pack(*one_of_two)["sections"]
     sections["8_data_quality_and_uncertainty"]["primary_data_share_pct"] = None
     assert evidence_pack._pack_version(sections) == evidence_pack.PACK_VERSION
+
+
+# --- EU Taxonomy ----------------------------------------------------------------------
+
+def _no_total(name):
+    return (f"the {name} recorded for 2025 totals 0, so there is nothing to take a share of; "
+            f"an activity recorded without a {name} amount counts as 0")
+
+
+@pytest.fixture
+def green(api):  # noqa: F811
+    """One eligible activity and one that is not, by turnover alone: 60 of 240 is 25%
+    eligible, and with no DNSH pass 0% of a turnover there is, aligned."""
+    org = api.org("Green")
+    org.ok(org.post("/taxonomy/activities", name="a", reporting_year=2025, turnover=60,
+                    eligible="true", substantial_contribution="true"))
+    org.ok(org.post("/taxonomy/activities", name="b", reporting_year=2025, turnover=180))
+    return org
+
+
+def test_a_taxonomy_kpi_over_nothing_is_null_with_the_reason(green):
+    rep = green.report("eu_taxonomy", reporting_year=2025)
+    assert rep["turnover"] == {"total": 240.0, "eligible": 60.0, "aligned": 0,
+                               "eligible_pct": 25.0, "aligned_pct": 0.0}
+    for key, name in (("capex", "CapEx"), ("opex", "OpEx")):
+        assert rep[key] == {"total": 0.0, "eligible": 0.0, "aligned": 0, "eligible_pct": None,
+                            "aligned_pct": None, "pct_reason": _no_total(name)}
+    # Whether a zero denominator stops the Article 8 disclosure is not settled here: the
+    # report was ready over it before and still is, with the reason in place of the 0%.
+    assert (rep["disclosure_ready"], rep["blockers"]) == (True, [])
+    csv = green.get("/export/eu_taxonomy", reporting_year=2025, format="csv").text
+    assert _no_total("CapEx") in csv
+    assert green.get("/export/eu_taxonomy", reporting_year=2025, format="pdf"
+                     ).status_code == 200
+
+
+def test_no_activity_at_all_is_refused_with_no_share_of_anything(api):  # noqa: F811
+    org = api.org("None")
+    rep = org.report("eu_taxonomy", reporting_year=2025)
+    assert rep["disclosure_ready"] is False
+    assert {(rep[k]["eligible_pct"], rep[k]["aligned_pct"])
+            for k in ("turnover", "capex", "opex")} == {(None, None)}
+    check = org.ok(org.get("/compliance/eu_taxonomy", reporting_year=2025))
+    assert check.get("compliance", check)["data_fields_missing"] == 3
+
+
+def test_the_checklist_does_not_count_a_null_kpi_as_present(green):
+    """It resolved `capex` to a block and called the KPI present: "All required data fields
+    are present" over two KPIs that have no value."""
+    def check():
+        body = green.ok(green.get("/compliance/eu_taxonomy", reporting_year=2025))
+        body = body.get("compliance", body)
+        return body["data_complete"], {
+            r["requirement"]: (r["status"], r.get("incomplete_per"))
+            for r in body["requirements"] if "KPI" in r["requirement"]
+            and r["status"] != "preparer_must_supply"}
+    assert check() == (False, {"Turnover KPI": ("present", None),
+                               "CapEx KPI": ("missing", "capex.pct_reason"),
+                               "OpEx KPI": ("missing", "opex.pct_reason")})
+    green.ok(green.post("/taxonomy/activities", name="c", reporting_year=2025, capex=1,
+                        opex=1))
+    assert check() == (True, {k: ("present", None)
+                              for k in ("Turnover KPI", "CapEx KPI", "OpEx KPI")})
