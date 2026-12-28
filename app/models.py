@@ -1354,6 +1354,29 @@ class ReportingEntity(Base):
     # attribution existed. See services/attribution.py.
     declared_actor = Column(String, nullable=True)
     declared_actor_user_id = Column(Integer, nullable=True)
+    # When those facts were last corrected. NULL = never: they were asserted at created_at.
+    declared_at = Column(String, nullable=True)
+
+
+class ReportingEntityCorrection(Base):
+    """One correction of one entity, append-only: who made it, when, why, and each changed
+    column's value before and after (`changes`, JSON {column: {"before": v, "after": v}}).
+
+    The entity's facts decide what share of its emissions a run counts, and the row holds
+    only what it states now. See services/entity_corrections.py.
+    """
+    __tablename__ = "reporting_entity_corrections"
+    id = Column(Integer, primary_key=True)
+    organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False,
+                             index=True)
+    entity_id = Column(Integer, ForeignKey("reporting_entities.id"), nullable=False,
+                       index=True)
+    changes = Column(Text, nullable=False)
+    reason = Column(Text, nullable=False)
+    actor = Column(String, nullable=False)
+    # No ForeignKey, as on every other `*_actor_user_id`: `actor` is the evidence.
+    actor_user_id = Column(Integer, nullable=True)
+    at = Column(String, nullable=False)                  # ISO-8601 UTC
 
 
 class RunEntityBoundary(Base):
@@ -1415,6 +1438,9 @@ class RunEntityBoundary(Base):
     # frozen before this was recorded.
     declared_actor = Column(String, nullable=True)
     declared_actor_user_id = Column(Integer, nullable=True)
+    # When they were asserted. NULL also on a run frozen before entities could be
+    # corrected: the entity's created_at is when, since nothing could have changed them.
+    declared_at = Column(String, nullable=True)
 
 
 class Scope3CategoryDeclaration(Base):

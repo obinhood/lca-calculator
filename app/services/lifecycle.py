@@ -716,7 +716,8 @@ TENANT_DIRECT = (
     "lca_assessments", "mapping_audit_events", "market_instruments", "nature_sites",
     "nature_targets", "pact_clients", "pact_footprint_holdings", "pact_outbound_events",
     "pact_recipient_endpoints", "pact_tokens", "product_footprints",
-    "removal_records", "reporting_entities", "reporting_periods",
+    "removal_records", "reporting_entities", "reporting_entity_corrections",
+    "reporting_periods",
     "scope3_category_declarations", "taxonomy_activities", "users",
     "screening_passes",
 )
@@ -1027,7 +1028,10 @@ def delete_tenant(db: Session, organisation_id: int, org_name: str, now: str) ->
 # not hand-written queries, so a column added later appears in the export without anyone
 # remembering to add it — the same reason the delete plan is derived.
 EXPORT_TABLES = (
-    "reporting_periods", "reporting_entities", "activities", "activity_findings",
+    "reporting_periods", "reporting_entities",
+    # What each entity stated before a correction, with who corrected it and why: the
+    # entity's row holds only what it states now.
+    "reporting_entity_corrections", "activities", "activity_findings",
     "mapping_audit_events", "calculation_runs", "emission_line_items",
     "run_entity_boundary", "run_scope3_declarations", "run_screening_statements",
     "run_residual_mix_statements", "run_financed_lines", "run_removal_lines",
