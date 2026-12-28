@@ -1215,6 +1215,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                     market_detail["method_basis"] = "grid_average_fallback"
                     market_detail["fallback_reason"] = \
                         "non-electricity scope 2: electricity instruments not applicable"
+                # What this line was priced as, None included: the energy figures count as
+                # electricity what the run did (services/run_electricity.py).
+                market_detail["scope2_carrier"] = _carrier
                 market_co2e = market_co2e_gross * _w
                 market_detail["consolidation"] = {
                     **detail["consolidation"],

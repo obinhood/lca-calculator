@@ -38,6 +38,7 @@ from ..services.comparability import (
     denominator_period_comparable, cross_run_gates,
 )
 from .secr import _energy_kwh
+from ..services.energy_carriers import COUNTED_CARRIERS
 
 
 def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
@@ -163,7 +164,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     # 302-1/302-3 are a separate disclosure from 305-1/2/3, so the kWh figure's own
     # refusal is wired here rather than inferred from the emissions-split gate above.
     blockers.extend(energy["blockers"])
-    energy_mwh = {c: round(energy[c] / 1000.0, 6) for c in ("electricity", "gas", "diesel")}
+    energy_mwh = {c: round(energy[c] / 1000.0, 6) for c in COUNTED_CARRIERS}
     total_mwh = round(energy["total_kwh"] / 1000.0, 6)
     # 302-1/302-3 published the numerator and dropped everything that qualifies it: the
     # incompleteness caveat (energy-bearing carriers outside the three reported ones, whose

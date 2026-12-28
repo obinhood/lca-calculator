@@ -173,7 +173,7 @@ def _scope_driven_paths(assumed, assumed_twin, control) -> list:
 
     `declared_scope_run` differs from `assumed_scope_run` in the category STRING, and the
     string is read by at least two independent mechanisms: `SCOPE_RULES` in
-    services/calc.py, and the `_ENERGY_CARRIERS` allowlist in `reports/secr._energy_kwh`,
+    services/calc.py, and the `COUNTED_CARRIERS` allowlist in `reports/secr._energy_kwh`,
     which never reads scope at all. Across that pair `esos` moved 9 numbers —
     `total_energy_kwh`, `by_carrier_kwh.*`, `share_of_reported_carriers_pct.*` — and
     `esos` publishes NO scope figure anywhere in its payload. It was selected by the
@@ -439,7 +439,7 @@ def test_the_control_is_not_confounded_by_the_category_rename(db):
 
     Two clean controls are available and they are NOT interchangeable.
     `declared_scope_run` renames the categories, and the category string is read by
-    mechanisms that never look at scope — `_ENERGY_CARRIERS` in
+    mechanisms that never look at scope — `COUNTED_CARRIERS` in
     `reports/secr._energy_kwh` being the one that bit. `explicit_scope_run` keeps the
     strings and declares the scope, so only the split moves.
 

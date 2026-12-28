@@ -137,7 +137,7 @@ def declared_scope_run(db, name="RecognisedCats"):
 
     NOTE WHAT THIS PAIR DOES *NOT* ISOLATE. It changes the category STRING, and the
     string is read by at least two independent mechanisms: ``SCOPE_RULES`` in
-    services/calc.py, and the ``_ENERGY_CARRIERS`` allowlist in
+    services/calc.py, and the ``COUNTED_CARRIERS`` allowlist in
     ``reports/secr._energy_kwh``, which never looks at scope at all. So a figure that
     moves across this pair is not necessarily produced by the scope split — it may be
     produced by the renaming. Measured: ``esos`` moves 9 numbers across this pair

@@ -29,7 +29,8 @@ from ..services.instruments import over_declaration_gate
 from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from ..services.calc import scope_declaration_completeness
-from ..services.energy_carriers import carries_energy
+from ..services.energy_carriers import COUNTED_CARRIERS, carries_energy
+from ..services.run_electricity import ELECTRICITY, ElectricityRead, scope2_lines
 from .comparative import comparative_derivations, prior_period_comparative
 from .summary import summary, run_factor_sources
 from ..services.biogenic import run_pool as biogenic_pool
@@ -41,15 +42,9 @@ from ..services.finite import ratio as _ratio
 # DEFRA value for real use — deliberately named and surfaced in the report.
 DIESEL_KWH_PER_LITRE_DEMO = 10.0
 
-# Carriers that count toward the SECR "energy use" figure and how to get kWh.
-_ENERGY_CARRIERS = ("electricity", "gas", "diesel")
-# Which OTHER lines carry energy the figure omits is decided by what the activity is
-# (services/energy_carriers.py), and only to DETECT them — never to convert them, which
-# would need an audited calorific value.
 
-
-def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
-                consolidated: bool = False) -> dict:
+def _energy_kwh(db: Session, run: CalculationRun, scopes=None, consolidated: bool = False,
+                electricity: Optional[ElectricityRead] = None) -> dict:
     """kWh of energy use per carrier for the activities in this run.
 
     ``scopes`` filters by the line items' FROZEN scope (e.g. ("1", "2") for
@@ -66,6 +61,9 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
       * True = energy weighted by the GHGP Ch.3 entity share, read from the location
         line's FROZEN share_factor (never the live entity — reproduction contract).
         Correct for ESRS E1-5, whose scope follows the consolidation scope.
+
+    ``electricity`` collects what the total holds of the run's electricity, for a share of
+    it (services/run_electricity.py).
 
     Returns, beside the per-carrier kWh, the ONE completeness verdict every caller must
     publish rather than re-derive (see "Was there anything to measure?" below):
@@ -96,13 +94,15 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
     if scopes is not None:
         q = q.filter(EmissionLineItem.scope.in_(scopes))
     rows = q.all()
-    out = {c: 0.0 for c in _ENERGY_CARRIERS}
+    scope2 = scope2_lines(db, run)
+    electricity = ElectricityRead() if electricity is None else electricity
+    out = {c: 0.0 for c in COUNTED_CARRIERS}
     notes = []
     weighted_any = False
-    # Any energy-bearing activity OUTSIDE the three-carrier allowlist had its emissions
-    # counted in Scope 1/2 while its energy silently vanished from the kWh figure. The
-    # omission is now measured and disclosed; an undisclosed one is what made a partial
-    # energy total read as complete.
+    # Any energy-bearing activity OUTSIDE the counted carriers had its emissions counted in
+    # Scope 1/2 while its energy silently vanished from the kWh figure. The omission is now
+    # detected (services/energy_carriers.py) and disclosed, never converted, which would need
+    # an audited calorific value.
     # Restricted to the SAME scopes as the figure it annotates — the `scopes` filter
     # above. Without this it reported a Scope 3 line as an omission from an
     # own-operations total it was never part of, and asserted its emissions sat in
@@ -122,7 +122,14 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
         # must stay distinguishable from one that froze no category at all.
         cat = _d["activity_category"] if "activity_category" in _d else _live_cat
         unit = _d["activity_unit"] if "activity_unit" in _d else _live_unit
-        if cat not in _ENERGY_CARRIERS:
+        market = scope2.get(_aid)
+        _share = (_d.get("consolidation") or {}).get("share_factor") if consolidated else 1.0
+        # What the run priced as electricity IS electricity here, under whatever name: its
+        # certificates cover the line, and a total without it gave a renewable share of 800%.
+        carrier = (ELECTRICITY if cat is not None and market is not None
+                   and market.is_electricity else cat)
+        if carrier not in COUNTED_CARRIERS:
+            electricity.line(_aid, cat, _line_scope, market, _share)
             # A NULL carrier is in NEITHER bucket: it is not one of the reported carriers,
             # and naming it as an omitted one would assert a carrier nobody recorded.
             # (The SQL `~in_()` this replaced dropped it the same way, via NULL logic.)
@@ -134,11 +141,9 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
                 elif verdict is None:
                     unclassified[cat] = unclassified.get(cat, 0) + 1
             continue
-        share = 1.0
-        if consolidated:
-            share = (_d.get("consolidation") or {}).get("share_factor", 1.0)
-            if share != 1.0:
-                weighted_any = True
+        share = 1.0 if _share is None else _share
+        if share != 1.0:
+            weighted_any = True
         # The FROZEN quantity, which carries any temporal proration. Reading the live
         # ActivityRecord.quantity put the energy figure on the GROSS basis beside emissions
         # that were prorated — a wrong implied intensity, and 2000 kWh reported across two
@@ -148,13 +153,14 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
         # convert_frozen: the line was priced under the unit rules of its run, so a unit
         # a later rule refuses ("gals") keeps the energy figure filed beside it.
         try:
-            if cat == "diesel":
+            if carrier == "diesel":
                 litres = convert_frozen(_qty, unit, "L")
                 out["diesel"] += litres * DIESEL_KWH_PER_LITRE_DEMO * share
                 notes.append(f"diesel converted at DEMO constant "
                              f"{DIESEL_KWH_PER_LITRE_DEMO} kWh/L")
             else:
-                out[cat] += convert_frozen(_qty, unit, "kWh") * share
+                out[carrier] += convert_frozen(_qty, unit, "kWh") * share
+            electricity.line(_aid, cat, _line_scope, market, _share, carrier)
         except UnitConversionError as exc:
             notes.append(f"activity {_aid} excluded from energy figure: {exc}")
             # A reported carrier in a unit this build cannot convert (gas by the cubic
@@ -162,6 +168,7 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
             # omitted carrier. Excluded with only this note, it left `complete` True.
             omitted[cat] = omitted.get(cat, 0) + 1
             omitted_scopes.add(_line_scope)
+            electricity.line(_aid, cat, _line_scope, market, _share, carrier, converted=False)
     if omitted:
         out["carriers_omitted"] = omitted
         _named = sorted(sc for sc in omitted_scopes if sc)
@@ -178,8 +185,10 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None,
             f"{', '.join(sorted(unclassified))} are recorded as a mass or volume under a "
             f"category this build does not classify, so whether they carry energy this "
             f"total leaves out cannot be determined")
-    out["total_kwh"] = sum(v for k, v in out.items() if k in _ENERGY_CARRIERS)
-    out["carriers_reported"] = list(_ENERGY_CARRIERS)
+    if electricity.unrecorded:
+        notes.append(electricity.unrecorded_reason())
+    out["total_kwh"] = sum(v for k, v in out.items() if k in COUNTED_CARRIERS)
+    out["carriers_reported"] = list(COUNTED_CARRIERS)
     out["basis"] = "consolidated_entity_share" if consolidated else "gross_physical_energy"
     if consolidated and weighted_any:
         notes.append("energy weighted by the GHGP Ch.3 entity share, on the same basis "
@@ -252,7 +261,8 @@ def _secr_comparative_figures(db: Session, run: CalculationRun) -> dict:
     by_scope = {row["scope"]: row["co2e"] for row in s["by_scope"]}
     scope1 = by_scope.get("1", 0.0) / 1000.0
     scope2_loc = s["scope2"]["location_based"] / 1000.0
-    energy = _energy_kwh(db, run)
+    electricity = ElectricityRead()
+    energy = _energy_kwh(db, run, electricity=electricity)
     return {
         "scope1_tco2e": round(scope1, 6),
         "scope2_location_based_tco2e": round(scope2_loc, 6),
@@ -260,7 +270,9 @@ def _secr_comparative_figures(db: Session, run: CalculationRun) -> dict:
         # SECR's mandatory headline, and so the figure a comparative is most needed for.
         "scope1_and_2_location_tco2e": round(scope1 + scope2_loc, 6),
         "total_location_based_tco2e": round((run.total_co2e or 0.0) / 1000.0, 6),
-        "energy_use_kwh": round(energy["total_kwh"], 6),
+        # Not stated for a run whose total leaves out electricity a newer run counts: the
+        # difference would be the counting rule's, not the year's.
+        "energy_use_kwh": None if electricity.unrecorded else round(energy["total_kwh"], 6),
     }
 
 
@@ -420,7 +432,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                  "one, so confirm it covers the SAME entities and period as the "
                  "emissions numerator — a mismatched boundary is the usual defect here."))
     if energy and energy.get("total_kwh") is not None:
-        rows = [{"k": c, "v": energy[c]} for c in _ENERGY_CARRIERS if c in energy]
+        rows = [{"k": c, "v": energy[c]} for c in COUNTED_CARRIERS if c in energy]
         if rows:
             _om = energy.get("carriers_omitted") or {}
             _note = ("Gross physical energy at operated sites — not converted to, or "
