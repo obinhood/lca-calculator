@@ -60,6 +60,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, CalculationRun, ReportingPeriod
+from .activity_void import live
 
 # ser-v2 (December 2026): a row is attributed to a period as the run attributes it, by its
 # consumption window and prorated (_series_quantities), so the same data can give other
@@ -168,9 +169,10 @@ def enrolment(db: Session, organisation_id: int) -> dict:
 
     Reported because an unenrolled row is NOT a clean one — it is simply not
     looked at, and a coverage figure that did not say so would read as assurance.
+    A voided row is in no period's series and no run, so it is not in the inventory here.
     """
     rows = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id).all()
+        ActivityRecord.organisation_id == organisation_id, live()).all()
     total = len(rows)
     enrolled = sum(1 for a in rows if a.series_key)
     return {

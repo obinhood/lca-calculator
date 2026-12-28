@@ -196,6 +196,8 @@ def _s4_transaction_detail(db: Session, run: CalculationRun, max_lines: int) -> 
                 "description": a.description,
                 "quantity_as_recorded": a.quantity, "unit": a.unit, "geo": a.geo,
                 "source_file": a.source_file, "upload_hash": a.upload_hash,
+                # The row is still this line's source; only a voided one says so.
+                **({"voided_at": a.voided_at} if a.voided_at is not None else {}),
             },
             "factor_lineage": {
                 "factor_id": d.get("factor_id"),
@@ -984,6 +986,25 @@ def _content_hash(sections: dict, gaps: list, run_id: int) -> str:
     return _hash_over(sections, _FROZEN_SECTIONS, run_id, extra=gaps)
 
 
+def _but_for_voids(sections: dict) -> dict:
+    """The sections as content_hash reads them for a run that only a void made stale.
+
+    Sections 7 and 10 state whether the run still matches the current data, which a void
+    changes, so voiding a mistyped row moved the stamp of the run that had filed it. The
+    pack SERVES what is true now, a stale run that is not ready; the stamp reads the three
+    answers as they stood before the void, which are a current run's: `stale` false, the
+    reproducibility check passed, and `ready` from the checks. Any other change to the data
+    still moves the stamp, as it always has, and a run under no void is stamped as before.
+    """
+    ready = sections["10_readiness_and_standard"]
+    checks = [dict(c, **{"pass": True, "detail": "stale=False"})
+              if c["check"] == "reproducibility" else c for c in ready["checks"]]
+    return {**sections,
+            "7_completeness_controls": dict(sections["7_completeness_controls"], stale=False),
+            "10_readiness_and_standard": dict(ready, checks=checks,
+                                              ready=all(c["pass"] for c in checks))}
+
+
 def _current_state_hash(sections: dict, run_id: int,
                         current_state: Optional[dict] = None) -> str:
     """The stamp over what the CATALOGUE says today.
@@ -1062,8 +1083,9 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # Shown, because an assuror needs to see what has changed since the run — and stamped
     # by current_state_hash, which is expected to move, never by content_hash.
     from ..models import ActivityRecord, MappingAuditEvent
+    from .activity_void import live, stale_but_for_voids, voided_since
     _bound = {a for (a,) in db.query(ActivityRecord.id).filter(
-        ActivityRecord.organisation_id == run.organisation_id,
+        ActivityRecord.organisation_id == run.organisation_id, live(),
         ActivityRecord.factor_id.isnot(None)).all()}
     _journalled = {a for (a,) in db.query(MappingAuditEvent.activity_id).filter(
         MappingAuditEvent.organisation_id == run.organisation_id).distinct().all()
@@ -1082,6 +1104,24 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                 "run (an assuror's findings, their resolution, the opinion) and any "
                 "judgement re-made since this run was computed.",
     }
+    # Activities this run covers that were voided since: said here, in the header below and
+    # in the stamp's note, and only of a run that has one.
+    voids = [{"activity_id": a.id, "voided_at": a.voided_at} for a in voided_since(db, run)]
+    void_note = None
+    if voids:
+        current_state["activities_voided_since"] = voids
+        n, named = len(voids), ", ".join(str(v["activity_id"]) for v in voids[:20])
+        named += f" and {n - 20} more" if n > 20 else ""
+        void_note = (
+            f"{'activity' if n == 1 else 'activities'} {named}, which this run covers, "
+            f"{'was' if n == 1 else 'were'} voided after it was computed: no later run "
+            f"counts {'it' if n == 1 else 'them'}, and this run's figures stay as they were "
+            f"computed (GET /activities says who voided each, when and why)")
+    only_voids = bool(voids and sections["7_completeness_controls"]["stale"]
+                      and not stale_but_for_voids(db, run))
+
+    def stamped(secs):
+        return _but_for_voids(secs) if only_voids else secs
 
     pack = {
         "pack": {
@@ -1089,7 +1129,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             "run_id": run.id,
             "organisation": {"id": org.id if org else run.organisation_id,
                              "name": org.name if org else None},
-            "content_hash": _content_hash(sections, gaps, run.id),
+            "content_hash": _content_hash(stamped(sections), gaps, run.id),
             "current_state_hash": _current_state_hash(sections, run.id, current_state),
             "generated_at": _utcnow_iso(),
             "hash_note": "TWO stamps, because the pack contains two kinds of thing. "
@@ -1106,14 +1146,20 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "
                          "underneath a filed figure. generated_at is excluded from both — "
-                         "a hash that moved on every render could verify nothing.",
+                         "a hash that moved on every render could verify nothing."
+                         + (" This run is stale only because an activity it covers was "
+                            "voided, which is not a change to the run, so content_hash is "
+                            "taken as before the void: to derive it from this body, read "
+                            "section 7's stale as false, and section 10's reproducibility "
+                            "check as passed with detail stale=False and its ready as "
+                            "whether every check then passes." if only_voids else ""),
             "hashed_sections": {"content_hash": list(_FROZEN_SECTIONS),
                                 "current_state_hash": list(_CURRENT_STATE_SECTIONS)},
             "section_order": list(_SECTION_ORDER),
             # The FIRST thing a reader sees, so a live change does not hide in
             # current_state. Plain statements, empty when nothing has changed; derived from
             # current_state (stamped by current_state_hash), never part of content_hash.
-            "changed_since_this_run": [d for d in (boundary_drift,) if d],
+            "changed_since_this_run": [d for d in (boundary_drift, void_note) if d],
         },
         "sections": sections,
         "evidence_gaps": gaps,
@@ -1135,7 +1181,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     clean = sanitise(pack)
     if clean is not pack:
         clean["pack"]["content_hash"] = _content_hash(
-            clean["sections"], clean["evidence_gaps"], run.id)
+            stamped(clean["sections"]), clean["evidence_gaps"], run.id)
         clean["pack"]["current_state_hash"] = _current_state_hash(
             clean["sections"], run.id, clean["current_state"])
     return clean

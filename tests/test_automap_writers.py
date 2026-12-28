@@ -72,13 +72,13 @@ def _race(live, monkeypatch, kind):
 _NOTE_ONE = ("1 row was left as it is by this upload's mapping pass and is not counted in "
              "`mapping`: activity {first}. After the pass read it, another writer changed or "
              "erased it (another mapping pass, a person's decision, a supplier correction's "
-             "release, or an erasure), or its supplier withdrew the factor the pass proposed "
+             "release, a void, or an erasure), or its supplier withdrew the factor the pass proposed "
              "for it. GET /mappings/audit?activity_id={first} shows its mapping journal while "
              "it exists.")
 _NOTE_MANY = ("{n} rows were left as they are by this upload's mapping pass and are not "
               "counted in `mapping`: activities {named}. After the pass read them, another "
               "writer changed or erased each (another mapping pass, a person's decision, a "
-              "supplier correction's release, or an erasure), or its supplier withdrew the "
+              "supplier correction's release, a void, or an erasure), or its supplier withdrew the "
               "factor the pass proposed for it. GET /mappings/audit?activity_id=<id> shows the "
               "mapping journal of each that still exists.")
 

@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 
 from ..models import (ActivityRecord, EmissionFactor, EmissionLineItem, ProductFootprint,
                       factor_visible_to)
+from .activity_void import live
 from .pact_validity import Instant, _days_from_civil, validity_period
 
 EXPLICIT_BASIS = "validityPeriodEnd (section 4.6.1)"
@@ -152,7 +153,7 @@ def release_expired_bindings(db: Session, organisation_id: int) -> list:
     from .pact_withdrawal import release_binding
     acts = db.query(ActivityRecord).join(
         EmissionFactor, EmissionFactor.id == ActivityRecord.factor_id).filter(
-        ActivityRecord.organisation_id == organisation_id,
+        ActivityRecord.organisation_id == organisation_id, live(),
         EmissionFactor.source == PACT_FACTOR_SOURCE).order_by(ActivityRecord.id).all()
     footprints, released = {}, []
     for a in acts:

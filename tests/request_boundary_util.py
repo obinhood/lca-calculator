@@ -36,6 +36,7 @@ RESOLVED_AS_MISSING = {("POST", "/calculate/run", "reporting_period_id"),
                        ("POST", "/removals", "reverses_record_id"),
                        ("POST", "/removals/{removal_id}/void", "removal_id"),
                        ("POST", "/credits/{credit_id}/void", "credit_id"),
+                       ("POST", "/activities/{activity_id}/void", "activity_id"),
                        ("POST", "/credits/{credit_id}/retire", "credit_id"),
                        ("POST", "/credits/{credit_id}/retire", "run_id"),
                        ("POST", "/targets", "base_run_id")}

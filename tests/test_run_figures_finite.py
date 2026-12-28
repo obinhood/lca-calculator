@@ -359,12 +359,11 @@ def test_a_finite_run_reads_as_before(fenv, monkeypatch):
     assert not any("not a finite number" in b for b in neutral["blockers"])
 
 
-def test_an_activity_a_run_froze_is_named_with_the_one_way_a_run_leaves_it_out(fenv,
-                                                                            monkeypatch):
-    """The run stored before the guard froze the 1e308 L row: DELETE now keeps it (409 for
-    mode=hard; mode=auto redacts its text only) and no route changes its quantity, so
-    "correct what it names" was a remedy the API does not take. The refusal says so and
-    names the one the API does: a period whose dates exclude the row's 2025-05-01."""
+def test_an_activity_a_run_froze_is_named_with_the_void_that_takes_it_out(fenv, monkeypatch):
+    """The run stored before the guard froze the 1e308 L row: DELETE keeps it (409 for
+    mode=hard; mode=auto redacts its text only), so the refusal names the remedy the API
+    takes. Called as printed, it leaves the run what the corrected row makes: 5 L x 2.5 =
+    12.5 kg. Before, the only way out it could name was a period that excluded the row."""
     rid = _diesel_run(fenv, monkeypatch, 1e308)
     aid = stored(fenv, "select id from activities")[0][0]
     pid = stored(fenv, "select id from reporting_periods")[0][0]
@@ -372,14 +371,21 @@ def test_an_activity_a_run_froze_is_named_with_the_one_way_a_run_leaves_it_out(f
     assert r.status_code == 422, r.text
     said = detail(r)
     assert f"activity {aid}: run(s) {rid} froze it" in said, said
-    assert "no route changes its quantity" in said, said
-    assert "a reporting period whose dates exclude 2025-05-01" in said, said
+    assert f"void it with POST /activities/{aid}/void" in said and "`reason`" in said, said
+    assert "no route" not in said, said
     assert f"remove it with DELETE /activities/{aid}" not in said, said
     hard = fenv.c.delete(f"/activities/{aid}", headers=fenv.hdr,
                          params={"mode": "hard", "reason": "correction"})
     assert hard.status_code == 409, hard.text
-    later = period(fenv, start="2025-06-01", end="2025-12-31", label="H2 2025")
-    assert _run(fenv, later).status_code == 200
+    voided = fenv.c.post(f"/activities/{aid}/void", headers=fenv.hdr,
+                         json={"reason": "1e308 L was a typing mistake for 5 L"})
+    assert voided.status_code == 200, voided.text
+    assert voided.json()["runs_that_froze_it"] == [rid]
+    activity(fenv, stored(fenv, "select factor_id from activities")[0][0], 5.0)
+    again = _run(fenv, pid)
+    assert again.status_code == 200, again.text
+    assert stored(fenv, "select total_co2e from calculation_runs order by id desc limit 1"
+                  ) == [(12.5,)]
 
 
 def _sha(pack, run_id, kind, extra_key):
@@ -408,6 +414,16 @@ def test_the_evidence_pack_stamps_cover_the_body_they_are_served_in(fenv, monkey
     assert pack["pack"]["content_hash"] == _sha(pack, rid, "content_hash", "evidence_gaps")
     assert pack["pack"]["current_state_hash"] == _sha(pack, rid, "current_state_hash",
                                                       "current_state")
+    # Voiding the row the run froze moves the second and not the first: the run is as it
+    # was, and the stamp of the body served as null is held like any other.
+    aid = stored(fenv, "select id from activities")[0][0]
+    assert fenv.c.post(f"/activities/{aid}/void", headers=fenv.hdr,
+                       json={"reason": "typed wrong"}).status_code == 200
+    after = fenv.c.get("/assurance/evidence_pack", headers=fenv.hdr,
+                       params={"run_id": rid}).json()
+    assert after["sections"]["7_completeness_controls"]["stale"] is True
+    assert after["pack"]["content_hash"] == pack["pack"]["content_hash"]
+    assert after["pack"]["current_state_hash"] != pack["pack"]["current_state_hash"]
     lost = pack.get("non_finite_figures")
     if litres == 5.0:
         assert lost is None

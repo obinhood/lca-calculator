@@ -315,10 +315,12 @@ def bind_activities(db: Session, organisation_id: int, factor_id: int,
     # Read under the lock the binding's write takes, so an automatic pass binding one of
     # them meanwhile waits for this decision, and the journal starts each from where the
     # line is (services/mapping_pass.read_to_decide).
+    from .activity_void import refuse_voided
     from .mapping_pass import read_to_decide
     from .pact_expiry import footprint_of, outside_validity
     from .units import convert, UnitConversionError
     held = read_to_decide(db, organisation_id, activity_ids)
+    refuse_voided(db, organisation_id, held)        # one voided since the ids were checked
     footprint = footprint_of(db, factor)
     chosen, skipped = [], []
     for aid in activity_ids:

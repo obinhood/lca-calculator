@@ -6,7 +6,7 @@ asks it, under its own write. This module handles the rest.
 
 THE RELEASE (`release_withdrawn_bindings`). A line bound while its footprint was Active is
 unbound for review and journalled: once the correction's import has committed, and again
-before every run.
+before every run. A voided line is in no run and no queue, so it keeps the binding it had.
 
 THE RUN'S LAST LOOK (`compute_current`). The release before a run cannot see a binding that
 commits after it looked and before the run reads its activities: a writer that looked while
@@ -17,8 +17,10 @@ terminal, so a footprint still Active at that look was Active when the run read 
 whatever a run commits, its supplier stood behind when the run priced it. The look also asks
 whether each footprint a line priced is valid for the line's activity, as the run read it
 and as it stands (`pact_expiry.lines_outside_validity`): an activity's dates can move after
-the release looked. calc.py stays free of PACT: the look is a commit hook set on the
-session, around the call, by this module.
+the release looked. And whether an activity the run covers was voided since it read them
+(`activity_void.voided_meanwhile`): a void says no run counts the row from then on, and one
+computing meanwhile committed the row's figure after the void had answered. calc.py stays
+free of PACT: the look is a commit hook set on the session, around the call, by this module.
 """
 import json
 from contextlib import contextmanager
@@ -30,6 +32,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from ..models import (ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
                       factor_visible_to)
+from .activity_void import live, voided_ids, voided_meanwhile
 from .pact_factor import PACT_FACTOR_SOURCE, _held_and_active, withdrawn_footprint
 
 # The mapping_basis of an activity released for review, so the queue says why it is there:
@@ -129,7 +132,7 @@ def release_withdrawn_bindings(db: Session, organisation_id: int) -> list:
     by a decision made after this look, and the next look sees wherever it went.
     """
     acts = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id,
+        ActivityRecord.organisation_id == organisation_id, live(),
         ActivityRecord.factor_id.in_(_withdrawn_factors(organisation_id))
     ).order_by(ActivityRecord.id).all()
     why, released = {}, []
@@ -155,7 +158,7 @@ def release_binding(db: Session, a: ActivityRecord, fid: int, before, why: str) 
     values = {**_RELEASED, "mapping_basis": _released_basis(before)}
     took = db.execute(
         update(ActivityRecord)
-        .where(ActivityRecord.id == a.id, ActivityRecord.factor_id == fid,
+        .where(ActivityRecord.id == a.id, live(), ActivityRecord.factor_id == fid,
                ActivityRecord.mapping_status.is_not_distinct_from(before))
         .values(**values)
         .execution_options(synchronize_session=False)).rowcount
@@ -187,14 +190,28 @@ ATTEMPTS = 3
 class WithdrawnMeanwhile(Exception):
     """Lines of the run rest on footprints withdrawn while it computed (`withdrawn`, holding
     `withdrawn_footprint`'s answer for each), or not valid for an activity a line priced
-    (`outside_validity`, holding `pact_expiry.outside_validity`'s answer for each)."""
+    (`outside_validity`, holding `pact_expiry.outside_validity`'s answer for each); or
+    activities it covers were voided while it computed (`voided`, their ids)."""
 
-    def __init__(self, withdrawn: list, outside_validity: list = ()):
+    def __init__(self, withdrawn: list, outside_validity: list = (), voided: list = ()):
         self.withdrawn, self.outside_validity = withdrawn, list(outside_validity)
+        self.voided = list(voided)
         moved = ([f"a supplier withdrew {', '.join(w['pf_id'] for w in withdrawn)}"]
                  if withdrawn else []) + ([
             f"lines on {', '.join(sorted({o['pf_id'] for o in self.outside_validity}))} came "
             f"to rest outside the footprint's validity"] if self.outside_validity else [])
+        if self.voided:
+            n, named = len(self.voided), ", ".join(map(str, self.voided[:20]))
+            named += f" and {n - 20} more" if n > 20 else ""
+            moved_and = moved + [f"activity {named} was voided" if n == 1 else
+                                 f"activities {named} were voided"]
+            super().__init__(
+                f"{' and '.join(moved_and)} while this run was computing, on each of "
+                f"{ATTEMPTS} attempts, and the run had read {'it' if n == 1 else 'them'}: "
+                f"nothing was written. Run it again: a voided activity is in no run"
+                + (", and a line whose footprint may no longer price it is released for "
+                   "review before the run computes." if moved else "."))
+            return
         super().__init__(
             f"{' and '.join(moved)} while this run was computing, on each of {ATTEMPTS} "
             f"attempts, and the run had priced it: nothing was written. Run it again: lines "
@@ -226,9 +243,9 @@ def _withdrawn_lines(db: Session, organisation_id: int, run_ids: list) -> list:
 @contextmanager
 def _last_look(db: Session, organisation_id: int):
     """While open, committing `db` with a run whose lines rest on a withdrawn footprint, or
-    on one not valid for a line's activity, raises WithdrawnMeanwhile instead, and
-    compute_co2e rolls the run back."""
-    runs = []
+    on one not valid for a line's activity, or that covers an activity voided since this was
+    opened, raises WithdrawnMeanwhile instead, and compute_co2e rolls the run back."""
+    runs, voided_before = [], voided_ids(db, organisation_id)
 
     def persisted(session, obj):
         if isinstance(obj, CalculationRun):
@@ -240,8 +257,9 @@ def _last_look(db: Session, organisation_id: int):
             session.flush()
             found = _withdrawn_lines(session, organisation_id, runs)
             outside = lines_outside_validity(session, organisation_id, runs)
-            if found or outside:
-                raise WithdrawnMeanwhile(found, outside)
+            voided = voided_meanwhile(session, organisation_id, voided_before, runs)
+            if found or outside or voided:
+                raise WithdrawnMeanwhile(found, outside, voided)
 
     event.listen(db, "pending_to_persistent", persisted)
     event.listen(db, "before_commit", look)
@@ -263,8 +281,8 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
 
     The release runs first, uncommitted: it commits with the run, or not at all. The run
     is computed under the last look; a run that priced a figure withdrawn meanwhile, or one
-    a line came to rest outside the validity of, is discarded whole by compute_co2e's
-    rollback, release included, and both are done again.
+    a line came to rest outside the validity of, or that read an activity voided meanwhile,
+    is discarded whole by compute_co2e's rollback, release included, and both are done again.
     After ATTEMPTS such runs it raises WithdrawnMeanwhile, and nothing has been written. A
     run that wrote a line on an activity erased since it read it (the foreign key's
     IntegrityError) is discarded and done again the same way; if the last attempt meets one
@@ -292,4 +310,4 @@ def compute_current(db: Session, organisation_id: int, **kwargs) -> CalculationR
             last = exc
     if isinstance(last, IntegrityError):    # the last attempt met one as well
         raise last
-    raise WithdrawnMeanwhile(last.withdrawn, last.outside_validity)
+    raise WithdrawnMeanwhile(last.withdrawn, last.outside_validity, last.voided)

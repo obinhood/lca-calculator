@@ -204,8 +204,8 @@ def currency_gate(db: Session, run, *, label: str, quantity: str,
     if st["stale"]:
         return (f"the {label} run is STALE — the activity data it covers changed after it "
                 f"was computed (now {st['activities_now']} activities against "
-                f"{int(run.total_activities or 0)} at run time, or one was edited or "
-                f"re-mapped), so {quantity} would rest on superseded figures. "
+                f"{int(run.total_activities or 0)} at run time, or one was edited, "
+                f"re-mapped or voided), so {quantity} would rest on superseded figures. "
                 f"{recompute_remedy(db, run, select=select)}")
     return None
 

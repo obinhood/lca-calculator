@@ -81,6 +81,7 @@ export default function Lineage({ settings, runId, version }:
                       #{li.activity.id} {li.activity.category}
                       {li.activity.subcategory ? `/${li.activity.subcategory}` : ""} ·{" "}
                       {li.activity.quantity} {li.activity.unit} ({li.activity.date})
+                      {li.activity.voided_at && <span className="warn"> · voided since: no later run counts it</span>}
                       <div className="muted">{li.activity.source_file}</div>
                     </td>
                     <td>{li.scope}</td>

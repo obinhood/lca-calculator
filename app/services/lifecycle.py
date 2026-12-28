@@ -132,14 +132,16 @@ log = logging.getLogger("app.lifecycle")
 # the tombstone cannot become a second free-text field carrying personal data.
 REDACTION_REASONS = ("erasure_request", "retention", "correction", "tenant_deletion")
 
-# The fields a redaction clears. EXACTLY the two free-text fields an ingestion path can
-# put personal data into, and deliberately nothing else: every other column on the row is
-# either a number a filed run depends on, or a code with no personal content.
+# The fields a redaction clears. EXACTLY the free text on the row, the two fields an
+# ingestion path can put personal data into and the reason a person typed for a void, and
+# deliberately nothing else: every other column on the row is either a number a filed run
+# depends on, or a code with no personal content. That it was voided, when and by which
+# credential stay, as who made each declaration on the row does.
 #
 # `description` carries employee names on commuting and business-travel lines and site
 # contacts on supply lines; `source_file` carries uploaded filenames, which in practice
-# carry names and employee ids. Neither is in activities_fingerprint().
-REDACTED_FIELDS = ("description", "source_file")
+# carry names and employee ids. None is in activities_fingerprint().
+REDACTED_FIELDS = ("description", "source_file", "void_reason")
 
 # Columns that must NEVER leave the process, on any read path: list endpoints, exports,
 # subject-access responses. One set, applied centrally, so a new serialiser cannot leak a
@@ -339,15 +341,18 @@ def redact_activity(db: Session, activity: ActivityRecord, reason: str, now: str
 
     Re-redacting an already-redacted row does NOT overwrite the original tombstone:
     the first erasure is the one that happened, and moving its timestamp forward would
-    misreport when the personal data actually went.
+    misreport when the personal data actually went. A row voided after it was redacted
+    holds free text again, the void's reason, and that alone is cleared.
     """
-    if activity.redacted_at is not None:
+    from .erasure_record import text_since_redaction
+    voided_since = text_since_redaction(activity)
+    if activity.redacted_at is not None and not voided_since:
         return {"action": "already_redacted", "activity_id": activity.id,
                 "redacted_at": activity.redacted_at,
                 "redaction_reason": activity.redaction_reason}
     mark = tombstone(now, reason, activity.id)
     cleared = []
-    for field in REDACTED_FIELDS:
+    for field in (("void_reason",) if voided_since else REDACTED_FIELDS):
         # Stamp ONLY a field that actually held something. Stamping an empty one wrote
         # "[redacted ...]" over a NULL and made the evidence pack assert an erasure that
         # never happened — personal data reported as removed where none existed. That is
@@ -357,15 +362,17 @@ def redact_activity(db: Session, activity: ActivityRecord, reason: str, now: str
         if getattr(activity, field, None):
             cleared.append(field)
             setattr(activity, field, mark)
-    activity.redacted_at = now
-    activity.redaction_reason = reason
+    if not voided_since:
+        activity.redacted_at = now
+        activity.redaction_reason = reason
     if commit:
         db.commit()
     log.info("activity redacted", extra={"fields": {
         "activity_id": activity.id, "organisation_id": activity.organisation_id,
         "reason": reason, "fields_cleared": cleared}})
-    out = {"action": "redacted", "activity_id": activity.id, "redacted_at": now,
-           "redaction_reason": reason, "fields_cleared": cleared}
+    out = {"action": "redacted", "activity_id": activity.id,
+           "redacted_at": activity.redacted_at,
+           "redaction_reason": activity.redaction_reason, "fields_cleared": cleared}
     if not cleared:
         # `redacted_at` still records that the request was honoured — the row is now
         # guaranteed free of free text, which is true and auditable — but the reader is
@@ -463,7 +470,8 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
         from .erasure_record import kept_row_note
         out = redact_activity(db, activity, reason, now)
         out["blocking_runs"] = blockers
-        out["note"] = kept_row_note(out, len(blockers))      # only the erasure that happened
+        out["note"] = kept_row_note(   # only the erasure that happened
+            out, len(blockers), voided=activity.voided_at is not None)
 
     # Declared once, at the one exit every success takes, rather than per outcome: a hard
     # delete and a row found already redacted each returned 200 without it.
@@ -601,6 +609,7 @@ def retention_candidates(db: Session, organisation_id: int, retention_days: int,
     silence is visible.
     """
     from .calc import _parse_iso_date
+    from .erasure_record import text_since_redaction
     cutoff = _cutoff(retention_days, as_of)
     rows = db.query(ActivityRecord).filter(
         ActivityRecord.organisation_id == organisation_id).all()
@@ -616,7 +625,7 @@ def retention_candidates(db: Session, organisation_id: int, retention_days: int,
             continue
         if a.date >= cutoff:
             continue
-        if a.redacted_at is not None:
+        if a.redacted_at is not None and not text_since_redaction(a):
             already.append(a.id)
             continue
         if runs_freezing_activity(db, a.id, exclusions=exclusions):
