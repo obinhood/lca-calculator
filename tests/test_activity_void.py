@@ -20,7 +20,8 @@ import json
 
 import pytest
 
-from tests.report_gates_util import ELEC_KG_PER_KWH, api, seeded  # noqa: F401  (fixtures)
+from tests.report_gates_util import (  # noqa: F401  (fixtures)
+    ELEC_KG_PER_KWH, JUSTIFY, api, seeded)
 
 WHY = "typed 100000 for 10000: the meter reads 10,000 kWh"
 WRONG = ("2025-02-15", "electricity", "", "HQ February", 100000, "kWh", "GB")
@@ -255,6 +256,68 @@ def test_the_whole_correction_leaves_the_filed_stamp_where_it_was(api):
     assert now["pack"]["content_hash"] == was["content_hash"] == _as_noted(now, filed)
     assert now["pack"]["current_state_hash"] != was["current_state_hash"]
     assert now["current_state"]["run_is_stale"] is True
+
+
+POSITION = dict(asset_class="listed_equity", outstanding_amount=100, data_quality_score=2,
+                attribution_denominator=1000, investee_scope1_tco2e=10, currency="EUR",
+                investee_scope2_tco2e=5, as_of_date="2025-06-30")
+
+
+@pytest.mark.parametrize("held", [0, 2])
+def test_what_is_screened_or_financed_after_a_run_is_said_and_leaves_its_stamp(api, held):
+    """The Scope 3 screen edited after a run, and a financed position recorded after it,
+    each added a blocker to section 7 and moved the stamp of the run already filed. Section
+    7 is the run's own statement; the header and current_state say what came after."""
+    o = api.org("Later")
+    period = o.period()
+    uploaded(o, RIGHT)
+    for n in range(held):
+        o.ok(o.post("/finance/positions", investee_name=f"Held {n}", **POSITION))
+    o.screen(period)
+    filed = o.run(period)
+    was = pack(o, filed)
+    own = was["sections"]["7_completeness_controls"]["scope3_completeness"]["blockers"]
+    assert "scope3_blockers_since" not in was["current_state"]
+    assert any("holds financed positions" in b for b in own) is bool(held)     # at run time
+
+    def later(change, *said):
+        o.ok(change)
+        now = pack(o, filed)
+        assert now["pack"]["content_hash"] == was["pack"]["content_hash"]
+        assert now["pack"]["current_state_hash"] != was["pack"]["current_state_hash"]
+        assert now["sections"]["7_completeness_controls"] == \
+            was["sections"]["7_completeness_controls"]
+        since = now["current_state"]["scope3_blockers_since"]
+        assert now["pack"]["changed_since_this_run"] == since and len(since) == len(said)
+        for text, blocker in zip(said, since):
+            assert text in blocker
+        # The run's own reports go on refusing over them, as they did.
+        s = o.ok(o.get("/results/summary", run_id=filed))["scope3_ghgp"]["completeness"]
+        assert set(since) <= set(s["blockers"])
+
+    financed = (["positions feeding this run's Cat 15 changed"] if held else
+                ["declared NOT APPLICABLE while the org holds", "1 financed position(s) exist"])
+    later(o.post("/finance/positions", investee_name="New", **POSITION), *financed)
+    later(o.post("/scope3/declarations", {"justification": JUSTIFY}, category=3,
+                 reporting_period_id=period, status="not_applicable"),
+          "screen has been EDITED since this run", *financed)
+
+
+def test_freezing_the_period_is_the_one_later_act_the_stamp_states(api):
+    """Section 2 says whether the period is frozen, and packs of runs whose period was
+    frozen carry that in their stamp, so it stays there and the pack's note says so."""
+    o = api.org("Frozen")
+    period = o.period()
+    uploaded(o, RIGHT)
+    filed = o.run(period)
+    was = pack(o, filed)
+    o.ok(o.post(f"/reporting_periods/{period}/freeze"))
+    now = pack(o, filed)
+    assert now["pack"]["content_hash"] != was["pack"]["content_hash"]
+    assert now["sections"]["2_reporting_period"] == dict(
+        was["sections"]["2_reporting_period"], frozen=True)
+    assert "but for one act, the freezing of its reporting period" in now["pack"]["hash_note"]
+    assert now["pack"]["content_hash"] == pack(o, filed)["pack"]["content_hash"]
 
 
 # --- erasing one ------------------------------------------------------------------------------------

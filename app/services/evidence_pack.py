@@ -20,8 +20,8 @@ auth model is an organisation-scoped API key with no concept of a person, so
 the authenticated principal that made it, and the gap is MEASURED on the judgements
 the run rests on, frozen with the run, rather than asserted (see `_identity_gap` and
 services/attribution.py). Every gap that is measured reads what the run froze, so
-nothing done after the run moves content_hash; what has changed since is reported
-under `current_state`. Historically, the mapping override endpoint
+nothing done after the run moves content_hash but the freezing of its period (section
+2); what has changed since is reported under `current_state`. Historically, the mapping override endpoint
 overwrites `factor_id` without journalling the prior value, so there is no
 before/after override log; and no field on ActivityRecord carries a GL account or
 cost centre, so no reconciliation to a trial balance is possible. Each is named
@@ -86,7 +86,10 @@ from ..models import (
 # No bump for `_as_computed`: a run that is not stale has the hash it had, and a stale one
 # has again the hash it was filed with. A pack drawn under evp-v13 WHILE its run was stale
 # stamped the staleness too, so its hash differs from this assembler's; its own section 7
-# says `stale: true`.
+# says `stale: true`. The same goes for the Scope 3 screen edited, or a financed position
+# recorded, after the run: such a pack's own section 7 lists the blocker. The freeze of the
+# reporting period stays inside the hash (section 2): leaving it out would move the hash of
+# every run whose pack was drawn after its period was frozen.
 PACK_VERSION = "evp-v13"
 # evp-v14, for runs with NOTHING TO TAKE A SHARE OF only. Over no activity records, section
 # 7 states the coverage as null with the reason (it said 0.0, a measured share of nothing)
@@ -340,8 +343,13 @@ def _s6_mapping_decisions(db: Session, run: CalculationRun, max_lines: int) -> d
 
 def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload: dict) -> dict:
     """Coverage, every excluded activity with its reason, and the Scope 3 statement."""
+    from .ghgp import scope3_completeness
     cov = summary_payload.get("coverage") or {}
     exclusions = parse_list(run.notes)
+    scope3 = (summary_payload.get("scope3_ghgp") or {}).get("completeness")
+    if scope3:              # what changed since is LIVE, and in the header (_scope3_since)
+        scope3 = dict(scope3, blockers=scope3_completeness(
+            db, run, as_computed=True)["blockers"])
     return {
         "coverage_pct": cov.get("coverage_pct"),
         **coverage_reason(cov),
@@ -361,9 +369,18 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
         # is that count: it stops "the pack rendered" being mistaken for "every
         # line was legible".
         "line_detail_integrity": corrupt_details(db, run.id),
-        "scope3_completeness": (summary_payload.get("scope3_ghgp") or {}).get("completeness"),
+        "scope3_completeness": scope3,
         "activities_fingerprint": run.activities_fingerprint,
     }
+
+
+def _scope3_since(section7: dict, summary_payload: dict) -> list:
+    """The Scope 3 blockers that rest on something done AFTER the run: its screen edited, or
+    a financed position recorded. Section 7 states the run's own, which content_hash covers;
+    these moved it."""
+    now = ((summary_payload.get("scope3_ghgp") or {}).get("completeness") or {}).get("blockers")
+    was = (section7["scope3_completeness"] or {}).get("blockers") or []
+    return [b for b in now or [] if b not in was]
 
 
 _PEDIGREE_BAND = "monte_carlo"
@@ -1014,8 +1031,9 @@ def _content_hash(sections: dict, gaps: list, run_id: int) -> str:
     """The stamp an assuror can hold the RUN to.
 
     Covers only sections derived from frozen run state, so it is stable for the life of
-    the run: two calls years apart return the same value unless the run itself changed,
-    and a run cannot change. See _FROZEN_SECTIONS for why the other four are excluded.
+    the run: two calls years apart return the same value, but for the freeze of the run's
+    reporting period, which section 2 states and which happens once. See _FROZEN_SECTIONS
+    for why the other four are excluded.
     """
     return _hash_over(_as_computed(sections), _FROZEN_SECTIONS, run_id, extra=gaps)
 
@@ -1067,7 +1085,8 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
 
     `content_hash` covers the sections derived from frozen run state. It is stable for the
     life of the run: two calls years apart agree, because a run cannot change, so a
-    mismatch means the pack is not of that run.
+    mismatch means the pack is not of that run. One act after the run moves it, once: the
+    freezing of its reporting period, which section 2 states.
 
     `current_state_hash` covers the sections that deliberately describe the CURRENT
     catalogue — the factor register, transaction detail, live mapping status and the
@@ -1154,6 +1173,9 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             f"{'was' if n == 1 else 'were'} voided after it was computed: no later run "
             f"counts {'it' if n == 1 else 'them'}, and this run's figures stay as they were "
             f"computed (GET /activities says who voided each, when and why)")
+    scope3_since = _scope3_since(sections["7_completeness_controls"], summary_payload)
+    if scope3_since:
+        current_state["scope3_blockers_since"] = scope3_since
     stale = sections["7_completeness_controls"]["stale"] is True
     stale_note = None
     if stale:
@@ -1175,13 +1197,14 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             "hash_note": "TWO stamps, because the pack contains two kinds of thing. "
                          "content_hash covers the sections derived from FROZEN run state "
                          f"({', '.join(_FROZEN_SECTIONS)}) plus the evidence-gap list: it "
-                         "is stable for the life of the run, and a mismatch means the "
-                         "pack is not of that run. Every gap in that list that is "
-                         "MEASURED reads what the run froze, so nothing done after the run "
-                         "moves it. current_state_hash covers the sections "
+                         "is stable for the life of the run but for one act, the freezing "
+                         "of its reporting period, which section 2 states; any other "
+                         "mismatch means the pack is not of that run. Every gap in that list "
+                         "that is MEASURED reads what the run froze. "
+                         "current_state_hash covers the sections "
                          f"describing the catalogue TODAY ({', '.join(_CURRENT_STATE_SECTIONS)}) "
-                         "and the current_state block (judgements, journal coverage and "
-                         "boundary drift as they stand now): "
+                         "and the current_state block (judgements, journal coverage, "
+                         "boundary drift and the Scope 3 statement as they stand now): "
                          "it is EXPECTED to move when a factor is edited, an activity "
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "
@@ -1199,8 +1222,8 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             # The FIRST thing a reader sees, so a live change does not hide in
             # current_state. Plain statements, empty when nothing has changed; derived from
             # current_state (stamped by current_state_hash), never part of content_hash.
-            "changed_since_this_run": [d for d in (stale_note, boundary_drift, void_note)
-                                       if d],
+            "changed_since_this_run": [d for d in (stale_note, boundary_drift, void_note,
+                                                   *scope3_since) if d],
         },
         "sections": sections,
         "evidence_gaps": gaps,
