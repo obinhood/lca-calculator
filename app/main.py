@@ -2994,7 +2994,12 @@ def upsert_scope3_declaration(
     if status == "included" and is_boilerplate(method_description):
         raise HTTPException(status_code=400,
                             detail="an INCLUDED category requires a method_description (ESRS AR 46(h))")
-    crit = None
+    # Read once, for every status: a not_material screen read `.get` off a string, a number
+    # or a list and answered 500, and every other status stored one as its criteria.
+    try:
+        crit = _finite.loads_object("criteria_json", criteria_json)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if status == "not_material":
         if screening_estimate_tco2e is None or materiality_threshold_pct is None:
             raise HTTPException(status_code=400,
@@ -3025,22 +3030,11 @@ def upsert_scope3_declaration(
         # categories 2..15 are not declared yet would make a correct screen
         # un-enterable. What the boundary can do is state what the number means, so a
         # preparer screens against the right total instead of guessing at it.
-        try:
-            crit = _finite.loads(criteria_json or "{}")
-        except ValueError as exc:
-            raise HTTPException(status_code=400,
-                                detail=f"criteria_json must be valid JSON: {exc}")
-        absent = [k for k in SEVEN_CRITERIA if k not in crit or crit.get(k) is None]
+        absent = [k for k in SEVEN_CRITERIA if (crit or {}).get(k) is None]
         if absent:
             raise HTTPException(status_code=400,
                                 detail=f"NOT MATERIAL must be screened against all seven relevance "
                                        f"criteria; missing/null: {absent}")
-    elif criteria_json:
-        try:
-            crit = _finite.loads(criteria_json)
-        except ValueError as exc:
-            raise HTTPException(status_code=400,
-                                detail=f"criteria_json must be valid JSON: {exc}")
     # Every status stores both numbers, so every status checks them as the database's
     # constraints read them (ck_s3decl_est_nonneg, ck_s3decl_thresh), and finite: an
     # INCLUDED category's inf estimate was stored and served nowhere again.

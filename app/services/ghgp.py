@@ -929,8 +929,10 @@ def scope3_completeness(db: Session, run) -> dict:
             except ValueError:
                 _crit = {}
             _sg = _crit.get("sector_guidance") or {}
-            _note = (_sg.get("note") if isinstance(_sg, dict) else None) or ""
-            if is_boilerplate(_note):
+            _note = _sg.get("note") if isinstance(_sg, dict) else None
+            # A note that is not text is no evidence: a stored {"note": 5} reached
+            # `.strip()`, and the run and every report of it answered 500.
+            if not isinstance(_note, str) or is_boilerplate(_note):
                 blockers.append(
                     f"category {c} ({category_name(c)}) is declared {d.status.upper()} but "
                     f"typically DOMINATES emissions in the {sectors.label(sector)} sector — "
