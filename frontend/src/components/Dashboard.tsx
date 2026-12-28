@@ -287,7 +287,7 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
               <div className="kpi"><div className="v">{fmt(summary.total_co2e_market)}</div><div className="l">kgCO₂e market-based</div></div>
               <div className="kpi"><div className="v">{fmt(summary.biogenic_co2e_separate)}</div><div className="l">biogenic CO₂ (separate)</div></div>
               <div className="kpi">
-                <div className="v">{cov ? `${cov.coverage_pct}%` : "—"}</div>
+                <div className="v">{cov?.coverage_pct == null ? "—" : `${cov.coverage_pct}%`}</div>
                 <div className="l">coverage ({cov?.coverage_basis})</div>
                 <div className="bar"><div style={{ width: `${cov?.coverage_pct || 0}%` }} /></div>
               </div>
@@ -296,6 +296,8 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
                 <div className="l">data quality (1 best..5 worst)</div>
               </div>
             </div>
+            {/* A null share is a run with nothing to cover, which is not 0% covered. */}
+            {cov?.coverage_pct_reason && <p className="warn">⚠ Coverage not measured: {cov.coverage_pct_reason}.</p>}
             {cov?.warning && <p className="warn">⚠ {cov.warning}</p>}
           </div>
 
@@ -330,7 +332,11 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
                 {Object.entries(ms.co2e_by_method || {}).map(([k, v]: any) => (
                   <span key={k} className="badge" style={{ marginRight: 6 }}>{k}: {fmt(v)} kg</span>
                 ))}
-                <span className="muted"> · primary-data share {ms.primary_data_share_pct}% · spend-based {ms.spend_based_share_pct}%</span>
+                <span className="muted">
+                  {ms.primary_data_share_pct == null
+                    ? ` · no primary-data or spend-based share: ${ms.share_pct_reason || "not measured"}`
+                    : ` · primary-data share ${ms.primary_data_share_pct}% · spend-based ${ms.spend_based_share_pct}%`}
+                </span>
               </p>
             )}
             {dq?.has_data && (

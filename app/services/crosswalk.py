@@ -65,6 +65,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import Crosswalk, CrosswalkMapping, EmissionFactor, factor_visible_to
+from .calc_method import SPEND_BASED, method_sql
 from .crosswalk_chain import (MalformedChain, chain_uncertainty, pinned_version, too_long,
                               unstorable_problem)
 
@@ -281,7 +282,7 @@ def _factor_values(db: Session, scheme: str, codes: list,
     if not codes:
         return []
     q = db.query(EmissionFactor).filter(
-        EmissionFactor.method_type == "spend_based",
+        method_sql() == SPEND_BASED,
         factor_visible_to(org_id))
     if factor_source:
         q = q.filter(EmissionFactor.source.ilike(f"%{factor_source}%"))
@@ -395,7 +396,7 @@ def effective_resolution(db: Session, scheme: str,
     collapse.
     """
     rows = db.query(EmissionFactor).filter(
-        EmissionFactor.method_type == "spend_based",
+        method_sql() == SPEND_BASED,
         EmissionFactor.source.ilike(f"%{scheme}%"),
         factor_visible_to(org_id)).all()
     codes = {(_norm(f.subcategory) or _norm(f.category)) for f in rows}
