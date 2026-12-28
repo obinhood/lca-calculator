@@ -160,6 +160,29 @@ def test_a_pack_whose_shares_moved_is_filed_under_a_stamp_of_its_own(  # noqa: F
         assert pack["pack"]["content_hash"] == was["pack"]["content_hash"]
 
 
+def test_a_respelled_line_too_small_to_move_a_share_leaves_the_filed_stamp(api):  # noqa: F811
+    """0.0005 kg of 'Spend_Based' beside 500 kg: 0.0001% of the run, and both shares are
+    published as 0.0 with the line and without it. Nothing the pack states changed, so it
+    keeps the stamp and the hash it was filed with."""
+    _load(api, "average_data", unit="kg")
+    org = _spend(api, unit="kg")
+    org.upload([("2025-06-01", "software", "", "tiny", 0.001, "kg", "GB")])
+    run = org.run()
+    was = org.ok(org.get("/assurance/evidence_pack", run_id=run))
+    with api.Session() as db:
+        lines = db.query(EmissionLineItem).filter_by(run_id=run, method="location").all()
+        assert sorted(li.co2e for li in lines) == [pytest.approx(0.0005), pytest.approx(500.0)]
+        tiny = min(lines, key=lambda li: li.co2e)
+        tiny.details = json.dumps({**json.loads(tiny.details), "method_type": "Spend_Based"})
+        db.commit()
+    split = org.ok(org.get("/results/summary", run_id=run))["method_split"]
+    assert split["co2e_by_method"]["spend_based"] == pytest.approx(0.0005)      # it is read
+    assert split["spend_based_share_pct"] == 0.0 and "method_types_reread" not in split
+    now = org.ok(org.get("/assurance/evidence_pack", run_id=run))["pack"]
+    assert now["pack_version"] == was["pack"]["pack_version"] == "evp-v13"
+    assert now["content_hash"] == was["pack"]["content_hash"]
+
+
 @pytest.mark.parametrize("text", ["weird", "aggregator", "fuel_based"])
 def test_a_method_the_engine_does_not_know_is_refused_with_the_ones_it_does(api, text):  # noqa: F811
     out = _load(api, text)

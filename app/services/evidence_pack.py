@@ -98,9 +98,9 @@ PACK_VERSION = "evp-v13"
 # every filed run for a change none of them saw.
 NOTHING_MEASURED_PACK_VERSION = "evp-v14"
 # evp-v15, for runs that froze a calculation method in ANOTHER SPELLING only
-# ('Supplier_Specific'): section 8's primary-data and spend-based shares left those lines
-# out, and now count them and name the spelling (method_types_reread). The next change to
-# every pack is evp-v16.
+# ('Supplier_Specific') and whose shares it moved: section 8's primary-data and spend-based
+# shares left those lines out, and now count them and name the spelling
+# (method_types_reread). The next change to every pack is evp-v16.
 METHOD_REREAD_PACK_VERSION = "evp-v15"
 
 
