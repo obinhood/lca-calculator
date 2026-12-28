@@ -162,6 +162,49 @@ def test_the_history_holds_every_value_and_the_entity_as_first_declared(api):  #
     assert [json.loads(r["changes"])["equity_share_pct"]["after"] for r in rows] == [30.0, 35.5]
 
 
+def test_fixing_a_name_does_not_make_the_clerk_the_judge_of_the_share(api):  # noqa: F811
+    """Who and when are what a run freezes as who judged the ownership and control. A clerk
+    who fixed the spelling became the person who had stated the untouched 40%, and a rename
+    with the shared key turned a named person's judgement into nobody's."""
+    o = api.org("Clerk")
+    jv = declared(o, name="Jont Venture")
+    clerk = o.ok(o.post("/users", {"email": "clerk@a.test", "role": "member"}))["id"]
+    key = o.ok(o.post("/tokens", {"label": "t"}, scopes="write", user_id=clerk))["api_key"]
+
+    def by_clerk(**fields):
+        return o.ok(o.c.post(f"/entities/{jv}/correct", headers={"X-API-Key": key},
+                             json={"reason": "Misspelt.", **fields}))
+    out = by_clerk(name="Joint Venture", entity_ref="JV-1")
+    assert set(out["changes"]) == {"name", "entity_ref"}
+    assert (out["entity"]["declared_actor"], out["entity"]["declared_at"]) == ("org_key", None)
+    [kept] = o.ok(o.get(f"/entities/{jv}/history"))["corrections"]
+    assert kept["actor"] == "user:clerk@a.test" and kept["actor_user_id"] == clerk
+    # The control: stating the share, or why control is held, is a judgement.
+    for facts in ({"equity_share_pct": 30}, {"control_rationale": "The partner operates it."}):
+        out = by_clerk(**facts)
+        assert out["entity"]["declared_actor"] == "user:clerk@a.test"
+        assert out["entity"]["declared_at"] == out["changes"]["declared_at"]["after"]
+
+
+def test_the_answer_says_which_reports_go_on_showing_the_run(api):  # noqa: F811
+    """It said every report of an earlier run refuses disclosure. Neutrality and removals ask
+    nothing about the boundary, and stayed ready."""
+    o = api.org("Note")
+    jv = declared(o)
+    attributed(o, jv)
+    filed = o.run()
+    note = o.ok(correct(o, jv, equity_share_pct=90))["note"]
+    said = "boundary has been EDITED since this run froze it"
+    for report in ("gri", "cdp", "secr", "issb_s2"):
+        assert said in json.dumps(o.report(report, run_id=filed)), report
+    for report in ("neutrality", "removals"):
+        assert report in note and said not in json.dumps(o.report(report, run_id=filed)), report
+    # Back where the run froze it, the run is not edited, and the note does not say it is.
+    note = o.ok(correct(o, jv, equity_share_pct=40))["note"]
+    assert "over a run that froze another one than is declared now" in note
+    assert said not in json.dumps(o.report("gri", run_id=filed))
+
+
 def test_a_run_keeps_who_stated_the_facts_it_used_and_when(api):  # noqa: F811
     """Counted from the entity's created_at, a run that rests on corrected facts dated them
     before anybody had stated them."""

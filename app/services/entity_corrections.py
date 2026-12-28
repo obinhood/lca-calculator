@@ -11,12 +11,15 @@ meter (hourly_meter_corrections). What the entity would become is checked by `ch
 one rule a declaration is checked by too, so neither call can store what the other refuses.
 
 FILED RUNS DO NOT MOVE. A run froze every entity's facts and share (RunEntityBoundary) and
-reads those. When a fact that decides the boundary changes, its reports refuse disclosure
-until it is computed again, as on any edit of the boundary (boundary.boundary_edited_since_run).
+reads those. When a fact that decides the boundary changes, the reports that state the
+boundary refuse disclosure over it until it is computed again, as on any edit of the boundary
+(boundary.boundary_edited_since_run). Not every report asks: neutrality, removals, SBTi and
+ETS MRV show such a run's figures as before, so the answer to a correction says so.
 
-WHO AND WHEN. The entity names whoever stated its facts last (`declared_actor`) and when
-(`declared_at`; null while it was never corrected: then it is `created_at`), and a run freezes
-both. Every correction is kept, append-only, with each value before and after, so the entity
+WHO AND WHEN. The entity names whoever stated its ownership and control last
+(`declared_actor`) and when (`declared_at`; null while neither was corrected: then it is
+`created_at`), and a run freezes both as who made that judgement. A correction of LABELS alone
+leaves them: fixing a misspelt name is not stating the share. Every correction is kept, append-only, with each value before and after, so the entity
 as first declared can always be read back (GET /entities/{id}/history).
 
 Both writes look before they write (is the name free, what was the value), so both take the
@@ -40,6 +43,7 @@ CORRECTABLE = ("name", "entity_ref", "accounting_category", "equity_share_pct",
                "equity_share_basis", "financial_control", "joint_financial_control",
                "operational_control", "control_rationale", "in_consolidated_accounting_group",
                "effective_from", "effective_to")
+LABELS = ("name", "entity_ref")         # what it is called; the rest judges what it is
 _WHO = ("declared_actor", "declared_actor_user_id", "declared_at")
 VIEW = ("id",) + CORRECTABLE + ("created_at",) + _WHO
 
@@ -126,8 +130,10 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
             f"nothing to correct: send at least one of {', '.join(CORRECTABLE)}"))
     if after["name"] != before["name"]:
         _name_taken(db, organisation_id, after["name"], other_than=e.id)
-    after.update(declared_actor=actor, declared_actor_user_id=actor_user_id,
-                 declared_at=_utcnow_iso())
+    at = _utcnow_iso()
+    judged = any(after[k] != before[k] for k in CORRECTABLE if k not in LABELS)
+    after.update({"declared_actor": actor, "declared_actor_user_id": actor_user_id,
+                  "declared_at": at} if judged else {k: before[k] for k in _WHO})
     changes = {k: {"before": before[k], "after": after[k]} for k in before
                if before[k] != after[k]}
     stood = consolidation_fingerprint(None, None, [e])
@@ -136,7 +142,7 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
     row = ReportingEntityCorrection(
         organisation_id=organisation_id, entity_id=e.id, reason=why, actor=actor,
         changes=json.dumps(changes, sort_keys=True), actor_user_id=actor_user_id,
-        at=after["declared_at"])
+        at=at)
     db.add(row)
     db.commit()
     db.refresh(e)
@@ -146,9 +152,11 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
         "correction_id": row.id, "changed": sorted(changes)}})
     return {"entity": view(e), "changes": changes, "correction_id": row.id,
             "boundary_changed": moved, "note": (
-        "Every run already computed keeps the facts, shares and figures it froze, and its "
-        "reports refuse disclosure until it is computed again on this boundary (POST "
-        "/calculate/run). A base year is such a run: a changed share or control is a "
+        "Every run already computed keeps the facts, shares and figures it froze. The reports "
+        "that state the organisational boundary refuse disclosure over a run that froze "
+        "another one than is declared now; the others, neutrality, removals, SBTi and ETS MRV "
+        "among them, show its figures as before. So compute again each run you still report "
+        "from (POST /calculate/run), the base year included: a changed share or control is a "
         "structural change (GHG Protocol Ch.5)." if moved else
         "No figure depends on what changed. A run already computed shows the text it froze; "
         "the next one shows this.")}
