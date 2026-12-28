@@ -91,13 +91,20 @@ PACK_VERSION = "evp-v13"
 # those runs' content_hash moves, and an evp-v13 hash of one stays attributable to the
 # assembler that wrote 0.0. The pack of every other run is byte for byte evp-v13, so it
 # keeps that stamp: the stamp is inside content_hash, and moving it would move the hash of
-# every filed run for a change none of them saw. The next change to every pack is evp-v15.
+# every filed run for a change none of them saw.
 NOTHING_MEASURED_PACK_VERSION = "evp-v14"
+# evp-v15, for runs that froze a calculation method in ANOTHER SPELLING only
+# ('Supplier_Specific'): section 8's primary-data and spend-based shares left those lines
+# out, and now count them and name the spelling (method_types_reread). The next change to
+# every pack is evp-v16.
+METHOD_REREAD_PACK_VERSION = "evp-v15"
 
 
 def _pack_version(sections: dict) -> str:
     """The stamp these sections are filed under, read from the reasons they state. Not from
     the nulls: `finite.sanitise` nulls a figure that is not finite, which evp-v13 did too."""
+    if "method_types_reread" in sections.get("8_data_quality_and_uncertainty", {}):
+        return METHOD_REREAD_PACK_VERSION
     if ("coverage_pct_reason" in sections.get("7_completeness_controls", {})
             or "share_pct_reason" in sections.get("8_data_quality_and_uncertainty", {})):
         return NOTHING_MEASURED_PACK_VERSION

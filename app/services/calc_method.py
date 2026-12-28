@@ -48,3 +48,12 @@ def method_sql():
 
 def is_contractual(stored: Optional[str]) -> bool:
     return method_of(stored) in CONTRACTUAL_METHODS
+
+
+def reread(frozen: Optional[str]) -> bool:
+    """Whether a method a run FROZE counts in its primary-data or spend-based share only
+    because it is read through `method_of`. Until then the line was in neither, so a filed
+    run's shares differ from those it was filed with, and the summary and the evidence pack
+    say which spelling moved them."""
+    return (frozen or AVERAGE_DATA) not in METHODS and method_of(frozen) != AVERAGE_DATA \
+        and method_of(frozen) in METHODS

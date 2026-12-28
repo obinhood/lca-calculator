@@ -125,6 +125,41 @@ def test_a_filed_run_that_froze_the_publishers_spelling_counts_its_primary_data(
     assert c1["method_mix_kg"] == {"supplier_specific": pytest.approx(500.0)}
 
 
+@pytest.mark.parametrize("read_as, frozen, shares", [
+    ("supplier_specific", "Supplier_Specific", (100.0, 0.0)),       # was (0.0, 0.0)
+    ("spend_based", "Spend-Based", (0.0, 100.0)),                   # was (0.0, 0.0)
+    ("average_data", "Average_Data", (0.0, 0.0)),                   # in neither, then and now
+    ("average_data", "average_data", (0.0, 0.0)),
+])
+def test_a_pack_whose_shares_moved_is_filed_under_a_stamp_of_its_own(  # noqa: F811
+        api, read_as, frozen, shares):
+    """The shares are inside content_hash. Counting a line that 'Supplier_Specific' had left
+    out moved the hash of a filed run under the evp-v13 stamp it was filed with, which reads
+    as a pack of another run. The pack names the spelling and carries evp-v15; a run whose
+    shares did not move keeps its stamp and gains no key."""
+    _load(api, "average_data", unit="kg")
+    org = _spend(api, unit="kg")
+    run = org.run()
+    was = org.ok(org.get("/assurance/evidence_pack", run_id=run))
+    assert was["pack"]["pack_version"] == "evp-v13"
+    with api.Session() as db:
+        li = db.query(EmissionLineItem).filter_by(run_id=run, method="location").one()
+        li.details = json.dumps({**json.loads(li.details), "method_type": frozen})
+        db.commit()
+    split = org.ok(org.get("/results/summary", run_id=run))["method_split"]
+    assert (split["primary_data_share_pct"], split["spend_based_share_pct"]) == shares
+    pack = org.ok(org.get("/assurance/evidence_pack", run_id=run))
+    section = pack["sections"]["8_data_quality_and_uncertainty"]
+    if any(shares):
+        assert split["method_types_reread"] == {frozen: read_as}
+        assert section["method_types_reread"] == {frozen: read_as}
+        assert pack["pack"]["pack_version"] == "evp-v15"
+    else:
+        assert "method_types_reread" not in split and "method_types_reread" not in section
+        assert pack["pack"]["pack_version"] == "evp-v13"
+        assert pack["pack"]["content_hash"] == was["pack"]["content_hash"]
+
+
 @pytest.mark.parametrize("text", ["weird", "aggregator", "fuel_based"])
 def test_a_method_the_engine_does_not_know_is_refused_with_the_ones_it_does(api, text):  # noqa: F811
     out = _load(api, text)

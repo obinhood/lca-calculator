@@ -21,8 +21,10 @@ def method_shares(primary_kg: float, spend_kg: float, total_kg: float) -> dict:
 
 
 def share_reason(method_split: dict) -> dict:
-    """The reason of null shares, for a payload that copies the shares alone."""
-    return {k: method_split[k] for k in ("share_pct_reason",) if k in method_split}
+    """What qualifies the shares, for a payload that copies them alone: the reason of null
+    ones, and the frozen spellings of a method they were not filed with."""
+    return {k: method_split[k] for k in ("share_pct_reason", "method_types_reread")
+            if k in method_split}
 
 
 def primary_share_shown(method_split: dict) -> str:

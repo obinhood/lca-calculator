@@ -8,7 +8,7 @@ from ..models import (
     ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
 from ..services.biogenic import run_pool as biogenic_pool
-from ..services.calc_method import SPEND_BASED, method_of
+from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
 from ..services.run_coverage import coverage_share
@@ -229,6 +229,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     # any other supplier-specific or hybrid line whole (services/pact_quality).
     from ..services.pact_quality import primary_fraction
     primary_kg = 0.0
+    respelled = {}      # a method the run froze in another spelling: how it is read
 
     def _bucket(cat, kg, assumed):
         cat = cat or "?"
@@ -241,6 +242,8 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         d = parse_detail(details)
         m = method_of(d.get("method_type"))
         method_split[m] = method_split.get(m, 0.0) + (line_co2e or 0.0)
+        if line_co2e and reread(d.get("method_type")):
+            respelled[d["method_type"]] = m
         share = primary_fraction(d)
         if share:       # none of the line is primary: it adds none, even at inf (inf x 0 is nan)
             primary_kg += (line_co2e or 0.0) * share
@@ -385,6 +388,8 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         "method_split": {
             "co2e_by_method": method_split,
             **method_shares(primary_kg, method_split.get(SPEND_BASED, 0.0), total_methods),
+            # Only of a run that froze one: its shares are not those it was filed with.
+            **({"method_types_reread": dict(sorted(respelled.items()))} if respelled else {}),
         },
         # GHG Protocol Ch.3 organisational boundary, from the run's FROZEN snapshot.
         "consolidation": _consolidation(db, run),
