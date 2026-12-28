@@ -1882,7 +1882,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
         raise HTTPException(status_code=400, detail=str(exc))
     except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
         db.rollback()
-        _refuse(503, str(exc), withdrawn=exc.withdrawn, outside_validity=exc.outside_validity)
+        _refuse(503, str(exc), **exc.context)
     except _finite.NonFiniteRun as exc:  # a figure is not finite: the run was rolled back
         db.rollback()
         fixes = _finite.remedies(db, exc.found, reporting_period_id)

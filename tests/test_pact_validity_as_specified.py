@@ -258,3 +258,33 @@ def test_a_run_that_meets_it_on_every_attempt_writes_nothing_and_says_so(env, mo
     with env.Session() as s:
         assert s.query(CalculationRun).count() == 0
     assert _activity(env, aid)["factor_id"] == m["factor_id"]
+
+
+@pytest.mark.parametrize("met", ["withdrawn", "outside_validity", "both"])
+def test_the_demo_seed_names_what_the_run_does(env, monkeypatch, met):
+    """POST /demo/seed computes through the same wrapper and gives the same 503. Its
+    message named the footprint a line came to rest outside the validity of, and its
+    context held `withdrawn` alone: [] here, so a client reading the context was told
+    that nothing had moved. The two answers now carry the same lists."""
+    import app.services.pact_expiry as pact_expiry
+    import app.services.pact_withdrawal as pact_withdrawal
+    gone = [{"factor_id": 1, "pf_id": "urn:gone", "reason": "withdrawn meanwhile"}]
+    moved = [{"pf_id": "urn:moved", "activity_id": 1, "reason": "moved meanwhile",
+              "valid_until": "2026-01-01T00:00:00Z"}]
+    expected = {"withdrawn": gone if met != "outside_validity" else [],
+                "outside_validity": moved if met != "withdrawn" else []}
+    monkeypatch.setattr(pact_withdrawal, "_withdrawn_lines",
+                        lambda *a: expected["withdrawn"])
+    monkeypatch.setattr(pact_expiry, "lines_outside_validity",
+                        lambda *a: expected["outside_validity"])
+    for path in ("/calculate/run", "/demo/seed"):
+        r = env.client.post(path, headers=_org(env))
+        assert r.status_code == 503, r.text
+        context = dict(r.json()["error"]["context"])
+        assert context.pop("message") == r.json()["detail"]
+        assert bool(context.pop("failed_step", None)) == (path == "/demo/seed")
+        assert context == expected, (path, context)
+        for named in expected["withdrawn"] + expected["outside_validity"]:
+            assert named["pf_id"] in r.json()["detail"], path
+    with env.Session() as s:
+        assert (s.query(CalculationRun).count(), s.query(ActivityRecord).count()) == (0, 0)
