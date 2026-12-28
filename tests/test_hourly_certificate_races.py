@@ -11,9 +11,15 @@ request's statement reaches the database):
   * one deliverability pair declared twice: 500.
 And a withdrawal (new) meets a retirement made meanwhile with a 409, the claim kept.
 
+An issuer or reference too long for PostgreSQL's unique index was a 500 there too, and is
+a 400 on both databases.
+
 Each runs on the app's own engine over a SQLite FILE, and on PostgreSQL over a database of
 its own that alembic migrated to head (tests/postgres_util.py).
 """
+import random
+import unicodedata
+
 import pytest
 from sqlalchemy import event, text
 
@@ -172,3 +178,37 @@ def test_a_refusal_by_anything_but_the_unique_key_stays_the_error_it_is(env, tab
             "from_region": "FR", "to_region": "GB", "basis": "interconnector"})
     assert r.status_code == 500, r.text
     assert sql(env, f"SELECT COUNT(*) FROM {table}") == [(0,)]
+
+
+# --- an identity the unique index can hold --------------------------------------------
+
+def _drawn(n, first, last):
+    """`n` characters drawn at random: PostgreSQL compresses a repeated one, so 6,000 of
+    the letter A fit the index that 6,000 of these do not."""
+    draw = random.Random(n)
+    return "".join(chr(draw.randint(first, last)) for _ in range(n))
+
+
+@pytest.mark.parametrize("part", ["issuer", "certificate_ref"])
+def test_an_identity_too_long_for_the_index_is_a_400(env, part):
+    """Measured on PostgreSQL 16 at 6ea2eda2: 6,000 characters in either part answered 500,
+    'index row size 6024 exceeds btree version 4 maximum 2704'. SQLite stored them."""
+    sent = {"issuer": "EnergyTagCo", "certificate_ref": "GC-0001"}
+    for n, said in ((256, "256"), (6000, "6,000")):
+        r = cert(env, env.a, *{**sent, part: _drawn(n, 0x41, 0x5A)}.values())
+        assert (r.status_code, r.json()["detail"]) == (
+            400, f"{part} must be at most 255 characters, and this one is {said}")
+    assert sql(env, "SELECT COUNT(*) FROM granular_certificates") == [(0,)]
+
+
+def test_the_longest_identity_is_stored_at_its_widest(env):
+    """255 characters in both parts at once, each 4 bytes of UTF-8 (CJK Extension B): the
+    most the index is ever asked to hold. The length is the stored one: 255 accented
+    letters sent decomposed, 510 code points, are 255."""
+    widest = _drawn(255, 0x20000, 0x2A6DF)
+    accented = "\u00c9" * 255
+    for issuer, ref in ((widest, widest), (unicodedata.normalize("NFD", accented), accented)):
+        r = cert(env, env.a, issuer, ref)
+        assert r.status_code == 200, r.text[:300]
+    assert sql(env, "SELECT issuer, certificate_ref FROM granular_certificates "
+                    "ORDER BY id") == [(widest, widest), (accented, accented)]
