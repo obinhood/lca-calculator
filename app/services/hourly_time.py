@@ -4,6 +4,7 @@ Hourly Scope 2 scores load against certificates and grid intensity hour by hour,
 time a row names decides which hour its kWh lands in. Every reader and writer of an
 hourly row — the CSV and Green Button load writers, the certificate and intensity POSTs,
 the matcher — reads time through this module, so one value means one instant everywhere.
+`period_hours` is the one reading of which hours a reporting period holds.
 """
 import re
 from datetime import datetime, timedelta
@@ -79,6 +80,25 @@ def _parse_hour(value: Optional[str]) -> Optional[datetime]:
     """
     parsed = _parse_instant(value)
     return parsed[0] if parsed else None
+
+
+def period_hours(period) -> Optional[tuple]:
+    """[start, end) of a reporting period in UTC hours: from start_date to the end of the
+    INCLUSIVE end_date. None when either names no day.
+
+    The one definition: the hourly report scopes itself by it, and the certificate register
+    decides by it whether a retirement counts. Each parsed the stored text as an hour, which
+    reads YYYY-MM-DD and not '20270101' or '2026-W53-5', the text a period keeps once a
+    filed run has read it (the run's evidence-pack hash covers it). So the period of a filed
+    run had no hourly report, no certificate could be retired against it, and a retirement
+    stored against it read as one that counts nowhere. The bounds are read through
+    dates.stored_day, as the run and the removals gate read them.
+    """
+    from .dates import stored_day
+    start, last = (_parse_hour(stored_day(d)) for d in (period.start_date, period.end_date))
+    if start is None or last is None:
+        return None
+    return start, last + timedelta(days=1)
 
 
 def _hour_key(dt: datetime) -> str:

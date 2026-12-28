@@ -49,11 +49,11 @@ not show the breakdown when they do not (hourly_certificates). A report that is 
 available lists and checks them too: none can be matched with no load to match against.
 """
 import json
-from datetime import timedelta
 
 from sqlalchemy.orm import Session
 
 from ..models import Organisation, ReportingPeriod
+from .dates import stored_day
 # Reading stored rows into hours lives in hourly_inputs, and time-key parsing in
 # hourly_time; their names are re-exported because callers and tests have always
 # imported them from here.
@@ -62,6 +62,7 @@ from .hourly_inputs import (  # noqa: F401
 )
 from .hourly_time import (  # noqa: F401
     _hour_key, _hours_between, _on_the_hour, _parse_hour, _parse_instant, hour_start_key,
+    period_hours,
 )
 # Which meter-hours of the period have load, and the wording of every coverage refusal.
 from .hourly_coverage import (
@@ -125,18 +126,15 @@ def _match(db: Session, organisation_id: int, period_id: int) -> dict:
                 "certificates": unavailable(db, organisation_id, period_id,
                                             unscoped="not_found")}
 
-    start = _parse_hour(period.start_date)
-    end_day = _parse_hour(period.end_date)
-    if start is None or end_day is None:
+    scope = period_hours(period)
+    if scope is None:
         return {"available": False, "period_id": period_id,
                 "reason": "the reporting period has no usable start/end date; hourly "
                           "matching cannot be scoped without one",
                 **unscoped_labels("no_dates"),
                 "certificates": unavailable(db, organisation_id, period_id,
                                             unscoped="no_dates")}
-    # ReportingPeriod.end_date is an INCLUSIVE day; the hour window runs to the end
-    # of that day.
-    end = end_day + timedelta(days=1)
+    start, end = scope
 
     loads, points, unreadable, load_quality, ambiguous, held = _load_by_hour(
         db, organisation_id, start, end)
@@ -192,16 +190,16 @@ def _match(db: Session, organisation_id: int, period_id: int) -> dict:
     # meter reported still lacks the others' load. A load row whose hour cannot be read
     # is consumption in an unknown hour — this period's or another's — so every meter
     # may have every hour and the total still be short.
-    period_hours = _hours_between(start, end)
+    hour_keys = _hours_between(start, end)
     reg = check_register(db, organisation_id, start, end, held, unreadable)
-    meters = meter_coverage(period_hours, reg["held"], ambiguous)
+    meters = meter_coverage(hour_keys, reg["held"], ambiguous)
     annotate(meters, reg)
     meter_set = labels(reg)
     meters_short = [m for m in meters if not m["complete"]]
     complete = hours_with_load >= expected_hours and not unreadable and not meters_short
     meter_hours = sum(m["hours_present"] for m in meters)
     # Hours no meter reported at all. Ambiguous hours have data: see ambiguous_load.
-    runs_without_data = runs_not_in(period_hours, loaded_hours | ambiguous.keys())
+    runs_without_data = runs_not_in(hour_keys, loaded_hours | ambiguous.keys())
 
     priced = unpriced_kwh <= _EPS_KWH
     # The period's total needs BOTH. Unpriced: an hour's unmatched load has no residual
@@ -219,8 +217,10 @@ def _match(db: Session, organisation_id: int, period_id: int) -> dict:
         "available": True,
         "version": HOURLY_SCOPE2_VERSION,
         "organisation": {"id": organisation_id, "name": org.name if org else None},
+        # The days scoped, whatever legacy text a filed run keeps the period's dates in.
         "period": {"id": period.id, "label": period.label,
-                   "start_date": period.start_date, "end_date": period.end_date},
+                   "start_date": stored_day(period.start_date),
+                   "end_date": stored_day(period.end_date)},
         "cfe": {
             # Every figure in this block is over the load data that exists. The score is
             # a ratio, so it is still reported when meter-hours are missing: the part of

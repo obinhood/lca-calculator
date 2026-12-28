@@ -191,7 +191,10 @@ def test_dates_no_run_has_read_are_rewritten_and_filed_ones_keep_their_text(env)
     long_ = _period(e, "Long", "2018-01-01", "2018-12-31")
     _plant(e, "reporting_periods", long_, end_date="2023-12-31")   # 2018-23: 2,191 days
 
-    assert "no usable start/end date" in _hourly_reason(e, open_)
+    # The hourly report reads a legacy date as the day it names, migrated or not; one that
+    # names no day it refuses, before and after.
+    assert "no usable start/end date" not in _hourly_reason(e, open_)
+    assert "no usable start/end date" in _hourly_reason(e, bad)
     before = _filed(e, run)
     assert before[1] == []
 
@@ -212,10 +215,12 @@ def test_dates_no_run_has_read_are_rewritten_and_filed_ones_keep_their_text(env)
     assert _stored(e, "scope3_category_declarations", d_filed, "screened_at") == (
         "20250630",)
 
-    # The filed run's hash and edit gates did not move; the period no run read is now
-    # one the hourly report can read.
+    # The filed run's hash and edit gates did not move, and the hourly report still reads
+    # the same periods: the filed one too, whose text stays.
     assert _filed(e, run) == before
-    assert "no usable start/end date" not in _hourly_reason(e, open_)
+    for pid in (open_, filed, frozen):
+        assert "no usable start/end date" not in _hourly_reason(e, pid)
+    assert "no usable start/end date" in _hourly_reason(e, bad)
 
     assert _line(log, "reporting_periods.start_date:") == (
         f"reporting_periods.start_date: 1 value(s) rewritten as YYYY-MM-DD [{open_}]; "

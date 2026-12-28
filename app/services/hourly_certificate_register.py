@@ -49,7 +49,6 @@ naming it, before the insert and at the database's refusal alike.
 import logging
 import math
 import unicodedata
-from datetime import timedelta
 from typing import Optional
 
 from sqlalchemy import func, or_
@@ -59,10 +58,11 @@ from sqlalchemy.orm import Session
 from ..models import (DeliverabilityLink, GranularCertificate, GranularCertificateWithdrawal,
                       ReportingPeriod)
 from .crosswalk_chain import too_long
+from .dates import stored_day
 from .hourly_bounds import (ANNUAL_CERTIFICATE_REMEDY, MAX_CERTIFICATE_WINDOW_HOURS,
                             certificate_kwh_ceiling, intensity_refusal)
 from .hourly_inputs import _region
-from .hourly_time import _parse_hour
+from .hourly_time import _parse_hour, period_hours
 
 log = logging.getLogger("app.hourly_certificates")
 
@@ -119,16 +119,6 @@ def region(value: Optional[str], name: str) -> str:
     if long:
         raise Refused(400, long)
     return r
-
-
-def period_hours(period: ReportingPeriod) -> Optional[tuple]:
-    """[start, end) of a reporting period in UTC hours, as the hourly report scopes it
-    (hourly_scope2.match): from start_date to the end of the INCLUSIVE end_date. None
-    when either date is missing or unreadable."""
-    start, end_day = _parse_hour(period.start_date), _parse_hour(period.end_date)
-    if start is None or end_day is None:
-        return None
-    return start, end_day + timedelta(days=1)
 
 
 def refused_by(exc: IntegrityError, names: tuple, sqlite_said: tuple) -> bool:
@@ -289,7 +279,7 @@ def _counts_nowhere(c: GranularCertificate, p: Optional[ReportingPeriod]) -> Opt
     if not max(made_from, start) < min(made_to, end):
         return "outside", (f"it was produced from {c.production_start} to "
                            f"{c.production_end} (UTC), outside reporting period {p.id} "
-                           f"({p.start_date} to {p.end_date})")
+                           f"({stored_day(p.start_date)} to {stored_day(p.end_date)})")
     return None
 
 
