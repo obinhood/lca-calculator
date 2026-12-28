@@ -8,6 +8,7 @@ from ..models import (
     ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
 from ..services.biogenic import run_pool as biogenic_pool
+from ..services.calc_method import SPEND_BASED, method_of
 from ..services.frozen import parse_detail, parse_list
 from ..services.run_integrity import run_staleness
 
@@ -236,7 +237,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     for details, line_co2e, activity_id in db.query(li.details, li.co2e, li.activity_id)\
             .filter(li.run_id == run.id, li.method == "location").all():
         d = parse_detail(details)
-        m = d.get("method_type") or "average_data"
+        m = method_of(d.get("method_type"))
         method_split[m] = method_split.get(m, 0.0) + (line_co2e or 0.0)
         share = primary_fraction(d)
         if share:       # none of the line is primary: it adds none, even at inf (inf x 0 is nan)
@@ -383,7 +384,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
             "co2e_by_method": method_split,
             "primary_data_share_pct": round(100.0 * primary_kg / total_methods, 2)
                                       if total_methods else 0.0,
-            "spend_based_share_pct": round(100.0 * method_split.get("spend_based", 0.0)
+            "spend_based_share_pct": round(100.0 * method_split.get(SPEND_BASED, 0.0)
                                            / total_methods, 2) if total_methods else 0.0,
         },
         # GHG Protocol Ch.3 organisational boundary, from the run's FROZEN snapshot.

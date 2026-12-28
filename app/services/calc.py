@@ -31,6 +31,7 @@ from .attribution import line_declarers
 from .spend import normalize_spend, SpendNormalizationError
 from .frozen import parse_detail
 from .finite import guard_run
+from .calc_method import SPEND_BASED, method_of
 from .energy_carrier import ELECTRICITY, carrier as energy_carrier
 from .resolver_rules import location_refusal
 from .biogenic import factor_biogenic
@@ -834,7 +835,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 
             _pdate = _parse_iso_date(_eff_date)
             spend_steps = None
-            if (a.factor.method_type or "") == "spend_based":
+            if method_of(a.factor.method_type) == SPEND_BASED:
                 # Spend-based EEIO: normalize the amount to the factor's currency
                 # and base year (inflation + base-year FX), fail-closed on missing
                 # reference data, then apply the per-currency factor.
@@ -945,7 +946,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 # GHG Protocol Scope 3 method hierarchy + LCA system boundary —
                 # the lineage an assurer needs to check for double counting and
                 # to compute the primary-data share.
-                "method_type": a.factor.method_type or "average_data",
+                "method_type": method_of(a.factor.method_type),
                 "lca_boundary": a.factor.lca_boundary,
                 # ecoinvent pedigree data-quality score + lognormal uncertainty.
                 "data_quality": dq,

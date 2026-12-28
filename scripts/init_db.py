@@ -29,6 +29,7 @@ def upgrade_schema():
 
 def seed_factors(session):
     from app.services.calc import factor_gases
+    from app.services.calc_method import SPEND_BASED, method_of
     from app.services.gwp import co2e_from_gases
     from app.models import EmissionFactor
 
@@ -55,7 +56,7 @@ def seed_factors(session):
             kg_ch4=_opt_float(r.get("kg_ch4")),
             kg_n2o=_opt_float(r.get("kg_n2o")),
             ch4_origin=(r.get("ch4_origin") or None),
-            method_type=(r.get("method_type") or "average_data"),
+            method_type=method_of(r.get("method_type")),
             lca_boundary=(r.get("lca_boundary") or None),
             base_year=(int(r["base_year"]) if r.get("base_year") else None),
             price_basis=(r.get("price_basis") or None),
@@ -71,7 +72,7 @@ def seed_factors(session):
                     f"{ef.category}/{ef.subcategory}: {recomposed} != {ef.value}")
         # A spend-based factor without a base_year cannot be aligned to at
         # calc time (fail-closed) — reject the catalog row up front.
-        if ef.method_type == "spend_based" and ef.base_year is None:
+        if ef.method_type == SPEND_BASED and ef.base_year is None:
             raise ValueError(
                 f"spend-based factor {ef.category}/{ef.subcategory} has no base_year")
         factors.append(ef)

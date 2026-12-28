@@ -18,21 +18,9 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import aliased
 
 from ..models import EmissionFactor, ProductFootprint
+from .calc_method import CONTRACTUAL_METHODS, is_contractual, method_sql
 from .pact_factor import PACT_FACTOR_SOURCE
 from .units import _CURRENCIES
-
-# Methods that state one supplier's or one contract's rate rather than the grid's.
-CONTRACTUAL_METHODS = ("supplier_specific", "hybrid")
-
-
-def method_sql():
-    """SQL: a factor's method as the rules read it. A loader stores the method as given
-    ('Supplier_Specific'), and a rule comparing it as stored let that one through."""
-    return func.lower(func.trim(EmissionFactor.method_type))
-
-
-def is_contractual(method_type: Optional[str]) -> bool:
-    return (method_type or "").strip().lower() in CONTRACTUAL_METHODS
 
 
 def location_refusal(activity, scope: str) -> Optional[str]:
@@ -102,8 +90,7 @@ def not_contractual():
     first, and applied to grid electricity it priced the LOCATION figure from a utility's
     tariff. A supplier's rate reaches Scope 2 as what it is: a market instrument.
     """
-    return or_(EmissionFactor.method_type.is_(None),
-               method_sql().notin_(CONTRACTUAL_METHODS))
+    return method_sql().notin_(CONTRACTUAL_METHODS)
 
 
 def vintage_order(activity_year: Optional[int]) -> list:

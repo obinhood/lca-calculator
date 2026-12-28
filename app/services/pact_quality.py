@@ -25,6 +25,8 @@ does a PACT line frozen before this rule (it carries no `supplier_declared` bloc
 import math
 from typing import Optional
 
+from .calc_method import PRIMARY_METHODS, method_of
+
 RULE = "pact_dqi_v1"
 DECLARED = {"technological": "technologicalDQR", "geographical": "geographicalDQR",
             "temporal": "temporalDQR"}
@@ -36,7 +38,6 @@ NOTE = ("The footprint's own dqi ratings (1 best, 5 worst; a fractional rating r
         "the worse of the rating and the line's own fit. A rating not given scores 5, and "
         "the primary-data share counts the line at the footprint's primaryDataShare, 0 "
         "when not given: the worse cases the PACT How-to Guide v3.0 assumes (p.27-28).")
-PRIMARY_METHODS = ("supplier_specific", "hybrid")
 
 
 def _rating(value) -> Optional[int]:
@@ -109,7 +110,7 @@ def primary_fraction(detail: dict) -> float:
     """The fraction of a frozen line's emissions that is primary data: 0 for a method that
     is not supplier-specific or hybrid; the footprint's primaryDataShare for a line priced
     by a PACT footprint (0 when undetermined); else 1, as before."""
-    if (detail.get("method_type") or "average_data") not in PRIMARY_METHODS:
+    if method_of(detail.get("method_type")) not in PRIMARY_METHODS:
         return 0.0
     declared_block = (detail.get("data_quality") or {}).get("supplier_declared")
     if not isinstance(declared_block, dict):
