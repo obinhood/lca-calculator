@@ -19,12 +19,14 @@ DOCTRINE
     so a filer closing FY2025 in Q1 2026 legitimately has none. Absence therefore WARNS.
     What BLOCKS is org-fixable or provably wrong.
 """
+import hashlib
 from typing import Optional
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import ResidualMixRate, RunResidualMixStatement, CalculationRun
+from .crosswalk_chain import MAX_INDEXED_CHARS
 
 RESIDUAL_MIX_VERSION = "s2rm-v1"
 
@@ -39,6 +41,7 @@ _EPS_KWH = 1e-9
 # (market_key, year_key) would silently admit duplicate statement rows per run.
 MARKET_UNKNOWN = "__unknown__"
 YEAR_UNKNOWN = 0
+_LONG_MARKET_SHOWN = 120
 
 STATEMENT_STATUSES = (
     "fully_contractual", "org_instrument", "reference_rate", "not_published",
@@ -61,6 +64,20 @@ def market_key(value: Optional[str]) -> Optional[str]:
     """
     v = (value or "").strip().upper()
     return v or None
+
+
+def statement_market(mkey: str) -> str:
+    """The market a run's residual-mix statement is keyed by: `mkey`, or, for one longer
+    than its index holds, the start of it and the SHA-256 of the whole.
+
+    An activity's geo has no length limit, and on PostgreSQL every run over one of 6,000
+    characters answered 500. The line it is on still computes, and holds the market in
+    full (`residual_mix_market_key`). No rate is published for such a market: POST
+    /reference/residual_mix_rates refuses one that long."""
+    if len(mkey) <= MAX_INDEXED_CHARS:
+        return mkey
+    digest = hashlib.sha256(mkey.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{mkey[:_LONG_MARKET_SHOWN]}... (SHA-256 {digest})"
 
 
 def resolve_reference_rate(db: Session, mkey: Optional[str], year: Optional[int],

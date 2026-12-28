@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun, CarbonCredit, RemovalRecord, RunRemovalLine
 from . import credit_identity as ident
+from .crosswalk_chain import too_long
 from .tenant_ids import own_row
 
 MAX_REASON_CHARS = 2000
@@ -88,14 +89,20 @@ def add_credit(db: Session, org_id: int, *, registry: str, project_id: Optional[
                quantity_tco2e: float, credit_type: str, ccp_approved: bool,
                vcmi_claim: Optional[str], now: str) -> CarbonCredit:
     """Register a credit, its registry and serial as entered less surrounding whitespace
-    (a serial with nothing to compare, blank or invisible, is none). 409 if it is already
-    held."""
+    (a serial with nothing to compare, blank or invisible, is none). 400 for one over 255
+    characters as compared: the unique index holds the keys, and folding can lengthen a
+    key (U+FDFA is one character entered, 18 compared). 409 if it is already held."""
     shown = (registry or "").strip()
     if ident.identity_key(shown) is None:
         raise RegisterRefused(400, "registry is required: the registry that issued the "
                                    "credit (verra, gold_standard, puro, ...), not blank")
     serial = (serial_number or "").strip()
     serial = serial if ident.identity_key(serial) is not None else None
+    for name, text in (("registry", shown), ("serial_number", serial)):
+        long = too_long(name, ident.identity_key(text) or "", read_as=(
+            " as it is compared (Unicode NFKC, without case)"))
+        if long:
+            raise RegisterRefused(400, long)
     c = CarbonCredit(organisation_id=org_id, registry=shown, project_id=project_id,
                      serial_number=serial, vintage_year=vintage_year,
                      quantity_tco2e=quantity_tco2e, credit_type=credit_type,

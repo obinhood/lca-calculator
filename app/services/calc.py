@@ -20,7 +20,7 @@ from .boundary import (
 )
 from .residual_mix import (
     RESIDUAL_MIX_VERSION, MARKET_UNKNOWN, YEAR_UNKNOWN, market_key,
-    resolve_reference_rate,
+    resolve_reference_rate, statement_market,
 )
 from .units import convert, UnitConversionError, QuantityError
 from .gwp import co2e_from_gases, gas_masses_for_factor, gwp
@@ -1339,7 +1339,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             else:
                 _status = "reference_rate"
             db.add(RunResidualMixStatement(
-                run_id=run.id, market_key=_mk, year_key=_yk, status=_status,
+                run_id=run.id, market_key=statement_market(_mk), year_key=_yk, status=_status,
                 rate_kg_co2e_per_kwh=_rate,
                 reference_rate_id=_res.get("reference_rate_id"),
                 reference_rate_kg_co2e_per_kwh=_res.get("reference_rate_kg_per_kwh"),

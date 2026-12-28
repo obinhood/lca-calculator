@@ -43,8 +43,8 @@ certificate is not withdrawn.
 
 ONE LINK PER PAIR
 A deliverability link's regions are stored as the matcher reads them (`_region`), a
-blank one refused, and a pair already declared is a 409 naming it, before the insert and
-at the database's refusal alike.
+blank one or one over MAX_REGION_CHARS refused, and a pair already declared is a 409
+naming it, before the insert and at the database's refusal alike.
 """
 import logging
 import math
@@ -58,6 +58,7 @@ from sqlalchemy.orm import Session
 
 from ..models import (DeliverabilityLink, GranularCertificate, GranularCertificateWithdrawal,
                       ReportingPeriod)
+from .crosswalk_chain import too_long
 from .hourly_bounds import (ANNUAL_CERTIFICATE_REMEDY, MAX_CERTIFICATE_WINDOW_HOURS,
                             certificate_kwh_ceiling, intensity_refusal)
 from .hourly_inputs import _region
@@ -69,6 +70,8 @@ MAX_REASON_CHARS = 2000
 # Per identity part, as stored. Both parts share one unique index entry, which PostgreSQL
 # holds to 2,704 bytes: two of these at UTF-8's widest, 4 bytes a character, take 2,040.
 MAX_IDENTITY_CHARS = 255
+# A region, an intensity's source and its version: the three share one index entry.
+MAX_REGION_CHARS = 200
 _STAMP = "%Y-%m-%dT%H:%M:%S"
 
 
@@ -91,9 +94,9 @@ def identity_part(value: Optional[str], name: str) -> str:
     if not v:
         raise Refused(400, f"{name} must not be blank: a certificate is known by its "
                            f"issuer and reference")
-    if len(v) > MAX_IDENTITY_CHARS:
-        raise Refused(400, f"{name} must be at most {MAX_IDENTITY_CHARS} characters, and "
-                           f"this one is {len(v):,}")
+    long = too_long(name, v, MAX_IDENTITY_CHARS)
+    if long:
+        raise Refused(400, long)
     if not v.isprintable():
         raise Refused(400, f"{name} {v!r} holds a character that does not print (a "
                            f"control or format character, or a space other than U+0020): "
@@ -103,15 +106,18 @@ def identity_part(value: Optional[str], name: str) -> str:
 
 
 def region(value: Optional[str], name: str) -> str:
-    """A grid region as the matcher reads it (`_region`), refused when blank: a
-    certificate or link whose region is unknown can be shown neither deliverable nor
-    undeliverable."""
+    """A grid region as the matcher reads it (`_region`), refused past MAX_REGION_CHARS,
+    and when blank: a certificate or link whose region is unknown can be shown neither
+    deliverable nor undeliverable."""
     r = _region(value)
     if not r:
         raise Refused(400, f"{name} must not be blank: the hourly report reads every "
                            f"certificate, rate and link by its region, and a certificate "
                            f"whose region is unknown can be shown neither deliverable nor "
                            f"undeliverable")
+    long = too_long(name, r, MAX_REGION_CHARS, " in upper case, as it is stored")
+    if long:
+        raise Refused(400, long)
     return r
 
 

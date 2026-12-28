@@ -27,6 +27,11 @@ HOP_REQUIRED_KEYS = ("from_scheme", "from_code", "to_scheme")     # non-empty st
 HOP_OPTIONAL_KEYS = ("table_version", "factor_source")            # absent, null or a string
 HOP_KEYS = HOP_REQUIRED_KEYS + HOP_OPTIONAL_KEYS
 MAX_NAMED_LENGTH = 64
+# The most characters of a caller's text a column PostgreSQL indexes may hold, unless its
+# writer sets another limit. One index entry, every column of it together, holds 2,704
+# bytes, and past them the insert failed as a 500. UTF-8 takes at most 4 bytes a character:
+# two columns at 255 take 2,040. An index over three takes 200 each, 2,400.
+MAX_INDEXED_CHARS = 255
 
 
 def pinned_version(table_version: Optional[str]) -> Optional[str]:
@@ -57,6 +62,17 @@ def unstorable_problem(**texts) -> Optional[str]:
         if bad:
             return f"{name} contains the character {bad}, which the database cannot store"
     return None
+
+
+def too_long(name: str, stored: str, limit: int = MAX_INDEXED_CHARS,
+             read_as: str = "") -> Optional[str]:
+    """The refusal for a value past `limit` characters, or None. `stored` is the text as
+    its indexed column holds it, which may be longer than the text sent (upper-cased,
+    U+0390 is three characters): `read_as` then says what was counted."""
+    if len(stored) <= limit:
+        return None
+    return (f"{name} must be at most {limit} characters{read_as}, and this one is "
+            f"{len(stored):,}")
 
 
 def _kind(value) -> str:
