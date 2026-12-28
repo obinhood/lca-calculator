@@ -257,6 +257,9 @@ def _remedy(db, kind: str, ident, period_id) -> str:
         return (f"financed position {ident}: no route corrects or removes a financed "
                 f"position, so compute the run without financed emissions: POST "
                 f"/calculate/run?{of}include_financed=false")
+    if kind == "removal record":
+        return (f"removal record {ident}: void it with POST /removals/{ident}/void, whose "
+                f"JSON body says why as `reason`, then record the right one (POST /removals)")
     if kind == "Scope 3 category":
         of = period_id if period_id is not None else "<its period's id>"
         return (f"Scope 3 category {ident}: declare it again with finite figures, POST "
