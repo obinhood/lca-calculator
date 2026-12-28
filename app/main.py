@@ -712,6 +712,15 @@ def _refuse(status: int, message: str, **context):
     raise HTTPException(status_code=status, detail={"message": message, **context})
 
 
+def _refuse_too_long(name: str, stored: str, *limit, read_as: str = "") -> None:
+    """400 for text longer than the index over its column holds (crosswalk_chain.too_long,
+    MAX_INDEXED_CHARS unless `limit` is given): PostgreSQL refused the insert, a 500."""
+    from .services.crosswalk_chain import too_long
+    problem = too_long(name, stored, *limit, read_as=read_as)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+
+
 def _detail_parts(detail):
     """(human string, structured context or None) from whatever a handler raised."""
     if isinstance(detail, str):
@@ -1073,6 +1082,7 @@ def register_organisation(name: str = Query(...), sector: Optional[str] = None,
     X-Registration-Token (prevents open squatting/abuse). Left open only when no
     token is configured (dev)."""
     _require_registration_token(x_registration_token)
+    _refuse_too_long("name", name)
     if db.query(Organisation).filter(Organisation.name == name).first():
         raise HTTPException(status_code=409, detail=f"organisation {name!r} already exists")
     _check_sector(sector)
@@ -2117,6 +2127,7 @@ def add_residual_mix_rate(market: str = Query(...), year: int = Query(...),
     mkey = market_key(market)
     if not mkey:
         raise HTTPException(status_code=400, detail="market must be a non-blank key")
+    _refuse_too_long("market", mkey, read_as=" in upper case, as it is stored")
     if status not in ("published", "not_published"):
         raise HTTPException(status_code=400,
                             detail="status must be published | not_published")
@@ -2648,6 +2659,7 @@ def create_entity(request: Request, name: str = Query(...),
     _reject_narrative_query_params(request, "equity_share_basis", "control_rationale")
     equity_share_basis = body.equity_share_basis if body else None
     control_rationale = body.control_rationale if body else None
+    _refuse_too_long("name", name)
     if accounting_category not in ACCOUNTING_CATEGORIES:
         raise HTTPException(status_code=400,
                             detail=f"accounting_category must be one of {list(ACCOUNTING_CATEGORIES)}")
@@ -4688,6 +4700,7 @@ def declare_series_key(series_key: str = Query(...),
     org = principal.org
     if not series_key.strip():
         raise HTTPException(status_code=400, detail="series_key must not be empty")
+    _refuse_too_long("series_key", series_key.strip())
     if not (activity_ids or category or source_file):
         raise HTTPException(
             status_code=400,
@@ -5229,11 +5242,11 @@ def upload_hourly_load(file: UploadFile = File(...),
     meter "007", "NA" is meter "NA" (and region "NA" Namibia), and a meter column with a
     blank cell does not turn "1001" into "1001.0". Only a blank metering_point cell
     means the default meter; a placeholder grid_region ("N/A", "null") is missing. A row
-    whose metering_point the meter register would refuse (over 1,024 characters, or a
-    control character) is rejected: load under it could never be checked against the
-    register. A file holding a NUL byte, whose header names a column twice or lacks one
-    of the three required columns, or whose first row is wider than its header, is
-    refused (400) and nothing in it stored: the activity upload's rules, one reader.
+    whose metering_point the meter register would refuse (over 1,024 characters or 2,660
+    bytes, or a control character) is rejected: load under it could never be checked
+    against the register. A file holding a NUL byte, whose header names a column twice or
+    lacks one of the three required columns, or whose first row is wider than its header,
+    is refused (400) and nothing in it stored: the activity upload's rules, one reader.
     """
     from .services.csv_identifiers import (UploadRefused, read_upload_csv, region_cell,
                                            text_cell)
@@ -5396,6 +5409,8 @@ def add_hourly_grid_intensity(grid_region: str = Query(...), hour_start: str = Q
         grid_region = certificates.region(grid_region, "grid_region")
     except certificates.Refused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail)
+    _refuse_too_long("source", source, certificates.MAX_REGION_CHARS)
+    _refuse_too_long("version", version, certificates.MAX_REGION_CHARS)
     key, why = hour_start_key(hour_start)
     if key is None:
         if why["reason"] == "unparseable hour_start":

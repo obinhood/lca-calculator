@@ -65,7 +65,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import Crosswalk, CrosswalkMapping, EmissionFactor, factor_visible_to
-from .crosswalk_chain import (MalformedChain, chain_uncertainty, pinned_version,
+from .crosswalk_chain import (MalformedChain, chain_uncertainty, pinned_version, too_long,
                               unstorable_problem)
 
 # xw-v2: a CHART_OF_ACCOUNTS hop may resolve against the organisation's own table, and
@@ -149,7 +149,7 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
     not make this one idempotent: only platform rows are compared.
     """
     from .calc import _utcnow_iso
-    from .crosswalk_tenant import platform_table
+    from .crosswalk_tenant import MAX_LABEL_LENGTH, platform_table
     a, b = _norm(from_scheme), _norm(to_scheme)
     if a not in SCHEMES or b not in SCHEMES:
         return {"registered": False,
@@ -162,6 +162,8 @@ def register(db: Session, *, from_scheme: str, to_scheme: str, source: str,
         return {"registered": False, "reason": "table_version is required"}
     problem = unstorable_problem(table_version=table_version, source=source,
                                  licence=licence, url=url)
+    # As long as an organisation's own version may be (crosswalk_tenant.version_text).
+    problem = problem or too_long("table_version", table_version, MAX_LABEL_LENGTH)
     if problem:
         return {"registered": False, "reason": problem}
     existing = platform_table(db, a, b, table_version)

@@ -75,6 +75,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from ..database import savepoint
 from ..models import PactClient, PactOutboundEvent, PactRecipientEndpoint
+from .crosswalk_chain import too_long
 from .outbound_http import check_url_shape
 from .secret_box import SecretKeyUnavailable, encrypt, key_configured
 
@@ -298,6 +299,9 @@ def accept_request_created(db: Session, *, organisation_id: int, client_id: str,
                "rearmed": _rearm(db, prior, now or utcnow())}
         return _tell_current(db, organisation_id, client.id, _answered_ids(prior),
                              source) or out
+    long = too_long("the CloudEvents id", rid)     # one half of the outbox's unique key
+    if long:
+        return _refuse("BadRequest", long)
 
     try:
         # validate_event has refused a malformed filter already; this keeps the refusal

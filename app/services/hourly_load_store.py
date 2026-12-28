@@ -32,7 +32,9 @@ character, and load was stored under one anyway: its period then read
 register_incomplete, and the remedy the report offered (register it) was refused. So
 `point_refusal` is the rule both apply: a row under such a point is refused here, and
 the register (hourly_meter_register.valid_point) refuses the same points, so every point
-load is stored under can be registered.
+load is stored under can be registered. Both refuse a point over MAX_POINT_BYTES in UTF-8
+too: PostgreSQL's unique indexes cannot hold it, and it answered 500. A character is at
+most 4 bytes, one of ASCII 1, so only a point outside ASCII meets that limit first.
 
 ONE ROW PER METER-HOUR, AT THE DATABASE TOO
 The store looks for the hour, then writes, so two uploads of one hour that both looked
@@ -59,6 +61,10 @@ SOURCE_FORMAT_CSV = "csv"
 MAX_POINT_CHARS = 1024
 POINT_RULE = (f"metering_point must be at most {MAX_POINT_CHARS} characters with no "
               f"control characters")
+# One entry of uq_hourly_load_point_hour holds 2,704 bytes: the point, and up to 44 more.
+MAX_POINT_BYTES = 2660
+POINT_BYTES_RULE = (f"metering_point must be at most {MAX_POINT_BYTES:,} bytes in UTF-8, "
+                    f"where a character outside ASCII takes 2 to 4")
 
 # The insert that skips a row the database holds already, in each database it runs on,
 # and the key it skips by: uq_hourly_load_point_hour_no_entity, over rows with no entity.
@@ -67,11 +73,14 @@ _METER_HOUR = ("organisation_id", "metering_point", "hour_start")
 
 
 def point_refusal(metering_point) -> Optional[str]:
-    """POINT_RULE if `metering_point` breaks it, else None. Judged as the register and
-    the report read a point: stripped (hourly_inputs.meter_of)."""
+    """POINT_RULE or POINT_BYTES_RULE, whichever `metering_point` breaks, else None.
+    Judged as the register and the report read a point: stripped (hourly_inputs.meter_of).
+    """
     point = text_cell(metering_point)
     if len(point) > MAX_POINT_CHARS or any(ord(c) < 32 for c in point):
         return POINT_RULE
+    if len(point.encode("utf-8", "surrogatepass")) > MAX_POINT_BYTES:
+        return POINT_BYTES_RULE
     return None
 
 
@@ -96,9 +105,10 @@ def check_load_row(hour_start: str, kwh, grid_region: str, metering_point) -> tu
         return None, None, {"reason": too_much}
     if not grid_region:
         return None, None, {"reason": "missing grid_region"}
-    if point_refusal(metering_point):
+    refused = point_refusal(metering_point)
+    if refused:
         return None, None, {"reason": (
-            f"{POINT_RULE}: the meter register refuses any other, so load stored under "
+            f"{refused}: the meter register refuses any other, so load stored under "
             f"this one could never be checked against the register")}
     return value, key, None
 

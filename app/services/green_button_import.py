@@ -34,10 +34,10 @@ the file again, unless the point now holds another source's hours, which rule 2 
 refuse — then naming the meter (stored_meanwhile_remedy).
 
 A metering point the meter register refuses (hourly_load_store.point_refusal: over 1,024
-characters, or a control character) is never stored: load under it could never be
-checked against the register, and registering it would be refused. A caller's point is
-refused with the whole import (400, naming it); a usage point whose derived name fails
-is refused as a source, naming it, and the file's other usage points are stored. Hours
+characters or 2,660 bytes, or a control character) is never stored: load under it could
+never be checked against the register, and registering it would be refused. A caller's
+point is refused with the whole import (400, naming it); a usage point whose derived name
+fails is refused as a source, naming it, and the file's other usage points are stored. Hours
 stored under such a point before this rule can be neither replaced (naming the point is
 refused) nor stored again under another name (rule 1: a second copy), so a refusal that
 meets them names their deletion (DELETE /hourly/loads?metering_point=...) first, never
