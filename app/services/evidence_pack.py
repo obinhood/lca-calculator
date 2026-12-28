@@ -36,6 +36,8 @@ from sqlalchemy.orm import Session
 
 from .biogenic import run_pool as biogenic_pool
 from .frozen import corrupt_details, parse_detail, parse_list
+from .method_shares import share_reason
+from .run_coverage import coverage_reason
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
     Organisation, ReportingPeriod, RunEntityBoundary,
@@ -82,6 +84,25 @@ from ..models import (
 # no financed position, and section 9's B8 counts a routed category only when it holds a
 # figure, so both alter the content_hash of an unchanged run. Old packs keep evp-v12.
 PACK_VERSION = "evp-v13"
+# evp-v14, for runs with NOTHING TO TAKE A SHARE OF only. Over no activity records, section
+# 7 states the coverage as null with the reason (it said 0.0, a measured share of nothing)
+# and section 10's completeness check says so; over lines that total 0 kgCO2e, section 8
+# does the same with the primary-data and spend-based shares. The figures were wrong, so
+# those runs' content_hash moves, and an evp-v13 hash of one stays attributable to the
+# assembler that wrote 0.0. The pack of every other run is byte for byte evp-v13, so it
+# keeps that stamp: the stamp is inside content_hash, and moving it would move the hash of
+# every filed run for a change none of them saw. The next change to every pack is evp-v15.
+NOTHING_MEASURED_PACK_VERSION = "evp-v14"
+
+
+def _pack_version(sections: dict) -> str:
+    """The stamp these sections are filed under, read from the reasons they state. Not from
+    the nulls: `finite.sanitise` nulls a figure that is not finite, which evp-v13 did too."""
+    if ("coverage_pct_reason" in sections.get("7_completeness_controls", {})
+            or "share_pct_reason" in sections.get("8_data_quality_and_uncertainty", {})):
+        return NOTHING_MEASURED_PACK_VERSION
+    return PACK_VERSION
+
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
@@ -310,6 +331,7 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
     exclusions = parse_list(run.notes)
     return {
         "coverage_pct": cov.get("coverage_pct"),
+        **coverage_reason(cov),
         "coverage_basis": cov.get("coverage_basis"),
         "activities_total": cov.get("activities_total"),
         "activities_calculated": cov.get("activities_calculated"),
@@ -475,6 +497,7 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
                                   .get("primary_data_share_pct"),
         "spend_based_share_pct": (summary_payload.get("method_split") or {})
                                  .get("spend_based_share_pct"),
+        **share_reason(summary_payload.get("method_split") or {}),
         # The scale every sigma in both bands is on, stated even when no band is drawn.
         **pedigree_compilation(db, run, "location"),
     }
@@ -966,7 +989,7 @@ def _hash_over(sections: dict, keys, run_id: int, extra=None,
     `generated_at` is excluded deliberately: a hash that moved every time the pack was
     rendered could not verify anything, which is the whole purpose of stamping it.
     """
-    payload = {"v": PACK_VERSION, "run": run_id,
+    payload = {"v": _pack_version(sections), "run": run_id,
                "sections": {k: sections[k] for k in keys if k in sections}}
     if extra is not None:
         payload[extra_key] = extra
@@ -1085,7 +1108,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
 
     pack = {
         "pack": {
-            "pack_version": PACK_VERSION,
+            "pack_version": _pack_version(sections),
             "run_id": run.id,
             "organisation": {"id": org.id if org else run.organisation_id,
                              "name": org.name if org else None},

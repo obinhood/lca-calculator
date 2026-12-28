@@ -25,7 +25,7 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness, boundary_comparable
-from ..services.run_coverage import coverage_blocker
+from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.calc import scope_declaration_completeness
 from ..services.finite import ratio as _ratio
 from ..services.residual_mix import (
@@ -269,7 +269,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         } if denom_ok else None),
         "methodology": f"GHG Protocol Corporate Standard; {run.gwp_set} GWP-100; "
                        f"factors: {', '.join(ef_sources) or 'none'}; immutable run "
-                       f"#{run.id}; coverage {cov['coverage_pct']}%; DQ "
+                       f"#{run.id}; coverage {coverage_shown(cov)}; DQ "
                        f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'}."
                        + methodology_sentence(dq),
         # The DQ cited above is pedigree only; this says what that leaves out.

@@ -29,7 +29,11 @@ from .compliance_requirements import REQUIREMENTS, requirements_for
 # `provenance` distinguishes a number the STANDARD sets from a platform HOUSE RULE. Only
 # standard-set thresholds may be presented as a requirement; house rules are advisory and
 # never block data completeness, because failing one is not a breach of the framework.
+# `reason_path`: where the report says why that value is null, so a figure it declares
+# unmeasurable is not explained as one it left out. Either way it is not assessable, which
+# blocks completeness.
 _COVERAGE = {"metric": "Activity-data coverage", "path": "coverage.coverage_pct",
+             "reason_path": "coverage.coverage_pct_reason",
              "required": 100.0, "comparator": ">=", "unit": "%", "provenance": "standard",
              "note": "completeness principle: every in-scope activity must be included "
                      "(GHG Protocol Ch.1); unmapped rows are excluded from the total"}
@@ -191,7 +195,8 @@ def _evaluate_threshold(payload: dict, spec: dict) -> dict:
 
     if actual is None:
         row.update(status="not_assessable", gap=None,
-                   explanation="not present in this report — cannot be checked")
+                   explanation=_resolve(payload, spec.get("reason_path"))
+                   or "not present in this report — cannot be checked")
         return row
 
     if comparator == "==":

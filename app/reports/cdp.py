@@ -20,7 +20,9 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
-from ..services.run_coverage import coverage_blocker
+from ..services.method_shares import primary_share_shown
+from ..services.run_coverage import coverage_blocker, coverage_shown
+from ..services.run_integrity import stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
@@ -44,7 +46,7 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     _coverage = coverage_blocker(cov)
     if _coverage:
         blockers.append(_coverage)
@@ -129,10 +131,10 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
         },
         "methodology": f"GHG Protocol Corporate Standard; {run.gwp_set} GWP-100 per gas "
                        f"at calculation time; factors: {', '.join(ef_sources) or 'none'}; "
-                       f"immutable run #{run.id}; coverage {cov['coverage_pct']}%; "
+                       f"immutable run #{run.id}; coverage {coverage_shown(cov)}; "
                        f"emissions-weighted DQ "
                        f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'}; "
-                       f"primary-data share {s['method_split']['primary_data_share_pct']}%."
+                       f"primary-data share {primary_share_shown(s['method_split'])}."
                        + methodology_sentence(dq),
         # The DQ cited above is pedigree only; this says what that leaves out.
         "data_quality_crosswalk": dq.get("crosswalk"),

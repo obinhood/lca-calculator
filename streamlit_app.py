@@ -73,7 +73,9 @@ with col2:
         try:
             res = api_post("/calculate/run")
             cov = (res or {}).get("coverage") or {}
-            st.success(f"Calculation completed — {cov.get('coverage_pct', '?')}% coverage")
+            pct = cov.get("coverage_pct")    # null: the run covered no activity records
+            st.success("Calculation completed — " + (
+                "no activity records to cover" if pct is None else f"{pct}% coverage"))
             if res.get("partial"):
                 st.warning(f"PARTIAL RUN — excluded: {res.get('partial_reasons')}")
             if cov.get("warning"):

@@ -366,7 +366,7 @@ def load_sample_data(db: Session, organisation_id: int, activities) -> dict:
             # Every attempt priced a supplier figure withdrawn as it computed: the same
             # 503 as POST /calculate/run, naming the figures, with nothing loaded.
             raise SampleDataNotLoaded(503, str(cause), failed_step=failed.step,
-                                      withdrawn=cause.withdrawn) from cause
+                                      **cause.context) from cause
         if _busy(cause):
             raise _busy_refusal(failed.step) from cause
         log.error("sample data not loaded", exc_info=failed, extra={"fields": {
