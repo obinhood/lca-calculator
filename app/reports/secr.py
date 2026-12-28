@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from ..models import ActivityRecord, CalculationRun, EmissionLineItem
 from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
+from ..services.method_shares import primary_share_shown
 from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
@@ -376,7 +377,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         f"Emissions-weighted data-quality score "
         f"{run.data_quality_score if (run.total_co2e or 0) > 0 else 'n/a'} "
         f"(1 best..5 worst, ecoinvent pedigree); primary-data share "
-        f"{s['method_split']['primary_data_share_pct']}%."
+        f"{primary_share_shown(s['method_split'])}."
     )
 
     # Worked calculations for every disclosed figure. Terms carry FULL precision while

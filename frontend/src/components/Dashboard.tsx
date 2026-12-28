@@ -332,7 +332,11 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
                 {Object.entries(ms.co2e_by_method || {}).map(([k, v]: any) => (
                   <span key={k} className="badge" style={{ marginRight: 6 }}>{k}: {fmt(v)} kg</span>
                 ))}
-                <span className="muted"> · primary-data share {ms.primary_data_share_pct}% · spend-based {ms.spend_based_share_pct}%</span>
+                <span className="muted">
+                  {ms.primary_data_share_pct == null
+                    ? ` · no primary-data or spend-based share: ${ms.share_pct_reason || "not measured"}`
+                    : ` · primary-data share ${ms.primary_data_share_pct}% · spend-based ${ms.spend_based_share_pct}%`}
+                </span>
               </p>
             )}
             {dq?.has_data && (

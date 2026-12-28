@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 
 from .biogenic import run_pool as biogenic_pool
 from .frozen import corrupt_details, parse_detail, parse_list
+from .method_shares import share_reason
 from .run_coverage import coverage_reason
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
@@ -83,19 +84,22 @@ from ..models import (
 # no financed position, and section 9's B8 counts a routed category only when it holds a
 # figure, so both alter the content_hash of an unchanged run. Old packs keep evp-v12.
 PACK_VERSION = "evp-v13"
-# evp-v14, for ONE KIND of run only: section 7 of a run over no activity records states its
-# coverage as null with the reason (it said 0.0, a measured share of nothing), and section
-# 10's completeness check says so. The figure was wrong, so that run's content_hash moves,
-# and an evp-v13 hash of it stays attributable to the assembler that wrote 0.0. The pack of
-# every run that holds an activity record is byte for byte evp-v13, so it keeps that stamp:
-# the stamp is inside content_hash, and moving it would move the hash of every filed run
-# for a change none of them saw. The next change to every pack is evp-v15, for both.
+# evp-v14, for runs with NOTHING TO TAKE A SHARE OF only. Over no activity records, section
+# 7 states the coverage as null with the reason (it said 0.0, a measured share of nothing)
+# and section 10's completeness check says so; over lines that total 0 kgCO2e, section 8
+# does the same with the primary-data and spend-based shares. The figures were wrong, so
+# those runs' content_hash moves, and an evp-v13 hash of one stays attributable to the
+# assembler that wrote 0.0. The pack of every other run is byte for byte evp-v13, so it
+# keeps that stamp: the stamp is inside content_hash, and moving it would move the hash of
+# every filed run for a change none of them saw. The next change to every pack is evp-v15.
 NOTHING_MEASURED_PACK_VERSION = "evp-v14"
 
 
 def _pack_version(sections: dict) -> str:
-    """The stamp these sections are filed under, read from what they state."""
-    if (sections.get("7_completeness_controls") or {}).get("coverage_pct", 0.0) is None:
+    """The stamp these sections are filed under, read from the reasons they state. Not from
+    the nulls: `finite.sanitise` nulls a figure that is not finite, which evp-v13 did too."""
+    if ("coverage_pct_reason" in sections.get("7_completeness_controls", {})
+            or "share_pct_reason" in sections.get("8_data_quality_and_uncertainty", {})):
         return NOTHING_MEASURED_PACK_VERSION
     return PACK_VERSION
 
@@ -493,6 +497,7 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
                                   .get("primary_data_share_pct"),
         "spend_based_share_pct": (summary_payload.get("method_split") or {})
                                  .get("spend_based_share_pct"),
+        **share_reason(summary_payload.get("method_split") or {}),
         # The scale every sigma in both bands is on, stated even when no band is drawn.
         **pedigree_compilation(db, run, "location"),
     }

@@ -4,10 +4,13 @@ Measured on a run over no activity records: `coverage.coverage_pct` was 0.0 for 
 every report's methodology said "coverage 0.0%", as did the assurance readiness check and
 section 7 of the evidence pack. 0 of 0 is not a coverage of zero: nothing was there to cover.
 
+The method shares had the same shape: a run whose lines total 0 kgCO2e published 0.0% primary
+data and 0.0% spend-based, a finding about emissions there are none of.
+
 The verdicts do not move. A run over nothing is refused by every report, fails the
 completeness check of readiness and is not "data complete", as before: a null that read as a
 pass would be worse than the 0.0. Nor does any figure or evidence-pack hash of a run that
-holds an activity record.
+holds an activity record, or of one with emissions.
 """
 import json
 
@@ -22,6 +25,7 @@ REASON = ("the run holds no activity records (0 of 0), so activity-data coverage
           "measured")
 SAID = "not measured (0 of 0 activity records)"
 # framework -> (its parameters, whether its methodology names the counting basis)
+NO_SHARE = "the run's lines total 0 kgCO2e, so there are no emissions to take a share of"
 REPORTS = {"cdp": ({}, False), "gri": ({}, False), "issb_s2": ({}, True),
            "sb253": ({"assurance_level": "limited"}, True),
            "esrs_e1": ({"net_revenue_millions": 10, "revenue_period_days": 365}, True),
@@ -169,3 +173,60 @@ def test_the_pack_of_a_run_over_activities_is_the_pack_it_was(one_of_two):
     s7 = pack["sections"]["7_completeness_controls"]
     assert s7["coverage_pct"] == 50.0 and "coverage_pct_reason" not in s7
     assert pack["pack"]["pack_version"] == evidence_pack.PACK_VERSION
+
+
+# --- The shares by calculation method --------------------------------------------------
+
+@pytest.fixture
+def zero_quantity(api):  # noqa: F811
+    """One priced activity of 0 kWh: coverage 1 of 1 is 100%, and its emissions are 0 kg."""
+    org = api.org("Vacant")
+    org.consolidate()
+    org.upload([("2025-02-15", "electricity", "", "b", 0, "kWh", "GB")])
+    return org, org.run(org.period())
+
+
+def test_the_method_shares_of_no_emissions_are_null_with_the_reason(empty, zero_quantity):
+    for org, run in (empty, zero_quantity):
+        split = org.ok(org.get("/results/summary", run_id=run))["method_split"]
+        assert (split["primary_data_share_pct"], split["spend_based_share_pct"],
+                split.get("share_pct_reason")) == (None, None, NO_SHARE)
+    # The zero-quantity run has a coverage: 100.0 * 1 / 1.
+    cov = org.ok(org.get("/results/summary", run_id=run))["coverage"]
+    assert cov["coverage_pct"] == 100.0 and "coverage_pct_reason" not in cov
+
+
+def test_a_measured_zero_share_stays_a_zero(one_of_two):
+    """1,000 kWh at an average-data factor: none of the emissions there ARE is primary."""
+    org, run = one_of_two
+    split = org.ok(org.get("/results/summary", run_id=run))["method_split"]
+    assert (split["primary_data_share_pct"], split["spend_based_share_pct"]) == (0.0, 0.0)
+    assert "share_pct_reason" not in split
+
+
+@pytest.mark.parametrize("key", [k for k in REPORTS if k != "gri"])     # GRI prints none
+def test_every_methodology_says_the_primary_share_was_not_measured(zero_quantity, one_of_two,
+                                                                   key):
+    org, run = zero_quantity
+    said = _methodology(org.report(key, run_id=run, **REPORTS[key][0]))
+    assert "primary-data share not measured (the run's lines total 0 kgCO2e)." in said, said
+    org, run = one_of_two
+    said = _methodology(org.report(key, run_id=run, **REPORTS[key][0]))
+    assert "primary-data share 0.0%." in said, said
+
+
+def test_the_pack_of_a_run_without_emissions_states_the_null_shares_under_that_stamp(
+        zero_quantity):
+    pack = _pack(*zero_quantity)
+    s8 = pack["sections"]["8_data_quality_and_uncertainty"]
+    assert (s8["primary_data_share_pct"], s8["spend_based_share_pct"],
+            s8.get("share_pct_reason")) == (None, None, NO_SHARE)
+    assert pack["pack"]["pack_version"] == "evp-v14"
+
+
+def test_the_stamp_is_read_from_the_reason_not_from_a_null(one_of_two):
+    """`finite.sanitise` nulls the share of a legacy run holding an infinite line and
+    re-derives the hash over the nulled sections. evp-v13 did that too: the stamp holds."""
+    sections = _pack(*one_of_two)["sections"]
+    sections["8_data_quality_and_uncertainty"]["primary_data_share_pct"] = None
+    assert evidence_pack._pack_version(sections) == evidence_pack.PACK_VERSION
