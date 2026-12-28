@@ -6331,17 +6331,21 @@ def list_factors(request: Request, org: Organisation = Depends(current_org),
     SHAPE CHANGE: was a bare JSON array capped at 200 with no search. The mapping
     override dropdown passes no filter, so only the first 200 catalogue rows were ever
     reachable from it and the rest could not be chosen at all. `q` matches category,
-    subcategory, source and geography case-insensitively.
+    subcategory, source and geography case-insensitively. `category` and `geo` match the
+    whole value, without regard to case or surrounding space: `category=Electricity` found
+    nothing beside an 'electricity' row, which reads as the catalogue holding none.
     """
     from .services.pagination import next_link_headers, page_block, page_of_query
     limit, offset = _page_args(limit, offset)
     query = db.query(EmissionFactor).filter(factor_visible_to(org.id))
-    if category:
-        query = query.filter(EmissionFactor.category == category)
-    if geo:
-        query = query.filter(EmissionFactor.geography == geo)
+    from sqlalchemy import func as _func, or_ as _or
+    for column, asked in ((EmissionFactor.category, category), (EmissionFactor.geography, geo)):
+        if asked and asked.strip():
+            # The database lowers both sides: SQLite lowers A to Z only, so a value Python
+            # had lowered would no longer equal a stored 'Électricité'.
+            query = query.filter(
+                _func.lower(_func.trim(column)) == _func.lower(asked.strip()))
     if q and q.strip():
-        from sqlalchemy import func as _func, or_ as _or
         needle = f"%{q.strip().lower()}%"
         query = query.filter(_or(
             _func.lower(EmissionFactor.category).like(needle),
