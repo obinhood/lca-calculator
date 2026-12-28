@@ -232,6 +232,9 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     holds the kWh of each exclusion, the part of a certificate whose window straddles
     the period's edge that falls outside it, and how many certificates were placed: with
     the matcher's figures they account for every certificate held (hourly_certificates).
+    `retired_not_placed` pairs each retired certificate excluded with the exclusion count it
+    is in: a retirement that counts in no period's report is one of those
+    (hourly_retirements).
 
     With no window (`start` None: the period was not found, or has no usable dates)
     there is no hour to place a certificate in and no edge to be outside of, so a
@@ -242,22 +245,29 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         GranularCertificate.organisation_id == organisation_id).all()
     by_hour = defaultdict(list)
     retired_elsewhere, unparseable, outside = 0, 0, 0
-    apportioned = []
+    apportioned, retired = [], []
     unplaced = defaultdict(list)
     placed = straddling = unscoped = 0
+
+    def excluded_as(c, count):
+        if c.retired_for_period_id is not None:
+            retired.append((c, count))
 
     for c in rows:
         if c.retired_for_period_id is not None and c.retired_for_period_id != period_id:
             retired_elsewhere += 1
+            excluded_as(c, "retired_for_another_period")
             unplaced["retired_for_another_period_kwh"].append(c.kwh or 0.0)
             continue
         s, e = _parse_hour(c.production_start), _parse_hour(c.production_end)
         if s is None or e is None or e <= s:
             unparseable += 1
+            excluded_as(c, "unparseable_window")
             unplaced["unparseable_window_kwh"].append(c.kwh or 0.0)
             continue
         if start is None:
             unscoped += 1
+            excluded_as(c, "period_cannot_be_scoped")
             unplaced["period_cannot_be_scoped_kwh"].append(c.kwh or 0.0)
             unplaced["period_cannot_be_scoped_refs"].append(
                 f"{c.issuer}/{c.certificate_ref}")
@@ -273,6 +283,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
         n_inside = -((lo - hi) // _HOUR) if hi > lo else 0
         if not n_inside:
             outside += 1
+            excluded_as(c, "outside_period")
             unplaced["outside_period_kwh"].append(c.kwh or 0.0)
             continue
         placed += 1
@@ -324,7 +335,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
              else {"outside_period": outside})
     return (dict(by_hour), {"retired_for_another_period": retired_elsewhere,
                             "unparseable_window": unparseable, **where},
-            {**sums, "placed": placed, "straddling": straddling,
+            {**sums, "placed": placed, "straddling": straddling, "retired_not_placed": retired,
              "period_cannot_be_scoped_refs": sorted(
                  unplaced["period_cannot_be_scoped_refs"]),
              "apportioned": None if start is None else apportioned})

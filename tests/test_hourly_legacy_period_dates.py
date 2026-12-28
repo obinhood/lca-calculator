@@ -141,9 +141,9 @@ def test_a_date_that_names_no_day_is_still_refused(env, bad, which):
 def test_one_definition_of_a_periods_hours():
     """31 days of January, whatever the spelling: [1 January 00:00, 1 February 00:00), 744
     hours. 2027-W04-7 is the Sunday of ISO week 4 of 2027, whose Monday is 25 January."""
-    from app.services import hourly_certificate_register, hourly_scope2, hourly_time
+    from app.services import hourly_retirements, hourly_scope2, hourly_time
     assert (hourly_scope2.period_hours is hourly_time.period_hours
-            is hourly_certificate_register.period_hours)
+            is hourly_retirements.period_hours)
     for start, end in (("2027-01-01", "2027-01-31"), ("20270101", "2027-W04-7"),
                        (" 2026-W53-5 ", "20270131")):
         a, b = hourly_time.period_hours(ReportingPeriod(start_date=start, end_date=end))
