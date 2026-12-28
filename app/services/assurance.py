@@ -20,6 +20,7 @@ from ..reports.summary import summary
 from .assurance_standards import applicable_standards, run_period_start
 from .calc import credential_expired, parse_instant
 from .frozen import parse_detail, parse_optional
+from .run_coverage import coverage_blocker, coverage_shown
 
 
 # --- the assuror's engagement token ----------------------------------------------------
@@ -324,9 +325,10 @@ def readiness_assessment(db: Session, run: CalculationRun) -> dict:
         checks.append({"check": name, "pass": bool(ok), "criterion": criterion,
                        "detail": detail})
 
-    chk("completeness", cov["coverage_pct"] >= 100.0 and not s.get("partial"),
+    # A null share (0 of 0 records) is a refusal here as it is in every report's gate.
+    chk("completeness", coverage_blocker(cov) is None and not s.get("partial"),
         "ISO 14064-3 / ISAE 3410 — complete organisational boundary, no silent exclusions",
-        f"coverage {cov['coverage_pct']}%; partial={bool(s.get('partial'))}")
+        f"coverage {coverage_shown(cov)}; partial={bool(s.get('partial'))}")
     chk("no_excluded_activities",
         (run.unmapped or 0) == 0 and (run.unit_errors or 0) == 0
         and (run.data_errors or 0) == 0 and (run.gwp_mismatch or 0) == 0,

@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from ..models import ActivityRecord, CalculationRun, EmissionLineItem
 from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
-from ..services.run_coverage import coverage_blocker
+from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
 from ..services.run_integrity import stale_run_blocker
@@ -372,7 +372,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         f"GHG Protocol Scope 2 Guidance, volume-matched instruments). "
         f"Immutable calculation run #{run.id} of {run.created_at}; every figure is traceable "
         f"to source records and pinned factor versions. "
-        f"Coverage: {cov['coverage_pct']}% of activity records ({cov['coverage_basis']}). "
+        f"Coverage: {coverage_shown(cov, '{pct}% of activity records ({basis})')}. "
         f"Emissions-weighted data-quality score "
         f"{run.data_quality_score if (run.total_co2e or 0) > 0 else 'n/a'} "
         f"(1 best..5 worst, ecoinvent pedigree); primary-data share "

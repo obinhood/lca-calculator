@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 
 from .biogenic import run_pool as biogenic_pool
 from .frozen import corrupt_details, parse_detail, parse_list
+from .run_coverage import coverage_reason
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
     Organisation, ReportingPeriod, RunEntityBoundary,
@@ -82,6 +83,22 @@ from ..models import (
 # no financed position, and section 9's B8 counts a routed category only when it holds a
 # figure, so both alter the content_hash of an unchanged run. Old packs keep evp-v12.
 PACK_VERSION = "evp-v13"
+# evp-v14, for ONE KIND of run only: section 7 of a run over no activity records states its
+# coverage as null with the reason (it said 0.0, a measured share of nothing), and section
+# 10's completeness check says so. The figure was wrong, so that run's content_hash moves,
+# and an evp-v13 hash of it stays attributable to the assembler that wrote 0.0. The pack of
+# every run that holds an activity record is byte for byte evp-v13, so it keeps that stamp:
+# the stamp is inside content_hash, and moving it would move the hash of every filed run
+# for a change none of them saw. The next change to every pack is evp-v15, for both.
+NOTHING_MEASURED_PACK_VERSION = "evp-v14"
+
+
+def _pack_version(sections: dict) -> str:
+    """The stamp these sections are filed under, read from what they state."""
+    if (sections.get("7_completeness_controls") or {}).get("coverage_pct", 0.0) is None:
+        return NOTHING_MEASURED_PACK_VERSION
+    return PACK_VERSION
+
 
 # Transaction detail is the largest section by far and an inventory can carry tens
 # of thousands of lines. It is capped, and a truncated pack SAYS SO in its own
@@ -310,6 +327,7 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
     exclusions = parse_list(run.notes)
     return {
         "coverage_pct": cov.get("coverage_pct"),
+        **coverage_reason(cov),
         "coverage_basis": cov.get("coverage_basis"),
         "activities_total": cov.get("activities_total"),
         "activities_calculated": cov.get("activities_calculated"),
@@ -966,7 +984,7 @@ def _hash_over(sections: dict, keys, run_id: int, extra=None,
     `generated_at` is excluded deliberately: a hash that moved every time the pack was
     rendered could not verify anything, which is the whole purpose of stamping it.
     """
-    payload = {"v": PACK_VERSION, "run": run_id,
+    payload = {"v": _pack_version(sections), "run": run_id,
                "sections": {k: sections[k] for k in keys if k in sections}}
     if extra is not None:
         payload[extra_key] = extra
@@ -1085,7 +1103,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
 
     pack = {
         "pack": {
-            "pack_version": PACK_VERSION,
+            "pack_version": _pack_version(sections),
             "run_id": run.id,
             "organisation": {"id": org.id if org else run.organisation_id,
                              "name": org.name if org else None},

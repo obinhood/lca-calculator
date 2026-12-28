@@ -101,7 +101,7 @@ _NO_RECORDS = ("the run holds no activity records (0 of 0), so activity-data cov
 
 def test_a_run_over_no_activity_record_is_refused_for_what_it_is(api):  # noqa: F811
     """Coverage is the share of the run's activity records priced. A run over none
-    reports 0 of 0 as 0.0%, and every renderer refused it with "resolve unmapped/errored
+    published 0 of 0 as 0.0%, and every renderer refused it with "resolve unmapped/errored
     activities or document exclusions": activities this organisation does not have.
 
     Still refused, because the Scope 1 and 2 figures each report shows (the Scope 3
@@ -122,7 +122,7 @@ def test_a_run_over_no_activity_record_is_refused_for_what_it_is(api):  # noqa: 
     run = org.ok(org.post("/calculate/run", reporting_period_id=p,
                           include_financed="true"))["run"]["id"]
     s = org.ok(org.get("/results/summary", run_id=run))
-    assert (s["coverage"]["activities_total"], s["coverage"]["coverage_pct"]) == (0, 0.0)
+    assert (s["coverage"]["activities_total"], s["coverage"]["coverage_pct"]) == (0, None)
     assert not s.get("partial")
     inv = org.report("scope3_inventory", run_id=run)
     assert inv["scope3"]["categories"]["15"]["financed_emissions"]["tco2e"] == \

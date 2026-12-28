@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun, EmissionsTarget, MarketInstrument, AssuranceEngagement
 from ..services.boundary import boundary_completeness, boundary_comparable
-from ..services.run_coverage import coverage_blocker
+from ..services.run_coverage import coverage_blocker, coverage_reason
 from ..services.calc import scope_declaration_completeness
 from ..services.finite import ratio as _ratio, shown as _shown
 from ..services.residual_mix import residual_mix_comparable
@@ -162,7 +162,6 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     else:
         results_gaps.append("no intensity metric — supply an intensity_denominator "
                             "(e.g. revenue, FTE) for a normalised KPI")
-    cov = s["coverage"]["coverage_pct"]
     _coverage = coverage_blocker(s["coverage"])
     if _coverage:
         results_gaps.append(_coverage)
@@ -347,7 +346,8 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
             "energy_notes": energy["notes"],
             "intensity_tco2e_per_denominator": intensity,
             "denominator_unit": denominator_unit,
-            "coverage_pct": cov,
+            "coverage_pct": s["coverage"]["coverage_pct"],
+            **coverage_reason(s["coverage"]),
             "data_quality_score": s["data_quality"]["emissions_weighted_score"],
         },
         "trend_vs_baseline": trend,

@@ -2052,7 +2052,8 @@ def get_plain_report(run_id: Optional[int] = None,
         lines.extend(sum_note(s["total_co2e"], [row.get("co2e", 0.0) for row in s["by_category"]]))
     cov = s.get("coverage")
     if cov:
-        lines.append(f"\nCoverage: {cov['coverage_pct']}% ({cov['coverage_basis']}); "
+        from .services.run_coverage import coverage_shown
+        lines.append(f"\nCoverage: {coverage_shown(cov, '{pct}% ({basis})')}; "
                      f"{cov['activities_calculated']}/{cov['activities_total']} activities")
         if cov.get("warning"):
             lines.append("WARNING: " + cov["warning"])

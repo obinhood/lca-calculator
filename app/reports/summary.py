@@ -9,6 +9,7 @@ from ..models import (
 )
 from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail, parse_list
+from ..services.run_coverage import coverage_share
 from ..services.run_integrity import run_staleness
 
 
@@ -657,7 +658,8 @@ def coverage(db: Session, run: CalculationRun):
     Because the counters were fixed at compute time, this can never
     self-contradict later re-mapping (the failure mode a live-derived metric had).
     Staleness — new activities added to the org since the run — is surfaced
-    explicitly instead. ``coverage_pct`` is COUNT-based, not emissions-weighted
+    explicitly instead. ``coverage_pct`` is COUNT-based, null with its reason for a run
+    over no activity records (services/run_coverage), not emissions-weighted
     (that lands in Phase 2b); the largest unmapped activities are surfaced so a
     few big gaps can't hide behind a high count-based percentage (Gap 4).
     """
@@ -761,7 +763,7 @@ def coverage(db: Session, run: CalculationRun):
         "gwp_mismatch": run.gwp_mismatch,
         "activities_unmapped_now": n_unmapped_now,
         "stale": stale,
-        "coverage_pct": round(100.0 * n_calc / n_total, 2) if n_total else 0.0,
+        **coverage_share(n_calc, n_total),
         "coverage_basis": "activity_count",
         # Naming the LIMIT of this number is the point: it is coverage of the rows the
         # user uploaded, NOT coverage of the value chain. A firm uploading only

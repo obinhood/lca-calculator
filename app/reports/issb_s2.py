@@ -27,7 +27,7 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e, disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
-from ..services.run_coverage import coverage_blocker
+from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
@@ -176,7 +176,7 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         f"market-based/contractual-instrument information alongside (S2 para 29(a)(v)). "
         f"Biogenic CO2 reported separately. Immutable calculation run #{run.id} of "
         f"{run.created_at}; every figure traceable to source records and pinned factor "
-        f"versions. Coverage {cov['coverage_pct']}% ({cov['coverage_basis']}); "
+        f"versions. Coverage {coverage_shown(cov, '{pct}% ({basis})')}; "
         f"emissions-weighted data-quality score "
         f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'} "
         f"(1 best..5 worst); primary-data share "

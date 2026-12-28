@@ -20,7 +20,7 @@ from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
-from ..services.run_coverage import coverage_blocker
+from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.calc import scope_declaration_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
@@ -129,7 +129,7 @@ def cdp_export(db: Session, organisation_id: int, run_id: Optional[int] = None,
         },
         "methodology": f"GHG Protocol Corporate Standard; {run.gwp_set} GWP-100 per gas "
                        f"at calculation time; factors: {', '.join(ef_sources) or 'none'}; "
-                       f"immutable run #{run.id}; coverage {cov['coverage_pct']}%; "
+                       f"immutable run #{run.id}; coverage {coverage_shown(cov)}; "
                        f"emissions-weighted DQ "
                        f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'}; "
                        f"primary-data share {s['method_split']['primary_data_share_pct']}%."
