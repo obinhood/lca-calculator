@@ -272,7 +272,8 @@ def test_the_demo_seed_names_what_the_run_does(env, monkeypatch, met):
     moved = [{"pf_id": "urn:moved", "activity_id": 1, "reason": "moved meanwhile",
               "valid_until": "2026-01-01T00:00:00Z"}]
     expected = {"withdrawn": gone if met != "outside_validity" else [],
-                "outside_validity": moved if met != "withdrawn" else []}
+                "outside_validity": moved if met != "withdrawn" else [],
+                "voided": []}                      # no activity was voided meanwhile
     monkeypatch.setattr(pact_withdrawal, "_withdrawn_lines",
                         lambda *a: expected["withdrawn"])
     monkeypatch.setattr(pact_expiry, "lines_outside_validity",
