@@ -29,6 +29,7 @@ from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
 from ..services.method_shares import primary_share_shown
 from ..services.run_coverage import coverage_blocker, coverage_shown
+from ..services.run_integrity import stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
@@ -107,7 +108,7 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — excluded activities: {s['partial_reasons']}")
     if cov["stale"]:
-        blockers.append("run is STALE relative to current activity data — recompute first")
+        blockers.append(stale_run_blocker(db, run))
     _coverage = coverage_blocker(cov)
     if _coverage:
         blockers.append(_coverage)

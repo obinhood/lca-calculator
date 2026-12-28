@@ -11,7 +11,7 @@ from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
 from ..services.run_coverage import coverage_share
-from ..services.run_integrity import run_staleness
+from ..services.run_integrity import recompute_remedy, run_staleness
 
 
 class RunNotFound(LookupError):
@@ -743,10 +743,11 @@ def coverage(db: Session, run: CalculationRun):
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
                         f"(now {n_activities_now} activities vs {n_total} at run time, "
-                        f"or an activity was re-mapped/edited) — re-run /calculate/run.")
+                        f"or an activity was re-mapped/edited). "
+                        f"{recompute_remedy(db, run, select='run_id')}.")
     if not staleness_assessable:
-        warnings.append("Run predates the current fingerprint scheme — staleness cannot be "
-                        "assessed; recompute to enable reproducibility checking.")
+        warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "
+                        f"assessed. {recompute_remedy(db, run, select='run_id')}.")
     warnings.extend(factor_drift)
 
     return {

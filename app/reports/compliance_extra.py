@@ -12,6 +12,7 @@ from ..models import TaxonomyActivity, CalculationRun
 from ..services.boundary import boundary_completeness
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import period_scope_gate
+from ..services.run_integrity import stale_run_blocker
 from .summary import summary
 from .secr import _energy_kwh
 
@@ -74,7 +75,7 @@ def ets_mrv_report(db: Session, organisation_id: int, scheme: str,
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — {s['partial_reasons']}")
     if s["coverage"]["stale"]:
-        blockers.append("run is STALE — recompute")
+        blockers.append(stale_run_blocker(db, run))
     if not verified:
         blockers.append("ETS requires accredited third-party verification — set "
                         "verified=true once an accredited verifier has issued an opinion")
@@ -139,7 +140,7 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
     if s.get("partial"):
         blockers.append(f"run is PARTIAL — {s['partial_reasons']}")
     if s["coverage"]["stale"]:
-        blockers.append("run is STALE — recompute")
+        blockers.append(stale_run_blocker(db, run))
     if total_kwh <= 0:
         blockers.append("no energy-carrier activity in this run")
     # ESOS assesses the total energy consumed over a 12-month reference period; an
