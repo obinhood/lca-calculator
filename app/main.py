@@ -6486,11 +6486,13 @@ LIST_PAGE_DEFAULT = 50
 
 
 def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
-               order_desc: bool = True, derived=None) -> dict:
+               order_desc: bool = True, derived=None, paginate=None) -> dict:
     """One page of the CALLING org's rows of `model`.
 
     `derived(row) -> dict`, where given, adds fields the columns alone do not answer,
     computed by the one function that decides them (see `_DERIVED` below).
+    `paginate(query, limit, offset)`, where given, is the list's own reading of its page,
+    over the rows already held to the organisation: GET /activities narrows them there.
 
     The organisation filter is applied HERE, not by the caller. The review's worst
     finding class was handlers that resolve the caller's organisation and then never use
@@ -6505,7 +6507,7 @@ def _list_page(db: Session, org: Organisation, model, limit: int, offset: int,
     limit, offset = _page_args(limit, offset)
     q = db.query(model).filter(model.organisation_id == org.id)
     q = q.order_by(model.id.desc() if order_desc else model.id)
-    page = _lifecycle.paginate(q, limit, offset)
+    page = (paginate or _lifecycle.paginate)(q, limit, offset)
     cols = model.__table__.columns
     return {
         # A stored infinity or NaN is null with the reason (services/finite_values).
@@ -6594,6 +6596,40 @@ def _register_list_endpoints():
             return _list_page(db, org, model, limit, offset, derived=derived)
         return handler
 
+    def _activities(limit: int = Query(LIST_PAGE_DEFAULT), offset: int = Query(0),
+                    entity_id: Optional[int] = Query(None),
+                    to_organisation: Optional[bool] = Query(None),
+                    category: Optional[str] = Query(None),
+                    source_file: Optional[str] = Query(None),
+                    date_from: Optional[str] = Query(None),
+                    date_to: Optional[str] = Query(None),
+                    mapping_status: Optional[str] = Query(None),
+                    org: Organisation = Depends(current_org),
+                    db: Session = Depends(get_db)):
+        """The organisation's activities, newest first and voided ones included, or those
+        every filter given picks: `total_matched` and the pages are of what they pick.
+
+        `entity_id`: attributed to that entity (404 for one that is not this
+        organisation's). `to_organisation`: true for those of the organisation itself,
+        false for those of any entity. `category` and `source_file`: exactly as stored, a
+        category in any case; sent empty, the rows that state none. `mapping_status`:
+        unmapped, auto, needs_review, approved or overridden. `date_from` and `date_to`:
+        days, YYYY-MM-DD, both inclusive, read as a run reads its reporting period: a row
+        with a declared consumption window is listed if any day of it is among them,
+        whatever its own date, and a row with no readable date always is. A value that
+        cannot be read is refused.
+
+        Paginated with limit/offset; `has_more` and `next_offset` say whether more remain.
+        """
+        from .services import activity_filters as filters
+
+        def paginate(q, limit, offset):
+            q = filters.narrowed(q, org.id, entity_id=entity_id, category=category,
+                                 to_organisation=to_organisation, source_file=source_file,
+                                 mapping_status=mapping_status)
+            return filters.page(q, limit, offset, date_from=date_from, date_to=date_to)
+        return _list_page(db, org, _Act, limit, offset, paginate=paginate)
+
     def _make_admin(model):
         """Same page, but only for a principal who may administer the tenant.
 
@@ -6633,10 +6669,11 @@ def _register_list_endpoints():
 
     for path, model, name in specs:
         app.add_api_route(
-            path, (_make_admin if model.__tablename__ in _ADMIN_ONLY else _make)(model),
+            path, _activities if model is _Act else
+            (_make_admin if model.__tablename__ in _ADMIN_ONLY else _make)(model),
             methods=["GET"], name=name,
             summary=f"List the calling organisation's {model.__tablename__}",
-            description=(
+            description=None if model is _Act else (      # it says what each filter reads
                 "Paginated with limit/offset; `has_more` and `next_offset` say whether "
                 "more remain. Scoped to the calling organisation. Credential columns "
                 "are never returned."),
