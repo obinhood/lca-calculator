@@ -31,7 +31,7 @@ from ..models import ReportingPeriod
 from .calc import _parse_iso_date
 from .boundary import boundary_comparable
 from .residual_mix import residual_mix_comparable
-from .run_integrity import boundary_gate, run_integrity_gate
+from .run_integrity import boundary_gate, period_call, run_integrity_gate
 
 # How far two period lengths may differ before a delta between them is refused. Stated
 # as a constant and echoed in every payload that relies on it, because a silent
@@ -102,8 +102,7 @@ def period_scope_gate(db: Session, run, *, framework: str, requirement: str) -> 
         return [f"{framework} is a period-bound disclosure and this run is NOT scoped to "
                 f"a reporting period — its figures cover the whole of the uploaded "
                 f"activity history, so {requirement} would state a multi-year total as "
-                f"the period's. Create a reporting period and recompute the run against "
-                f"it."]
+                f"the period's. {period_call(run)}"]
     if period_days(p) is None:
         return [f"{framework} is a period-bound disclosure and reporting period "
                 f"{p.label!r} has non-ISO dates ({p.start_date!r}..{p.end_date!r}), so "
@@ -351,7 +350,8 @@ def scope_basis_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: 
 def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
                     quantity: str, measures: str, prefix: str = "",
                     market_based: bool = True, uncertainty: bool = True,
-                    live: bool = True, select_a: Optional[str] = None) -> list:
+                    live: bool = True, select_a: Optional[str] = None,
+                    select_b: Optional[str] = None) -> list:
     """EVERY reason two runs cannot be subtracted, in one call.
 
     THE POINT OF THIS FUNCTION IS THAT THERE IS ONLY ONE OF IT.
@@ -387,9 +387,9 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
     every difference published as a change today. `live=False` is for a frozen
     counterfactual (an ISO 14064-2 scenario), and for a caller that asks a stale run's
     currency in its own terms — the SBTi base year (`base_year_recalculation`) and the
-    C8.3 test, which MEASURES a stale base year against its recomputation. `select_a`
-    names the request parameter the first run was chosen through, so a currency refusal
-    says where to pass its recomputation.
+    C8.3 test, which MEASURES a stale base year against its recomputation. `select_a` and
+    `select_b` name the request parameters the two runs were chosen through, so a refusal
+    says where to pass the recomputation of either.
 
     The SECOND run is the one being reported, and its currency is that report's own
     question, asked once in its own terms with its own remedy: GRI, ESRS E1, SECR and
@@ -409,7 +409,8 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # is its own report's question (see above), so it is asked the frozen ones only.
         *run_integrity_gate(db, run_a, label=label_a, quantity=quantity, live=live,
                             select=select_a),
-        *run_integrity_gate(db, run_b, label=label_b, quantity=quantity, live=False),
+        *run_integrity_gate(db, run_b, label=label_b, quantity=quantity, live=False,
+                            select=select_b),
         # And whether the first run is of the boundary declared now: `boundary_comparable`
         # is silent when both froze one since corrected. The callers that ask currency in
         # their own terms ask this so too, and the second run's is its own report's question.
@@ -421,7 +422,7 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # Consolidation approach AND entity population. A divestment reads as a reduction
         # and an acquisition as an increase, with no decarbonisation either way.
         boundary_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b,
-                            quantity=quantity),
+                            quantity=quantity, select_a=select_a, select_b=select_b),
         gwp_comparable(run_a, run_b, label_a=label_a, label_b=label_b, quantity=quantity),
         # The same shape as the GWP gate: a methodology change that moves the
         # numbers without anything in the inventory moving.
@@ -436,7 +437,8 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # The market-based total moves when uncovered load starts being priced at the
         # residual mix instead of the grid average. A "reduction" spanning that change is
         # a methodology artefact.
-        residual_mix_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b)
+        residual_mix_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b,
+                                select_a=select_a, select_b=select_b)
         if market_based else None,
     ]
     return [f"{prefix}{r}" if prefix else r for r in reasons if r]

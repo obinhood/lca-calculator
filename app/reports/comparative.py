@@ -379,7 +379,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     gate_reasons = cross_run_gates(
         db, prior, run, label_a="comparative", label_b="reporting",
         quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
-        select_a="comparative_run_id")
+        select_a="comparative_run_id", select_b="run_id")
     # The one reason that is a fact of the two years and not a fault of either run. The figures
     # of a year its own statement refuses, one behind what was declared since among them, are
     # still not its to state, and this year's asks nothing of an entity that left before it.
@@ -411,7 +411,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         location_reasons = cross_run_gates(
             db, prior, run, label_a="comparative", label_b="reporting",
             quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
-            market_based=False, select_a="comparative_run_id")
+            market_based=False, select_a="comparative_run_id", select_b="run_id")
         if not [r for r in location_reasons if r not in ownership]:
             market_only = [r for r in gate_reasons if r not in location_reasons]
 
@@ -420,8 +420,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
             "not_comparable",
             f"a prior run (#{prior.id}) was supplied but the two runs cannot be "
             f"subtracted — {len(gate_reasons)} comparability gate(s) refused it. The "
-            f"figures are NOT differenced; each reason is named so the preparer can "
-            f"re-scope or re-run rather than publish an artefact as a change.",
+            f"figures are NOT differenced, or an artefact would be published as a change; "
+            f"each reason is in `blockers`, with the run to compute again where that clears it.",
             blockers=list(gate_reasons), prior=_run_descriptor(db, prior))
         out["comparative"]["period_comparability"] = periods
         return out

@@ -19,7 +19,7 @@ from tests import recompute_reports_cases_util as reports
 from tests import recompute_scope2_cases_util as scope2
 from tests.recompute_cases_util import (COPIED, GRID, INTEGRITY, REMOVALS, figure,
                                          names_every_computation, open_again, said)
-from tests.refusal_cases_util import calls, compute, names_only_routes
+from tests.refusal_cases_util import POWER, calls, compute, names_only_routes, org
 from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
@@ -116,3 +116,21 @@ def test_a_catalogue_of_one_other_vintage_is_computed_under_it(live):  # noqa: F
     again = compute(o, text, gwp_set=instead)
     assert said(o, again, "removals", "run is PARTIAL") is None
     assert figure(o, again, "total_co2e") == pytest.approx(500)
+
+
+@pytest.mark.parametrize("gwp_set", ("AR6", "AR5"))
+def test_a_disclosure_of_a_period_says_how_a_run_of_one_is_computed(live, gwp_set):  # noqa: F811
+    """"Create a reporting period and recompute the run against it": 10,000 kWh of 2025 and
+    4,000 of 2024 are 14,000 in a run of no period, and 10,000 in the run of 2025."""
+    o = org(live, POWER, ("2024-05-15", *POWER[1:4], 4000, *POWER[5:]))
+    run = o.ok(o.post("/calculate/run", gwp_set=gwp_set))["run"]["id"]
+    assert figure(o, run, "total_co2e") == pytest.approx(14000 * GRID[gwp_set])
+    words = "is NOT scoped to a reporting period"
+    texts = {report: said(o, run, report, words) for report in ("esrs_e1", "secr", "esos")}
+    assert None not in texts.values(), texts
+    for text in texts.values():
+        names_only_routes(text)
+        names_every_computation(text)
+    again = compute(o, texts["secr"], reporting_period_id=o.p)
+    assert [r for r in texts if said(o, again, r, words)] == []
+    assert figure(o, again, "total_co2e") == pytest.approx(10000 * GRID[gwp_set])

@@ -14,6 +14,8 @@ from sqlalchemy import func
 
 from ..models import EmissionLineItem
 from .frozen import parse_detail
+from .remedies import one_cat15, period_end, positions_in_reach, steps
+from .run_integrity import TARGET, recompute_remedy
 
 SBTI_MIN_ANNUAL_RATE = {"1.5C": 0.042, "WB2C": 0.025}
 # SBTi net-zero / long-term: minimum ~90% absolute reduction (residual offset).
@@ -73,20 +75,24 @@ def _financed_component(db: Session, run_id: int) -> Optional[float]:
 
 
 def _cat15_double_declared(db: Session, run_id: int) -> bool:
-    import json
+    return bool(_cat15_activities(db, run_id))
+
+
+def _cat15_activities(db: Session, run_id: int) -> list:
     from ..models import EmissionLineItem
-    rows = db.query(EmissionLineItem.details).filter(
+    rows = db.query(EmissionLineItem.activity_id, EmissionLineItem.details).filter(
         EmissionLineItem.run_id == run_id,
         EmissionLineItem.method == "location",
         EmissionLineItem.scope == "3",
         EmissionLineItem.co2e > 0).all()
-    for (details,) in rows:
+    out = []
+    for activity_id, details in rows:
         try:
             if parse_detail(details).get("ghgp_category") == 15:
-                return True
+                out.append(activity_id)
         except ValueError:
             continue
-    return False
+    return out
 
 
 def financed_comparable(db: Session, base_run_id: int, current_run_id: int,
@@ -105,7 +111,22 @@ def financed_comparable(db: Session, base_run_id: int, current_run_id: int,
     return (f"the {have} includes PCAF financed emissions (Scope 3 Category 15) and the "
             f"{lack} does not — this target covers Scope 3, so comparing them would "
             f"report the whole portfolio as a change in the organisation's own emissions. "
-            f"Recompute both runs with the financed dimension evaluated.")
+            f"For the {'current' if c is None else 'base'} run "
+            f"#{current_run_id if c is None else base_run_id}: "
+            + _evaluate_financed(db, current_run_id if c is None else base_run_id,
+                                 "current_run_id" if c is None else TARGET))
+
+
+def _evaluate_financed(db: Session, run_id: int, select: str) -> str:
+    """The computation that puts the portfolio in the one run of the two that lacks it."""
+    from ..models import CalculationRun, FinancedPosition
+    run = db.get(CalculationRun, run_id)
+    first, also = positions_in_reach(db.query(FinancedPosition).filter(
+        FinancedPosition.organisation_id == run.organisation_id).all(), period_end(db, run))
+    return recompute_remedy(
+        db, run, select=select, also=also,
+        first=steps(one_cat15(db, _cat15_activities(db, run_id)), first),
+        clears=lambda r: _financed_component(db, r.id) is not None)
 
 
 def financed_included(db: Session, run_id: int, coverage: str) -> Optional[float]:

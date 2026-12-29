@@ -763,6 +763,7 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
 def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
     from ..models import RunScope3Declaration, EmissionLineItem, Scope3CategoryDeclaration
     from . import remedies, sectors
+    from .run_integrity import period_call
 
     blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
     again = remedies.Recompute(db, run, _scope3_gate)
@@ -784,9 +785,7 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
         blockers.refuse(
             "unscoped", "run is not scoped to a reporting period — a Scope 3 completeness "
                         "statement is period-bound",
-            lambda: ("Compute a run of a period (POST /calculate/run with its "
-                     f"reporting_period_id and gwp_set={run.gwp_set}; POST /reporting_periods "
-                     "opens one)"),
+            lambda: period_call(run),
             filed="; recompute against a reporting period")
 
     decls = {d.category: d for d in db.query(RunScope3Declaration)

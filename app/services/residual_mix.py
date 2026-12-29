@@ -365,6 +365,24 @@ def _residual_gate(db: Session, run) -> dict:
     }
 
 
+OWN_RATE = ("residual mix", "org_instrument")
+
+
+def uncovered_methods(statement) -> set:
+    """How a run priced the load of one (market, year) no contractual instrument covered.
+
+    The publisher and gas basis a statement freezes are the reference rate's, stated beside
+    the organisation's own where both were on file. They say nothing of the own rate, so two
+    years at it were refused as two methods when a mix was published for one of them."""
+    x, out = statement, set()
+    if x.kwh_priced_at_grid > _EPS_KWH:
+        out.add(("grid average",))
+    if x.kwh_priced_at_residual > _EPS_KWH:
+        out.add(OWN_RATE if x.status == OWN_RATE[1]
+                else ("residual mix", x.status, x.publisher, x.gas_basis))
+    return out
+
+
 def _uncovered_pricing(db: Session, run) -> tuple:
     """How a run priced its UNCOVERED Scope 2 load: ({market: {method}}, {(market, year):
     rate} for residual-priced buckets). Contractual kWh is left out on purpose — buying
@@ -372,23 +390,23 @@ def _uncovered_pricing(db: Session, run) -> tuple:
     methods, rates = {}, {}
     for x in db.query(RunResidualMixStatement).filter(
             RunResidualMixStatement.run_id == run.id).all():
-        if x.kwh_priced_at_grid > _EPS_KWH:
-            methods.setdefault(x.market_key, set()).add(("grid average",))
+        if uncovered_methods(x):
+            methods.setdefault(x.market_key, set()).update(uncovered_methods(x))
         if x.kwh_priced_at_residual > _EPS_KWH:
-            methods.setdefault(x.market_key, set()).add(
-                ("residual mix", x.status, x.publisher, x.gas_basis))
             rates[(x.market_key, x.year_key)] = x.rate_kg_co2e_per_kwh
     return methods, rates
 
 
 def _describe(methods: set) -> str:
     return " + ".join(sorted(
-        m[0] if len(m) == 1 else f"{m[0]} ({m[1]}, {m[2] or 'publisher unstated'}, "
-                                 f"{m[3] or 'gas basis unstated'})" for m in methods))
+        m[0] if len(m) == 1 else f"{m[0]} ({m[1]})" if m == OWN_RATE
+        else f"{m[0]} ({m[1]}, {m[2] or 'publisher unstated'}, "
+             f"{m[3] or 'gas basis unstated'})" for m in methods))
 
 
 def residual_mix_comparable(db: Session, base_run, run, *, label_a: str = "base",
-                            label_b: str = "current") -> Optional[str]:
+                            label_b: str = "current", select_a: Optional[str] = None,
+                            select_b: Optional[str] = None) -> Optional[str]:
     """Why two runs' MARKET-based totals cannot be compared, or None if they can.
 
     A year-on-year 'reduction' spanning a residual-mix methodology change is an artefact,
@@ -446,8 +464,9 @@ def residual_mix_comparable(db: Session, base_run, run, *, label_a: str = "base"
                    "priced at a residual mix")
     if not why:
         return None
+    from .pair_remedies import one_price        # it reads this module
     return (f"market-based totals are not comparable: uncovered Scope 2 load was priced by "
             f"a different method in the two runs — {'; '.join(why)} — so the difference "
             f"includes a methodology change, not only abatement. Scope 1 and location-"
-            f"based figures are unaffected. Recompute the {label_a} run (its year's "
-            f"published residual mix, if one is now on file) to compare like with like")
+            f"based figures are unaffected. "
+            + one_price(db, (label_a, base_run, select_a), (label_b, run, select_b)))

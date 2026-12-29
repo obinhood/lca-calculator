@@ -209,6 +209,11 @@ def next_period(db: Session, run) -> Optional[ReportingPeriod]:
     return next((p for p in reversed(_periods_of_its_dates(db, own)) if not p.frozen), None)
 
 
+def run_call(params: list) -> str:
+    listed = " and ".join([", ".join(params[:-1])] * (len(params) > 1) + params[-1:])
+    return "POST /calculate/run" + (f" with {listed}" if listed else "")
+
+
 def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str] = None,
                    also: tuple = ()) -> str:
     """The computation that replaces `run`, as a clause naming the call: its reporting period
@@ -227,8 +232,7 @@ def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str
         else "its reporting_period_id" if frozen
         else f"reporting_period_id={run.reporting_period_id}" if run.reporting_period_id
         else "", f"gwp_set={gwp_set}" if gwp_set else "", *also) if p]
-    listed = " and ".join([", ".join(params[:-1])] * (len(params) > 1) + params[-1:])
-    call = "POST /calculate/run" + (f" with {listed}" if listed else "")
+    call = run_call(params)
     if frozen and there is not None:
         declared = db.query(Scope3CategoryDeclaration.category).filter(
             Scope3CategoryDeclaration.organisation_id == run.organisation_id,
@@ -242,6 +246,15 @@ def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str
                 f"frozen and takes no new run (POST /reporting_periods), declare its Scope 3 "
                 f"screen (POST /scope3/declarations) and compute it ({call})")
     return f"recompute the {what} ({call})"
+
+
+def period_call(run) -> str:
+    """For a run of no period, where one is asked for: none of its own can be named."""
+    return (f"Compute a run of a period (POST /calculate/run with its reporting_period_id and "
+            f"gwp_set={run.gwp_set}; POST /reporting_periods opens one)")
+
+
+TARGET = "POST /targets"
 
 
 def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
@@ -258,6 +271,8 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
     sound, current recomputation is on file the remedy is to pass it there — computing
     another would change nothing.
 
+    `TARGET` is for the base run of a target, which keeps the run it was set on.
+
     `first` is what must be put right before a new run says anything different (a clause:
     "state the missing fact (POST ...)"). `gwp_set` and `clears` as for
     `base_period_recomputation`, `also` as for `recompute_call`, `memo` for a caller asking
@@ -265,14 +280,18 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
     """
     fresh = base_period_recomputation(db, run, gwp_set=gwp_set, clears=clears, memo=memo)
     if fresh is not None:
-        use = f"pass {select}={fresh.id}" if select else f"use it in place of run #{run.id}"
+        use = (f"re-base the target on it (POST /targets with base_run_id={fresh.id})"
+               if select == TARGET else f"pass {select}={fresh.id}" if select
+               else f"use it in place of run #{run.id}")
         of = whose_dates(db, run, fresh)
         what = (f"recomputation of {of}" if gwp_set in (None, run.gwp_set)
                 else f"run of {of} under {gwp_set}")
         return f"Run #{fresh.id} is a sound, current {what} — {use}"
     said = ((f"{first}, then " if first else "")
             + recompute_call(db, run, gwp_set=gwp_set, also=also)
-            + (f", then pass the new run as {select}" if select else ""))
+            + (", then re-base the target on the new run (POST /targets with its base_run_id)"
+               if select == TARGET else
+               f", then pass the new run as {select}" if select else ""))
     return said[0].upper() + said[1:]
 
 

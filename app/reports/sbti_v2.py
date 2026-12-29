@@ -233,7 +233,8 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         blockers = cross_run_gates(db, base_run, run, label_a="base", label_b="current",
                                    quantity="the C8.3 recalculation test",
                                    measures="a change in significance", market_based=False,
-                                   uncertainty=False, live=False)
+                                   uncertainty=False, live=False, select_a="base_run_id",
+                                   select_b="run_id")
         # The current run is judged TODAY, so it must also be current against its data.
         blockers += [b for b in run_integrity_gate(
             db, run, label="current", quantity="the C8.3 recalculation test",
@@ -267,10 +268,11 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         # `recalculation_triggers` answers it three-valued: another trigger that fires
         # still decides, and with none firing the answer is None, not "no
         # recalculation is due".
-        for _label, _r in (("base", base_run), ("current", run)):
+        for _label, _r, _select in (("base", base_run, "base_run_id"),
+                                    ("current", run, "run_id")):
             blockers.extend(
                 f"{_label} run: {b}" for b in
-                scope_declaration_completeness(db, _r).get("blockers", []))
+                scope_declaration_completeness(db, _r, select=_select)["blockers"])
         # C8.3's per-scope trigger: a >= 5% change in any scope of the BASE YEAR. The
         # base year as the data now stands is a recomputation of its period; a base run
         # the product flags STALE (its data corrected after it was computed) with no
@@ -284,7 +286,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                 # is found by those, so a bare POST /calculate/run (unscoped, AR6) never
                 # becomes one and the refusal would only repeat.
                 blockers.append(currency_gate(
-                    db, base_run, label="base",
+                    db, base_run, label="base", select="base_run_id",
                     quantity="the C8.3 per-scope test (no recomputation of the base "
                              "period is on file to measure the change against)")
                     + " — the test then measures each scope of the base year against it")
