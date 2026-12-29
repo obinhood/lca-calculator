@@ -20,7 +20,8 @@ from .models import (
 )
 from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
-    DisposeFindingBody, EngagementBody, EntityBody, EntityCorrectionBody, FindingBody,
+    DisposeFindingBody, EngagementBody, EntityBody, EntityCorrectionBody,
+    EntityWithdrawalBody, FindingBody,
     HourlyMeterBody,
     CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
     CrosswalkRegistrationBody, CertificateWithdrawalBody,
@@ -2664,7 +2665,8 @@ def create_entity(request: Request, name: str = Query(...),
     associate is consolidated at 100% or 0% purely on whether operational control is
     asserted. NULL means "not asserted" (which blocks disclosure), never "no". Being
     judgements, they record the principal that asserted them (`declared_actor`). To change
-    one, correct the entity (POST /entities/{id}/correct): its name is taken (409).
+    one, correct the entity (POST /entities/{id}/correct): its name is taken (409) until it
+    is withdrawn (POST /entities/{id}/withdraw).
     """
     from .services import entity_corrections as entities
     from .services.attribution import actor_fields
@@ -2716,12 +2718,39 @@ def correct_entity(entity_id: DbInt, request: Request,
                             actor=actor, actor_user_id=actor_user_id)
 
 
+@app.post("/entities/{entity_id}/withdraw")
+def withdraw_entity(entity_id: DbInt, request: Request,
+                    body: Optional[EntityWithdrawalBody] = None,
+                    principal: "Principal" = Depends(current_principal),
+                    db: Session = Depends(get_db)):
+    """Withdraw a reporting entity declared by mistake. JSON body: a REQUIRED non-blank
+    `reason`, kept with who withdrew it and when. To change what an entity states, correct
+    it instead (POST /entities/{entity_id}/correct).
+
+    The row stays listed, withdrawn, and the withdrawal is final. The entity is in no run
+    from then on, takes no correction and no attribution, and its name may be declared
+    again. A run already computed keeps the entity as it froze it.
+
+    404 for an entity that is not this organisation's; 409 for one withdrawn already, and
+    while a live activity, a live removal record or a registered hourly meter is attributed
+    to it: the answer names each (at most 50 ids of a kind, and how many there are) and the
+    call that moves it.
+    """
+    from .services import entity_withdrawal
+    from .services.attribution import actor_fields
+    _reject_narrative_query_params(request, "reason")
+    actor, actor_user_id = actor_fields(principal)
+    return entity_withdrawal.withdraw(
+        db, principal.org.id, entity_id, reason=body.reason if body is not None else None,
+        actor=actor, actor_user_id=actor_user_id)
+
+
 @app.get("/entities/{entity_id}/history")
 def entity_history(entity_id: DbInt, org: Organisation = Depends(current_org),
                    db: Session = Depends(get_db)):
     """One reporting entity as it stands (`entity`), as it was first declared
     (`as_declared`), and every correction between, oldest first: who made it, when, why, and
-    each changed value before and after."""
+    each changed value before and after. `withdrawal` is null while it is in the boundary."""
     from .services import entity_corrections as entities
     return entities.history(db, org.id, entity_id)
 
@@ -2780,8 +2809,8 @@ def _refuse_ids_excluded(ids: Optional[list], rows) -> None:
         return
     excluded = sorted(set(ids) - {a.id for a in rows})
     if excluded:
-        _refuse(400, f"activity_ids {excluded[:50]} are not selected by the category "
-                     f"or source_file also given — nothing was updated",
+        _refuse(400, f"activity_ids {excluded[:50]} are not selected by the other "
+                     f"selectors given — nothing was updated",
                 activity_ids=excluded[:50], excluded=len(excluded))
 
 
@@ -2844,35 +2873,47 @@ def set_activity_coverage_window(
 
 
 @app.post("/activities/entity")
-def attribute_activities_to_entity(entity_id: int = Query(...),
+def attribute_activities_to_entity(entity_id: Optional[int] = Query(None),
+                                   to_organisation: bool = Query(False),
+                                   from_entity_id: Optional[int] = Query(None),
+                                   activity_ids: Optional[str] = Query(None),
                                    category: Optional[str] = None,
                                    source_file: Optional[str] = None,
                                    principal: "Principal" = Depends(current_principal),
                                    db: Session = Depends(get_db)):
-    """Attribute the org's activities to an entity (bulk, by category/source file).
+    """Attribute the organisation's activities to an entity (`entity_id`), or to the
+    organisation itself (`to_organisation=true`), which counts them whole. One of the two is
+    required. 404 for an entity that is not this organisation's, 409 for a withdrawn one.
+
+    Every activity, or those a selector picks: `activity_ids` (all or nothing, as on every
+    declaration), `category`, `source_file`, and `from_entity_id`, the activities attributed
+    to that entity now.
 
     The attribution decides each activity's consolidation share, so it is a judgement and
     records the authenticated principal that made it (`entity_actor`)."""
-    from .models import ReportingEntity
+    from .services import entity_withdrawal
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
-    e = db.query(ReportingEntity).filter(ReportingEntity.id == entity_id,
-                                         ReportingEntity.organisation_id == org.id).first()
-    if e is None:
-        raise HTTPException(status_code=404, detail="entity not found for this organisation")
+    e = entity_withdrawal.target(db, org.id, entity_id, to_organisation)
     q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live())
+    ids = _named_activity_ids(db, org.id, activity_ids)
+    if ids is not None:
+        q = q.filter(ActivityRecord.id.in_(ids))
+    if from_entity_id is not None:
+        q = q.filter(entity_withdrawal.attributed_to(db, org.id, from_entity_id))
     if category is not None:
         q = q.filter(ActivityRecord.category == category)
     if source_file is not None:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
+    _refuse_ids_excluded(ids, rows)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
-        a.entity_id = e.id
+        a.entity_id = e.id if e is not None else None
         stamp_declaration(a, "entity", who, now)
     db.commit()
-    return {"updated": len(rows), "entity_id": e.id, "declared_by": who[0],
+    return {"updated": len(rows), "entity_id": entity_id, "declared_by": who[0],
             "note": "Recompute the run to apply."}
 
 

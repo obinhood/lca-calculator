@@ -74,8 +74,10 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models import HourlyMeter, HourlyMeterRevision, ReportingEntity
+from ..models import HourlyMeter, HourlyMeterRevision
+from . import carbon_register
 from .csv_identifiers import DEFAULT_METER, text_cell
+from .entity_corrections import attributable
 from .hourly_inputs import meter_of, unplaced_meters
 from .hourly_load_store import point_refusal
 from .hourly_meter_wording import (
@@ -156,10 +158,11 @@ def valid_window(start: Optional[str], stop: Optional[str]) -> None:
 
 
 def valid_entity(db: Session, organisation_id: int, entity_id: Optional[int]) -> None:
-    if entity_id is not None and db.query(ReportingEntity).filter(
-            ReportingEntity.id == entity_id,
-            ReportingEntity.organisation_id == organisation_id).first() is None:
-        raise RegisterRefused(404, "entity not found for this organisation")
+    if entity_id is not None:
+        try:
+            attributable(db, organisation_id, entity_id)
+        except carbon_register.RegisterRefused as exc:
+            raise RegisterRefused(exc.status, exc.detail)
 
 
 def live_duplicate(db: Session, organisation_id: int, point: str,

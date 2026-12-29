@@ -213,7 +213,11 @@ def void_credit(db: Session, org_id: int, credit_id: int, *, reason: Optional[st
 
 def add_removal(db: Session, org_id: int, fields: dict, now: str) -> RemovalRecord:
     """Record a removal whose fields are validated and whose ids are the organisation's
-    own. 409 if a live record has every identity field it was sent with."""
+    own. 409 if a live record has every identity field it was sent with, or if the entity
+    it is attributed to is withdrawn: a run would count it whole, at no entity's share."""
+    if fields.get("entity_id") is not None:
+        from .entity_corrections import attributable      # which imports this module
+        attributable(db, org_id, fields["entity_id"])
     reversed_id = fields.get("reverses_record_id")
     if reversed_id is not None:
         target = db.get(RemovalRecord, reversed_id)

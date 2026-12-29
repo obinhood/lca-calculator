@@ -114,6 +114,10 @@ class EntityCorrectionBody(NarrativeBody):
     effective_to: Optional[str] = None
 
 
+class EntityWithdrawalBody(NarrativeBody):
+    reason: Optional[str] = None             # why it was declared by mistake; REQUIRED
+
+
 class Scope3DeclarationBody(NarrativeBody):
     justification: Optional[str] = None
     method_description: Optional[str] = None
