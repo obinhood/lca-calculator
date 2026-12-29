@@ -126,8 +126,9 @@ def test_negative_leakage_blocks_and_never_inflates(db):
     q = r["quantification_tco2e"]
     assert q["net_reduction_location_based"] is None      # NOT 0.068 - (-0.5) = 0.568
     assert q["net_reduction_market_based"] is None
-    assert q["is_reduction_location_based"] is False
-    assert q["is_reduction_market_based"] is False
+    # Not known, which is not "no reduction": the net the flag would be read from is null.
+    assert q["is_reduction_location_based"] is None
+    assert q["is_reduction_market_based"] is None
 
 
 def test_infinite_leakage_blocks(db):
@@ -137,6 +138,8 @@ def test_infinite_leakage_blocks(db):
                            leakage_tco2e=float("inf"), baseline_justification=JUSTIFY)
     assert r["disclosure_ready"] is False
     assert any("finite" in b for b in r["blockers"])
+    q = r["quantification_tco2e"]
+    assert q["is_reduction_location_based"] is None and "finite" in q["net_location_based_reason"]
 
 
 def test_same_run_blocks(db):

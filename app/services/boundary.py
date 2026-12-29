@@ -159,9 +159,8 @@ def boundary_difference(db: Session, run_a, run_b) -> Optional[str]:
     return "moved" if moved else "entities" if restated else None
 
 
-def _moved(db: Session, run_a, run_b) -> str:
-    return (f"entities {boundary_days.compare(db, run_a, run_b)[1]} joined or left the "
-            f"organisational boundary")
+_DAYS_ARE_RIGHT = ("If the days stated for them are right, computing either run again does not "
+                   "change that")
 
 
 def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional[str]:
@@ -195,20 +194,22 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
                     f"inventory boundary. GHG Protocol Ch.5: re-base the target; a trajectory is "
                     f"not comparable across consolidation approaches")
         if code == "moved":
-            return (f"{_moved(db, base_run, current_run)} between the base year and now, so "
-                    f"what they emitted is in one total and not, or for less of the period, in "
-                    f"the other: the trajectory would show a change of ownership as a change in "
-                    f"emissions. GHG Protocol Ch.5 has the base year recalculated for it, which "
-                    f"computing the runs again does not do: re-base the target on the run of a "
-                    f"period with the same entities inside throughout (POST /targets with its "
-                    f"base_run_id)")
+            who, mistyped = boundary_days.joined_or_left(
+                db, base_run, current_run, label_a="base", label_b="current")
+            return (f"{who} between the base year and now, so what they emitted is in one total "
+                    f"and not, or for less of the period, in the other: the trajectory would show "
+                    f"a change of ownership as a change in emissions. {_DAYS_ARE_RIGHT}: re-base "
+                    f"the target on the run of a period with the same entities inside throughout "
+                    f"(POST /targets with its base_run_id), as GHG Protocol Ch.5 asks. {mistyped}, "
+                    f"and re-base the target on the new base run (the same call)")
         if code == "entities":
             return ("the organisational boundary changed between the base year and now — an entity "
                     "was acquired, divested, or its ownership/control restated. GHG Protocol Ch.5: "
                     "this structural change triggers a base-year recalculation; re-base the target "
                     "rather than comparing a trajectory across boundaries (organic growth would not)")
     # Lazy: run_integrity reads calc, and calc imports this module at load time.
-    from .run_integrity import base_period_recomputation, recompute_call, run_staleness, whose_dates
+    from .run_integrity import (base_period_recomputation, lacks_removals, recompute_call,
+                                run_staleness, whose_dates)
     st = run_staleness(db, base_run)
     if st["assessable"] and not st["stale"]:
         return None
@@ -221,7 +222,7 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
     if fresh is not None:
         remedy = (f"run #{fresh.id} is a sound, current recomputation of "
                   f"{whose_dates(db, base_run, fresh)} — re-base the target on it (POST "
-                  f"/targets with base_run_id={fresh.id})")
+                  f"/targets with base_run_id={fresh.id})" + lacks_removals(db, base_run, fresh))
     elif base_run.reporting_period_id:
         # The period AND the GWP set: the recomputation is found by both, so a call
         # naming only the period computes an AR6 run that never becomes the recomputation
@@ -259,13 +260,14 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
                 f"report a boundary change as abatement; restate the {label_a} run on one "
                 f"approach first (GHG Protocol Ch.5)")
     if code == "moved":
-        return (f"{_moved(db, run_a, run_b)} between the {label_a} period and the {label_b} "
-                f"period, or during one of them: what they emitted is in one total and not, or "
-                f"for less of the period, in the other, so {quantity} would report a change of "
-                f"ownership as abatement (GHG Protocol Ch.5). Computing either run again does "
-                f"not change that: compare runs of two periods with the same entities inside "
-                f"throughout, and set a target on such a run (POST /targets with its "
-                f"base_run_id)")
+        who, mistyped = boundary_days.joined_or_left(db, run_a, run_b, label_a=label_a,
+                                                     label_b=label_b)
+        return (f"{who} between the {label_a} period and the {label_b} period, or during one of "
+                f"them: what they emitted is in one total and not, or for less of the period, in "
+                f"the other, so {quantity} would report a change of ownership as abatement (GHG "
+                f"Protocol Ch.5). {_DAYS_ARE_RIGHT}: compare runs of two periods with the same "
+                f"entities inside throughout, and set a target on such a run (POST /targets with "
+                f"its base_run_id). {mistyped}")
     if code == "entities":
         return (f"the entity population changed between the {label_a} run and the "
                 f"{label_b} run — an entity was acquired, divested, or its "

@@ -191,7 +191,10 @@ def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str
     A frozen period takes no new run (400), and nothing unfreezes one, so naming that call
     over a filed run named one the API refuses: the way there is another period over the same
     dates, which has a Scope 3 screen of its own. Once one is open it is the one named, and
-    its screen only while a category is missing from it."""
+    its screen only while a category is missing from it. The removals of the filed years are
+    named while that one lacks them (`restated_removals.carry_steps`), each step a sentence
+    of its own, and then the computation begins the last."""
+    from .restated_removals import carry_steps
     period = (db.get(ReportingPeriod, run.reporting_period_id)
               if run.reporting_period_id else None)
     gwp_set = gwp_set or run.gwp_set
@@ -203,19 +206,30 @@ def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str
         else "", f"gwp_set={gwp_set}" if gwp_set else "", *also) if p]
     listed = " and ".join([", ".join(params[:-1])] * (len(params) > 1) + params[-1:])
     call = "POST /calculate/run" + (f" with {listed}" if listed else "")
-    if frozen and there is not None:
-        declared = db.query(Scope3CategoryDeclaration.category).filter(
-            Scope3CategoryDeclaration.organisation_id == run.organisation_id,
-            Scope3CategoryDeclaration.reporting_period_id == there.id).count()
-        screen = ("" if declared == 15 else
-                  "declare the rest of its Scope 3 screen (POST /scope3/declarations) and ")
-        return (f"in reporting period {there.id}, over the dates of period {period.id}, which "
-                f"is frozen and takes no new run, {screen}compute a run ({call})")
-    if frozen:
-        return (f"open another reporting period over the dates of period {period.id}, which is "
-                f"frozen and takes no new run (POST /reporting_periods), declare its Scope 3 "
-                f"screen (POST /scope3/declarations) and compute it ({call})")
-    return f"recompute the {what} ({call})"
+    if not frozen:
+        return f"recompute the {what} ({call})"
+    carry = [s[0].upper() + s[1:] for s in carry_steps(db, period, there)]
+    if there is None:
+        opened = (f"open another reporting period over the dates of period {period.id}, which "
+                  f"is frozen and takes no new run (POST /reporting_periods)")
+        screen = "declare its Scope 3 screen (POST /scope3/declarations)"
+        if carry:
+            return ". ".join([f"{opened}, and {screen}", *carry,
+                              f"After that, compute it ({call})"])
+        return f"{opened}, {screen} and compute it ({call})"
+    declared = db.query(Scope3CategoryDeclaration.category).filter(
+        Scope3CategoryDeclaration.organisation_id == run.organisation_id,
+        Scope3CategoryDeclaration.reporting_period_id == there.id).count()
+    where = (f"reporting period {there.id}, over the dates of period {period.id}, which is "
+             f"frozen and takes no new run")
+    screen = ["declare the rest of its Scope 3 screen (POST /scope3/declarations)"
+              ] * (declared != 15)
+    if carry:
+        first = screen[0] if screen else carry.pop(0)
+        begun = (f"go to {where}. {first}" if first.startswith("If ") else
+                 f"in {where}, {first[0].lower()}{first[1:]}")
+        return ". ".join([begun, *carry, f"After that, compute a run ({call})"])
+    return f"in {where}, " + " and ".join([*screen, f"compute a run ({call})"])
 
 
 def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
@@ -243,7 +257,8 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
         of = whose_dates(db, run, fresh)
         what = (f"recomputation of {of}" if gwp_set in (None, run.gwp_set)
                 else f"run of {of} under {gwp_set}")
-        return f"Run #{fresh.id} is a sound, current {what} — {use}"
+        text = f"Run #{fresh.id} is a sound, current {what} — {use}"
+        return text + lacks_removals(db, run, fresh)
     said = ((f"{first}, then " if first else "")
             + recompute_call(db, run, gwp_set=gwp_set, also=also)
             + (f", then pass the new run as {select}" if select else ""))
@@ -257,6 +272,17 @@ def whose_dates(db: Session, run, fresh) -> str:
         return "the same period"
     return (f"the same dates, in reporting period {fresh.reporting_period_id} (period "
             f"{run.reporting_period_id} is frozen)")
+
+
+def lacks_removals(db: Session, run, fresh) -> str:
+    """What a text that offers `fresh` in place of `run` goes on to say where it is of another
+    period and leaves out removals of the filed years: the warning its own reports print, and
+    the way to one that counts them. "" where it leaves out none."""
+    if fresh.reporting_period_id == run.reporting_period_id:
+        return ""
+    from .restated_removals import not_carried_warning
+    text = not_carried_warning(db, fresh)
+    return f". {text[0].upper()}{text[1:]}" if text else ""
 
 
 def stale_run_blocker(db: Session, run, *, select: str = "run_id") -> str:

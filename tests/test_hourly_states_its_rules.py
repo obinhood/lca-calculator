@@ -179,7 +179,7 @@ def test_an_annual_certificate_is_spread_evenly_and_the_report_says_what_that_bu
         "term": "outside_period_part_of_certificates_straddling_its_edge",
         "kwh": 873600.0, "certificates": 1}
     assert "certificates.apportioned" in body["cfe"]["note"]
-    assert body["version"] == "s2h-v2"
+    assert body["version"] == "s2h-v3"
 
 
 @pytest.mark.parametrize("holding, spread, kwh_in, matched_from, headline, without", [

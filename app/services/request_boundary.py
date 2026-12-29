@@ -77,6 +77,7 @@ RESOLVED_AS_MISSING = frozenset({("POST", "/calculate/run", "reporting_period_id
                                  ("POST", "/removals", "reporting_period_id"),
                                  ("POST", "/removals", "entity_id"),
                                  ("POST", "/removals", "reverses_record_id"),
+                                 ("POST", "/removals", "stands_for_record_id"),
                                  ("POST", "/removals/{removal_id}/void", "removal_id"),
                                  ("POST", "/credits/{credit_id}/void", "credit_id"),
                                  ("POST", "/activities/{activity_id}/void", "activity_id"),

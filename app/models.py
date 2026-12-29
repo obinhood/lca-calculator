@@ -1082,6 +1082,10 @@ class ReportingPeriod(Base):
     start_date = Column(String)  # ISO
     end_date = Column(String)    # ISO
     frozen = Column(Boolean, default=False)
+    # When it was filed: written by the first freeze and by no later one. It says which of two
+    # years over the same dates restates the other (services/restatement.py). NULL on a frozen
+    # period says it was frozen before this was recorded.
+    frozen_at = Column(String, nullable=True)
 
 class CalculationRun(Base):
     """An immutable snapshot of one calculation for one organisation.
@@ -1236,6 +1240,10 @@ class RemovalRecord(Base):
         Index("uq_removal_live_submission", "organisation_id", "submission_hash",
               unique=True, sqlite_where=text("voided_at IS NULL"),
               postgresql_where=text("voided_at IS NULL")),
+        # One live record of a period stands for a filed record, or the tonne counts twice.
+        Index("uq_removal_live_stands_for", "reporting_period_id", "stands_for_record_id",
+              unique=True, sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -1245,6 +1253,10 @@ class RemovalRecord(Base):
     reporting_period_id = Column(Integer, ForeignKey("reporting_periods.id"), nullable=True)
     record_kind = Column(String, nullable=False, default="removal")   # removal | reversal
     reverses_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
+    # The record of a filed year this one is in the year that restates it, as copied or put
+    # right (services/removal_years.py). No part of what the record states: not of its
+    # submission identity, of a run's fingerprint or of a pack.
+    stands_for_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
     removal_category = Column(String, nullable=False)      # technological | land_based
     method = Column(String, nullable=False)                # dac | beccs | biochar | afforestation | ...
     scope = Column(String, nullable=False)                 # 1 (own ops) | 3 (value chain)
@@ -1740,7 +1752,8 @@ class GranularCertificate(Base):
 
     Retirement is the anti-double-counting mechanism and it is structural, not a
     check: a certificate carries the ONE period it was retired against, and the
-    matcher will not consider a certificate retired against a different period.
+    matcher will not consider a certificate retired against a different period, but for a
+    frozen one that the period asked for restates (services.restatement).
     (issuer, certificate_ref) is globally unique so the same certificate cannot be
     loaded twice under two ids and matched twice: stored stripped and composed (NFC), and
     the issuer compared without case (services.hourly_certificate_register).
@@ -1838,6 +1851,9 @@ class HourlyLoad(Base):
               "hour_start", unique=True, sqlite_where=text("entity_id IS NULL"),
               postgresql_where=text("entity_id IS NULL")),
         CheckConstraint("kwh >= 0", name="ck_hourly_load_nonneg"),
+        # The hourly report names a row it withholds by id, to be deleted by it: on SQLite
+        # that id is never given to another row (migration b6e9d4c1f728).
+        {"sqlite_autoincrement": True},
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -2113,6 +2129,9 @@ class ActivityFinding(Base):
             "status IN ('open','superseded') OR "
             "(disposition_reason_code IS NOT NULL AND disposition_note IS NOT NULL)",
             name="ck_finding_disposition_complete"),
+        # A finding goes with its erased activity, and is accepted by id: on SQLite that id
+        # is never given to another finding (migration b6e9d4c1f728).
+        {"sqlite_autoincrement": True},
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)

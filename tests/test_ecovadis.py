@@ -130,14 +130,23 @@ def test_gaps_surface_when_nothing_evidenced(db):
 
 # --- Trend --------------------------------------------------------------------
 
+def _two_years(db, org, first_kwh, second_kwh):
+    """The runs of 2024 and 2025 at 0.5 kg/kWh, each of its own period and data: runs of no
+    period, the first of rows edited since, cannot be compared and show no change."""
+    from app.models import ReportingPeriod
+    f, runs = _factor(db, value=0.5), []
+    for year, kwh in ((2024, first_kwh), (2025, second_kwh)):
+        _activity(db, org.id, f.id, quantity=kwh).date = f"{year}-01-01"
+        p = ReportingPeriod(organisation_id=org.id, label=f"FY{year}",
+                            start_date=f"{year}-01-01", end_date=f"{year}-12-31")
+        db.add(p); db.commit()
+        runs.append(compute_co2e(db, org.id, reporting_period_id=p.id))
+    return runs
+
+
 def test_measured_reduction_is_evidence(db):
     org = _org(db)
-    f = _factor(db, value=0.5)
-    a = _activity(db, org.id, f.id, quantity=1000)     # 500 kg
-    base = compute_co2e(db, org.id)
-    a.quantity = 500.0                                  # halve consumption
-    db.commit()
-    compute_co2e(db, org.id)                            # 250 kg
+    base, _ = _two_years(db, org, 1000.0, 500.0)        # 500 kg, then 250 kg
     r = ecovadis_readiness(db, org.id, baseline_run_id=base.id)
     assert r["trend_vs_baseline"]["direction"] == "reduction"
     assert r["trend_vs_baseline"]["change_pct"] == pytest.approx(-50.0)
@@ -146,12 +155,7 @@ def test_measured_reduction_is_evidence(db):
 
 def test_increase_is_a_gap_not_evidence(db):
     org = _org(db)
-    f = _factor(db, value=0.5)
-    a = _activity(db, org.id, f.id, quantity=500)
-    base = compute_co2e(db, org.id)
-    a.quantity = 1000.0                                 # emissions went UP
-    db.commit()
-    compute_co2e(db, org.id)
+    base, _ = _two_years(db, org, 500.0, 1000.0)        # emissions went UP
     r = ecovadis_readiness(db, org.id, baseline_run_id=base.id)
     assert r["trend_vs_baseline"]["direction"] == "increase"
     assert any("no reduction demonstrated" in g for g in r["pillars"]["actions"]["gaps"])

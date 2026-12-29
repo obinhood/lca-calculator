@@ -116,7 +116,8 @@ REQUIREMENTS: Dict[str, List[Req]] = {
            "gri_305_2_scope2.location_based_tco2e"),
         _p("GRI 305-3", "Other indirect (Scope 3) GHG emissions", "gri_305_3_scope3.gross_tco2e"),
         _p("GRI 305-4", "GHG emissions intensity", "gri_305_4_intensity"),
-        _p("GRI 305-5", "Reduction of GHG emissions vs a base year", "gri_305_5_reductions"),
+        _p("GRI 305-5", "Reduction of GHG emissions vs a base year",
+           "gri_305_5_reductions.reduction_location_based_tco2e"),
         _p("GRI 302-1", "Energy consumption within the organisation", "gri_302_1_energy"),
         _p("GRI 302-3", "Energy intensity", "gri_302_3_energy_intensity"),
         _p("GRI 305-1-b", "Biogenic CO2 emissions reported separately",
@@ -360,7 +361,8 @@ REQUIREMENTS: Dict[str, List[Req]] = {
     # ------------------------------------------------------------------------- Ratings
     "ecovadis": [
         _p("EcoVadis Environment", "Quantified GHG inventory as supporting evidence", "pillars"),
-        _p("EcoVadis Environment", "Energy KPI and reduction vs baseline", "kpis"),
+        _p("EcoVadis Environment", "Energy KPI and reduction vs baseline", "kpis",
+           unless="trend_vs_baseline.reason_code"),
         _u("EcoVadis Policies", "Documented environmental policy and endorsements"),
         _u("EcoVadis Actions", "Measures in place (certifications, renewable procurement)"),
         _u("EcoVadis Reporting", "Published sustainability report and external verification"),

@@ -110,8 +110,8 @@ something it never looked at, so the classification is exhaustive by constructio
 Delete order is ``reversed(Base.metadata.sorted_tables)``: SQLAlchemy sorts parents
 first, so reversed is children first, which is FK-safe without anyone maintaining an
 order by hand. ``PRAGMA foreign_keys=ON`` is set on every SQLite connection
-(``database.py``), so self-referential FKs (``removal_records.reverses_record_id``) are
-NULLed before that table's rows are deleted: a multi-row DELETE otherwise fails on the
+(``database.py``), so self-referential FKs (``removal_records.reverses_record_id``,
+for one) are NULLed before that table's rows are deleted: a multi-row DELETE otherwise fails on the
 row still referenced by its sibling.
 """
 import json
@@ -1004,8 +1004,8 @@ def delete_tenant(db: Session, organisation_id: int, org_name: str, now: str) ->
 
     # Self-referential FKs must be broken before the rows go: PRAGMA foreign_keys=ON
     # checks each row as it is deleted, so a row still referenced by a sibling in the
-    # same multi-row DELETE fails. removal_records.reverses_record_id is the only one
-    # today; the loop finds any added later rather than naming it.
+    # same multi-row DELETE fails. removal_records has two today (reverses_record_id and
+    # stands_for_record_id); the loop finds any added later rather than naming them.
     self_refs = {}
     for name in _org_scoped_tables(md):
         t = md.tables[name]
