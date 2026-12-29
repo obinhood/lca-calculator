@@ -514,8 +514,9 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
             story.append(Paragraph(f"<b>{_escape(str(dvs['warning']))}</b>", body))
         for d in dvs["figures"]:
             unit = f" {d['unit']}" if d.get("unit") else ""
+            said = "not stated" if d.get("reported") is None else _fmt(d["reported"]) + unit
             story.append(Paragraph(f"<b>{_escape(str(d['figure']))}</b> = "
-                                   f"{_escape(_fmt(d.get('reported')) + unit)}", body))
+                                   f"{_escape(said)}", body))
             drows = []
             if d.get("basis"):
                 drows.append([Paragraph("basis", body), _p(d["basis"])])
