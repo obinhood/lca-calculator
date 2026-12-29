@@ -65,10 +65,6 @@ def numbered(text, before):
     return [int(i) for i in re.search(before + r" ([\d, ]+)", text)[1].replace(",", " ").split()]
 
 
-def quoted(text):
-    return re.search(r"category '(\w+)'", text)[1]
-
-
 def edit(api, change):
     with api.Session() as db:
         change(db)
@@ -140,7 +136,8 @@ def uncategorised(api):
 
 
 def categorise(o, text):
-    assert o.ok(o.post("/activities/ghgp-categories", category=quoted(text),
+    ids = re.search(r"ghgp-categories\?ghgp_category=&activity_ids=([\d,]+)", text)[1]
+    assert o.ok(o.post("/activities/ghgp-categories", activity_ids=ids,
                        ghgp_category=5))["updated"] == 1
 
 

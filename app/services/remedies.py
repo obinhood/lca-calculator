@@ -191,26 +191,44 @@ def state_approach(db: Session, run) -> Optional[str]:
 # --- the Scope 3 statement --------------------------------------------------------------
 
 def _counted(db: Session, ids: Iterable) -> list:
-    """Those of `ids` still counted: not voided."""
+    """Those of the activities `ids` still counted, not voided, as they are declared now."""
     from ..models import ActivityRecord
     from .activity_void import live
-    ids, out = sorted(set(ids)), []
+    ids, out = sorted({i for i in ids if i is not None}), []
     for i in range(0, len(ids), 500):       # under SQLite's oldest variable limit
-        out += [a for (a,) in db.query(ActivityRecord.id).filter(
-            ActivityRecord.id.in_(ids[i:i + 500]), live())]
+        out += db.query(ActivityRecord.id, ActivityRecord.scope, ActivityRecord.category,
+                        ActivityRecord.ghgp_category).filter(
+            ActivityRecord.id.in_(ids[i:i + 500]), live()).order_by(ActivityRecord.id)
     return out
 
 
 def categorise(db: Session, by_source: dict) -> Optional[str]:
     """`by_source`: source -> [(activity id, activity category)] of the lines a run could
-    attribute to none of the fifteen categories."""
-    steps = []
-    free = sorted({repr(c) for s, rows in by_source.items() if s != "conflict_non_scope3"
-                   for _, c in rows if c})
-    if free:
-        steps.append(f"give them one (POST /activities/ghgp-categories?category="
-                     f"&ghgp_category=, for category {' and '.join(free)})")
-    clash = _counted(db, (i for i, _ in by_source.get("conflict_non_scope3", ())))
+    attribute to none of the fifteen categories.
+
+    Each is read as it is now, and named by its id. A call that named their activity category
+    wrote the lines that had a GHGP category too (480 kg of Cat 12 became Cat 5), and put one
+    on a Scope 2 line, which no call takes off again."""
+    from .calc import scope_of
+    from .ghgp import UNASSIGNED_SOURCES, derive_ghgp_category
+    free, clash = [], []
+    for a in _counted(db, (i for rows in by_source.values() for i, _ in rows)):
+        source = derive_ghgp_category(scope_of(a.scope, a.category)[0], a.category,
+                                      a.ghgp_category)[1]
+        if source == "conflict_non_scope3":
+            clash.append(a.id)
+        elif source in UNASSIGNED_SOURCES:
+            free.append((a.category or "", a.id))
+    steps, calls = [], {}
+    for category, i in sorted(free)[:_NAMED]:
+        calls.setdefault(category, []).append(str(i))
+    if calls:
+        more = f"; and {len(free) - _NAMED} more" if len(free) > _NAMED else ""
+        steps.append("give each activity the category it belongs to, in a call for each "
+                     "category (" + "; ".join(
+                         f"POST /activities/ghgp-categories?ghgp_category=&activity_ids="
+                         f"{','.join(ids)} for {category!r}" for category, ids in calls.items())
+                     + f"{more})")
     if clash:
         steps.append(
             f"for activities {named(clash)}, which carry a Scope 3 category in Scope 1 or 2, "
@@ -257,7 +275,7 @@ def state_sector(db: Session, run) -> Optional[str]:
 def one_cat15(db: Session, activity_ids: Iterable) -> Optional[str]:
     """Cat 15 from activities AND positions: a position has no route that removes it, so the
     activities go."""
-    ids = _counted(db, activity_ids)
+    ids = [a.id for a in _counted(db, activity_ids)]
     if not ids:
         return None
     return (f"record any holding that has no position (POST /finance/positions) and void the "
@@ -300,7 +318,7 @@ def _finding_rows(db: Session, run, wanted: Callable) -> tuple:
         if wanted(f):
             found.append(f.id)
             acts.update(json.loads(f.related_activity_ids or "[]") or [f.activity_id])
-    return _counted(db, acts), found
+    return [a.id for a in _counted(db, acts)], found
 
 
 def fix_rows(db: Session, run, wanted: Callable, *, dispose: bool = False,
