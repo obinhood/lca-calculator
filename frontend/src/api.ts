@@ -156,6 +156,12 @@ export type Activity = {
   voided_at: string | null; void_reason: string | null; voided_actor: string | null;
   null_reasons?: Record<string, string>;
 };
+/** POST /activities/{id}/void. `runs_that_froze_it` keep their figures and are out of date
+ *  until computed again; a run that only counted the row as unmatched is not among them. */
+export type VoidActivityResult = {
+  voided: boolean; activity: Activity;
+  runs_that_froze_it: number[]; findings_superseded: number[]; note: string;
+};
 
 /** A 401 says the credential a request carried is no longer accepted: unknown, rotated,
  *  revoked, expired, or its user suspended. ONE place decides what that means for the
@@ -288,6 +294,12 @@ export const api = {
   // How many activity records this organisation holds: one row's page, for its count.
   activityCount: (s: Settings): Promise<number> =>
     request<ItemsPage>(s, "GET", "/activities", { params: { limit: 1 } }).then((p) => p.total_matched),
+  // Newest first by id, voided rows included. The API has no filter on this list.
+  activities: (s: Settings, limit = 100, offset = 0) =>
+    request<ItemsPage<Activity>>(s, "GET", "/activities", { params: { limit, offset } }),
+  // Final. `reason` is required, and goes in the JSON body: the API refuses it in the URL.
+  voidActivity: (s: Settings, id: number, reason: string) =>
+    request<VoidActivityResult>(s, "POST", `/activities/${id}/void`, { json: { reason } }),
   seedDemo: (s: Settings) => request(s, "POST", "/demo/seed"),
   sectors: (s: Settings) => request(s, "GET", "/sectors"),
   // The sector card passes only what it means to write, and "" for a list answered
