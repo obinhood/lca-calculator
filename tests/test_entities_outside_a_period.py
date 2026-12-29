@@ -177,6 +177,7 @@ def test_one_counted_outside_its_days_is_refused_and_can_be_put_right(live, fix)
     (text,) = y.says(run, NO_DAY)
     names_only_routes(text)
     assert not y.says(run, PART) and "split" not in text
+    assert "record again" not in text                           # none of it is the group's
     assert f"POST /entities/{y.plant}/correct" in text
     ids = [int(i) for i in re.search(r"activities ([\d, ]+)", text)[1].split(",")]
     assert ids == [max(y.rows)]                                 # that year's, not 2024's

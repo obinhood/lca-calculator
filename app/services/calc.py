@@ -914,7 +914,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             _b["consolidated"] += co2e
             _b["n"] += 1
             _b["off"] += boundary_days.off_days(
-                _ent, boundary_days.consumed(a, _cov), _p_start, _p_end) or 0
+                _ent, boundary_days.consumed(a), _p_start, _p_end) or 0
             if not _resolved:
                 _b["resolved"] = False
 

@@ -98,13 +98,13 @@ def cut_short(e, start, end) -> Optional[tuple]:
     return days if days and ((start and days[0]) or (end and days[1])) else None
 
 
-def consumed(a, cov: Optional[dict]) -> tuple:
-    """(first, last) day of what a run counts of the activity `a`: its window, cut to the
-    period where it runs past it (`cov`, from calc.coverage_overlap), or else its date."""
+def consumed(a) -> tuple:
+    """(first, last) day the activity `a` was consumed on: its window, or else its date. What
+    of a window lies past an end of the period is not counted, and need not be cut off here:
+    an entity cut short on that side was not inside on the period's own first, or last, day."""
     from .calc import _parse_iso_date, window_declared
-    span = ((cov["overlap_start"], cov["overlap_end"]) if cov is not None
-            else (a.coverage_start, a.coverage_end) if window_declared(a) else (a.date, a.date))
-    return tuple(map(_parse_iso_date, span))
+    return tuple(map(_parse_iso_date, (a.coverage_start, a.coverage_end) if window_declared(a)
+                     else (a.date, a.date)))
 
 
 def off_days(e, span: tuple, start, end) -> Optional[bool]:

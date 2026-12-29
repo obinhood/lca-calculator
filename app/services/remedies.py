@@ -190,7 +190,7 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
     from ..models import ActivityRecord, EmissionLineItem, RemovalRecord, RunRemovalLine
     from .activity_void import live
     from .boundary_days import consumed, days_inside, off_days, period_days
-    from .calc import _parse_iso_date, coverage_overlap
+    from .calc import _parse_iso_date
     from .entity_withdrawal import void_order
     days = period_days(db, run)
     theirs = {e.id: e for e in _entities(db, run, entity_ids)}
@@ -202,7 +202,7 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
         ActivityRecord.id.in_(db.query(EmissionLineItem.activity_id).filter(
             EmissionLineItem.run_id == run.id)),
         ActivityRecord.entity_id.in_(list(theirs)), live()).order_by(ActivityRecord.id)
-        if off(a, consumed(a, coverage_overlap(a, *days)[1]))]
+        if off(a, consumed(a))]
     removed = [r for r in db.query(RemovalRecord).join(
         RunRemovalLine, RunRemovalLine.removal_record_id == RemovalRecord.id).filter(
         RunRemovalLine.run_id == run.id, RemovalRecord.entity_id.in_(list(theirs)),

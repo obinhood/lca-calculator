@@ -13,6 +13,7 @@ import pytest
 from app.models import RunEntityBoundary
 from app.reports.comparative import prior_period_candidates
 from app.services.boundary_days import DAYS_CHECK, NOT_ASKED
+from app.services.evidence_pack import _as_computed
 from app.services.run_integrity import boundary_gate
 from app.services.sbti_criteria import _base_run_currency
 from tests.refusal_cases_util import compute, names_only_routes, numbered, pack
@@ -133,7 +134,7 @@ def test_a_line_of_other_days_is_refused_and_each_way_out_clears_it(live, fix): 
     run = y.run(2025)
     (text,) = y.says(run, OFF)
     names_only_routes(text)
-    assert "Plant from 2025-07-01" in text and "split" not in text
+    assert "Plant from 2025-07-01" in text and "record again" in text
     assert numbered(text, "activities") == [wrong] and good != wrong
     if fix == "the entity's days":
         y.correct(effective_from="2025-02-01")
@@ -224,6 +225,8 @@ def test_a_run_filed_under_the_old_refusal_keeps_its_words_and_its_stamp(live): 
     days = [c for c in now["sections"]["10_readiness_and_standard"]["checks"]
             if c["check"] == DAYS_CHECK]
     assert [c["detail"].startswith(NOT_ASKED) for c in days] == [True]
+    stamped = _as_computed(now["sections"])["10_readiness_and_standard"]
+    assert DAYS_CHECK not in [c["check"] for c in stamped["checks"]]
     # What is served names the way out, and it is one.
     (text,) = y.says(run, PART)
     names_only_routes(text)
