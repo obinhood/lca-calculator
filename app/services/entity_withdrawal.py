@@ -64,6 +64,31 @@ def attributed_to(db: Session, organisation_id: int, entity_id: int):
 
 # --- the withdrawal -----------------------------------------------------------------------
 
+def _void_order(db: Session, organisation_id: int, ids: list) -> tuple:
+    """(`ids`, live removal records, as they can be voided one after another; how the text
+    says so, or None where any order will do).
+
+    One that a live record reverses is not voided (409, carbon_register.void_removal), so
+    named in the order they were made they sent a reader to that refusal first. A reversal
+    names a record made before it, and may be attributed to something else: it is named here
+    too, where it stands in the order."""
+    reverses = dict(db.query(RemovalRecord.id, RemovalRecord.reverses_record_id).filter(
+        RemovalRecord.organisation_id == organisation_id, RemovalRecord.voided_at.is_(None),
+        RemovalRecord.reverses_record_id.isnot(None)).all())
+    must = set(ids)
+    while more := {i for i, reversed_id in reverses.items() if reversed_id in must} - must:
+        must |= more
+    order = (sorted((i for i in must if i in reverses), reverse=True)
+             + sorted(i for i in must if i not in reverses))
+    own = [i for i in order if i in set(ids)]
+    if not any(reverses.get(i) in must for i in must):
+        return own, None
+    others = ", ".join(str(i) for i in order if i not in set(ids))
+    return own, (f", in the order {', '.join(map(str, order[:_LISTED]))} (a removal is not "
+                 f"voided while a live record reverses it"
+                 + (f"; {others}, not attributed to this entity, does" if others else "") + ")")
+
+
 def _refuse_while_attributed(db: Session, e: ReportingEntity) -> None:
     """RegisterRefused (409) while a live record is attributed to the entity, naming those
     of each kind, how many there are and the call that moves them."""
@@ -74,8 +99,8 @@ def _refuse_while_attributed(db: Session, e: ReportingEntity) -> None:
             f"?from_entity_id={e.id}&to_organisation=true)")),
         ("removal_ids", "removals", RemovalRecord, RemovalRecord.voided_at.is_(None),
          "Live removal records", (
-            "void each (POST /removals/{removal_id}/void) and, where the removal is real, "
-            "record it again with another entity_id or none (POST /removals)")),
+            "void each (POST /removals/{{removal_id}}/void){order} and, where the removal is "
+            "real, record it again with another entity_id or none (POST /removals){also}")),
         ("meter_ids", "meters", HourlyMeter, HourlyMeter.withdrawn_at.is_(None),
          "Registered hourly meters", (
             "correct the entity_id of each, null for none (POST /hourly/meters/{meter_id}/"
@@ -86,6 +111,11 @@ def _refuse_while_attributed(db: Session, e: ReportingEntity) -> None:
             model.organisation_id == e.organisation_id, model.entity_id == e.id,
             in_force).order_by(model.id)]
         if ids:
+            if model is RemovalRecord:
+                ids, order = _void_order(db, e.organisation_id, ids)
+                remedy = remedy.format(order=order or "", also=(
+                    ", a reversal after the removal it reverses and with its new id"
+                    if order else ""))
             named = ", ".join(map(str, ids[:_LISTED]))
             more = f" and {len(ids) - _LISTED} more" if len(ids) > _LISTED else ""
             said.append(f" {what}: {len(ids)} (ids {named}{more}); {remedy}.")
