@@ -58,7 +58,8 @@ from ..services.boundary import (boundary_comparable, boundary_completeness,
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
 from ..services.prior_period import (intervening_period_problem, latest_of_each,
-                                     nearest_sharing_days, not_earlier, runs_of_other_periods)
+                                     nearest_sharing_days, not_earlier, runs_of_other_periods,
+                                     why_not_taken)
 from ..services.run_integrity import (boundary_gate, completeness_gate, empty_run_gate,
                                       of_this_boundary, run_integrity_gate, sound_and_current)
 from ..services.run_change import CANNOT_DETERMINE, reporting_run_behind
@@ -145,10 +146,7 @@ def _shares_days(db: Session, organisation_id: int, run: CalculationRun,
     its run is refused for when it is named, with the same way out. None where none is."""
     for r in nearest_sharing_days(db, organisation_id, run):
         if r.total_activities or _why_unsound(db, r, quantity):
-            return not_earlier(db, r, run, label_a="earlier", label_b="reporting",
-                               measures="a year-on-year change",
-                               published="current minus comparative",
-                               comparative="comparative_run_id")
+            return why_not_taken(db, r, run)
     return None
 
 
@@ -180,10 +178,9 @@ def _pairing_problem(db: Session, prior: CalculationRun, run: CalculationRun,
                       on_file=on_file)
     if why:
         return why
-    p_prior, p_run = run_period(db, prior), run_period(db, run)
-    if p_prior is None or p_run is None:
+    if run_period(db, prior) is None or run_period(db, run) is None:
         return None            # an unscoped run is `period_comparable`'s answer to give
-    return intervening_period_problem(db, run.organisation_id, p_prior, p_run)
+    return intervening_period_problem(db, prior, run, on_file)
 
 
 def _delta(current: Optional[float], prior: Optional[float]) -> dict:
