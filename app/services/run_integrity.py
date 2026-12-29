@@ -36,7 +36,8 @@ from typing import Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..models import CalculationRun, EmissionLineItem, ReportingPeriod
+from ..models import (CalculationRun, EmissionLineItem, ReportingPeriod,
+                      Scope3CategoryDeclaration)
 
 # The four buckets `compute_co2e` drops an activity into when it could not be computed.
 EXCLUSION_BUCKETS = ("unmapped", "unit_errors", "data_errors", "gwp_mismatch")
@@ -155,6 +156,33 @@ def zero_quantity_gate(db: Session, run, *, label: str, quantity: str) -> Option
             f"real, the period has no emissions for {quantity} to address")
 
 
+def _periods_of_its_dates(db: Session, period) -> list:
+    """The organisation's reporting periods over exactly the dates of `period`, itself among
+    them, by id. Only itself where a date of its own is open or names no day: two periods
+    that do not say when they begin and end cannot be told to be one."""
+    from .calc import _parse_iso_date
+
+    def days(p):
+        return _parse_iso_date(p.start_date or ""), _parse_iso_date(p.end_date or "")
+    own = days(period)
+    if None in own:
+        return [period]
+    return [p for p in db.query(ReportingPeriod).filter(
+        ReportingPeriod.organisation_id == period.organisation_id).order_by(ReportingPeriod.id)
+        if days(p) == own]
+
+
+def next_period(db: Session, run) -> Optional[ReportingPeriod]:
+    """The reporting period the run's next computation goes to: its own while that is open,
+    and once it is frozen the latest open one over the same dates. None when there is none
+    yet, or the run is of no period."""
+    own = (db.get(ReportingPeriod, run.reporting_period_id)
+           if run.reporting_period_id is not None else None)
+    if own is None or not own.frozen:
+        return own
+    return next((p for p in reversed(_periods_of_its_dates(db, own)) if not p.frozen), None)
+
+
 def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str] = None,
                    also: tuple = ()) -> str:
     """The computation that replaces `run`, as a clause naming the call: its reporting period
@@ -162,17 +190,27 @@ def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str
 
     A frozen period takes no new run (400), and nothing unfreezes one, so naming that call
     over a filed run named one the API refuses: the way there is another period over the same
-    dates, which has a Scope 3 screen of its own."""
+    dates, which has a Scope 3 screen of its own. Once one is open it is the one named, and
+    its screen only while a category is missing from it."""
     period = (db.get(ReportingPeriod, run.reporting_period_id)
               if run.reporting_period_id else None)
     gwp_set = gwp_set or run.gwp_set
-    frozen = period is not None and period.frozen
+    frozen, there = period is not None and period.frozen, next_period(db, run)
     params = [p for p in (
-        "its reporting_period_id" if frozen
+        f"reporting_period_id={there.id}" if there is not None
+        else "its reporting_period_id" if frozen
         else f"reporting_period_id={run.reporting_period_id}" if run.reporting_period_id
         else "", f"gwp_set={gwp_set}" if gwp_set else "", *also) if p]
     listed = " and ".join([", ".join(params[:-1])] * (len(params) > 1) + params[-1:])
     call = "POST /calculate/run" + (f" with {listed}" if listed else "")
+    if frozen and there is not None:
+        declared = db.query(Scope3CategoryDeclaration.category).filter(
+            Scope3CategoryDeclaration.organisation_id == run.organisation_id,
+            Scope3CategoryDeclaration.reporting_period_id == there.id).count()
+        screen = ("" if declared == 15 else
+                  "declare the rest of its Scope 3 screen (POST /scope3/declarations) and ")
+        return (f"in reporting period {there.id}, over the dates of period {period.id}, which "
+                f"is frozen and takes no new run, {screen}compute a run ({call})")
     if frozen:
         return (f"open another reporting period over the dates of period {period.id}, which is "
                 f"frozen and takes no new run (POST /reporting_periods), declare its Scope 3 "

@@ -44,11 +44,14 @@ def pack(o, run):
 ROUTES = {(m, r.path) for r in main_mod.app.routes for m in getattr(r, "methods", None) or ()}
 
 
+def calls(text):
+    return re.findall(r"\b(GET|POST|DELETE) (/[\w/{}-]+)", text)
+
+
 def names_only_routes(text):
     """Every call the text prints is a route of the app; and it prints one."""
-    calls = re.findall(r"\b(GET|POST|DELETE) (/[\w/{}-]+)", text)
-    assert calls, text
-    for method, path in calls:
+    assert calls(text), text
+    for method, path in calls(text):
         shape = re.compile("^" + re.sub(r"/(\d+|\{\w+\})(?=/|$)", r"/\\{\\w+\\}", path) + "$")
         assert any(m == method and shape.match(p) for m, p in ROUTES), (method, path)
 
