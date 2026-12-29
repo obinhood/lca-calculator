@@ -201,7 +201,9 @@ def test_the_route_takes_ids_alone_or_with_a_category(live):  # noqa: F811
     def give(**params):
         r = o.post(CATEGORIES, ghgp_category=5, **params)
         return r.status_code, r.json()
-    said = {"ghgp_category": 5, "declared_by": "org_key", "note": "Recompute the run to apply."}
+    said = {"ghgp_category": 5, "declared_by": "org_key", "note": (
+        "To apply it, compute the run again (POST /calculate/run with its "
+        "reporting_period_id and gwp_set).")}
     assert give(activity_ids=f"{skip},{skip}") == (200, {
         "updated": 1, "category": None, "activity_ids": [skip], **said})
     assert give(activity_ids=skip, category="waste") == (200, {

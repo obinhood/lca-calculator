@@ -129,6 +129,9 @@ _install_observability(app)
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_UPLOAD_ROWS = 50_000
+# For the note of a write a run reads: which run is the reader's to know, not the route's.
+_RUN_AGAIN = ("compute the run again (POST /calculate/run with its reporting_period_id and "
+              "gwp_set)")
 
 
 def get_db():
@@ -1071,7 +1074,7 @@ def update_organisation_profile(
         "jurisdictions": _json.loads(org.jurisdictions or "[]"),
         "listed_markets": _json.loads(org.listed_markets or "[]"),
         "note": "Existing calculation runs keep the sector frozen at their run time; "
-                "recalculate to apply a new sector to a run's Scope 3 screening. Size, "
+                f"to screen Scope 3 for a new sector, {_RUN_AGAIN}. Size, "
                 "jurisdiction and listing apply immediately — see GET /applicability."}
 
 
@@ -2594,7 +2597,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         as_of_date=as_of_date), now)
     return {"id": r.id, "removal_category": r.removal_category, "record_kind": r.record_kind,
             "quantity_tco2e": r.quantity_tco2e,
-            "note": "Recompute the run to freeze it into the inventory."}
+            "note": f"To freeze it into the inventory, {_RUN_AGAIN}."}
 
 
 @app.get("/reports/removals")
@@ -2615,8 +2618,8 @@ def set_consolidation_approach(request: Request,
     """Set the org's GHGP Ch.3 consolidation approach and the reason for the choice.
 
     The approach decides what share of each entity's emissions is consolidated, so it
-    is a determinant of every reported figure — recompute after changing it. It is a
-    judgement, so it records who stated it and when.
+    is a determinant of every reported figure: compute each run again after changing it
+    (POST /calculate/run). It is a judgement, so it records who stated it and when.
     """
     from .services.attribution import actor_fields
     from .services.boundary import APPROACHES
@@ -2641,7 +2644,7 @@ def set_consolidation_approach(request: Request,
     db.commit()
     return {"consolidation_approach": approach,
             "decided_by": org.consolidation_approach_actor,
-            "note": "Recompute the run — the approach changes the reported figures, and a "
+            "note": f"To apply it, {_RUN_AGAIN}: the approach changes the reported figures, and a "
                     "change of boundary triggers a GHG Protocol Ch.5 base-year recalculation "
                     "assessment."}
 
@@ -2684,7 +2687,7 @@ def create_entity(request: Request, name: str = Query(...),
         "effective_from": effective_from, "effective_to": effective_to,
     }, actor=actor, actor_user_id=actor_user_id)
     return {"id": e.id, "name": e.name, "accounting_category": e.accounting_category,
-            "note": "Attribute activities to it via POST /activities/entity, then recompute."}
+            "note": f"Attribute activities to it (POST /activities/entity), then {_RUN_AGAIN}."}
 
 
 @app.post("/entities/{entity_id}/correct")
@@ -2837,8 +2840,8 @@ def set_activity_coverage_window(
     The window is a preparer's judgement, so the authenticated principal that declared
     it is recorded on each row (`coverage_window_actor`, services/attribution.py).
 
-    Recompute afterwards: the window is part of the activity fingerprint, so an existing
-    run becomes STALE rather than silently changing.
+    Compute the run again afterwards (POST /calculate/run): the window is part of the
+    activity fingerprint, so an existing run becomes STALE rather than silently changing.
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _parse_iso_date, _utcnow_iso
@@ -2868,7 +2871,7 @@ def set_activity_coverage_window(
     return {"updated": len(rows), "coverage_start": cs.isoformat(),
             "coverage_end": ce.isoformat(), "activity_ids": [a.id for a in rows],
             "declared_by": who[0],
-            "note": "Recompute the run: the window is part of the activity fingerprint, "
+            "note": f"To apply it, {_RUN_AGAIN}: the window is part of the activity fingerprint, "
                     "so existing runs are now STALE rather than silently changed."}
 
 
@@ -2914,7 +2917,7 @@ def attribute_activities_to_entity(entity_id: Optional[int] = Query(None),
         stamp_declaration(a, "entity", who, now)
     db.commit()
     return {"updated": len(rows), "entity_id": entity_id, "declared_by": who[0],
-            "note": "Recompute the run to apply."}
+            "note": f"To apply it, {_RUN_AGAIN}."}
 
 
 @app.post("/activities/scope")
@@ -2997,7 +3000,7 @@ def declare_activity_scope(scope: str = Query(...),
     db.commit()
     return {"scope": _value, "activities_updated": len(rows),
             "activity_ids": [a.id for a in rows], "declared_by": who[0], **warned,
-            "note": "Recompute the run to apply: the derived scope is frozen onto the "
+            "note": f"To apply it, {_RUN_AGAIN}: the derived scope is frozen onto the "
                     "line items, never written back onto the activity, so the "
                     "declaration takes effect at the NEXT calculation and an existing "
                     "run is reported STALE rather than silently changed."}
@@ -3199,7 +3202,9 @@ def upsert_scope3_declaration(
             # all, so a 1.0 could mean 1% of three different totals.
             "materiality_denominator": (MATERIALITY_DENOMINATOR_NOTE
                                         if d.status == "not_material" else None),
-            "note": "Recompute the run so this screen is frozen onto it."}
+            "note": "To freeze this screen onto a run, compute the period again (POST "
+                    f"/calculate/run with reporting_period_id={reporting_period_id} and the "
+                    "run's gwp_set)."}
 
 
 @app.post("/activities/ghgp-categories")
@@ -3239,7 +3244,7 @@ def bulk_assign_ghgp_category(category: Optional[str] = None,
     db.commit()
     return {"updated": len(rows), "category": category, "activity_ids": ids,
             "ghgp_category": ghgp_category, "declared_by": who[0],
-            "note": "Recompute the run to apply."}
+            "note": f"To apply it, {_RUN_AGAIN}."}
 
 
 @app.get("/reports/scope3_inventory")

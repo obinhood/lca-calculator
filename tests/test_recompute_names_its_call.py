@@ -19,8 +19,8 @@ from tests import recompute_reports_cases_util as reports
 from tests import recompute_scope2_cases_util as scope2
 from tests.recompute_cases_util import (COPIED, GRID, INTEGRITY, REMOVALS, figure,
                                          names_every_computation, open_again, said)
-from tests.refusal_cases_util import POWER, calls, compute, names_only_routes, org
-from tests.report_gates_util import seeded  # noqa: F401
+from tests.refusal_cases_util import FACTS, POWER, WASTE, calls, compute, names_only_routes, org
+from tests.report_gates_util import EQUITY, METHOD, seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
 CASES = {**INTEGRITY, **REMOVALS, **scope2.SCOPE_2, **scope2.SCOPES, **reports.ENERGY,
@@ -141,3 +141,47 @@ def test_a_disclosure_of_a_period_says_how_a_run_of_one_is_computed(live, gwp_se
     again = compute(o, texts["secr"], reporting_period_id=o.p)
     assert [r for r in texts if said(o, again, r, words)] == []
     assert figure(o, again, "total_co2e") == pytest.approx(10000 * GRID[gwp_set])
+
+
+# --- a write a run reads says how one is computed again ------------------------------------
+
+def test_a_write_a_run_reads_says_how_one_is_computed_again(live):  # noqa: F811
+    """Eight writes ended with "Recompute the run", and one with "then recompute". A route
+    knows no run, so what it names is the call and what the call is to say.
+
+    1,000 kg of waste at 0.480 kg/kg is 480 kg, 40 % of it the organisation's: 192 kg in Cat 5
+    of the run computed as the screen's own note says to, once all of them are written."""
+    o = org(live, POWER, WASTE)
+    run = o.run(o.p)
+    waste = next(a["id"] for a in o.ok(o.get("/activities"))["items"] if a["category"] == "waste")
+    site = o.ok(o.post("/entities", name="Site", accounting_category="subsidiary", **FACTS))
+    notes = {
+        "removals": o.ok(o.post("/removals", removal_category="technological", method="dac",
+                                scope="1", quantity_tco2e=5, quantification_method="metered",
+                                reporting_period_id=o.p, as_of_date="2025-06-01")),
+        "consolidation": o.consolidate("equity_share", EQUITY),
+        "entity": site,
+        "of an entity": o.ok(o.post("/activities/entity", entity_id=site["id"],
+                                    activity_ids=str(waste))),
+        "days": o.ok(o.post("/activities/coverage_window", coverage_start="2025-03-01",
+                            coverage_end="2025-03-31", activity_ids=str(waste))),
+        "scope": o.ok(o.post("/activities/scope", scope=3, activity_ids=str(waste))),
+        "category": o.ok(o.post("/activities/ghgp-categories", ghgp_category=5,
+                                activity_ids=str(waste))),
+        "profile": o.ok(o.post("/organisations/profile", employees=5)),
+    }
+    for what, made in notes.items():
+        names_every_computation(made["note"])
+        assert "compute the run again (POST /calculate/run with its reporting_period_id and " \
+               "gwp_set)" in made["note"], (what, made["note"])
+        assert not re.search(r"=\d", made["note"]), what         # no value it cannot know
+
+    screen = o.ok(o.post("/scope3/declarations", {"method_description": METHOD}, category=5,
+                         reporting_period_id=o.p, status="included"))["note"]
+    names_only_routes(screen)
+    assert f"POST /calculate/run with reporting_period_id={o.p} and the run's gwp_set" in screen
+    five = "scope3_ghgp.categories.5."
+    assert figure(o, run, five + "declared_status") == "not_applicable"
+    again = o.run(o.p)
+    assert figure(o, again, five + "declared_status") == "included"
+    assert figure(o, again, five + "tco2e") == pytest.approx(0.192)
