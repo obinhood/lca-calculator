@@ -312,6 +312,24 @@ def test_a_list_of_entities_not_read_yet_says_so_and_one_that_failed_is_asked_fo
     assert "Your entities" not in out["quiet"], out
 
 
+def test_blanks_alone_are_no_filter():
+    """They are not sent, and the list of every row was headed "Matching rows"."""
+    out = drive(ACTIVITIES + """
+      await type("Category", "  "); await press("Show these rows");
+      const query = sent.at(-1).query;
+      await read("/activities", list([row(1)])); const all = text();
+      await type("Category", " gas "); await press("Show these rows"); const gas = sent.at(-1).query;
+      await read("/activities", list([row(1)])); const some = text(), every = offered("Show every row");
+      await type("Category", " "); await press("Show these rows"); await read("/activities", list([]));
+      return { query, all, gas, some, every, none: text() };""")
+    assert out["query"] == {"limit": "100", "offset": "0"}, out
+    assert "Matching rows" not in out["all"] and "Show every row" not in out["all"], out
+    # And with none listed there is none, not none that matches.
+    assert "No activities yet." in out["none"] and "No row matches" not in out["none"], out
+    assert out["gas"]["category"] == " gas " and out["every"] is True, out
+    assert "Matching rows" in out["some"], out
+
+
 def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():
     page = flat(source("components/Activities.tsx"))
     chain = re.search(r"\) : view === null \? \(.*?Loading….*?\) : view\.total_matched === 0 && "

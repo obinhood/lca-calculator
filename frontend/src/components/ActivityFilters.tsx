@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FilterForm, MATCHES } from "../activityFilter";
+import { FilterForm, MATCHES, narrows } from "../activityFilter";
 import { EntitiesNote, Entities, NotListed } from "./TargetSelect";
 
 // Which rows the Activities page shows. Nothing is asked for until "Show these rows", so a
@@ -12,7 +12,6 @@ export default function ActivityFilters({ entities, shown, busy, onShow, onEvery
   useEffect(() => setForm(shown), [shown]);
   const set = (k: keyof FilterForm) => (e: { target: { value: string } }) =>
     setForm({ ...form, [k]: e.target.value });
-  const filtered = Object.values(shown).some((v) => v !== "");
   return (
     <form className="activity-filters" aria-label="Which rows to show"
           onSubmit={(e) => { e.preventDefault(); onShow(form); }}>
@@ -54,7 +53,7 @@ export default function ActivityFilters({ entities, shown, busy, onShow, onEvery
       </p>
       <div className="row">
         <button className="primary" type="submit" disabled={busy}>Show these rows</button>
-        {filtered && (
+        {narrows(shown) && (
           <button type="button" disabled={busy} onClick={onEvery}>Show every row</button>
         )}
       </div>

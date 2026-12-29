@@ -29,3 +29,6 @@ export function filterOf({ whose, ...rest }: FilterForm): ActivityFilter {
   return { ...(whose === "" ? {} : whose === "org" ? { to_organisation: true }
     : { entity_id: Number(whose) }), ...said };
 }
+
+/** Whether it narrows the list at all: by what is sent, for blanks alone are no filter. */
+export const narrows = (f: FilterForm) => Object.keys(filterOf(f)).length > 0;

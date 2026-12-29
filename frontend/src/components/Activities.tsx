@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Access, Activity, api, ItemsPage, Settings, VoidActivityResult } from "../api";
 import type { Page } from "../App";
-import { FilterForm, filterOf, matchText, NO_FILTER } from "../activityFilter";
+import { FilterForm, filterOf, matchText, narrows, NO_FILTER } from "../activityFilter";
 import { amount } from "../activityText";
 import ActivityFilters from "./ActivityFilters";
 import ActivityMove from "./ActivityMove";
@@ -104,7 +104,7 @@ export default function Activities({ settings, version, access, meError, onReche
     setTicked((ids) => ids.filter((id) => !gone.includes(id)));
   });
 
-  const filtered = Object.values(filter).some((v) => v !== "");
+  const filtered = narrows(filter);
 
   return (
     <>
