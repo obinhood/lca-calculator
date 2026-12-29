@@ -26,7 +26,7 @@ from app.models import ActivityRecord, EmissionFactor, FactorGasMass, Organisati
 from app.ef_catalog.sources import SOURCES
 from app.ef_catalog.loaders.base import FactorRow, load_factors
 from app.ef_catalog.loaders.defra import (DEFRA_GWP_SET, parse_defra_flat_csv,
-                                          _refrigerant_gas, _rounding_tolerance)
+                                          _decimals, _refrigerant_gas, _rounding_tolerance)
 from app.ef_catalog.loaders.generic import parse_generic_csv
 from app.services.calc import compute_co2e, factor_gases
 from app.services.gwp import (COLUMN_BACKED_GASES, F_GAS_FAMILIES, GAS_BLENDS, GWP_100,
@@ -175,6 +175,55 @@ def test_incomplete_per_gas_lines_fall_back_to_aggregate_rather_than_understate(
     assert (row.kg_co2, row.kg_ch4, row.kg_n2o) == (None, None, None)
     assert row.value == pytest.approx(0.18293)   # the published total is kept intact
     assert row.gwp_set == "AR5"
+
+
+def _published(total, *lines, level=("Gaseous fuels", "Natural gas", "kWh")):
+    """One published row: its total, then the (gas, figure) lines beside it."""
+    at = f"Scope 1,Fuels,{level[0]},{level[1]},,,{level[2]},kg CO2e"
+    [row] = parse_defra_flat_csv("\n".join(
+        ["Scope,Level 1,Level 2,Level 3,Level 4,Column Text,UOM,GHG/Unit,"
+         "GHG Conversion Factor 2024", f"{at},{total}"]
+        + [f"{at} of {gas} per unit,{figure}" for gas, figure in lines]).encode())
+    return row
+
+
+def test_a_missing_gas_is_caught_in_scientific_notation_too():
+    """The natural-gas row with its CH4 line (3E-04) dropped. "7E-05" has no point, so it
+    counted as a whole number and the bound became half a kilogram a figure, 0.5 x 3 = 1.5:
+    the split was stored without its methane, 0.18263 for a published 0.18293. To five places
+    the bound is 0.5e-5 x 3 = 1.5e-5 and the residual is 3e-4."""
+    row = _published("1.8293E-01", ("CO2", "1.8256E-01"), ("N2O", "7E-05"))
+    assert row.gas_masses == {} and row.kg_co2 is None, (row.kg_co2, row.kg_n2o)
+    assert row.value == pytest.approx(0.18293)
+
+
+def test_a_complete_split_in_scientific_notation_is_kept():
+    """The other direction: the exponent's own characters counted as places, "1.8293E-01" as
+    eight, so the bound was 0.5e-6 x 4 = 2e-6 and a complete split whose rounding is 4.4e-6
+    (0.18256 + 0.000304 + 0.0000704 = 0.1829344) was refused, and its row left out of every
+    AR6 run. The total has five places: 0.5e-5 x 4 = 2e-5."""
+    row = _published("1.8293E-01", ("CO2", "1.8256E-01"), ("CH4", "3.04E-04"),
+                     ("N2O", "7.04E-05"))
+    assert row.kg_co2 == pytest.approx(0.18256)
+    assert row.kg_ch4 == pytest.approx(0.000304 / gwp("CH4", DEFRA_GWP_SET))
+
+
+@pytest.mark.parametrize("figure,kept", [("1924", True), ("1.924E+03", True), ("1,924", True),
+                                         ("1.9E+03", False), ("2E+03", False)])
+def test_a_figure_rounded_above_its_units_is_held_to_whole_units(figure, kept):
+    """R-410A is 1923.5 under AR5. Rounded to hundreds, "1.9E+03" would allow a bound of
+    50 x 2 = 100, which no longer tells one refrigerant from another, so it is held to the
+    bound of a whole number (0.5 x 2 = 1) and its row stays aggregate."""
+    row = _published(f'"{figure}"', level=("Refrigerants", "R410A", "kg"))
+    assert (row.gas_masses == {"R-410A": 1.0}) == kept, (row.gas_masses, row.value)
+
+
+@pytest.mark.parametrize("raw,places", [
+    ("0.18293", 5), ("1924", 0), ("1.2E-05", 6), ("1E-05", 5), ("1.8293e-01", 5),
+    ("1,234.50", 2), ("1,234.5E+00", 1), ("1,234.", 0), ("-0.5", 1), ("1.924E+03", 0),
+    ("1.9E+03", 0), ("1E+10", 0), ("nan", 0)])
+def test_the_places_of_a_figure_are_those_of_its_own_notation(raw, places):
+    assert _decimals(raw) == places
 
 
 def test_rounding_tolerance_separates_rounding_from_a_missing_gas():

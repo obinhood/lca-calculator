@@ -8,7 +8,7 @@ import pytest
 
 from app.models import (
     Organisation, ActivityRecord, EmissionFactor, MarketInstrument,
-    ResidualMixRate, RunResidualMixStatement, CalculationRun,
+    ReportingPeriod, ResidualMixRate, RunResidualMixStatement, CalculationRun,
 )
 from app.services.calc import compute_co2e
 from app.services.residual_mix import (
@@ -256,10 +256,20 @@ def test_reductions_across_a_residual_mix_policy_change_are_refused(db):
     based total alone, so the market-based 305-5 reduction is withheld with the reason
     and the location-based one, which no residual mix moves, is still stated."""
     org = _org(db)
-    _elec(db, org.id)
-    base = compute_co2e(db, org.id)                  # no rate on file -> nothing repriced
+    factor, periods = _elec(db, org.id, date="2024-06-01").factor_id, []
+    db.add(ActivityRecord(organisation_id=org.id, date="2025-06-01", category="electricity",
+                          subcategory="", description="", quantity=1000.0, unit="kWh",
+                          geo="DE", factor_id=factor))
+    for y in (2024, 2025):
+        periods.append(ReportingPeriod(organisation_id=org.id, label=f"FY{y}",
+                                       start_date=f"{y}-01-01", end_date=f"{y}-12-31"))
+    db.add_all(periods); db.commit()
+    first, second = (p.id for p in periods)
+    # no rate on file -> nothing repriced
+    base = compute_co2e(db, org.id, reporting_period_id=first)
     _rate(db, "DE", 2025, 0.55)                      # the table gains a rate...
-    run = compute_co2e(db, org.id)                   # ...so THIS run prices at residual
+    # ...so THIS run prices at residual
+    run = compute_co2e(db, org.id, reporting_period_id=second)
     assert run.total_co2e_market != base.total_co2e_market
     assert run.total_co2e == base.total_co2e
     assert residual_mix_comparable(db, base, run) is not None

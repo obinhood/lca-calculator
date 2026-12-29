@@ -465,16 +465,16 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         "derivations": D.summarise(derivations),
         "disclosure_ready": not blockers,
         "blockers": blockers,
+        "warnings": _comp["warnings"],
         # SECR's mandatory headline is Scope 1 + 2; Scope 3 is voluntary. An activity
         # ASSUMED into Scope 3 is therefore assumed OUT of the mandatory figure, which is
         # exactly the caveat a reader needs beside it. None when nothing was assumed.
         "scope_assumptions": s.get("scope_assumptions"),
         "run": run_info,
         "reporting_period_id": run.reporting_period_id,
-        # SECR requires the previous year's figures beside the current ones. ALWAYS
-        # present: `status` is "computed" or "cannot_determine", and in the latter case
-        # `reason_code` distinguishes a legitimate first-year filing from a prior period
-        # that is on file but was not compared, from a pair the gates refused.
+        # SECR requires the previous year's figures beside the current ones. ALWAYS present:
+        # where `status` is "cannot_determine", `reason_code` tells apart a first-year filing,
+        # a prior period on file that was not compared, and a pair the gates refused.
         "prior_year_comparative": comparative,
         "emissions_tco2e": {
             "scope1": round(scope1_kg / 1000.0, 6),

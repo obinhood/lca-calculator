@@ -209,9 +209,9 @@ REMOVAL = dict(removal_category="technological", method="DAC", scope="1",
                expected_durability_years=1000)
 
 
-def remove(o, tonnes=5, day="2025-06-30", period=None):
+def remove(o, tonnes=5, day="2025-06-30", period=None, **stated):
     return o.ok(o.post("/removals", quantity_tco2e=tonnes, as_of_date=day,
-                       reporting_period_id=period or o.p, **REMOVAL))["id"]
+                       reporting_period_id=period or o.p, **REMOVAL, **stated))["id"]
 
 
 def removing(*days):
@@ -237,23 +237,31 @@ def copied(api):
     return o
 
 
-def record_again(o, text, day="2025-06-30"):
-    """What the text says to record in the period opened in place of the frozen one."""
-    if "again in the new period" not in text:
-        return
-    live = {r["id"]: r for r in o.ok(o.get("/removals"))["items"]}
-    assert "POST /removals with reporting_period_id=" in text
-    for rid in numbered(text, "its removals"):
-        remove(o, live[rid]["quantity_tco2e"], day, o.fresh)
+def carry_over(o, text):
+    """What the text says to carry into the period opened in place of the frozen one."""
+    if "removals of period" in text:
+        source, to = re.search(r"POST /removals/carry\?from_reporting_period_id=(\d+)&"
+                               r"reporting_period_id=( the new period's id|\d+)\)", text).groups()
+        assert to in (" the new period's id", str(o.fresh))
+        o.ok(o.post("/removals/carry", from_reporting_period_id=int(source),
+                    reporting_period_id=o.fresh))
 
 
-def on_a_day_in_the_period(o, text):
+def on_a_day_in_the_period(o, text, day="2025-06-30"):
     assert re.search(r"as_of_date up to ([\d-]+)", text)[1] == "2025-12-31"
-    record_again(o, text)
     if "record each again" in text:
         for rid in numbered(text, "oid removals"):
             o.ok(o.post(f"/removals/{rid}/void", {"reason": WHY}))
             remove(o)
+        return
+    # Of a filed year nothing is voided: each is entered in the new one, as what stands for it.
+    assert "carry" not in text, text
+    filed, theirs = re.search(r"nter record (\d+) of period \d+ there again, with the day it was "
+                              r"made \(POST /removals with reporting_period_id=.*?, "
+                              r"stands_for_record_id=(\d+) and", text).groups()
+    assert filed == theirs
+    tonnes = {r["id"]: r for r in o.ok(o.get("/removals"))["items"]}[int(filed)]["quantity_tco2e"]
+    remove(o, tonnes, day, o.fresh, stands_for_record_id=filed)
 
 
 def void_the_copy(o, text):
@@ -263,14 +271,14 @@ def void_the_copy(o, text):
 
 REMOVALS = {
     "older than the removals": Case(
-        removing("2025-06-30"), "removals", "predates the GHGP Land Sector", record_again,
+        removing("2025-06-30"), "removals", "predates the GHGP Land Sector", carry_over,
         {"removals_co2e_separate": lambda g: 5000}, before("removals_lsrg_version")),
     "every removal after the period": Case(
         removing("2026-02-28"), "removals", "excluded every removal record",
         on_a_day_in_the_period, {"removals_co2e_separate": lambda g: 5000}),
     # 5 t when it was computed, 3 t recorded since.
     "a removal recorded since": Case(
-        removing("2025-06-30"), "removals", "removals ledger changed", record_again,
+        removing("2025-06-30"), "removals", "removals ledger changed", carry_over,
         {"removals_co2e_separate": lambda g: 8000}, lambda api, o, run: remove(o, 3, "2025-07-31")),
 }
 COPIED = Case(copied, "removals", "repeat one submission", void_the_copy,

@@ -77,6 +77,7 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
     g = {**remedies.served(g), "warnings": sorted(set(g["warnings"].served()))}
     if not statement:
         return g
+    from .restated_removals import not_carried_warning
     from .run_integrity import boundary_gate, run_integrity_gate, zero_quantity_gate
     integrity = run_integrity_gate(db, run, label="reporting",
                                    quantity="the removals statement", select="run_id")
@@ -87,13 +88,14 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
                               quantity="the removals statement")
     return {**g, "blockers": integrity + ([zero] if zero else [])
             + list(g.get("blockers", [])),
+            "warnings": g["warnings"] + list(filter(None, [not_carried_warning(db, run)])),
             "run_integrity_blockers": integrity}
 
 
 def _removal_gates(db: Session, run) -> dict:
     from ..models import RemovalRecord, RunRemovalLine, CarbonCredit
     from ..services.calc import _removals_fingerprint
-    from .remedy_steps import removals_again, removals_in_reach
+    from .remedy_steps import removals_in_reach
     from .credit_identity import held_credit, recorded_as_sold, removal_hash_of
 
     # Scope to the run's period EXACTLY as compute_co2e's auto-detect does (calc.py),
@@ -121,7 +123,7 @@ def _removal_gates(db: Session, run) -> dict:
             blockers.refuse(
                 "legacy", "run predates the GHGP Land Sector & Removals dimension, so it has no "
                           "removals statement",
-                lambda: recompute("legacy", removals_again(db, run)))
+                lambda: recompute("legacy"))
             return {"assessable": False, "blockers": blockers, "warnings": warnings}
         return {"assessable": True, "blockers": blockers, "warnings": warnings,
                 "has_removals": False}
@@ -191,7 +193,7 @@ def _removal_gates(db: Session, run) -> dict:
             blockers.refuse(
                 "ledger", "the removals ledger changed since this run froze it — the run's "
                           "removals figure no longer matches",
-                lambda: recompute("ledger", removals_again(db, run)))
+                lambda: recompute("ledger"))
 
     # R6 — flux is period-bound.
     if run.reporting_period_id is None:

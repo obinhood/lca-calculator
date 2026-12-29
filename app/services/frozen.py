@@ -22,18 +22,21 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 
+def _parsed(raw):
+    """What the JSON text `raw` holds, or None where it is not JSON."""
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+
+
 def parse_detail(raw) -> dict:
     """A frozen detail blob as a dict; anything unusable becomes {}.
 
     Also coerces non-object JSON: `[]` and `null` are valid JSON but not a detail
     record, and returning them hands a list to callers doing `.get()`.
     """
-    if not raw:
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
+    parsed = _parsed(raw)
     return parsed if isinstance(parsed, dict) else {}
 
 
@@ -46,13 +49,24 @@ def part(detail: dict, key: str) -> dict:
 
 def parse_list(raw) -> list:
     """A frozen list blob (``run.notes``) as a list; anything unusable becomes []."""
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return []
+    parsed = _parsed(raw)
     return parsed if isinstance(parsed, list) else []
+
+
+# Beside the list wherever it is served, and in the coverage warning every report prints.
+EXCLUSIONS_UNREADABLE = (
+    "This run's record of the activities it left out, if any, cannot be read: which they are "
+    "and why is not shown. How many there are is counted apart and is unaffected.")
+
+
+def run_exclusions(raw) -> dict:
+    """The `exclusions` key of a run, from `run.notes`: the activities it left out, or null
+    with `exclusions_note` beside it where something is stored that is no such list. Read as
+    [], that said "none" beside a run's own count of what it left out. Nothing stored is a
+    run not computed yet, which has none: every computation writes the list, if empty."""
+    if raw and not isinstance(_parsed(raw), list):
+        return {"exclusions": None, "exclusions_note": EXCLUSIONS_UNREADABLE}
+    return {"exclusions": parse_list(raw)}
 
 
 def parse_optional(raw) -> Optional[dict]:
@@ -61,13 +75,26 @@ def parse_optional(raw) -> Optional[dict]:
     None means "not present"; {} would mean "present and empty", and the two carry
     different meanings to every caller that tests them.
     """
-    if raw is None or raw == "":
-        return None
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
+    parsed = _parsed(raw)
     return parsed if isinstance(parsed, dict) else None
+
+
+def _unreadable(raw) -> bool:
+    """Something is stored, and `parse_detail` can use none of it."""
+    return bool(raw) and not parse_detail(raw)
+
+
+def line_detail(raw) -> dict:
+    """The `detail` key of a line in a run's lineage, and `detail_note` beside it when the
+    details stored for the line cannot be read. Both lineage routes parsed them bare, and one
+    such line answered 500 for the whole run, to the assuror too."""
+    out = {"detail": parse_detail(raw)}
+    if _unreadable(raw):
+        out["detail_note"] = (
+            "no calculation detail can be read from what is stored for this line, so its "
+            "factor, unit conversion and allocations are not shown. Its co2e is stored apart "
+            "from them and is unaffected")
+    return out
 
 
 def corrupt_details(db: Session, run_id: int) -> dict:
@@ -80,7 +107,7 @@ def corrupt_details(db: Session, run_id: int) -> dict:
     from ..models import EmissionLineItem
     rows = db.query(EmissionLineItem.id, EmissionLineItem.details).filter(
         EmissionLineItem.run_id == run_id).all()
-    bad = [lid for lid, raw in rows if raw and not parse_detail(raw)]
+    bad = [lid for lid, raw in rows if _unreadable(raw)]
     return {
         "lines_total": len(rows),
         "lines_unreadable": len(bad),

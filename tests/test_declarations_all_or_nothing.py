@@ -19,9 +19,13 @@ Bulk selection by category and source_file is unchanged, and a declaration that 
 still records its decider (#129). Those positive controls pass on the code before this
 change too, and read only what that code wrote.
 """
+from types import SimpleNamespace
+
 import pytest
+from sqlalchemy import event
 
 from app.models import ActivityRecord
+from tests.resolver_util import live, live_both, migrated  # noqa: F401  (fixtures)
 from tests.test_judgement_attribution import (  # noqa: F401  (client, env, other: fixtures)
     PERSON, _own, client, env, other,
 )
@@ -234,3 +238,31 @@ def test_bulk_selection_is_unchanged(endpoint, selector, env, other):
         assert _declared(endpoint, st), (aid, st)
     assert set(_state(env, rest, endpoint).values()) == {UNTOUCHED}
     assert _state(other, [theirs], endpoint) == {theirs: UNTOUCHED}
+
+
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+def test_the_queries_of_a_bulk_declaration_do_not_grow_with_its_lines(endpoint, live_both):  # noqa: F811
+    """5 lines and 60. Listing `activity_ids` after the commit read every line back, one
+    query a line, to learn ids the route already had: 55 queries more for the 60."""
+    hdr, _ = live_both.org("Bulk")
+    engine, seen, sent = live_both.Session.kw["bind"], [], {}
+
+    def count(conn, cursor, statement, params, context, executemany):
+        seen.append(statement)
+    for category, n in (("few", 5), ("many", 60)):
+        live_both.upload(hdr, *[f"2025-03-01,{category},row {i},10,kWh,GB" for i in range(n)],
+                         header="date,category,description,quantity,unit,geo")
+        seen.clear()
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            r = _declare(endpoint, SimpleNamespace(c=live_both.client), who=hdr, category=category)
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+        assert r.status_code == 200, r.text
+        with live_both.Session() as s:
+            rows = s.query(ActivityRecord).filter(ActivityRecord.category == category).all()
+            col = VALUE_COL.get(ENDPOINTS[endpoint][1], ENDPOINTS[endpoint][1])
+            assert len(rows) == n and all(getattr(a, col) for a in rows)
+            assert sorted(r.json()["activity_ids"]) == sorted(a.id for a in rows)
+        sent[n] = len(seen)
+    assert sent[60] == sent[5], sent

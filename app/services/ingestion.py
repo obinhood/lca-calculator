@@ -3,6 +3,7 @@ from typing import Tuple
 import pandas as pd
 
 from .csv_identifiers import cut_text, read_upload_csv
+from .number_text import is_boolean
 
 CANON_COLUMNS = [
     "date","category","subcategory","description","quantity","unit","geo","source_file"
@@ -70,7 +71,10 @@ def parse_csv(file_bytes: bytes, filename: str) -> pd.DataFrame:
         df.loc[df[col].str.lower() == "nan", col] = ""
 
     # Ensure types
-    df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce")
+    # A column of nothing but True, False and blanks is read as booleans, and True was
+    # stored as a quantity of 1.0 (number_text): no amount was given.
+    booleans = df["quantity"].map(is_boolean).astype(bool)
+    df["quantity"] = pd.to_numeric(df["quantity"].mask(booleans), errors="coerce")
     # Normalise dates to zero-padded ISO (YYYY-MM-DD) with a FIXED per-row policy:
     # ISO formats first, then day-first (DD/MM/YYYY, documented UK/EU convention).
     # Never column-wide inference (pd.to_datetime on the whole column can parse the

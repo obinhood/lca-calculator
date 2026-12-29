@@ -68,5 +68,8 @@ def test_every_mapping_pass_is_the_one_pass():
                       "app/services/demo_seed.py::_load"}, passes
     proposers = set(_callers("proposed_state"))
     assert proposers == {"app/services/mapping_pass.py::map_pending",
-                         "app/services/resolver.py::auto_map_activity"}, proposers
+                         "app/services/resolver.py::auto_map_activity",
+                         # these two ask, to warn of a line, and write nothing
+                         "app/services/mapping_decision.py::_not_bound_now",
+                         "app/services/mapping_decision.py::_review_warning"}, proposers
     assert set(_callers("auto_map_activity")) == set(), _callers("auto_map_activity")

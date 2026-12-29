@@ -104,11 +104,18 @@ def test_gri_golden_values(db, seeded):
 
 def test_gri_305_5_reductions_between_immutable_runs(db, seeded):
     org, base_run = seeded
-    # Retire the waste activity's emissions by remapping to a lower factor.
+    # The next year is the same but for its waste, treated at a lower factor. (The base
+    # year's own row re-mapped would leave its run stale, and no reduction to state.)
+    from app.models import ReportingPeriod
     lower = _factor(db, "waste", "kg", 0.100)
-    a = db.query(ActivityRecord).filter(ActivityRecord.category == "waste").first()
-    a.factor_id = lower.id; db.commit()
-    new_run = compute_co2e(db, org.id)
+    for a in db.query(ActivityRecord).filter_by(organisation_id=org.id).all():
+        n = _activity(db, org.id, lower.id if a.category == "waste" else a.factor_id,
+                      a.category, a.quantity, a.unit)
+        n.date, n.ghgp_category = "2026-01-01", a.ghgp_category
+    p = ReportingPeriod(organisation_id=org.id, label="FY26", start_date="2026-01-01",
+                        end_date="2026-12-31")
+    db.add(p); db.commit()
+    new_run = compute_co2e(db, org.id, reporting_period_id=p.id)
     r = gri_report(db, org.id, run_id=new_run.id, base_run_id=base_run.id,
                    intensity_denominator=1.0,
                    intensity_denominator_period_days=365)

@@ -51,6 +51,12 @@ def period_days(period) -> Optional[int]:
     return (b - a).days + 1 if (a and b) else None
 
 
+def comparable_lengths(d_a: int, d_b: int,
+                       tolerance_pct: float = PERIOD_TOLERANCE_PCT) -> bool:
+    """Whether periods of `d_a` and `d_b` days are of comparable length."""
+    return abs(d_a - d_b) <= max(1, round(tolerance_pct * max(d_a, d_b)))
+
+
 def run_period(db: Session, run) -> Optional[ReportingPeriod]:
     """The reporting period a run is scoped to, or None for an unscoped run."""
     if run is None or not getattr(run, "reporting_period_id", None):
@@ -135,7 +141,7 @@ def period_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         return (f"reporting period length cannot be determined for {_bad} — the dates are "
                 f"not ISO (YYYY-MM-DD), so {quantity} cannot be shown to measure "
                 f"{measures} rather than a difference in elapsed time")
-    if abs(d_a - d_b) > max(1, round(tolerance_pct * max(d_a, d_b))):
+    if not comparable_lengths(d_a, d_b, tolerance_pct):
         return (f"{label_a} period is {d_a} days and {label_b} period is {d_b} days — "
                 f"beyond the {tolerance_pct:.0%} tolerance, so {quantity} would report the "
                 f"difference in elapsed time as abatement. Re-scope both runs to "
@@ -232,7 +238,7 @@ def denominator_period_comparable(db: Session, run, denominator_period_days,
                 f"({p.start_date!r}..{p.end_date!r}), so the numerator's span cannot be "
                 f"determined and the denominator's {d_den} days cannot be checked "
                 f"against it")
-    if abs(d_run - d_den) > max(1, round(tolerance_pct * max(d_run, d_den))):
+    if not comparable_lengths(d_run, d_den, tolerance_pct):
         return (f"{ratio_name}: the emissions cover {d_run} days ({p.label}) but the "
                 f"denominator covers {d_den} days — beyond the {tolerance_pct:.0%} "
                 f"tolerance, the ratio is out by a factor of about "

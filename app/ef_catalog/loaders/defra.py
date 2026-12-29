@@ -66,9 +66,11 @@ whose rows carry no biogenic figure leaves a run's pool NOT DETERMINED.
 import csv
 import io
 import re
+from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from ...services.gwp import GAS_BLENDS, GWP_100, gwp, is_known_gas
+from ...services.number_text import AmbiguousFigure, published_float
 from ...services.units import NET_CV_SUFFIX   # units refuses to bridge it to a plain unit
 from .base import FactorRow
 
@@ -83,6 +85,9 @@ DEFRA_GWP_SET = "AR5"
 # `ch4_origin` is deliberately left NULL on DEFRA rows, so CH4 recomposes through
 # the same bare "CH4" key it was recovered with.
 _GAS_LINE_KEYS = {"co2": "CO2", "ch4": "CH4", "n2o": "N2O"}
+
+# The year a header states: four digits with no digit beside them ("2024_v1", "2024/25").
+_YEAR = re.compile(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])")
 
 # "kg CO2e of CH4 per unit" -> ch4
 _PER_GAS_RE = re.compile(r"\bof\s+([a-z0-9]+)\b")
@@ -121,10 +126,14 @@ def _norm_uom(uom: str) -> str:
 
 
 def _decimals(raw: str) -> int:
-    """Decimal places in a published figure, used to size the rounding tolerance."""
-    if "." not in raw:
-        return 0
-    return len(raw.split(".", 1)[1].rstrip())
+    """Decimal places in a published figure, used to size the rounding tolerance: 6 in
+    1.2E-05. Counted as the characters after the point, "1E-05" had none, and a split missing
+    a gas passed within half a kilogram.
+
+    A figure rounded above its units (1.9E+03) is held to 0 places like any whole number: a
+    bound of hundreds would pass anything, and a row refused only stays aggregate."""
+    exponent = Decimal(raw.replace(",", "")).as_tuple().exponent
+    return max(0, -exponent) if isinstance(exponent, int) else 0       # not one for "nan"
 
 
 def _rounding_tolerance(decimals: List[int], n_terms: int) -> float:
@@ -334,8 +343,8 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
     if cf_col is None or ghg_col is None:
         raise ValueError("not a DEFRA flat file: missing 'GHG Conversion Factor' / 'GHG/Unit'")
     if year is None:
-        digits = "".join(ch for ch in cf_col if ch.isdigit())
-        year = int(digits) if digits else 0
+        stated = set(_YEAR.findall(cf_col))
+        year = int(stated.pop()) if len(stated) == 1 else 0      # 0: no year stated, or two
 
     # A factor is identified by its published table position + unit; the total line
     # and its per-gas lines share that identity and differ only in `GHG/Unit`. Keyed
@@ -345,11 +354,13 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
         kind = _classify_ghg_line(r.get(ghg_col))
         if kind is None:
             continue
-        raw = (r.get(cf_col) or "").strip().replace(",", "")
+        raw = (r.get(cf_col) or "").strip()
         if not raw:
             continue
         try:
-            value = float(raw)
+            value = published_float(raw)
+        except AmbiguousFigure as exc:
+            raise ValueError(f"line {reader.line_num}, {cf_col.strip()}: {exc}")
         except ValueError:
             continue
 

@@ -1,7 +1,8 @@
 """ISO 14068-1 carbon-neutrality accounting over the credits register.
 
 Only RETIRED credits count toward neutrality, and only those retired for the claim's
-period: against this run or another run of the same reporting period (`claim_credits`).
+period: against this run, another run of the same reporting period, or a run of a frozen
+period this one restates (`claim_credits`).
 The residual after retirement decides ARITHMETIC neutrality. Whether that arithmetic can
 carry a CLAIM is a separate question, answered in `blockers`, because each of these was
 once answered "yes" by default:
@@ -39,6 +40,7 @@ from sqlalchemy.orm import Session
 from ..models import CarbonCredit, CalculationRun
 from .calc import _parse_iso_date
 from .comparability import period_info, period_scope_gate
+from .restatement import credits_from_restated_periods, restated_periods
 from .run_integrity import boundary_gate, run_integrity_gate, zero_quantity_gate
 
 FRAMEWORK = "ISO 14068-1 carbon neutrality"
@@ -124,8 +126,9 @@ def _vintage_findings(credits, period: Optional[dict]) -> tuple:
 def claim_credits(db: Session, organisation_id: int, run: CalculationRun, *,
                   as_of: Optional[str] = None, unplaced: Optional[list] = None) -> list:
     """The retired credits this run's claim counts: those retired against ANY run of the
-    same organisation and reporting period, or against this run alone if it is unscoped.
-    With `as_of`, only those retired on or before it (a filed disclosure's cutoff).
+    same organisation and reporting period, or of a frozen period over the same dates that
+    this one restates (`restatement.restated_periods`), or against this run alone if it is
+    unscoped. With `as_of`, only those retired on or before it (a filed disclosure's cutoff).
     ESRS E1-7 states the same set, so the two never disagree over one ledger.
 
     The cutoff and each retirement date are compared as UTC instants (services/dates.py),
@@ -137,15 +140,17 @@ def claim_credits(db: Session, organisation_id: int, run: CalculationRun, *,
     footprint as computed at the time. Counted by run id, the credits were stranded the
     moment the run went STALE: the refusal said to recompute, the recomputation counted
     none of them, and a retired credit cannot be retired again (409). A recomputation of
-    the period is the same claim, so its credits follow it.
+    the period is the same claim, so its credits follow it. So is a restatement, which only
+    another period can hold once the period is frozen.
     """
     q = db.query(CarbonCredit).filter(CarbonCredit.organisation_id == organisation_id,
                                       CarbonCredit.retired.is_(True))
     if run.reporting_period_id:
-        same_period = db.query(CalculationRun.id).filter(
+        same_claim = db.query(CalculationRun.id).filter(
             CalculationRun.organisation_id == organisation_id,
-            CalculationRun.reporting_period_id == run.reporting_period_id)
-        q = q.filter(CarbonCredit.applied_to_run_id.in_(same_period))
+            CalculationRun.reporting_period_id.in_(
+                [run.reporting_period_id, *restated_periods(db, run.reporting_period_id)]))
+        q = q.filter(CarbonCredit.applied_to_run_id.in_(same_claim))
     else:
         q = q.filter(CarbonCredit.applied_to_run_id == run.id)
     credits = q.order_by(CarbonCredit.id).all()
@@ -356,13 +361,16 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
             "vcmi_claim": c.vcmi_claim, "retirement_date": c.retirement_date,
             "applied_to_run_id": c.applied_to_run_id,
         } for c in applied],
+        "credits_from_restated_periods": credits_from_restated_periods(db, run, applied),
         "unretired_credits_in_register": n_unretired,
         "claim_warnings": warnings,
         "note": "Only retired credits count, and only those retired for this claim "
                 "period — against this run or another run of the same reporting period "
                 "(each credit's applied_to_run_id says which), so a recomputation of the "
-                "period keeps them. They count against the gross of a complete, current, "
-                "period-scoped run including any financed emissions it evaluated. The "
+                "period keeps them, or against a run of a frozen period over the same dates "
+                "that this one restates (credits_from_restated_periods). They count against "
+                "the gross of a complete, current, period-scoped run including any financed "
+                "emissions it evaluated. The "
                 "reduction hierarchy (reduce first, offset the residual) is NOT evaluated "
                 "here, so iso14068_conformant_claim is never true: false when a criterion "
                 "this assessment tests fails, null (not determined) otherwise.",

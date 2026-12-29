@@ -17,6 +17,8 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from .finite import apart
+
 COVERAGE_NOT_MEASURED = (
     "the run holds no activity records (0 of 0), so activity-data coverage cannot be "
     "measured")
@@ -27,10 +29,18 @@ NO_ACTIVITY_RECORDS = (
 
 def coverage_share(calculated: int, total: int) -> dict:
     """`coverage_pct` as it is published. The reason is a key of a null share only, so the
-    payload of every run that holds an activity record is what it always was."""
+    payload of every run that holds an activity record is what it always was.
+
+    To two decimals, or to as many as it takes to be less than 100: a run that left out one
+    row of 20,000 was published, and judged, as covering 100.0% of them."""
     if not total:
         return {"coverage_pct": None, "coverage_pct_reason": COVERAGE_NOT_MEASURED}
-    return {"coverage_pct": round(100.0 * calculated / total, 2)}
+    return {"coverage_pct": float(apart(100.0 * calculated / total, 100.0, 2)[0])}
+
+
+def was_rounded_up(pct: Optional[float]) -> bool:
+    """Whether a share short of 100% was published as 100.0 before (evidence_pack's evp-v19)."""
+    return pct is not None and pct < 100.0 == round(pct, 2)
 
 
 def coverage_remedy(db: Session, run, memo: Optional[dict] = None) -> dict:

@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from ..models import ResidualMixRate, RunResidualMixStatement, CalculationRun
 from . import remedies, remedy_steps
 from .crosswalk_chain import MAX_INDEXED_CHARS
+from .finite import said_apart
 
 RESIDUAL_MIX_VERSION = "s2rm-v1"
 
@@ -228,24 +229,28 @@ def _residual_gate(db: Session, run) -> dict:
                 < r.grid_rate_avg_kg_per_kwh * (1 - RESIDUAL_INVERSION_TOLERANCE)):
             # RM-B3 — arithmetically impossible for a correct residual mix. The rate is
             # still applied AS GIVEN; max()-ing it up to the grid rate would invent a number.
-            blockers.append(
+            blockers.refuse("below_grid", **said_apart(
+                lambda rate, grid:
                 f"Scope 2 ({where}): the applied residual mix "
-                f"{r.rate_kg_co2e_per_kwh:.5f} is BELOW the grid average "
-                f"{r.grid_rate_avg_kg_per_kwh:.5f} kgCO2e/kWh — impossible for a residual "
+                f"{rate} is BELOW the grid average "
+                f"{grid} kgCO2e/kWh — impossible for a residual "
                 f"mix, which has other purchasers' clean attributes removed. Check the "
                 f"market key, year, unit and source "
-                f"({'org instrument' if r.status == 'org_instrument' else 'reference table'})")
+                f"({'org instrument' if r.status == 'org_instrument' else 'reference table'})",
+                r.rate_kg_co2e_per_kwh, r.grid_rate_avg_kg_per_kwh, 5))
         _org_rate = r.org_rate_kg_co2e_per_kwh
         if (r.instrument_id is not None and r.reference_rate_kg_co2e_per_kwh is not None
                 and _org_rate is not None
                 and _org_rate
                 < r.reference_rate_kg_co2e_per_kwh * (1 - RESIDUAL_INVERSION_TOLERANCE)):
             # RM-B4 — frozen-vs-frozen: an org rate that undercuts the published one.
-            blockers.append(
-                f"Scope 2 ({where}): your own residual rate {_org_rate:.5f} is "
+            blockers.refuse("below_published", **said_apart(
+                lambda own, published:
+                f"Scope 2 ({where}): your own residual rate {own} is "
                 f"BELOW the published residual mix "
-                f"{r.reference_rate_kg_co2e_per_kwh:.5f} kgCO2e/kWh — substantiate the "
-                f"lower rate or price at the published mix")
+                f"{published} kgCO2e/kWh — substantiate the "
+                f"lower rate or price at the published mix",
+                _org_rate, r.reference_rate_kg_co2e_per_kwh, 5))
         # Scoped to buckets whose UNCOVERED load actually depended on this row — either
         # priced against it, or relying on its attested absence. A fully-contractual
         # bucket had no uncovered load at all, so an edit to a row it never consulted must

@@ -45,6 +45,8 @@ Demanding a reason for every excluded category inverts the rule.
 import math
 from typing import Optional
 
+from .finite import percent
+
 SBTI_V2_VERSION = "cnzs-v2.0"
 SBTI_V2_APPROVED = "2026-06-11"
 SBTI_V2_EFFECTIVE = "2027-02-01"
@@ -632,7 +634,8 @@ def scope2_target_conformance(target_types: list, *,
     if forced and not absolute:
         problems.append(
             f"C12.4 — Category A with projected average annual electricity growth "
-            f"of {growth:.0%} (above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
+            f"of {percent(100 * growth, 0, beside=100 * SCOPE2_HIGH_GROWTH_THRESHOLD)} "
+            f"(above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
             f"ABSOLUTE_EMISSIONS_REDUCTION; an LCE alignment target may only be "
             f"additional")
     elif forced is None and not absolute:

@@ -7,8 +7,12 @@ two disagreed on the commonest billing patterns: a bill dated after the period i
 covers. Driven through the real routes over the real migration (tests/screening_env.py),
 with electricity at 0.2 and gas at 0.18 kg/kWh so the run totals are arithmetic.
 """
+import re
+
 import pytest
 
+from app.models import ActivityRecord
+from tests.report_gates_util import api, seeded  # noqa: F401  (fixtures)
 from tests.screening_env import (  # noqa: F401  (fixtures)
     ELEC, GAS, client, migrated, org, run, upload,
 )
@@ -135,3 +139,82 @@ def test_a_row_whose_date_cannot_be_read_counts_where_the_run_counts_it(client, 
         pytest.approx(4000 * ELEC)
     body = _screen(client, hdr, cy25, cy24)
     assert _found(body) == [("meter", 4000.0, 47000.0, 11.75, "backstop")]
+
+
+# --- a baseline is the earlier of the two ----------------------------------------------------
+
+@pytest.fixture
+def growing(api):  # noqa: F811
+    """Six meters over four years: five hold at 1,000 kWh, and one goes 1,000, 4,000, 16,000,
+    64,000. The organisation, and its periods, oldest first."""
+    org = api.org("Growing")
+    ids = [org.period(f"FY{y}", f"20{y}-01-01", f"20{y}-12-31") for y in (22, 23, 24, 25)]
+    with api.Session() as db:
+        for n, year in enumerate((2022, 2023, 2024, 2025)):
+            for meter in range(6):
+                db.add(ActivityRecord(
+                    organisation_id=org.id, date=f"{year}-06-15", category="electricity",
+                    quantity=1000.0 * (4 ** n if meter == 5 else 1), unit="kWh", geo="GB",
+                    series_key=f"m{meter}", mapping_basis="exact", mapping_status="approved"))
+        db.commit()
+    return org, ids
+
+
+def _history(org, ids):
+    return org.get("/reports/series_screen_history", period_ids=",".join(map(str, ids)))
+
+
+def test_years_named_newest_first_are_not_a_fall(growing):
+    """Growth of four times a year, sent newest first, was a level shift of "decrease", to be
+    routed to the recalculation of the base year."""
+    org, ids = growing
+    [shift] = org.ok(_history(org, ids))["level_shifts"]
+    assert (shift["series_key"], shift["direction"], shift["consecutive_periods"]) == (
+        "m5", "increase", 3)
+    r = _history(org, ids[::-1])
+    assert r.status_code == 400, r.text
+    # The call it names, sent as it is written.
+    named = re.search(r"Send period_ids=([\d,]+)$", r.json()["detail"])[1]
+    assert named == ",".join(map(str, ids))
+    assert org.ok(_history(org, named.split(",")))["level_shifts"] == [shift]
+
+
+@pytest.mark.parametrize("order", [(0, 1, 0, 1), (0, 1, 1, 2), (0, 2, 1, 3)])
+def test_years_repeated_or_out_of_order_are_refused(growing, order):
+    org, ids = growing
+    r = _history(org, [ids[i] for i in order])
+    assert r.status_code == 400 and "the oldest first" in r.json()["detail"], r.text
+
+
+def test_an_id_no_period_can_have_is_not_found(growing):
+    """SQLite cannot bind it: a 500, with the two before it in order or not."""
+    org, (first, second, *_) = growing
+    for pair in ((first, second), (second, first)):
+        assert _history(org, [*pair, 10 ** 20]).status_code == 404
+
+
+def test_a_later_baseline_is_refused_with_the_two_the_other_way_round(growing):
+    org, (first, second, *_) = growing
+    got = org.report("series_screen", current_period_id=first, baseline_period_id=second)
+    assert (got["available"], got["status"]) == (False, "baseline_not_earlier")
+    assert got["reason"].endswith(
+        f"Send current_period_id={second} and baseline_period_id={first}")
+    [f] = org.report("series_screen", current_period_id=second,
+                     baseline_period_id=first)["findings"]
+    assert (f["series_key"], f["direction"], f["ratio"]) == ("m5", "increase", 4.0)
+
+
+@pytest.mark.parametrize("start, end", [
+    ("2023-01-01", "2023-12-31"), ("2023-01-01", "2023-06-30"), ("2022-06-01", "2023-12-31")])
+def test_a_part_of_the_period_or_the_whole_around_it_is_no_baseline(growing, start, end):
+    org, (_, second, *_) = growing
+    other = org.period("Other", start, end)
+    got = org.report("series_screen", current_period_id=second, baseline_period_id=other)
+    assert got["status"] == "baseline_not_earlier" and "Send" not in got["reason"], got
+
+
+def test_a_baseline_that_shares_a_day_is_the_earlier(growing):
+    """Every filer's does whose year runs from 31 March to 31 March."""
+    org, _ = growing
+    a, b = (org.period(f"M{y}", f"20{y}-03-31", f"20{y + 1}-03-31") for y in (22, 23))
+    assert org.report("series_screen", current_period_id=b, baseline_period_id=a)["available"]

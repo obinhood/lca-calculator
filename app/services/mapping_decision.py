@@ -7,6 +7,8 @@ decision is made on the line as it is, never written over one it did not see. Wh
 left to decide is the basis: ``override_basis`` is what an override leaves in it.
 
 ``binding_warnings`` is what the response says when the next run will refuse the line.
+``bulk_binding_warnings`` also names the lines a declaration leaves on a factor the
+automatic mapping bound and would now leave for a person to review.
 """
 from typing import Optional
 
@@ -15,7 +17,8 @@ from sqlalchemy.orm import Session
 from ..models import ActivityRecord, EmissionFactor
 from .calc import scope_of
 from .pact_withdrawal import WITHDRAWN_BASES
-from .resolver_rules import run_may_refuse, run_refusal
+from .resolver import proposed_state
+from .resolver_rules import activity_year, run_may_refuse, run_refusal
 
 #: Marks the basis of a suggestion an override set aside (``override_basis``).
 REJECTED = "rejected:"
@@ -80,9 +83,80 @@ def binding_warnings(db: Session, activity: ActivityRecord) -> list:
     return [why for _aid, why in _refused_by_the_run(db, [activity])]
 
 
+def _unreviewed(db: Session, activities: list) -> list:
+    """[(activity, why)] for each line on a factor the automatic mapping bound and, as the
+    line now is, would not bind to it: a person's review was skipped.
+
+    A Global factor binds by itself to a GB line of Scope 3 and is only suggested for one of
+    Scope 2. Declared Scope 2 after it was bound, 1,000 kWh kept a Global 0.5 kg/kWh and was
+    priced at 500 kg with nothing said.
+
+    ASKED OF THE FACTOR HELD, not whether today's catalogue would pick the same one. That
+    also changes when a newer edition loads, which leaves the old figure true of its own
+    year (pact_withdrawal), and when a line on the grid average is declared Scope 3 while
+    the catalogue holds some supplier's rate, which the average may stand beside. Neither
+    skipped a review, and the call to print for them would price a 2025 line with the 2026
+    factor, or a purchase with a supplier nobody said it came from.
+
+    ONE QUESTION FOR ALL LINES ALIKE in what the resolver reads of them, so a declaration
+    over a file costs by its distinct lines. All but the description: it only ever leads to
+    a suggestion (resolver.CONFIDENCE), and nearly every line has its own."""
+    asked, found = {}, []
+    for a in activities:
+        if a.mapping_status != "auto" or a.factor_id is None:
+            continue                    # a person decided it, or nothing is bound
+        scope = scope_of(a.scope, a.category)[0]
+        alike = (a.organisation_id, a.factor_id, scope, a.category, a.subcategory, a.geo,
+                 a.unit, activity_year(a))
+        if alike not in asked:
+            asked[alike] = _not_bound_now(db, a, scope)
+        if asked[alike] is not None:
+            found.append((a, asked[alike]))
+    return found
+
+
+def _not_bound_now(db: Session, activity: ActivityRecord, scope: str) -> Optional[str]:
+    """Why the automatic mapping would not bind the factor `activity` holds to it now, or
+    None when it would."""
+    state, action = proposed_state(db, activity, only=activity.factor_id)
+    if action == "auto_mapped":
+        return None
+    why = f"For a Scope {scope} line the automatic mapping would not bind it"
+    if action == "suggested" and state["mapping_basis"].startswith("global_geo_sensitive"):
+        why += (": a grid's rate depends on where it is, so a Global factor is only "
+                "suggested, for a person to review")
+    return why
+
+
+def _review_warning(db: Session, activity: ActivityRecord, why: str) -> str:
+    """What is said of one line of `_unreviewed`, with the call that puts it right: binding
+    the factor the automatic mapping would bind now, or else confirming the one held."""
+    held, call = db.get(EmissionFactor, activity.factor_id), f"/mappings/{activity.id}/override"
+    new, action = proposed_state(db, activity)
+    if action == "auto_mapped":
+        better = db.get(EmissionFactor, new["factor_id"])
+        remedy = (f"It would bind factor {better.id} ({better.geography}) instead: "
+                  f"POST {call}?factor_id={better.id}.")
+    else:
+        remedy = (f"If it is right for this line, confirm it: POST {call}?factor_id={held.id}. "
+                  f"If not, bind the right one with the same call.")
+    return (f"factor {held.id} ({held.geography}) was bound automatically and no one has "
+            f"reviewed it. {why}. It stays bound, and the next run uses it. {remedy} Then "
+            f"recompute.")
+
+
 def bulk_binding_warnings(db: Session, activities: list) -> dict:
     """`binding_warnings` for a request over many lines, each named. POST /activities/scope
-    is the mirror case: Scope 2 declared over lines already bound to a supplier's rate."""
-    said = _refused_by_the_run(db, activities)
-    return {"warnings": [f"activity {aid}: {why}" for aid, why in said[:MAX_WARNINGS]],
-            "activities_warned": len(said)}
+    is the mirror case: Scope 2 declared over lines already bound to a supplier's rate, or
+    to a factor that as Scope 2 waits for a review (`_unreviewed`). A line the run refuses
+    is named for that alone. All are counted, and only those named are written out: the
+    call to print is a search of the catalogue for each."""
+    refused = dict(_refused_by_the_run(db, activities))
+    unreviewed = {a.id: (a, why) for a, why in _unreviewed(
+        db, [a for a in activities if a.id not in refused])}
+    ids = sorted([*refused, *unreviewed])
+    return {"warnings": [
+                f"activity {i}: " + (refused[i] if i in refused
+                                     else _review_warning(db, *unreviewed[i]))
+                for i in ids[:MAX_WARNINGS]],
+            "activities_warned": len(ids)}
