@@ -14,12 +14,13 @@ import re
 
 import pytest
 
-from app.models import EmissionFactor
+from app.models import ActivityRecord, EmissionFactor
 from tests import recompute_reports_cases_util as reports
 from tests import recompute_scope2_cases_util as scope2
 from tests.recompute_cases_util import (COPIED, GRID, INTEGRITY, REMOVALS, figure,
                                          names_every_computation, open_again, said)
-from tests.refusal_cases_util import FACTS, POWER, WASTE, calls, compute, names_only_routes, org
+from tests.refusal_cases_util import (FACTS, POWER, WASTE, calls, compute, edit,
+                                      names_only_routes, org)
 from tests.report_gates_util import EQUITY, METHOD, seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
@@ -141,6 +142,24 @@ def test_a_disclosure_of_a_period_says_how_a_run_of_one_is_computed(live, gwp_se
     again = compute(o, texts["secr"], reporting_period_id=o.p)
     assert [r for r in texts if said(o, again, r, words)] == []
     assert figure(o, again, "total_co2e") == pytest.approx(10000 * GRID[gwp_set])
+
+
+def test_a_run_refused_over_an_infinite_figure_names_the_run_that_was_asked_for(live):  # noqa: F811
+    """1,000 L of diesel was filed, and the row's quantity is 1e308 now. "Compute the run
+    again" named no call, and a bare one is a run of no period. 4 L in the row's place, at
+    2.67572 kg/L, is 10.70288 kg."""
+    diesel = ("2025-04-15", "diesel", "", "HQ", 1000, "L", "GB")
+    o = org(live, diesel)
+    o.run(o.p)
+    (row,) = o.ok(o.get("/activities"))["items"]
+    edit(live, lambda db: db.query(ActivityRecord).update({"quantity": 1e308}))
+    r = o.post("/calculate/run", reporting_period_id=o.p, gwp_set="AR6")
+    text = r.text
+    assert r.status_code == 422 and f"void it with POST /activities/{row['id']}/void" in text, text
+    assert f"(POST /calculate/run with reporting_period_id={o.p} and gwp_set=AR6)" in text
+    o.ok(o.post(f"/activities/{row['id']}/void", {"reason": "A slipped exponent."}))
+    o.upload([(*diesel[:4], 4, *diesel[5:])])
+    assert figure(o, compute(o, text), "total_co2e") == pytest.approx(4 * 2.67572)
 
 
 # --- a write a run reads says how one is computed again ------------------------------------
