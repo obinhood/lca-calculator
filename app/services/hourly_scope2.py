@@ -88,8 +88,9 @@ from .hourly_finite import publish
 from .hourly_apportionment import (
     block as apportioned_block, figures, without as without_apportioned,
 )
-# The certificates whose retirement counts in no period's report, and what to do of them.
-from .hourly_retirements import block as retired_for_no_period
+# The certificates whose retirement counts in no period's report, and what to do of them;
+# and those retired for a frozen period that the one asked for restates.
+from .hourly_retirements import block as retired_for_no_period, for_restated
 
 # v2: a multi-hour certificate's apportionment is quantified (certificates.apportioned)
 # instead of counted under `excluded`, and certificates are spent in a stated order.
@@ -379,6 +380,7 @@ def _match(db: Session, organisation_id: int, period_id: int) -> dict:
             "retired_for_no_period": retired_for_no_period(
                 db, organisation_id, cert_exclusions, unplaced["retired_not_placed"],
                 start, end),
+            "retired_for_restated_periods": for_restated(unplaced["from_restated"]),
             "apportioned": apportioned_block(
                 unplaced["apportioned"], got["spent_apportioned"],
                 got["apportioned_matched"], headline, compared),

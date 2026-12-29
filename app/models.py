@@ -1740,7 +1740,8 @@ class GranularCertificate(Base):
 
     Retirement is the anti-double-counting mechanism and it is structural, not a
     check: a certificate carries the ONE period it was retired against, and the
-    matcher will not consider a certificate retired against a different period.
+    matcher will not consider a certificate retired against a different period, but for a
+    frozen one that the period asked for restates (services.restatement).
     (issuer, certificate_ref) is globally unique so the same certificate cannot be
     loaded twice under two ids and matched twice: stored stripped and composed (NFC), and
     the issuer compared without case (services.hourly_certificate_register).

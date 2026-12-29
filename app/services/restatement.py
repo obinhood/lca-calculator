@@ -11,6 +11,10 @@ days, as a recomputation within one period is, so it counts the credits retired 
 it restates (`restated_periods`, asked by `neutrality.claim_credits`). The other way round it
 does not: what is retired for the restatement leaves the filed year's claim as it was filed.
 
+HOURLY CERTIFICATES FOLLOW, by the same rule (`hourly_inputs._certificates_by_hour`). A day of
+2,600 kWh with 100 kWh of certificates retired for it was 3.8462% matched as filed and 0%
+restated, and retiring, withdrawing and registering them again were each 409.
+
 REMOVALS ARE CARRIED, by a call (POST /removals/carry) and never on their own. The restated
 year's statement was ready with none of the filed year's removals in it, until each was typed
 in again; and since some may have been, a rule that counted the filed year's removals too would
@@ -22,6 +26,7 @@ there included, so the call sent again changes nothing. `carry_step` names the c
 who is sent to the new period, while there is anything to carry.
 """
 import logging
+import math
 from typing import Optional
 
 from sqlalchemy import func
@@ -42,26 +47,32 @@ _STATED = REMOVAL_IDENTITY_FIELDS + REMOVAL_PROSE_FIELDS
 _TRIES = 5
 
 
-def restated_periods(db: Session, run) -> list:
-    """The ids of the frozen periods the run's own period restates: those of the organisation
-    over exactly its dates whose last run came before its own last run.
+def restated_periods(db: Session, organisation_id: int, period_id: Optional[int]) -> list:
+    """The ids of the frozen periods that period `period_id` restates: those of the
+    organisation over exactly its dates whose last run came before its own last run, the
+    latest first.
 
     The order of the runs says which of two is the restatement, as it does for a
     recomputation (`run_integrity.base_period_recomputation`), and not the order the periods
     were opened in: a filed run is sent to the latest open period of its dates, which may be
     the older of the two. A frozen period has had its last run, so between two filed years the
-    answer never changes, and never both ways: no two claims count each other's credits."""
-    own = (db.get(ReportingPeriod, run.reporting_period_id)
-           if run.reporting_period_id is not None else None)
-    frozen = [] if own is None else [p.id for p in _periods_of_its_dates(db, own)
-                                     if p.frozen and p.id != own.id]
+    answer never changes, and never both ways: no two claims count each other's credits. One
+    with no run yet comes after all that have one, and a frozen one that never had a run is
+    restated by none: certificates may be retired against it, and would otherwise move the
+    report of a year filed before it. No freezing time is stored, so of two years computed side
+    by side the one computed last restates the other, whichever was frozen first."""
+    own = db.get(ReportingPeriod, period_id) if period_id is not None else None
+    if own is None or own.organisation_id != organisation_id:
+        return []
+    frozen = [p.id for p in _periods_of_its_dates(db, own) if p.frozen and p.id != own.id]
     if not frozen:
         return []
     last = dict(db.query(CalculationRun.reporting_period_id, func.max(CalculationRun.id)).filter(
-        CalculationRun.organisation_id == run.organisation_id,
+        CalculationRun.organisation_id == organisation_id,
         CalculationRun.reporting_period_id.in_([own.id, *frozen])).group_by(
         CalculationRun.reporting_period_id).all())
-    return [p for p in frozen if last.get(p, 0) < last.get(own.id, run.id)]
+    mine = last.get(own.id, math.inf)
+    return sorted((p for p in frozen if last.get(p, mine) < mine), key=last.get, reverse=True)
 
 
 def credits_from_restated_periods(db: Session, run, credits: list) -> list:
