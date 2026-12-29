@@ -24,7 +24,7 @@ export default function HeldRemovals({ entities, entity, held, busy, sending, op
         recorded again, for another entity or for none, and this app has no form for that: it
         is POST /removals.
       </p>
-      <table>
+      <div className="scrolls"><table>
         <thead><tr><th>Record</th><th>Quantity</th><th></th></tr></thead>
         <tbody>
           {listed.map((r) => {
@@ -75,7 +75,7 @@ export default function HeldRemovals({ entities, entity, held, busy, sending, op
             );
           })}
         </tbody>
-      </table>
+      </table></div>
       {more > 0 && <p className="muted">{more.toLocaleString()} more are listed once these are
         voided.</p>}
     </div>

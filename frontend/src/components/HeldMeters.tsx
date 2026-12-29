@@ -20,7 +20,7 @@ export default function HeldMeters({ entities, entity, held, busy, sending, open
   return (
     <div style={{ marginTop: 16 }}>
       <b>Hourly meters: {held.meters.toLocaleString()}</b>
-      <table>
+      <div className="scrolls"><table>
         <thead><tr><th>Meter</th><th>Active</th><th></th></tr></thead>
         <tbody>
           {held.meter_records.map((m) => {
@@ -77,7 +77,7 @@ export default function HeldMeters({ entities, entity, held, busy, sending, open
             );
           })}
         </tbody>
-      </table>
+      </table></div>
       {more > 0 && <p className="muted">{more.toLocaleString()} more are listed once these are
         moved or withdrawn.</p>}
     </div>

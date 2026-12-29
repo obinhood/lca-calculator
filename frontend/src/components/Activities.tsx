@@ -152,7 +152,7 @@ export default function Activities({ settings, version, access, meError, onReche
             <Pager view={view} what={filtered ? "Matching rows" : "Rows"} size={PAGE}
                    asked={offset} disabled={busy}
                    onOffset={(o) => { leave(); setOffset(o); }} />
-            <div className="rows"><table>
+            <div className="rows"><div className="scrolls"><table>
               <thead>
                 <tr>
                   {canWrite && (
@@ -202,7 +202,7 @@ export default function Activities({ settings, version, access, meError, onReche
                   </Fragment>
                 ))}
               </tbody>
-            </table>
+            </table></div>
             {canWrite && (
               <ActivityMove entities={entities} rows={rows} to={to} busy={busy}
                             sending={sending === "move"} error={moveError} onTo={setTo}

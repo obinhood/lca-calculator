@@ -77,13 +77,31 @@ def test_a_long_factor_name_does_not_push_the_decision_out_of_its_card():
     # `1fr` alone is minmax(auto, 1fr): at least as wide as the select.
     assert "grid-template-columns: minmax(0, 1fr);" in decide, decide
     assert ".decide input, .decide select { width: 100%; min-width: 0; }" in css
-    assert ".review-table { overflow-x: auto; }" in css
+    assert ".review-table, .scrolls { overflow-x: auto; }" in css
     review = flat(source("components/Review.tsx"))
     assert '<div className="review-table"><table>' in review and "</table></div>" in review
     cell = review[review.index('{!ro && <td> <div className="decide">'):]
     assert cell.index('<input className="factor-search"') < cell.index("<select ") < \
         cell.index("Override </button> </div> </td>}"), cell
     assert review.count("<select ") == 1
+
+
+def test_a_table_too_wide_for_its_card_scrolls_in_it():
+    """At 390 px the activities ran out of their card and widened the page, which the phone
+    then zoomed out of. The table scrolls, and not what holds it with the bar below: a bar in a
+    box that scrolls sticks to that box and not to the window."""
+    css = " ".join((SRC / "styles.css").read_text().split())
+    assert ".review-table, .scrolls { overflow-x: auto; }" in css
+    for rule in re.findall(r"([^{}]*)\{[^{}]*overflow[^{}]*\}", css):
+        assert not re.search(r"\.rows(?![\w-])[^ ]*\s*(,|$)", rule.strip()), rule
+    for page in ("Activities", "HeldRemovals", "HeldMeters"):
+        said = flat(source(f"components/{page}.tsx"))
+        assert said.count("<table>") == said.count('<div className="scrolls"><table>') == 1, page
+        assert said.count("</table>") == said.count("</table></div>") == 1, page
+    page = flat(source("components/Activities.tsx"))
+    # The bar is beside the box that scrolls, and both are in `.rows`.
+    assert '"><div className="scrolls"><table>' in page.replace("}>", '">'), page
+    assert "</table></div> {canWrite && ( <ActivityMove " in page, page
 
 
 def test_a_date_stays_in_one_piece():

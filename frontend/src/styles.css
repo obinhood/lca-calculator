@@ -109,6 +109,8 @@ th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--bor
 th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase;
   letter-spacing: .05em; }
 tbody tr:last-child td { border-bottom: none; }
+/* Around a table: too wide for its card, it scrolls there and does not widen the page. */
+.review-table, .scrolls { overflow-x: auto; }
 
 /* The activity rows, and the bar below them that moves the ticked ones. The bar stays at the
    bottom of the window while the rows are on screen. It is always there and always as high,
@@ -134,7 +136,6 @@ tbody tr:last-child td { border-bottom: none; }
    in a `minmax(0, 1fr)` track it takes the width of its cell instead, so the decision never
    pushes the table out of its card. The names in the other cells break where they must. A
    window too narrow even so scrolls the table inside the card. */
-.review-table { overflow-x: auto; }
 .review-table .wraps { overflow-wrap: anywhere; min-width: 100px; }
 .decide { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 200px; }
 .decide input, .decide select { width: 100%; min-width: 0; }

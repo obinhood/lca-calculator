@@ -168,7 +168,7 @@ def test_ticking_choosing_and_a_refusal_move_no_row():
     page = flat(source("components/Activities.tsx"))
     # Below the rows, and there before anything is ticked: opening it could not move a row,
     # but closing it could, by making a page that is scrolled to its end shorter.
-    assert "</tbody> </table> {canWrite && ( <ActivityMove " in page, page
+    assert "</tbody> </table></div> {canWrite && ( <ActivityMove " in page, page
     assert page.count("<ActivityMove ") == 1 and page.count("chosen.length > 0") == 0, page
     css = " ".join((SRC / "styles.css").read_text().split())
     bar = re.search(r"\.move-bar \{([^}]*)\}", css)[1]
