@@ -313,6 +313,7 @@ def void_removal(db: Session, org_id: int, removal_id: int, *, reason: Optional[
         froze = sorted({run_id for (run_id,) in db.query(RunRemovalLine.run_id).filter(
             RunRemovalLine.removal_record_id == r.id)})
         still, said = _still_counted(db, r)
+        said += _stood_for(db, r)
         return {"voided": True, "removal": _view(r, REMOVAL_VIEW),
                 "runs_that_froze_it": froze, "still_counted": still,
                 "note": ("The record stays listed, voided, and no run counts it from now "
@@ -322,6 +323,24 @@ def void_removal(db: Session, org_id: int, removal_id: int, *, reason: Optional[
     db.rollback()
     db.refresh(r)
     raise _final("removal record", r)
+
+
+def _stood_for(db: Session, r: RemovalRecord) -> str:
+    """The sentences that say which filed removal the open period of `r` is asked for no more,
+    and what to send where another record of it is that one: a copy is voided for either."""
+    from .removal_years import stood_for                  # which imports this module
+    was = stood_for(db, r)
+    if was is None:
+        return ""
+    said = (f" It stood for record {was.id} of reporting period {was.reporting_period_id}, which "
+            f"is frozen: this period is asked for ")
+    if r.record_kind == "reversal":
+        return said + "it no more."
+    return said + (
+        f"neither that nor a reversal of it any more. If another record, of this period or of "
+        f"one filed since, is that removal put right, say so (POST /removals/carry?"
+        f"from_reporting_period_id={was.reporting_period_id}&reporting_period_id="
+        f"{r.reporting_period_id}&stands_for={was.id}:<its id>).")
 
 
 def _still_counted(db: Session, r: RemovalRecord) -> tuple:

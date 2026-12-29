@@ -95,9 +95,8 @@ def test_one_typed_in_corrected_is_named_beside_what_it_corrects(live):  # noqa:
     corrected = removal(o, second, 4)
     text = warned(o, o.run(second))
     assert f"holds {ALL_THREE} that" in text, text
-    assert (f"&stands_for=<its id>:<the other's id> for each of its records {o.records[0]}, "
-            f"{o.records[1]} that one of these puts right: record {corrected} of period {second})"
-            ) in text, text
+    assert (f"&stands_for=<its id>:{corrected} if record {corrected} of period {second} is one "
+            f"of its records {o.records[0]}, {o.records[1]} put right)") in text, text
     names_only_routes(text)
     ((source, target),) = re.findall(CARRY, text)
     assert o.ok(carry(o, int(target), int(source)))["others_there"] == [corrected]
