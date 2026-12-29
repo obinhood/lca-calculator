@@ -751,12 +751,21 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
     This is what stops "3 of 15 categories" reading as "100% complete".
 
     `as_computed` leaves out what changed since: the screen edited, and the positions
-    recorded after the run. It is the statement the evidence pack's content_hash covers.
+    recorded after the run. It is the statement the evidence pack's content_hash covers, in
+    the words it was filed in (`remedies.GateTexts`, the call that clears each beside it);
+    without it each text names its call.
     """
-    from ..models import RunScope3Declaration, EmissionLineItem, Scope3CategoryDeclaration
-    from . import sectors
+    from .remedies import served
+    gate = _scope3_gate(db, run, as_computed=as_computed)
+    return gate if as_computed else served(gate)
 
-    blockers, warnings = [], []
+
+def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
+    from ..models import RunScope3Declaration, EmissionLineItem, Scope3CategoryDeclaration
+    from . import remedies, sectors
+
+    blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
+    again = remedies.Recompute(db, run, _scope3_gate)
     # The reporting entity's OWN sector routes the challenge; it never touches a figure.
     # Read from what the RUN froze, never from the organisation's current profile.
     sector = run.organisation_sector
@@ -764,18 +773,21 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
     # B1 — legacy run: never render a clean 15x0.0 table for a run that predates
     # the category dimension. It has no completeness statement to show.
     if not run.ghgp_standard_version:
-        return {
-            "assessable": False,
-            "blockers": ["run predates the GHGP 15-category dimension — recompute to "
-                         "produce a Scope 3 completeness statement (ESRS AR 46(i) / "
-                         "IFRS S2 29(a)(vi))"],
-            "warnings": [],
-        }
+        blockers.refuse("legacy", "run predates the GHGP 15-category dimension",
+                        lambda: again("legacy"),
+                        filed=" — recompute to produce a Scope 3 completeness statement "
+                              "(ESRS AR 46(i) / IFRS S2 29(a)(vi))")
+        return {"assessable": False, "blockers": blockers, "warnings": warnings}
 
     # B2 — a completeness assertion is inherently period-bound.
     if run.reporting_period_id is None:
-        blockers.append("run is not scoped to a reporting period — a Scope 3 completeness "
-                        "statement is period-bound; recompute against a reporting period")
+        blockers.refuse(
+            "unscoped", "run is not scoped to a reporting period — a Scope 3 completeness "
+                        "statement is period-bound",
+            lambda: ("Compute a run of a period (POST /calculate/run with its "
+                     f"reporting_period_id and gwp_set={run.gwp_set}; POST /reporting_periods "
+                     "opens one)"),
+            filed="; recompute against a reporting period")
 
     decls = {d.category: d for d in db.query(RunScope3Declaration)
              .filter(RunScope3Declaration.run_id == run.id).all()}
@@ -788,19 +800,25 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
     # Frozen Scope 3 lines, grouped by category / source.
     lines_by_cat: dict = {}
     unassigned_sources: dict = {}
+    unassigned: dict = {}           # source -> [(activity id, activity category)]
+    cat15_activities: list = []
     boundary_fail: dict = {}
-    for details, co2e in db.query(EmissionLineItem.details, EmissionLineItem.co2e)\
+    for details, co2e, activity_id in db.query(
+            EmissionLineItem.details, EmissionLineItem.co2e, EmissionLineItem.activity_id)\
             .filter(EmissionLineItem.run_id == run.id,
                     EmissionLineItem.method == "location").all():
         d = parse_detail(details)
         src = d.get("ghgp_category_source") or ""
         if src in UNASSIGNED_SOURCES:
             unassigned_sources[src] = unassigned_sources.get(src, 0) + 1
+            unassigned.setdefault(src, []).append((activity_id, d.get("activity_category")))
             continue
         cat = d.get("ghgp_category")
         if cat is None:
             continue
         lines_by_cat.setdefault(cat, []).append((d, co2e or 0.0))
+        if cat == 15:
+            cat15_activities.append(activity_id)
         if d.get("ghgp_min_boundary_met") is False:
             boundary_fail[cat] = boundary_fail.get(cat, 0) + 1
 
@@ -822,9 +840,12 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
             f"data gap cannot be disclosed as zero")
     # B5 — a Scope 3 line with no category (it IS in the total, but cannot be disclosed).
     if unassigned_sources:
-        blockers.append(
+        blockers.refuse(
+            "uncategorised",
             f"Scope 3 lines carry no GHGP category ({unassigned_sources}) — they ARE included in "
-            f"total_co2e but cannot be attributed to a category; set activities.ghgp_category")
+            f"total_co2e but cannot be attributed to a category",
+            lambda: again("uncategorised", remedies.categorise(db, unassigned)),
+            filed="; set activities.ghgp_category")
 
     if not sectors.is_valid(sector) or sector == "other":
         # Fail closed on the DISCLOSURE: a completeness statement produced with one of the
@@ -832,11 +853,14 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
         # no sector stated, a run predating the column, and a legacy free-text sector
         # dropped at freeze because it matched no taxonomy entry — and a reader cannot
         # tell them apart, so the caveat names all three.
-        warnings.append(
+        warnings.refuse(
+            "sector",
             "no sector prior was applied to this screening — the organisation stated no "
             "sector, stated one outside the taxonomy, or the run predates the sector "
             "dimension. GHGP Scope 3 Ch.6 sector guidance was therefore NOT tested "
-            "against any category; set a sector (GET /sectors) and recalculate to apply it")
+            "against any category",
+            lambda: again("sector", remedies.state_sector(db, run)),
+            filed="; set a sector (GET /sectors) and recalculate to apply it")
 
     # The denominator the B6 comparison below divides into. Computed ONCE for the run:
     # it is the same total for all fifteen categories, and it is what makes the
@@ -1004,33 +1028,38 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
         if _tax[c]["sale_year_lifetime"] and d.status in ("included", "not_material"):
             vocab = temporal_bases_for(c)
             tok = getattr(d, "temporal_basis", None)
+            basis = f"temporal_basis:{c}"
+
+            def conform(key=basis, c=c, status=d.status, or_gap=False):
+                return again(key, remedies.redeclare_basis(db, run, c, status, or_gap=or_gap))
             if _basis_version is None:
                 if d.status == "included":
-                    warnings.append(
-                        f"category {c} is a lifetime/acquisition-year category, but this run "
-                        f"predates the temporal-basis requirement and computes activity x "
+                    warnings.refuse(
+                        basis, f"category {c} is a lifetime/acquisition-year category, but this "
+                        f"run predates the temporal-basis requirement and computes activity x "
                         f"factor for the PERIOD. If the uploaded quantity is not already the "
-                        f"lifetime/acquisition quantity this figure is UNDERSTATED — recompute "
-                        f"to declare the basis explicitly")
+                        f"lifetime/acquisition quantity this figure is UNDERSTATED", conform,
+                        filed=" — recompute to declare the basis explicitly")
             elif tok is None:
                 # B15 — unstated basis.
-                blockers.append(
-                    f"category {c} does not state its TEMPORAL BASIS — the engine computes "
-                    f"activity x factor for the PERIOD, which is not this category's basis. "
-                    f"Declare one of {sorted(vocab)}")
+                blockers.refuse(
+                    basis, f"category {c} does not state its TEMPORAL BASIS — the engine "
+                    f"computes activity x factor for the PERIOD, which is not this category's "
+                    f"basis", conform, filed=f". Declare one of {sorted(vocab)}")
             elif tok not in vocab:
                 # B16 — a token from another category (defence-in-depth behind the API).
-                blockers.append(
-                    f"category {c} declares temporal_basis '{tok}', which is not part of this "
-                    f"category's vocabulary {sorted(vocab)}")
+                blockers.refuse(
+                    basis, f"category {c} declares temporal_basis '{tok}', which is not part of "
+                    f"this category's vocabulary {sorted(vocab)}", conform)
             elif not vocab[tok][0]:
                 # B17 — an ADMITTED non-conforming basis. Name both exits.
-                blockers.append(
-                    f"category {c} is reported on a NON-CONFORMING temporal basis '{tok}' "
-                    f"({vocab[tok][2]}). The GHG Protocol requires one of "
-                    f"{sorted(k for k, v in vocab.items() if v[0])} — recompute on a "
-                    f"conforming basis, or declare the category not_measured and disclose "
-                    f"the gap honestly")
+                blockers.refuse(
+                    basis, f"category {c} is reported on a NON-CONFORMING temporal basis "
+                    f"'{tok}' ({vocab[tok][2]}). The GHG Protocol requires one of "
+                    f"{sorted(k for k, v in vocab.items() if v[0])}",
+                    lambda conform=conform: conform(or_gap=True),
+                    filed=" — recompute on a conforming basis, or declare the category "
+                          "not_measured and disclose the gap honestly")
             elif vocab[tok][1] and d.status == "included":
                 # B18/B19 apply to `included` only: a not_material screen is an
                 # order-of-magnitude estimate already gated by the seven criteria (B6).
@@ -1105,13 +1134,15 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
     # assurance question, and the frozen per-line token exists to answer it.
     _drift = boundary_policy_drift(db, run)
     if _drift["direction"] == "understating":
-        warnings.append(
+        warnings.refuse(
+            "policy_drift",
             f"Table 5.4 policy DRIFT ({_drift['policy_frozen']} -> "
             f"{_drift['policy_current']}): {_drift['by_kind']['newly_rejected']} line(s) "
             f"this run accepted would be REJECTED under the current vocabulary "
             f"{_drift['newly_rejected_by_category'] or ''} — those categories may be "
-            f"PARTIAL figures filed as compliant. The filed verdicts are NOT restated; "
-            f"recompute if you intend to file on the current methodology")
+            f"PARTIAL figures filed as compliant. The filed verdicts are NOT restated",
+            lambda: "To file on the current methodology: " + again("policy_drift"),
+            filed="; recompute if you intend to file on the current methodology")
     elif _drift["direction"] == "conservative":
         warnings.append(
             f"Table 5.4 policy drift ({_drift['policy_frozen']} -> "
@@ -1155,9 +1186,11 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
             Scope3CategoryDeclaration.reporting_period_id == run.reporting_period_id).all()
         _scheme = fingerprint_scheme_of(run.scope3_declaration_fingerprint)
         if declarations_fingerprint(live, _scheme) != run.scope3_declaration_fingerprint:
-            blockers.append("the Scope 3 screen has been EDITED since this run froze it — the "
-                            "run's exclusion statement no longer matches the live declarations; "
-                            "recompute so the filed statement is the one you screened")
+            blockers.refuse(
+                "screen_edited",
+                "the Scope 3 screen has been EDITED since this run froze it — the "
+                "run's exclusion statement no longer matches the live declarations",
+                lambda: again("screen_edited"))
 
     # --- Category 15: PCAF financed emissions (frozen onto the run) ---
     from ..models import FinancedPosition
@@ -1168,9 +1201,13 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
     # The platform refuses to sum them (an equity-stake activity and a loan book are
     # different accounting; investee-vs-own double counting is out of reach).
     if n_financed_lines and len(lines_by_cat.get(15, [])):
-        blockers.append("Cat 15 has BOTH activity-derived lines and PCAF financed lines — "
-                        "the platform will not sum them; move investments to FinancedPosition "
-                        "or remove the activity-derived Cat 15 lines")
+        blockers.refuse(
+            "cat15_twice",
+            "Cat 15 has BOTH activity-derived lines and PCAF financed lines — "
+            "the platform will not sum them",
+            lambda: again("cat15_twice", remedies.one_cat15(db, cat15_activities)),
+            filed="; move investments to FinancedPosition "
+                  "or remove the activity-derived Cat 15 lines")
     positions = db.query(FinancedPosition).filter(
         FinancedPosition.organisation_id == run.organisation_id).all()
     if as_computed:             # no route edits or removes a position, so these are those held
@@ -1180,18 +1217,23 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
         if decls.get(15) is not None and decls[15].status == "not_applicable":
             blockers.append("category 15 (investments) declared NOT APPLICABLE while the org "
                             "holds financed positions — financed emissions necessarily occur")
+        def evaluate():         # a run evaluates the positions held unless told not to
+            first, also = remedies.positions_in_reach(positions, remedies.period_end(db, run))
+            return again("not_financed", first, also=also)
         # B14a — positions exist but financed emissions are not in the run's figure.
         if run.financed_co2e is None:
             if run.financed_as_of:
                 # The freeze left it None because the as_of cutoff excluded EVERY
                 # position (the silent-empty-portfolio case, surfaced here).
-                blockers.append(f"the financed as_of {run.financed_as_of} excluded every financed "
-                                f"position although the org holds {len(positions)} — recompute with "
-                                "a valid as_of (check the positions' as_of dates)")
+                blockers.refuse(
+                    "not_financed", f"the financed as_of {run.financed_as_of} excluded every "
+                    f"financed position although the org holds {len(positions)}", evaluate,
+                    filed=" — recompute with a valid as_of (check the positions' as_of dates)")
             else:
-                blockers.append(f"{len(positions)} financed position(s) exist but this run did not "
-                                "evaluate financed emissions (Scope 3 Cat 15) — recompute with "
-                                "financed emissions included")
+                blockers.refuse(
+                    "not_financed", f"{len(positions)} financed position(s) exist but this run "
+                    "did not evaluate financed emissions (Scope 3 Cat 15)", evaluate,
+                    filed=" — recompute with financed emissions included")
         else:
             # B14b — the positions that FED this run's Cat 15 figure changed since it
             # was filed. Fingerprint the as_of-included set, so a position dated AFTER
@@ -1205,8 +1247,11 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
                 or FINANCED_FINGERPRINT_VERSION
             if run.financed_fingerprint and not as_computed and \
                     _financed_fingerprint(included, _fp_version) != run.financed_fingerprint:
-                blockers.append("the financed positions feeding this run's Cat 15 changed since it "
-                                "was filed — the frozen figure no longer matches; recompute")
+                blockers.refuse(
+                    "positions_changed",
+                    "the financed positions feeding this run's Cat 15 changed since it "
+                    "was filed — the frozen figure no longer matches",
+                    lambda: again("positions_changed"))
 
     accounted = sum(1 for c in CATEGORIES
                     if decls.get(c) is not None and decls[c].status in PASSING_STATUSES)

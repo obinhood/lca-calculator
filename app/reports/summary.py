@@ -513,7 +513,7 @@ def _inventory_coverage(db: Session, run: CalculationRun) -> dict:
     """Coverage of the VALUE CHAIN (the 15 GHGP Scope 3 categories) — orthogonal to
     coverage_pct, which is coverage of the activity rows the user uploaded."""
     from ..services.ghgp import scope3_completeness
-    g = scope3_completeness(db, run)
+    g = scope3_completeness(db, run, as_computed=True)      # the counts: no text is read
     if not g.get("assessable"):
         return {"basis": "ghgp_scope3_15_categories", "assessable": False,
                 "note": "Legacy run — recompute to assess value-chain completeness."}

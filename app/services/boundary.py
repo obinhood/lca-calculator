@@ -25,6 +25,7 @@ from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
 
+from . import remedies
 from .ghgp import is_boilerplate, MIN_JUSTIFICATION_CHARS
 
 BOUNDARY_VERSION = "ghgp-corporate-2004/ch3"
@@ -214,7 +215,7 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
                     "this structural change triggers a base-year recalculation; re-base the target "
                     "rather than comparing a trajectory across boundaries (organic growth would not)")
     # Lazy: run_integrity reads calc, and calc imports this module at load time.
-    from .run_integrity import base_period_recomputation, run_staleness
+    from .run_integrity import base_period_recomputation, recompute_call, run_staleness
     st = run_staleness(db, base_run)
     if st["assessable"] and not st["stale"]:
         return None
@@ -231,10 +232,8 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
         # The period AND the GWP set: the recomputation is found by both, so a call
         # naming only the period computes an AR6 run that never becomes the recomputation
         # of an AR5 base, and this refusal would repeat after the remedy was followed.
-        remedy = (f"recompute the base period (POST /calculate/run with "
-                  f"reporting_period_id={base_run.reporting_period_id} and "
-                  f"gwp_set={base_run.gwp_set}) and re-base the target on the new run "
-                  f"(POST /targets with its base_run_id)")
+        remedy = (f"{recompute_call(db, base_run, what='base period')} and re-base the "
+                  f"target on the new run (POST /targets with its base_run_id)")
     else:
         remedy = (f"scope the base year to a reporting period, compute it (POST "
                   f"/calculate/run with that reporting_period_id and "
@@ -274,6 +273,28 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
     return None
 
 
+def live_boundary_fingerprint(db: Session, organisation_id: int) -> str:
+    """The boundary as it is declared now, hashed as a run freezes it."""
+    from ..models import Organisation, ReportingEntity
+    org = db.get(Organisation, organisation_id)
+    live_entities = db.query(ReportingEntity).filter(
+        ReportingEntity.organisation_id == organisation_id)\
+        .order_by(ReportingEntity.id).all()
+    return consolidation_fingerprint(
+        (org.consolidation_approach or "operational_control") if org else None,
+        org.consolidation_approach_reason if org else None, live_entities)
+
+
+def boundary_matches(db: Session, run, *, live: Optional[str] = None) -> Optional[bool]:
+    """Whether the boundary declared now is the one `run` froze; None for a run that predates
+    the fingerprint, which cannot be compared. `live`: `live_boundary_fingerprint`, for a
+    caller asking it of many runs."""
+    if not run.consolidation_fingerprint:
+        return None
+    return (live or live_boundary_fingerprint(db, run.organisation_id)
+            ) == run.consolidation_fingerprint
+
+
 def boundary_edited_since_run(db: Session, run) -> Optional[str]:
     """B7: the LIVE boundary no longer matches the one this run froze, as the blocker
     message; None when it still matches (or the run predates the fingerprint).
@@ -283,44 +304,47 @@ def boundary_edited_since_run(db: Session, run) -> Optional[str]:
     pack's content_hash) can tell this one blocker apart from the frozen verdicts beside
     it, and report it as current state instead.
     """
-    from ..models import Organisation, ReportingEntity
-    if not run.consolidation_fingerprint:
-        return None
-    org = db.get(Organisation, run.organisation_id)
-    live_entities = db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == run.organisation_id)\
-        .order_by(ReportingEntity.id).all()
-    live_fp = consolidation_fingerprint(
-        (org.consolidation_approach or "operational_control") if org else None,
-        org.consolidation_approach_reason if org else None, live_entities)
-    if live_fp == run.consolidation_fingerprint:
+    from .run_integrity import recompute_remedy
+    if boundary_matches(db, run) is not False:
         return None
     return ("the organisational boundary has been EDITED since this run froze it — the filed "
-            "figures no longer match the declared boundary; recompute. A change of consolidation "
+            "figures no longer match the declared boundary. A change of consolidation "
             "approach is a change to the inventory boundary and triggers a GHG Protocol Ch.5 "
-            "base-year recalculation assessment (organic growth does not)")
+            "base-year recalculation assessment (organic growth does not). "
+            + recompute_remedy(db, run))
 
 
-def boundary_completeness(db: Session, run) -> dict:
-    """Blockers + warnings for one run's organisational boundary, from FROZEN state."""
-    from ..models import RunEntityBoundary, ReportingEntity, Organisation
+def boundary_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
+    """Blockers + warnings for one run's organisational boundary, from FROZEN state, each
+    with the call that clears it.
 
+    `as_computed` is the statement the evidence pack's content_hash covers: the texts as
+    they were filed (`remedies.GateTexts`, the calls beside them), without B7, which
+    compares the run with the boundary now."""
+    gate = _boundary_gate(db, run, as_computed=as_computed)
+    return gate if as_computed else remedies.served(gate)
+
+
+def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
+    from ..models import RunEntityBoundary
+
+    blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
+    again = remedies.Recompute(db, run, _boundary_gate)
     # B1 — legacy run: never render a boundary claim it never made.
     if not run.boundary_version:
-        return {
-            "assessable": False,
-            "blockers": ["run predates the GHGP organisational-boundary dimension — "
-                         "recompute to produce a consolidation statement (GHGP Ch.3)"],
-            "warnings": [],
-        }
+        blockers.refuse("legacy", "run predates the GHGP organisational-boundary dimension",
+                        lambda: again("legacy"),
+                        filed=" — recompute to produce a consolidation statement (GHGP Ch.3)")
+        return {"assessable": False, "blockers": blockers, "warnings": warnings}
 
-    blockers, warnings = [], []
     rows = db.query(RunEntityBoundary).filter(RunEntityBoundary.run_id == run.id).all()
 
     # B2 — unknown approach.
     if run.consolidation_approach not in APPROACHES:
-        blockers.append(f"unknown consolidation approach {run.consolidation_approach!r} — "
-                        f"must be one of {list(APPROACHES)}")
+        blockers.refuse("approach",
+                        f"unknown consolidation approach {run.consolidation_approach!r} — "
+                        f"must be one of {list(APPROACHES)}",
+                        lambda: again("approach", remedies.state_approach(db, run)))
 
     # B3/B4/B5 — an unresolved share. The emissions are IN the total at 100% (never
     # understated), but the boundary cannot be honestly disclosed.
@@ -329,26 +353,38 @@ def boundary_completeness(db: Session, run) -> dict:
         not_found = [r for r in unresolved if r.share_basis == "unresolved_entity_not_found"]
         others = [r for r in unresolved if r.share_basis != "unresolved_entity_not_found"]
         if not_found:
-            blockers.append(
+            blockers.refuse(
+                "not_found",
                 f"{len(not_found)} activity group(s) point at an entity that does not exist for "
                 f"this organisation — their emissions are included at 100% (never understated) "
-                f"but cannot be attributed; fix the activity attribution")
+                f"but cannot be attributed",
+                lambda: again("not_found", remedies.attribute(db, run)),
+                filed="; fix the activity attribution")
         if others:
             names = sorted({r.entity_name for r in others})
             bases = sorted({r.share_basis for r in others})
-            blockers.append(
+            blockers.refuse(
+                "unresolved",
                 f"entities {names} have an UNRESOLVED share under {run.consolidation_approach} "
                 f"({bases}) — their emissions are included at 100% (never understated) but the "
-                f"boundary cannot be disclosed; assert the missing fact")
+                f"boundary cannot be disclosed",
+                lambda: again("unresolved", remedies.state_share(
+                    db, run, [r.entity_id for r in others])),
+                filed="; assert the missing fact")
 
     # B10 — no financial-statement consolidation status: the S2/ESRS disaggregation
     # between the accounting group and other investees is not derivable.
-    unclassified = [r.entity_name for r in rows if r.group_class == "unclassified"]
+    unclassified = [r for r in rows if r.group_class == "unclassified"]
     if unclassified:
-        blockers.append(
-            f"entities {sorted(unclassified)} have no financial-statement consolidation status "
+        blockers.refuse(
+            "unclassified",
+            f"entities {sorted(r.entity_name for r in unclassified)} have no "
+            f"financial-statement consolidation status "
             f"asserted — IFRS S2 29(a)(iv) requires Scope 1 and 2 to be disaggregated between "
-            f"the consolidated accounting group and other investees")
+            f"the consolidated accounting group and other investees",
+            # An entity that does not exist states nothing: its activities are attributed.
+            lambda: again("unclassified", remedies.state_group(
+                db, run, [r.entity_id for r in unclassified]) or remedies.attribute(db, run)))
 
     # B6 — the reason for the approach. Fail-closed ONLY where the approach actually
     # determines the number (the org holds entities); a single-entity org whose
@@ -359,13 +395,13 @@ def boundary_completeness(db: Session, run) -> dict:
                f"reason for the choice (>= {MIN_JUSTIFICATION_CHARS} chars) — GHG Protocol Ch.3 "
                f"asks a company to state and justify its chosen approach")
         if has_entities:
-            blockers.append(msg + "; required because your boundary spans multiple entities, so "
-                                  "the approach determines the reported figures")
-        else:
-            warnings.append(msg)
+            msg += ("; required because your boundary spans multiple entities, so the approach "
+                    "determines the reported figures")
+        (blockers if has_entities else warnings).refuse(
+            "reason", msg, lambda: again("reason", remedies.state_approach(db, run)))
 
     # B7 — forgery-by-edit: the boundary changed since the run froze it.
-    edited = boundary_edited_since_run(db, run)
+    edited = None if as_computed else boundary_edited_since_run(db, run)
     if edited:
         blockers.append(edited)
 

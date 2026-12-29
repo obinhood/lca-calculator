@@ -447,11 +447,10 @@ def _base_run_currency(db: Session, run) -> Optional[str]:
            if cov["staleness_assessable"] else
            "predates the current activity fingerprint, so whether its period's data "
            "changed since it was computed cannot be checked")
-    period = (f"reporting_period_id={run.reporting_period_id} and "
-              if run.reporting_period_id else "")
+    from .run_integrity import recompute_call
+    again = recompute_call(db, run, what="base period")
     return (f"the base run #{run.id} {why}, so its Scope 3 share is not shown to be the "
-            f"base year's. Recompute the base period (POST /calculate/run with {period}"
-            f"gwp_set={run.gwp_set or 'AR6'}) and set the target on the new run "
+            f"base year's. {again[0].upper()}{again[1:]} and set the target on the new run "
             f"(POST /targets with base_run_id)")
 
 

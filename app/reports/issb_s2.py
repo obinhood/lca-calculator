@@ -29,7 +29,7 @@ from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
 from ..services.method_shares import primary_share_shown
 from ..services.run_coverage import coverage_blocker, coverage_shown
-from ..services.run_integrity import stale_run_blocker
+from ..services.run_integrity import recompute_remedy, stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
@@ -115,8 +115,10 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     # S2 para B23: latest IPCC GWP values unless the jurisdiction requires otherwise.
     if run.gwp_set != "AR6":
         blockers.append(f"IFRS S2 expects the latest IPCC GWP values (AR6); this run "
-                        f"used {run.gwp_set} — recompute or document the jurisdictional "
-                        f"requirement permitting it")
+                        f"used {run.gwp_set}. "
+                        + recompute_remedy(db, run, select="run_id", gwp_set="AR6")
+                        + f", or document the jurisdictional requirement permitting "
+                          f"{run.gwp_set}")
 
     # IFRS S2 ¶29(a)(vi): disclose the Scope 3 categories included. Screen all 15.
     s3gate = scope3_completeness(db, run)

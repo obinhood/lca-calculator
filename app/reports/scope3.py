@@ -274,7 +274,8 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
     unassigned["note"] = (
         "These Scope 3 lines ARE included in total_co2e — the footprint is not "
         "understated — but they carry no GHGP category and therefore cannot be "
-        "disclosed. Set activities.ghgp_category (see candidates).")
+        "disclosed. The blocker in `completeness` names the calls that give them one (see "
+        "candidates).")
 
     gate = scope3_completeness(db, run)
     assigned_kg = sum(cats[c]["co2e_kg"] for c in CATEGORIES)
@@ -436,8 +437,8 @@ def scope3_inventory_report(db: Session, organisation_id: int,
                 "disclosure_ready": False,
                 "blockers": ["no calculation run exists"]}
     body = scope3_by_ghgp_category(db, run)
-    blockers = (body.get("completeness", {}) or {}).get("blockers", []) \
-        if body.get("assessable") else [body.get("note")]
+    blockers = ((body.get("completeness", {}) or {}).get("blockers", [])
+                if body.get("assessable") else scope3_completeness(db, run)["blockers"])
     # THIS REPORT PUBLISHES THE SCOPE SPLIT, which is easy to miss because nobody reads
     # a Scope 3 report as doing so: `completeness.materiality.terms` carries
     # scope1_tco2e and scope2_location_tco2e (services/ghgp.materiality_denominator).
