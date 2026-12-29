@@ -46,7 +46,7 @@ export const factLabel = (key: string): string => factOf(key)?.label ?? key;
 export const factText = (key: string, value: unknown): string => {
   if (value === null || value === undefined || value === "") return NOT_STATED;
   if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (key === "equity_share_pct") return `${value}%`;
+  if (key === "equity_share_pct" && typeof value === "number") return `${value}%`;
   if (key === "accounting_category") {
     return CATEGORIES.find(([k]) => k === value)?.[1] ?? String(value);
   }
@@ -61,13 +61,17 @@ export const formOf = (e: Partial<EntityFacts> | null): EntityForm =>
       : typeof v === "boolean" ? (v ? "yes" : "no") : String(v)];
   })) as EntityForm;
 
-// What a typed fact is sent as. A share that is no number ("40%") is sent as typed, so the
-// server refuses it: as NaN it would become null in JSON, and clear the stored share.
+// What a typed fact is sent as. The share is in percent, so "40%" is 40. One that is no
+// number ("forty") is sent as typed, so the server refuses it: as NaN it would become null
+// in JSON, and clear the stored share.
 const valueOf = (key: FactKey, typed: string): string | number | boolean | null => {
   const t = typed.trim();
   if (t === "") return null;
   if (factOf(key)?.kind === "yesno") return t === "yes";
-  if (key === "equity_share_pct") return /^-?(\d+\.?\d*|\.\d+)$/.test(t) ? Number(t) : t;
+  if (key === "equity_share_pct") {
+    const n = t.replace(/\s*%$/, "");
+    return /^-?(\d+\.?\d*|\.\d+)$/.test(n) ? Number(n) : t;
+  }
   return t;
 };
 

@@ -54,9 +54,10 @@ def test_a_fact_nobody_stated_is_not_a_no():
     said = _call("entityFacts", "factText", [
         ["operational_control", None], ["operational_control", False],
         ["operational_control", True], ["equity_share_pct", None], ["equity_share_pct", 0],
-        ["equity_share_pct", 40], ["accounting_category", "associate"],
+        ["equity_share_pct", 40], ["equity_share_pct", "forty"],
+        ["accounting_category", "associate"],
         ["accounting_category", "a_new_one"], ["effective_from", None]])
-    assert said == ["not stated", "No", "Yes", "not stated", "0%", "40%", "Associate",
+    assert said == ["not stated", "No", "Yes", "not stated", "0%", "40%", "forty", "Associate",
                     "a_new_one", "not stated"], said
     form, = _call("entityFacts", "formOf", [[STORED]])
     assert form == FORM, form
@@ -73,9 +74,13 @@ def test_a_correction_sends_the_changed_facts_and_no_other():
     assert changed(financial_control="no") == {"financial_control": False}
     # The same value typed another way is no change, and blanks around a fact are not of it.
     assert changed(equity_share_pct="40.0", name=" Harbour JV ", entity_ref="  ") == {}
+    # The field is in percent, so a typed "%" says nothing more.
+    assert changed(equity_share_pct="30%") == {"equity_share_pct": 30}
+    assert changed(equity_share_pct="12.5 %") == {"equity_share_pct": 12.5}
+    assert changed(equity_share_pct="40%") == {}
     # No number: sent as typed for the server to refuse. As NaN it is null in JSON, and
     # would clear the stored share.
-    for typed in ("40%", "forty", "1e999", "3O"):
+    for typed in ("%", "30%%", "forty", "1e999", "3O"):
         assert changed(equity_share_pct=typed) == {"equity_share_pct": typed}, typed
 
 
