@@ -35,8 +35,10 @@ def warned(o, run):
                for d in p["recommended_disclosures"] if "ghg_emissions_tco2e" in d]
     said = [o.report("esrs_e1", run_id=run, **revenue)["e1_7_removals_and_credits"][
                 "inventory_removals"],
-            s2, tcfd, o.ok(o.get("/results/summary", run_id=run))]
-    assert [x.get("removals_not_carried") for x in said] == [text] * 4
+            s2, tcfd, o.report("csddd", run_id=run)["article_22_carbon_inputs"][
+                "ghg_inventory"]["ghg_emissions_tco2e"],
+            o.ok(o.get("/results/summary", run_id=run))]
+    assert [x.get("removals_not_carried") for x in said] == [text] * 5
     assert len(found) == (text is not None)
     return text
 
