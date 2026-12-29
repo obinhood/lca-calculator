@@ -22,6 +22,9 @@ ACTIVITY = {"id": 12, "date": "2025-03-01", "category": "electricity", "subcateg
             "description": "HQ", "quantity": 100000, "unit": "kWh", "geo": "GB",
             "source_file": "a.csv", "voided_at": None, "void_reason": None,
             "voided_actor": None}
+# What the list says of a row besides, and the answer to a void does not.
+LISTED = {**ACTIVITY, "entity_id": None, "mapping_status": "auto", "coverage_start": None,
+          "coverage_end": None}
 WRITER = {"mayWrite": True, "mayAdminister": True, "kind": "org_key", "tokenId": None,
           "role": None, "scopes": "write", "actor": "org_key"}
 READER = {**WRITER, "mayWrite": False, "mayAdminister": False, "why": "Signed in as aud."}
@@ -68,7 +71,7 @@ def test_the_page_lists_and_voids_through_the_real_api(env, org):  # noqa: F811
     assert (page["total_matched"], page["offset"], page["has_more"]) == (2, 0, False), page
     wrong, right = page["items"]                       # newest first
     assert wrong["id"] > right["id"] and wrong["quantity"] == 100000, page
-    assert set(ACTIVITY) <= set(wrong), set(ACTIVITY) - set(wrong)
+    assert set(LISTED) <= set(wrong), set(LISTED) - set(wrong)
 
     # Refused, and nothing changed: a blank reason, an unknown row, a read-only credential.
     for key, row, reason, status in ((org, wrong["id"], "  ", 400), (org, 9999, "typo", 404),
@@ -92,8 +95,8 @@ def test_the_page_lists_and_voids_through_the_real_api(env, org):  # noqa: F811
 
 
 def test_the_form_says_a_void_is_final_and_a_refusal_is_not_an_unknown():
-    base = {"activity": ACTIVITY, "busy": False, "onVoid": "<fn>", "onCancel": "<fn>",
-            "onReload": "<fn>", "error": None}
+    base = {"activity": ACTIVITY, "busy": False, "sending": False, "onVoid": "<fn>",
+            "onCancel": "<fn>", "onReload": "<fn>", "error": None}
     plain, refused, silent = map(text, _render("components/ActivityVoid", [
         base, {**base, "error": {"status": 409, "message": "activity 12 was voided"}},
         {**base, "error": {"message": "Failed to fetch"}}]))
@@ -158,13 +161,21 @@ def test_a_list_not_read_is_never_an_empty_one():
                      flat(src)), "the empty list is not behind a read"
 
 
-def test_one_void_at_a_time_and_none_outlives_its_credential():
+def test_one_write_at_a_time_and_none_outlives_its_credential():
+    """The rule every page with more than one write reads, and that this one sends by it."""
+    alone = flat(definition(source("components/useOneAtATime.ts"), "alone"))
+    assert ("{ if (acting.current) return; acting.current = true; setSending(what); "
+            "try { await send(); } catch (e: any) { if (e?.status === 403) onReadOnly(e.message); "
+            "else onFailed(e); } finally { acting.current = false; setSending(null); } }"
+            ) in alone, alone
     src = source("components/Activities.tsx")
+    assert "= useOneAtATime(setRefused);" in src
     act = flat(definition(src, "voidRow"))
-    assert act.startswith("const voidRow = async (a: Activity, reason: string) => { if "
-                          "(acting.current) return; acting.current = true; setBusy(true);"), act
+    assert act.startswith('const voidRow = (a: Activity, reason: string) => alone("void", '
+                          "async () => { setVoidError(null);"), act
     # The row is voided on screen by the answer, not only by a read that may fail.
     answered = act.find("await api.voidActivity(settings, a.id, reason);")
-    assert -1 < answered < act.find("setOutcome(r);") < act.find("{ ...x, ...r.activity }"), act
-    assert "if (e?.status === 403) { setRefused(e.message); setOpen(null); }" in act, act
+    assert -1 < answered < act.find("setOutcome(r);") < act.find(
+        "wrote([r.activity.id], r.activity); }, setVoidError);"), act
+    assert "ids.includes(x.id) ? { ...x, ...now } : x" in flat(definition(src, "wrote"))
     assert "<Activities key={mine} settings={settings}" in flat(source("App.tsx"))

@@ -46,7 +46,7 @@ const TITLES: Record<Page, { title: string; sub: string; roSub?: string }> = {
           roSub: "Where this workspace's setup stands" },
   data: { title: "Activity data", sub: "Upload the energy, travel and waste data behind your footprint",
           roSub: "The energy, travel and waste data behind this footprint" },
-  activities: { title: "Activities", sub: "Every row in your inventory, and where to void a wrong one",
+  activities: { title: "Activities", sub: "Every row in your inventory: find some, void a wrong one, move them between entities",
                 roSub: "Every row in this inventory, voided ones included" },
   review: { title: "Review queue", sub: "Approve factor matches that need a human decision",
             roSub: "Factor matches that await a human decision" },

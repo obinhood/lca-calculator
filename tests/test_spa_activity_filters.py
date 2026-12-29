@@ -1,0 +1,173 @@
+"""The Activities page shows the rows it is asked for, and moves the ones that are ticked.
+
+The page listed every row there is, 100 at a time, and the only move the app had was of all
+the activities of an entity. Finding one meter's rows among 2,000 was 20 pages of reading,
+and giving 3 of an entity's 60 rows to another one was a hand-made call.
+
+These run the page's request code against the real API (tests/spa_call.mjs), render its parts
+(tests/spa_render.mjs), and pin in the source what only an effect does.
+"""
+import re
+
+import pytest
+
+from app.services.activity_filters import MAPPING_STATUSES
+from tests.spa_source_util import definition, flat, source
+from tests.test_spa_activities import READER, S, WRITER, reader_of, sent_by_the_page, text
+from tests.test_spa_unknown_is_not_no import _call, _render, env  # noqa: F401
+
+BLANK = {"whose": "", "category": "", "source_file": "", "date_from": "", "date_to": "",
+         "mapping_status": ""}
+HEAD = "date,category,subcategory,description,quantity,unit,geo,coverage_start,coverage_end\n"
+
+
+@pytest.fixture
+def org(env):  # noqa: F811
+    """Five rows of two files; the first two belong to Plant."""
+    key = env.post("/organisations", params={"name": "Rows"}).json()["api_key"]
+    h = {"X-API-Key": key}
+    for name, rows in (("jan.csv", "2025-01-15,electricity,,a,10,kWh,GB,,\n"
+                                   "2025-02-15,electricity,,b,20,kWh,GB,2024-12-01,2024-12-31\n"),
+                       ("rest.csv", "2025-03-15,electricity,,c,30,kWh,GB,,\n"
+                                    "2025-04-15,not_a_category,,d,40,kWh,GB,,\n"
+                                    ",electricity,,e,50,kWh,GB,,\n")):
+        r = env.post("/activities/upload_csv", headers=h,
+                     files={"file": (name, HEAD + rows, "text/csv")})
+        assert r.status_code == 200, r.text
+    env.plant, env.depot = (env.post("/entities", headers=h, params={
+        "name": n, "accounting_category": "subsidiary"}).json()["id"] for n in ("Plant", "Depot"))
+    env.key = key
+    assert env.post("/activities/entity", headers=h, params={
+        "entity_id": env.plant, "source_file": "jan.csv"}).json()["updated"] == 2
+    return env
+
+
+def asked(client, **typed):
+    """What the form typed so lists: the rows' descriptions, newest first, and the request."""
+    only, = _call("activityFilter", "filterOf", [[{**BLANK, **typed}]])
+    req, r = sent_by_the_page(client, client.key, "api.activities", 100, 0, only)
+    assert r.status_code == 200, r.text
+    assert r.json()["total_matched"] == len(r.json()["items"])
+    return "".join(a["description"] for a in r.json()["items"]), req["url"]
+
+
+def test_the_form_asks_for_what_was_typed_and_the_api_answers_it(org):
+    listed, url = asked(org)
+    assert (listed, url) == ("edcba", "http://testserver/activities?limit=100&offset=0")
+    for typed, rows in (({"whose": str(org.plant)}, "ba"), ({"whose": "org"}, "edc"),
+                        ({"whose": str(org.depot)}, ""), ({"category": "Electricity "}, "ecba"),
+                        ({"source_file": "rest.csv"}, "edc"),
+                        ({"mapping_status": "unmapped"}, "d"),
+                        # b's date is in 2025 and the days it covers are not; e has no date.
+                        ({"date_from": "2025-01-01", "date_to": "2025-03-31"}, "eca"),
+                        ({"date_to": "2024-12-31"}, "eb"),
+                        ({"whose": "org", "category": "electricity",
+                          "date_from": "2025-01-01"}, "ec")):
+        assert asked(org, **typed)[0] == rows, typed
+    # Blanks alone are no filter; anything else goes as typed, for the server to refuse.
+    assert _call("activityFilter", "filterOf", [[{**BLANK, "category": "  "}],
+                                                [{**BLANK, "date_from": "soon"}]]) == \
+        [{}, {"date_from": "soon"}]
+    _, r = sent_by_the_page(org, org.key, "api.activities", 100, 0, {"date_from": "soon"})
+    assert r.status_code == 400 and "date_from" in r.json()["detail"], r.text
+
+
+def test_the_ticked_rows_move_and_no_other(org):
+    rows = {a["description"]: a for a in sent_by_the_page(
+        org, org.key, "api.activities", 100, 0)[1].json()["items"]}
+    ids = [rows["b"]["id"], rows["c"]["id"]]
+    # Refused, and nothing moved: by a read-only credential, with a voided row among them.
+    assert sent_by_the_page(org, reader_of(org, org.key), "api.moveTheseActivities", ids,
+                            org.depot)[1].status_code == 403
+    sent_by_the_page(org, org.key, "api.voidActivity", rows["d"]["id"], "typed twice")
+    assert sent_by_the_page(org, org.key, "api.moveTheseActivities",
+                            [*ids, rows["d"]["id"]], org.depot)[1].status_code == 409
+    assert asked(org, whose=str(org.depot))[0] == ""
+
+    req, r = sent_by_the_page(org, org.key, "api.moveTheseActivities", ids, org.depot)
+    assert r.json()["updated"] == 2, r.text
+    assert f"activity_ids={ids[0]}%2C{ids[1]}" in req["url"], req
+    assert "from_entity_id" not in req["url"] and "to_organisation" not in req["url"], req
+    assert [asked(org, whose=w)[0] for w in (str(org.depot), str(org.plant), "org")] == \
+        ["cb", "a", "ed"]
+    # The organisation itself is said, never an entity left out.
+    req, r = sent_by_the_page(org, org.key, "api.moveTheseActivities", ids[:1], None)
+    assert r.json()["updated"] == 1 and "to_organisation=true" in req["url"], (req, r.text)
+    assert asked(org, whose="org")[0] == "edb"
+
+
+def test_the_match_of_a_row_is_said_in_the_apis_own_statuses():
+    listed = source("activityFilter.ts")
+    listed = listed[listed.index("export const MATCHES"):listed.index("export const matchText")]
+    assert re.findall(r'\["(\w+)", "', listed) == list(MAPPING_STATUSES)
+    assert _call("activityFilter", "matchText", [[None], ["needs_review"], ["a_new_one"]]) == [
+        "No factor matched", "Waiting for review", "a_new_one"]
+
+
+def test_the_form_names_the_entities_and_says_when_they_were_not_read():
+    listed = {"items": [{"id": 3, "name": "Plant", "withdrawn_at": None},
+                        {"id": 4, "name": "Old", "withdrawn_at": "2026-01-01T00:00:00+00:00"}],
+              "total_matched": 2}
+    base = {"shown": BLANK, "busy": False, "onShow": "<fn>"}
+    read, failed, filtered = map(text, _render("components/ActivityFilters", [
+        {**base, "entities": {"list": listed, "failed": None}},
+        {**base, "entities": {"list": None, "failed": "service unavailable"}},
+        {**base, "entities": {"list": listed, "failed": None},
+         "shown": {**BLANK, "whose": "org"}}]))
+    # A withdrawn entity may still hold rows, voided ones: they can be looked for.
+    assert "Plant (#3)" in read and "Old (#4), withdrawn" in read, read
+    assert "The organisation itself" in read and "could not be loaded" not in read
+    assert "Your entities could not be loaded: service unavailable" in failed, failed
+    assert "Show every row" in filtered and "Show every row" not in read, filtered
+
+
+def test_a_move_is_offered_once_a_place_is_chosen_and_an_unknown_is_not_a_refusal():
+    base = {"entities": {"list": None, "failed": None}, "count": 3, "busy": False,
+            "sending": False, "onMove": "<fn>", "onClear": "<fn>", "error": None}
+    plain, silent, refused = _render("components/ActivityMove", [
+        base, {**base, "error": {"message": "Failed to fetch"}},
+        {**base, "error": {"status": 409, "message": "activities already voided"}}])
+    assert "Move 3 ticked rows to" in text(plain), text(plain)
+    assert re.search(r"<button[^>]* disabled=\"\"[^>]*>Move 3 ticked rows", plain), plain
+    assert "it is not known whether they were moved" in text(silent), text(silent)
+    assert "Not moved. activities already voided" in text(refused), text(refused)
+    said = flat(definition(source("components/EntityMove.tsx"), "movedText"))
+    # The API says how many moved, and not which runs counted them: neither does the page.
+    assert "is out of date" in said and "calculate again each one you still report from" in said
+
+
+def test_only_live_rows_on_screen_are_ticked_and_only_by_a_writer():
+    page = flat(source("components/Activities.tsx"))
+    assert ("const live = (view?.items ?? []).filter((a) => !a.voided_at).map((a) => a.id); "
+            "const chosen = live.filter((id) => ticked.includes(id));") in page, page
+    assert "{canWrite && ( <td>{!a.voided_at && ( <input type=\"checkbox\"" in page, page
+    assert "{canWrite && chosen.length > 0 && ( <ActivityMove " in page, page
+    move = flat(definition(source("components/Activities.tsx"), "move"))
+    assert "api.moveTheseActivities(settings, chosen, to.id);" in move, move
+    assert "setTicked([]); wrote(chosen, { entity_id: to.id }); }, setMoveError);" in move, move
+    # The rows on screen go with the page and the filter they were ticked under.
+    assert "const leave = () => { show(null); tick([]); };" in page, page
+    assert "onOffset={(o) => { leave(); setOffset(o); }}" in page, page
+    assert ("const filterBy = (f: FilterForm) => { leave(); setView(null); setOffset(0); "
+            "setFilter({ ...f }); };") in page, page
+
+
+def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():
+    page = flat(source("components/Activities.tsx"))
+    chain = re.search(r"\) : view === null \? \(.*?Loading….*?\) : view\.total_matched === 0 && "
+                      r"filtered \? \( <p className=\"muted\">No row matches\..*?\) : "
+                      r"view\.total_matched === 0 \? \( <p className=\"muted\">No activities yet\.",
+                      page)
+    assert chain, page
+    props = {"settings": {**S, "apiKey": "k"}, "version": 0, "meError": None,
+             "onRecheck": "<fn>", "onChanged": "<fn>", "go": "<fn>"}
+    writer, reader = map(text, _render("components/Activities", [
+        {**props, "access": a} for a in (WRITER, READER)]))
+    # Looking is for every credential; a list not read yet is neither empty nor unmatched.
+    for said in (writer, reader):
+        assert "Show these rows" in said and "Loading…" in said, said
+        assert "No row matches" not in said and "No activities" not in said, said
+    # An entity whose name was not read is named by its id, never as none.
+    whose = flat(definition(source("components/Activities.tsx"), "Whose"))
+    assert "if (a.entity_id === null) return <>The organisation itself</>;" in whose, whose
+    assert ": `Entity #${a.entity_id}`" in whose, whose

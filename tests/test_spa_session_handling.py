@@ -338,7 +338,7 @@ GUARDED = {
      "[settings.apiKey, settings.baseUrl, id, offset, reload]"),
     ("components/SignIn.tsx", "[settings.baseUrl]"),
     ("components/Activities.tsx",
-     "[settings.apiKey, settings.baseUrl, version, offset, reload]"),
+     "[settings.apiKey, settings.baseUrl, version, offset, filter, reload]"),
     ("components/Entities.tsx",
      "[settings.apiKey, settings.baseUrl, version, offset, reload]"),
     ("components/EntityView.tsx", "[settings.apiKey, settings.baseUrl, id, reload]"),

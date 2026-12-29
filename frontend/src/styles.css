@@ -147,6 +147,10 @@ tbody tr:last-child td { border-bottom: none; }
 
 /* ---------- Report catalogue ---------- */
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
+.activity-filters { display: grid; gap: 10px; align-items: start; margin-bottom: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.activity-filters > p, .activity-filters > .row { grid-column: 1 / -1; margin: 0; }
+.activity-filters input, .activity-filters select { width: 100%; min-width: 0; }
 .chip { padding: 6px 13px; border-radius: 999px; border: 1px solid var(--border-strong);
   background: var(--surface); font-size: 12.5px; cursor: pointer; color: var(--muted); }
 .chip:hover { border-color: var(--brand); color: var(--brand-ink); }
