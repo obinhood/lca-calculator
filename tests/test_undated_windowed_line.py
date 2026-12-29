@@ -18,6 +18,7 @@ import pytest
 from app import main as main_mod
 from app.models import ActivityRecord
 from app.services import dates
+from tests.spa_source_util import flat, source
 from tests.test_window_decides_pricing_date import _tenant, env  # noqa: F401  (fixture)
 
 UNREAD = "31/13/2025,electricity,,June power,100,kWh,GB,2025-06-01,2025-06-30\n"
@@ -74,6 +75,18 @@ def test_a_filed_reports_export_says_how_many_and_the_call_it_prints_says_which(
     named = {li["activity"]["id"] for li in env.get(call, headers=hdr).json()["line_items"]
              if "date_note" in li["activity"]}
     assert named == {ids[0], ids[2]}
+
+
+def test_the_lineage_page_says_the_date_was_not_read():
+    """The page printed "100 kWh ()" for such a line and dropped the note the API had put
+    beside it. So too the note on a line whose stored details cannot be read
+    (tests/test_frozen.py), whose trace opened on "{}"."""
+    page = flat(source("components/Lineage.tsx"))
+    shown = page[page.index("{li.activity.quantity} {li.activity.unit}"):page.index(
+        "<td>{li.scope}</td>")]
+    assert '({li.activity.date || "no readable date"})' in shown, shown
+    assert '{li.activity.date_note && <div className="warn">{li.activity.date_note}</div>}' in shown
+    assert '{li.detail_note && <div className="warn">{li.detail_note}</div>}' in shown
 
 
 def test_the_assuror_reads_it_in_the_engagements_lineage(env):
