@@ -16,6 +16,8 @@ without a resolver basis, because a person verified the match.
 import math
 from typing import Optional
 
+from .calc_method import AVERAGE_DATA, HYBRID, SPEND_BASED, SUPPLIER_SPECIFIC, method_of
+
 # Pedigree uncertainty factors, indicator score 1..5 (index 0..4), aligned to the
 # GHG Protocol Quantitative Inventory Uncertainty pedigree table.
 _UF = {
@@ -48,10 +50,10 @@ PEDIGREE_METHOD = "ecoinvent_sdg95_v2"
 
 # GHG Protocol calculation method -> reliability indicator (1 = best).
 _METHOD_RELIABILITY = {
-    "supplier_specific": 1,
-    "hybrid": 2,
-    "average_data": 3,
-    "spend_based": 5,
+    SUPPLIER_SPECIFIC: 1,
+    HYBRID: 2,
+    AVERAGE_DATA: 3,
+    SPEND_BASED: 5,
 }
 # Resolver mapping basis -> technological representativeness. A year fallback is the
 # same identity in another vintage, so it scores as its identity does: the year gap is
@@ -124,8 +126,8 @@ def indicators(method_type: Optional[str], mapping_basis: Optional[str],
                completeness: Optional[int] = None,
                mapping_status: Optional[str] = None) -> dict:
     return {
-        "reliability": _clamp(_METHOD_RELIABILITY.get(method_type, _MISSING)
-                              if method_type else _MISSING),
+        "reliability": _clamp(_METHOD_RELIABILITY.get(method_of(method_type), _MISSING)
+                              if (method_type or "").strip() else _MISSING),
         "completeness": _clamp(completeness) if completeness is not None else _MISSING,
         "temporal": temporal_score(activity_year, factor_year),
         "geographical": geographical_score(activity_geo, factor_geo),

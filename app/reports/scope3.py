@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from ..models import EmissionLineItem, RunScope3Declaration, RunFinancedLine
 from ..services.boundary import boundary_completeness
+from ..services.calc_method import method_of
 from ..services.run_coverage import coverage_blocker
 from ..services.run_integrity import stale_run_blocker
 from ..services.calc import scope_declaration_completeness
@@ -210,7 +211,7 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
         b = cats[cat]
         b["co2e_kg"] += kg
         b["line_count"] += 1
-        m = d.get("method_type") or "average_data"
+        m = method_of(d.get("method_type"))
         b["method_mix_kg"][m] = b["method_mix_kg"].get(m, 0.0) + kg
         share = primary_fraction(d)
         if share:           # none of the line is primary: adds none (inf x 0 is nan)

@@ -107,8 +107,9 @@ def test_a_contractual_factor_never_prices_location_based_scope2_however_it_was_
 
 
 def test_a_contractual_method_is_recognised_however_it_is_cased(live):
-    """The generic loader stores a method as given, so 'Supplier_Specific' is a supplier's
-    rate too: never bound to Scope 2, never pricing it, and ranked first on Scope 3."""
+    """A factor loaded before methods were stored in one spelling can say
+    'Supplier_Specific', and it is a supplier's rate too: never bound to Scope 2, never
+    pricing it, and ranked first on Scope 3."""
     hdr, _ = live.org("Cased")
     grid = live.factor("electricity", 0.17)
     cased = live.factor("electricity", 0.02, method="Supplier_Specific", source="UTILITY_X")

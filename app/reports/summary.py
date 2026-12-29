@@ -8,6 +8,7 @@ from ..models import (
     ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
 from ..services.biogenic import run_pool as biogenic_pool
+from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
 from ..services.run_coverage import coverage_share
@@ -228,6 +229,9 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     # any other supplier-specific or hybrid line whole (services/pact_quality).
     from ..services.pact_quality import primary_fraction
     primary_kg = 0.0
+    # A method the run froze in another spelling: how it is read, and the primary-data and
+    # spend-based kg without those lines, as the shares were filed.
+    respelled, filed_primary_kg, filed_spend_kg = {}, 0.0, 0.0
 
     def _bucket(cat, kg, assumed):
         cat = cat or "?"
@@ -238,11 +242,17 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
     for details, line_co2e, activity_id in db.query(li.details, li.co2e, li.activity_id)\
             .filter(li.run_id == run.id, li.method == "location").all():
         d = parse_detail(details)
-        m = d.get("method_type") or "average_data"
+        m = method_of(d.get("method_type"))
         method_split[m] = method_split.get(m, 0.0) + (line_co2e or 0.0)
+        as_spelled = not reread(d.get("method_type"))
+        if line_co2e and not as_spelled:
+            respelled[d["method_type"]] = m
         share = primary_fraction(d)
         if share:       # none of the line is primary: it adds none, even at inf (inf x 0 is nan)
             primary_kg += (line_co2e or 0.0) * share
+            filed_primary_kg += (line_co2e or 0.0) * share if as_spelled else 0.0
+        if as_spelled and m == SPEND_BASED:
+            filed_spend_kg += line_co2e or 0.0
         # Surface activities whose scope was ASSUMED (unrecognised category -> Scope 3),
         # so a silent mis-scoping of purchased energy (Scope 2) or a fugitive source
         # (Scope 1) is visible to the report consumer.
@@ -263,6 +273,8 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
             _bucket(_live.get(aid), kg, assumed)
     by_cat = sorted(by_cat_kg.items())          # deterministic order, was SQL GROUP BY
     total_methods = sum(method_split.values())
+    shares = method_shares(primary_kg, method_split.get(SPEND_BASED, 0.0), total_methods)
+    filed_shares = method_shares(filed_primary_kg, filed_spend_kg, total_methods)
 
     scope2_location = next((v for s, v in by_scope if s == "2"), 0.0) or 0.0
     scope2_market = db.query(func.sum(li.co2e))\
@@ -383,7 +395,12 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "method_split": {
             "co2e_by_method": method_split,
-            **method_shares(primary_kg, method_split.get("spend_based", 0.0), total_methods),
+            **shares,
+            # Only of a run whose shares are not those it was filed with: a respelled line too
+            # small to move either as published leaves the run, and its pack, as they were.
+            # By repr, because the nan of a run that holds an infinite line equals nothing.
+            **({"method_types_reread": dict(sorted(respelled.items()))}
+               if respelled and repr(shares) != repr(filed_shares) else {}),
         },
         # GHG Protocol Ch.3 organisational boundary, from the run's FROZEN snapshot.
         "consolidation": _consolidation(db, run),

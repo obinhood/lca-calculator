@@ -1,15 +1,22 @@
-"""What a reviewer's binding decision leaves in ``mapping_basis``.
+"""What a reviewer's binding decision leaves in ``mapping_basis``, and what is said of it.
 
 POST /mappings/{id}/approve and /override read the line under the lock their write takes
 (main._get_own_activity(to_decide=True), mapping_pass.read_to_decide), so a decision
 another request commits meanwhile is one this request waits for and then reads: the
 decision is made on the line as it is, never written over one it did not see. What is
 left to decide is the basis: ``override_basis`` is what an override leaves in it.
+
+``binding_warnings`` is what the response says when the next run will refuse the line.
 """
 from typing import Optional
 
-from ..models import ActivityRecord
+from sqlalchemy.orm import Session
+
+from ..models import ActivityRecord, EmissionFactor
+from .calc import scope_of
+from .calc_method import CONTRACTUAL_METHODS, method_sql
 from .pact_withdrawal import WITHDRAWN_BASES
+from .resolver_rules import location_refusal
 
 #: Marks the basis of a suggestion an override set aside (``override_basis``).
 REJECTED = "rejected:"
@@ -43,3 +50,37 @@ def override_basis(a: ActivityRecord, factor_id: int) -> Optional[str]:
     if described == factor_id:
         return basis
     return REJECTED + basis if described == a.suggested_factor_id else None
+
+
+#: Warnings one response prints; `activities_warned` counts them all.
+MAX_WARNINGS = 50
+
+
+def _refused_by_the_run(db: Session, activities: list) -> list:
+    """[(activity id, why)] for each activity whose bound factor cannot price it as Scope 2,
+    in the run's own words (resolver_rules.location_refusal). Reads the binding and the
+    scope as the request leaves them, before it commits."""
+    ids = {a.factor_id for a in activities if a.factor_id is not None}
+    bound = {f.id: f for f in db.query(EmissionFactor).filter(
+        EmissionFactor.id.in_(ids), method_sql().in_(CONTRACTUAL_METHODS))} if ids else {}
+    said = [(a.id, location_refusal(a, scope_of(a.scope, a.category)[0], bound[a.factor_id]))
+            for a in activities if a.factor_id in bound]
+    return sorted((aid, why) for aid, why in said if why)
+
+
+def binding_warnings(db: Session, activity: ActivityRecord) -> list:
+    """What the response to binding one line says of it: [] when a run can price it.
+
+    A contractual factor (a supplier's rate, a PACT footprint) cannot price location-based
+    Scope 2, and the run refuses the line. An override, an approval and a PACT bind each
+    answered 200 with nothing said, so the preparer met it as a data error and a missing
+    figure. A warning and not a refusal: the line's scope can be declared later."""
+    return [why for _aid, why in _refused_by_the_run(db, [activity])]
+
+
+def bulk_binding_warnings(db: Session, activities: list) -> dict:
+    """`binding_warnings` for a request over many lines, each named. POST /activities/scope
+    is the mirror case: Scope 2 declared over lines already bound to a supplier's rate."""
+    said = _refused_by_the_run(db, activities)
+    return {"warnings": [f"activity {aid}: {why}" for aid, why in said[:MAX_WARNINGS]],
+            "activities_warned": len(said)}

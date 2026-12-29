@@ -20,13 +20,13 @@ from rapidfuzz import process, fuzz
 from typing import Optional, Tuple
 from ..models import EmissionFactor, ActivityRecord, FactorGasMass, factor_visible_to
 from .pact_factor import usable_factor_clause
-from .resolver_rules import (activity_year as _activity_year, is_currency, method_sql,
-                             not_contractual, not_superseded, pact_only, supplier_footprints,
-                             vintage_order)
+from .calc_method import AVERAGE_DATA, METHODS, SPEND_BASED, method_of, method_sql
+from .resolver_rules import (activity_year as _activity_year, is_currency, not_contractual,
+                             not_superseded, pact_only, supplier_footprints, vintage_order)
 from .units import are_compatible
 
 # GHG Protocol Scope 3 calculation-method hierarchy (lower = preferred).
-METHOD_RANK = {"supplier_specific": 0, "hybrid": 1, "average_data": 2, "spend_based": 3}
+METHOD_RANK = {method: rank for rank, method in enumerate(METHODS)}
 
 # Only proposals at or above this confidence bind without human review.
 AUTO_BIND_THRESHOLD = 0.95
@@ -118,7 +118,7 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     correction is a new footprint, not a catalogue row — so the first filter alone let an
     upload auto-bind, at basis exact, a figure its supplier had withdrawn.
     """
-    method_rank = case(METHOD_RANK, value=method_sql(), else_=2)
+    method_rank = case(METHOD_RANK, value=method_sql(), else_=METHOD_RANK[AVERAGE_DATA])
     q = db.query(EmissionFactor)\
         .filter(not_superseded(org_id))\
         .filter(usable_factor_clause())\
@@ -223,7 +223,7 @@ def _first_usable(q, unit: Optional[str]):
             return ef
     if is_currency(unit):
         for ef in rows:
-            if (ef.method_type or "") == "spend_based" and is_currency(ef.unit):
+            if method_of(ef.method_type) == SPEND_BASED and is_currency(ef.unit):
                 return ef
     return None
 

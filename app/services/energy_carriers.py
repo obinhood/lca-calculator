@@ -29,7 +29,13 @@ energy is flagged as missing until it is converted or listed below as carrying n
 from typing import Optional
 
 from .calc import SCOPE_RULES
+from .energy_carrier import ELECTRICITY
 from .units import NET_CV_SUFFIX
+
+# The carriers the kWh figure (reports/secr._energy_kwh) converts and totals, the one
+# definition its callers list by. A line is electricity here when its run priced it as
+# electricity (services/run_electricity.py) or its category is the literal name.
+COUNTED_CARRIERS = (ELECTRICITY, "gas", "diesel")
 
 # A quantity in one of these IS energy, whatever the activity.
 ENERGY_UNITS = frozenset({

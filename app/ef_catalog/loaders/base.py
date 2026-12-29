@@ -22,6 +22,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from ...models import EmissionFactor, FactorGasMass, factor_visible_to
+from ...services.calc_method import AVERAGE_DATA, METHODS, method_of
 from ...services.gwp import COLUMN_BACKED_GASES, is_known_gas
 from ...services.pact_factor import PACT_FACTOR_SOURCE
 
@@ -266,7 +267,7 @@ class FactorRow:
     kg_ch4: Optional[float] = None
     kg_n2o: Optional[float] = None
     ch4_origin: Optional[str] = None
-    method_type: str = "average_data"
+    method_type: str = AVERAGE_DATA         # in any spelling services/calc_method reads
     lca_boundary: Optional[str] = None
     base_year: Optional[int] = None
     price_basis: Optional[str] = None
@@ -298,6 +299,11 @@ def _why_skipped(r: FactorRow) -> Optional[str]:
                                           or r.kg_co2_biogenic < 0):
         return (f"{label}: biogenic CO2 {r.kg_co2_biogenic!r} is not a finite, "
                 f"non-negative number")
+    if method_of(r.method_type) not in METHODS:
+        # Loaded, it priced as a default: no inflation or exchange rate for a spend factor,
+        # and the worst reliability score for a supplier's own figure.
+        return (f"{label}: method_type {r.method_type!r} is not a calculation method this "
+                f"build knows: one of {', '.join(METHODS)}.")
     return None
 
 
@@ -396,7 +402,8 @@ def load_factors(session: Session, rows: List[FactorRow], source: str, version: 
                 source=source, version=version, geography=r.geography, year=r.year,
                 category=r.category, subcategory=r.subcategory, unit=r.unit,
                 gwp_set=r.gwp_set, value=r.value, kg_co2=r.kg_co2, kg_ch4=r.kg_ch4,
-                kg_n2o=r.kg_n2o, ch4_origin=r.ch4_origin, method_type=r.method_type,
+                kg_n2o=r.kg_n2o, ch4_origin=r.ch4_origin,
+                method_type=method_of(r.method_type),
                 lca_boundary=r.lca_boundary, base_year=r.base_year,
                 price_basis=r.price_basis, kg_co2_biogenic=r.kg_co2_biogenic)
             for gas, kg in (r.gas_masses or {}).items():

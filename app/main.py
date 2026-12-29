@@ -1692,6 +1692,7 @@ def approve_mapping(activity_id: int,
     suggested = a.suggested_factor
     _refuse_outside_validity(db, suggested, a)
     from .services.mapping_audit import record as _audit
+    from .services.mapping_decision import binding_warnings
     prev_factor, prev_status = a.factor_id, a.mapping_status
     a.factor_id = a.suggested_factor_id
     a.mapping_status = "approved"
@@ -1700,8 +1701,10 @@ def approve_mapping(activity_id: int,
     _audit(db, a, "approved", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)
+    warnings = binding_warnings(db, a)
     db.commit()
-    return {"activity_id": a.id, "factor_id": a.factor_id, "mapping_status": a.mapping_status}
+    return {"activity_id": a.id, "factor_id": a.factor_id, "mapping_status": a.mapping_status,
+            "warnings": warnings}
 
 
 @app.post("/mappings/{activity_id}/override")
@@ -1714,7 +1717,7 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     factor = _visible_factor(db, org, factor_id)
     _refuse_outside_validity(db, factor, a)
     from .services.mapping_audit import record as _audit
-    from .services.mapping_decision import override_basis
+    from .services.mapping_decision import binding_warnings, override_basis
     prev_factor, prev_status = a.factor_id, a.mapping_status
     basis = override_basis(a, factor.id)        # read off the binding it replaces
     a.factor_id = factor.id
@@ -1725,8 +1728,10 @@ def override_mapping(activity_id: int, factor_id: int = Query(...),
     _audit(db, a, "overridden", from_factor_id=prev_factor,
            from_status=prev_status, actor=principal.actor,
            actor_user_id=principal.user.id if principal.user else None, commit=False)
+    warnings = binding_warnings(db, a)
     db.commit()
-    return {"activity_id": a.id, "factor_id": a.factor_id, "mapping_status": a.mapping_status}
+    return {"activity_id": a.id, "factor_id": a.factor_id, "mapping_status": a.mapping_status,
+            "warnings": warnings}
 
 
 @app.post("/reporting_periods")
@@ -2875,9 +2880,13 @@ def declare_activity_scope(scope: str = Query(...),
 
     A declaration (and an `unset`) is a judgement, so it records the authenticated
     principal that made it (`scope_actor`, services/attribution.py).
+
+    `warnings` names the first 50 lines the declaration leaves Scope 2 on a factor no run
+    will price them with, and `activities_warned` counts them. No binding is changed.
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
+    from .services.mapping_decision import bulk_binding_warnings
     org = principal.org
     _valid = ("1", "2", "3")
     _s = (scope or "").strip().lower()
@@ -2911,9 +2920,10 @@ def declare_activity_scope(scope: str = Query(...),
     for a in rows:
         a.scope = _value
         stamp_declaration(a, "scope", who, now)
+    warned = bulk_binding_warnings(db, rows)
     db.commit()
     return {"scope": _value, "activities_updated": len(rows),
-            "activity_ids": [a.id for a in rows], "declared_by": who[0],
+            "activity_ids": [a.id for a in rows], "declared_by": who[0], **warned,
             "note": "Recompute the run to apply: the derived scope is frozen onto the "
                     "line items, never written back onto the activity, so the "
                     "declaration takes effect at the NEXT calculation and an existing "
@@ -6316,17 +6326,21 @@ def list_factors(request: Request, org: Organisation = Depends(current_org),
     SHAPE CHANGE: was a bare JSON array capped at 200 with no search. The mapping
     override dropdown passes no filter, so only the first 200 catalogue rows were ever
     reachable from it and the rest could not be chosen at all. `q` matches category,
-    subcategory, source and geography case-insensitively.
+    subcategory, source and geography case-insensitively. `category` and `geo` match the
+    whole value, without regard to case or surrounding space: `category=Electricity` found
+    nothing beside an 'electricity' row, which reads as the catalogue holding none.
     """
     from .services.pagination import next_link_headers, page_block, page_of_query
     limit, offset = _page_args(limit, offset)
     query = db.query(EmissionFactor).filter(factor_visible_to(org.id))
-    if category:
-        query = query.filter(EmissionFactor.category == category)
-    if geo:
-        query = query.filter(EmissionFactor.geography == geo)
+    from sqlalchemy import func as _func, or_ as _or
+    for column, asked in ((EmissionFactor.category, category), (EmissionFactor.geography, geo)):
+        if asked and asked.strip():
+            # The database lowers both sides: SQLite lowers A to Z only, so a value Python
+            # had lowered would no longer equal a stored 'Électricité'.
+            query = query.filter(
+                _func.lower(_func.trim(column)) == _func.lower(asked.strip()))
     if q and q.strip():
-        from sqlalchemy import func as _func, or_ as _or
         needle = f"%{q.strip().lower()}%"
         query = query.filter(_or(
             _func.lower(EmissionFactor.category).like(needle),
