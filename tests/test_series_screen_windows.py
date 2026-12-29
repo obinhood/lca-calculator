@@ -184,6 +184,19 @@ def test_years_repeated_or_out_of_order_are_refused(growing, order):
     org, ids = growing
     r = _history(org, [ids[i] for i in order])
     assert r.status_code == 400 and "the oldest first" in r.json()["detail"], r.text
+    # A list to send only where the API takes it: two years are no history.
+    named = re.search(r"Send period_ids=([\d,]+)$", r.json()["detail"])
+    assert (named is None) == (len(set(order)) < 3), r.text
+    if named:
+        org.ok(_history(org, named[1].split(",")))
+
+
+def test_a_year_named_with_its_restatement_is_given_no_order_to_send(growing):
+    """Neither of two periods over the same days follows the other, in any order."""
+    org, ids = growing
+    again = org.period("FY23 restated", "2023-01-01", "2023-12-31")
+    r = _history(org, [ids[2], ids[1], again, ids[0]])
+    assert r.status_code == 400 and "Send" not in r.json()["detail"], r.text
 
 
 def test_an_id_no_period_can_have_is_not_found(growing):
