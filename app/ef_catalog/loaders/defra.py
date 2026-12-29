@@ -69,6 +69,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from ...services.gwp import GAS_BLENDS, GWP_100, gwp, is_known_gas
+from ...services.number_text import AmbiguousFigure, published_float
 from ...services.units import NET_CV_SUFFIX   # units refuses to bridge it to a plain unit
 from .base import FactorRow
 
@@ -345,11 +346,13 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
         kind = _classify_ghg_line(r.get(ghg_col))
         if kind is None:
             continue
-        raw = (r.get(cf_col) or "").strip().replace(",", "")
+        raw = (r.get(cf_col) or "").strip()
         if not raw:
             continue
         try:
-            value = float(raw)
+            value = published_float(raw)
+        except AmbiguousFigure as exc:
+            raise ValueError(f"line {reader.line_num}, {cf_col.strip()}: {exc}")
         except ValueError:
             continue
 

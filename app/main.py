@@ -4877,10 +4877,11 @@ def get_series_screen_history(period_ids: str = Query(...),
     module documented was unreachable: a site being commissioned was filed as a data
     defect every period, forever.
     """
+    from .services.number_text import plain_int
     from .services.series_screen import compare, classify_level_shifts
     ids = [p.strip() for p in period_ids.split(",") if p.strip()]
     try:
-        ids = [int(p) for p in ids]
+        ids = [plain_int(p) for p in ids]
     except ValueError:
         raise HTTPException(status_code=400, detail="period_ids must be integers")
     if len(ids) < 3:

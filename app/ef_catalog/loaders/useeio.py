@@ -15,6 +15,7 @@ import io
 import re
 from typing import List
 
+from ...services.number_text import AmbiguousFigure, published_float
 from .base import FactorRow
 
 
@@ -44,11 +45,13 @@ def parse_useeio_csv(data: bytes, price_basis: str = "purchaser",
     for r in reader:
         if (r.get(ghg_c) or "").strip().lower() not in ("all ghgs", "co2e", "all ghg"):
             continue
-        raw = (r.get(val_c) or "").strip().replace(",", "")
+        raw = (r.get(val_c) or "").strip()
         if not raw:
             continue
         try:
-            value = float(raw)
+            value = published_float(raw)
+        except AmbiguousFigure as exc:
+            raise ValueError(f"line {reader.line_num}, {val_c.strip()}: {exc}")
         except ValueError:
             continue
         code = (r.get(code_c) or "").strip()
