@@ -240,13 +240,23 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
     fresh = base_period_recomputation(db, run, gwp_set=gwp_set, clears=clears, memo=memo)
     if fresh is not None:
         use = f"pass {select}={fresh.id}" if select else f"use it in place of run #{run.id}"
-        what = ("recomputation of the same period" if gwp_set in (None, run.gwp_set)
-                else f"run of the same period under {gwp_set}")
+        of = whose_dates(db, run, fresh)
+        what = (f"recomputation of {of}" if gwp_set in (None, run.gwp_set)
+                else f"run of {of} under {gwp_set}")
         return f"Run #{fresh.id} is a sound, current {what} — {use}"
     said = ((f"{first}, then " if first else "")
             + recompute_call(db, run, gwp_set=gwp_set, also=also)
             + (f", then pass the new run as {select}" if select else ""))
     return said[0].upper() + said[1:]
+
+
+def whose_dates(db: Session, run, fresh) -> str:
+    """What `fresh`, the recomputation found for `run`, is a run of: a restatement of a frozen
+    period is in another, and its report is under that period's name."""
+    if fresh.reporting_period_id == run.reporting_period_id:
+        return "the same period"
+    return (f"the same dates, in reporting period {fresh.reporting_period_id} (period "
+            f"{run.reporting_period_id} is frozen)")
 
 
 def stale_run_blocker(db: Session, run, *, select: str = "run_id") -> str:
@@ -345,6 +355,11 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
     it, under the same GWP vintage — what the base year says today — or None. Asked of
     any run whose currency is refused, not only a base year (`recompute_remedy`).
 
+    Once that period is frozen, a run of another of the organisation's periods over exactly
+    the same dates counts too: a frozen one takes no new run, so its recomputation can only
+    be there, and looked for by the period's id it was never found, however often the year
+    was restated. While the period is open it does not: the period's own run is one call away.
+
     A run that froze another organisational boundary than is declared now is passed over:
     offered in place of a run refused for exactly that, it was refused for it in turn.
     `gwp_set` asks for another vintage than the base run's (a report that needs AR6), and
@@ -358,9 +373,13 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
     """
     if not base_run.reporting_period_id:
         return None
+    period = db.get(ReportingPeriod, base_run.reporting_period_id)
+    periods = [base_run.reporting_period_id]
+    if period is not None and period.frozen:
+        periods = [p.id for p in _periods_of_its_dates(db, period)]
     later = (db.query(CalculationRun)
              .filter(CalculationRun.organisation_id == base_run.organisation_id,
-                     CalculationRun.reporting_period_id == base_run.reporting_period_id,
+                     CalculationRun.reporting_period_id.in_(periods),
                      CalculationRun.gwp_set == (gwp_set or base_run.gwp_set),
                      CalculationRun.id > base_run.id)
              .order_by(CalculationRun.id.desc()).all())
