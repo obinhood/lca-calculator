@@ -14,7 +14,7 @@ import pytest
 from app.services.activity_filters import MAPPING_STATUSES
 from tests.spa_source_util import SRC, definition, flat, source
 from tests.test_spa_activities import READER, S, WRITER, reader_of, sent_by_the_page, text
-from tests.test_spa_said import ACTIVITIES, drive
+from tests.test_spa_said import ACTIVITIES, ENTITY, drive
 from tests.test_spa_unknown_is_not_no import _call, _render, env  # noqa: F401
 
 BLANK = {"whose": "", "category": "", "source_file": "", "date_from": "", "date_to": "",
@@ -273,6 +273,43 @@ def test_a_row_that_is_there_already_is_not_moved_nor_said_to_be():
     # The organisation itself is a place like another: no move for its own rows.
     assert out["org"] == ["7", "8"], out
     assert out["two"].startswith("Moved 2 activities to the organisation itself."), out
+
+
+LISTS = {"the filter": ("Activities", "Belongs to", ""),
+         "moving rows": ("Activities", "ticked row", ""),
+         "moving an entity's": ("Entities", "activities to", ""),
+         "moving a meter": ("Entities", "Register it for", 'await press("Move meter P-1, #3");')}
+
+
+@pytest.mark.parametrize("which", LISTS)
+def test_a_list_of_entities_not_read_yet_says_so_and_one_that_failed_is_asked_for_again(which):
+    """While they were read, and once the read had failed, the select listed "The organisation
+    itself" and nothing else, as if there were no entity; a failed read could not be repeated."""
+    page, label, first = LISTS[which]
+    opened = {"Activities": """
+      await open("Activities");
+      await read("/activities", list([row(1)]));""", "Entities": ENTITY + """
+      await press("Open Harbour JV, entity #7"); await reads();
+      await type("Reason for withdrawing", "declared twice"); await withdraw();
+      await wrote("/entities/7/withdraw", held, 409);
+      await read("/entities/7/history", history({ still_attributed: { ...HELD, meters: 1, meter_records: [
+        { id: 3, metering_point: "P-1", label: null, active_from: null, active_to: null }] } }));"""}[page]
+    out = drive(opened + first + """
+      const listed = () => field(LABEL).options.slice(1).map((o) => o.textContent + (o.disabled ? " -" : ""));
+      const at = { reading: listed(), says: text() };
+      await fail("/entities"); at.failed = listed(); at.said = text();
+      await press("Ask again"); at.asked = [listed(), focus()];
+      await read("/entities", list([entity(7, "Harbour JV"), entity(8, "Plant")])); at.read = listed();
+      at.quiet = text();
+      return at;""".replace("LABEL", repr(label)))
+    itself = "The organisation itself"
+    assert out["reading"] == [itself, "Loading your entities… -"], out
+    assert "Your entities are still being loaded." in out["says"], out
+    assert out["failed"] == [itself, "Your entities could not be loaded -"], out
+    assert "Your entities could not be loaded: Failed to fetch" in out["said"], out
+    assert out["asked"] == [out["reading"], "Your entities are still being loaded."], out
+    assert out["read"][-1] == "Plant (#8)" and "Loading" not in str(out["read"]), out
+    assert "Your entities" not in out["quiet"], out
 
 
 def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():

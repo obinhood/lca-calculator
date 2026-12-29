@@ -1,17 +1,21 @@
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { api, Entity, ItemsPage, Settings } from "../api";
+import { pointAt } from "./Said";
 
 const PAGE = 1000;
 
 /** Where a record is moved to: an entity, or null for the organisation itself. */
 export type Target = { id: number | null; name: string };
 
-export type Entities = { list: ItemsPage<Entity> | null; failed: string | null };
+type Read = { list: ItemsPage<Entity> | null; failed: string | null };
+export type Entities = Read & { again: () => void };
 
 /** The organisation's entities, withdrawn ones included. `list` is null while they are not
- *  read and when the read failed, which `failed` says: never "there is none". */
+ *  read and when the read failed, which `failed` says: never "there is none". `again` asks
+ *  for them once more. */
 export function useEntities(settings: Settings): Entities {
-  const [read, setRead] = useState<Entities>({ list: null, failed: null });
+  const [read, setRead] = useState<Read>({ list: null, failed: null });
+  const [asked, setAsked] = useState(0);
   useEffect(() => {
     let live = true;
     setRead({ list: null, failed: null });
@@ -19,21 +23,29 @@ export function useEntities(settings: Settings): Entities {
       .then((list) => { if (live) setRead({ list, failed: null }); })
       .catch((e) => { if (live) setRead({ list: null, failed: e.message }); });
     return () => { live = false; };
-  }, [settings.apiKey, settings.baseUrl]);
-  return read;
+  }, [settings.apiKey, settings.baseUrl, asked]);
+  return { ...read, again: () => setAsked((n) => n + 1) };
 }
 
-/** What is not in a list of entities, said beside it: a list that failed is not an empty one,
- *  and a long one is not all of them. */
-export function EntitiesNote({ entities: { list, failed } }: { entities: Entities }) {
+/** What is not in a list of entities, said beside it: one that is not read yet, or could not
+ *  be, is not an empty one, and a long one is not all of them. */
+export function EntitiesNote({ entities: { list, failed, again } }: { entities: Entities }) {
+  const note = useRef<HTMLSpanElement>(null);
   return (
-    <>
-      {failed && ` Your entities could not be loaded: ${failed}`}
-      {list && list.total_matched > list.items.length &&
-        ` Only the newest ${list.items.length.toLocaleString()} entities are listed.`}
-    </>
+    <span ref={note} tabIndex={-1}>
+      {failed ? <> Your entities could not be loaded: {failed}{" "}
+        <button type="button" className="link"
+                onClick={() => { again(); pointAt(note.current); }}>Ask again</button></>
+        : !list ? " Your entities are still being loaded."
+        : list.total_matched > list.items.length &&
+          ` Only the newest ${list.items.length.toLocaleString()} entities are listed.`}
+    </span>
   );
 }
+
+/** The same inside the select, where its entities would be. */
+export const NotListed = ({ entities: { list, failed } }: { entities: Entities }) => (list ? null
+  : <option disabled>{failed ? "Your entities could not be loaded" : "Loading your entities…"}</option>);
 
 /** An entity in words: by its name once that was read, else by its number, and always as an
  *  entity. A bare "#2" beside "#2 reversal of #1" reads as record 2. */
@@ -60,6 +72,7 @@ export function TargetChoice({ entities, except, value, busy, onChange }: Choice
       <option value="">Choose…</option>
       {except !== null && <option value="org">The organisation itself</option>}
       {targets.map((e) => <option key={e.id} value={e.id}>{e.name} (#{e.id})</option>)}
+      <NotListed entities={entities} />
     </select>
   );
 }
@@ -68,10 +81,13 @@ export function TargetChoice({ entities, except, value, busy, onChange }: Choice
 export default function TargetSelect({ label, children, ...choice }:
     Choice & { label: string; children?: ReactNode }) {
   return (
-    <label className="field" style={{ maxWidth: 460 }}>
-      {label}
-      <TargetChoice {...choice} />
-      <span className="hint">{children}<EntitiesNote entities={choice.entities} /></span>
-    </label>
+    <div style={{ maxWidth: 460 }}>
+      <label className="field">
+        {label}
+        <TargetChoice {...choice} />
+        <span className="hint">{children}</span>
+      </label>
+      <div className="muted"><EntitiesNote entities={choice.entities} /></div>
+    </div>
   );
 }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { FilterForm, MATCHES } from "../activityFilter";
-import { EntitiesNote, Entities } from "./TargetSelect";
+import { EntitiesNote, Entities, NotListed } from "./TargetSelect";
 
 // Which rows the Activities page shows. Nothing is asked for until "Show these rows", so a
 // date half typed is never read as no date: the browser holds the form back over it.
@@ -25,8 +25,8 @@ export default function ActivityFilters({ entities, shown, busy, onShow, onEvery
               {e.name} (#{e.id}){e.withdrawn_at ? ", withdrawn" : ""}
             </option>
           ))}
+          <NotListed entities={entities} />
         </select>
-        <span className="hint"><EntitiesNote entities={entities} /></span>
       </label>
       <label className="field">Category
         <input value={form.category} placeholder="e.g. electricity" onChange={set("category")} />
@@ -48,6 +48,7 @@ export default function ActivityFilters({ entities, shown, busy, onShow, onEvery
         <input type="date" value={form.date_to} onChange={set("date_to")} />
       </label>
       <p className="muted">
+        <EntitiesNote entities={entities} />{" "}
         Dates choose rows as a reporting period does: a row that states the days it covers is
         shown if any of them is among these, and a row with no readable date always is.
       </p>
