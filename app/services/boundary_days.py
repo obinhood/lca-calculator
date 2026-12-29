@@ -6,7 +6,7 @@ in the rows of the 2025 run: listed, holding nothing, and no part of 2025. Three
 that, and each used to read the days as so much text:
 
 - what is ASKED of a run's entities. Nothing of one inside on no day, unless the run counted
-  lines of it (`outside`);
+  something of it all the same (`counted_outside`), which no claim may rest on (`refusal`);
 - whether the boundary was EDITED since a run froze it (`as_declared`): a day that moves
   outside the run's period changes nothing the run states;
 - whether two runs are of ONE boundary (`compare`): the same declared days put a plant sold on
@@ -19,6 +19,10 @@ from typing import Iterable, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 THROUGHOUT = (None, None)
+#: What a run holds of an entity it counted though it was inside on no day of the period:
+#: neither a part of the period nor nothing.
+COUNTED = ("counted outside its days",)
+DAYS_CHECK = "entities_counted_on_their_days"
 
 
 def facts(e) -> tuple:
@@ -64,28 +68,76 @@ def outside(db: Session, run, rows: Iterable) -> list:
     return [r for r in rows if r.entity_key != "self" and days_inside(r, start, end) is None]
 
 
-def counted_outside(rows: list) -> str:
+def _removals(db: Session, run) -> dict:
+    """entity id -> how many removal records of its the run counted, as it froze them. A
+    removal is no line, and an entity's share weights it as it does a line."""
+    from ..models import RunRemovalLine
+    from .frozen import parse_detail
+    held = [(parse_detail(d).get("consolidation") or {}).get("entity_id") for (d,) in
+            db.query(RunRemovalLine.details).filter(RunRemovalLine.run_id == run.id)]
+    return {i: held.count(i) for i in set(held) - {None}}
+
+
+def counted_outside(db: Session, run, rows: Iterable) -> list:
+    """Those of `outside` the run counted lines or removals of all the same."""
+    apart = outside(db, run, rows)
+    removals = _removals(db, run) if apart else {}
+    return [r for r in apart if r.line_count or r.entity_id in removals]
+
+
+def says(db: Session, run, rows: list) -> str:
+    """What `counted_outside` found, in words that only what the run froze decides."""
+    removals = _removals(db, run)
+    held = ((sum(r.line_count for r in rows), "line(s)"),
+            (sum(removals.get(r.entity_id, 0) for r in rows), "removal record(s)"))
     return (f"entities {sorted(r.entity_name for r in rows)} were inside the boundary on no "
-            f"day of the reporting period, and {sum(r.line_count for r in rows)} line(s) of "
-            f"theirs are counted in this run")
+            f"day of the reporting period, and {' and '.join(f'{n} {w}' for n, w in held if n)}"
+            f" of theirs are counted in this run")
+
+
+def refusal(db: Session, run) -> Optional[str]:
+    """Why no claim may rest on a run that counted an entity outside its days, with the calls
+    that clear it, or None. One late bill made a plant sold the year before "inside" the
+    year, and the sale a cut of a third, on target."""
+    rows = counted_outside(db, run, frozen_entities(db, run))
+    if not rows:
+        return None
+    from .boundary import _boundary_gate
+    from .remedies import Recompute, place_in_time
+    return says(db, run, rows) + ". " + Recompute(db, run, _boundary_gate)(
+        "outside", place_in_time(db, run, [r.entity_id for r in rows]))
+
+
+def readiness_check(db: Session, run) -> tuple:
+    """`refusal` as a check of the readiness list: (name, passed, criterion, detail). The
+    detail is what the run froze, since the evidence pack stamps it."""
+    rows = counted_outside(db, run, frozen_entities(db, run))
+    return (DAYS_CHECK, not rows,
+            "GHG Protocol Ch. 3 — nothing is counted of an entity in a period it was no part of",
+            (f"{says(db, run, rows)}: correct their days (POST /entities/{{entity_id}}/correct) "
+             f"or void what was counted (POST /activities/{{activity_id}}/void, POST "
+             f"/removals/{{removal_id}}/void), and compute the run again"
+             ) if rows else "none counted outside its days")
 
 
 def for_part_of(db: Session, run, rows: Iterable) -> List[str]:
-    """A blocker for each of `rows` inside for only part of the run's period."""
+    """A blocker for each of `rows` inside for only part of the run's period. A side the
+    period leaves open is cut short by no day: it states no first day to have missed."""
     start, end = period_days(db, run)
-    if start is None and end is None:
-        return []
+
+    def cut(first, last):
+        return (start and first) or (end and last)
     return [f"entity {r.entity_name} was inside the boundary for only part of the reporting "
             f"period — the engine does not time-slice a share within a period; split the "
-            f"reporting period" for r in rows if days_inside(r, start, end) != THROUGHOUT]
+            f"reporting period" for r in rows if cut(*days_inside(r, start, end))]
 
 
 def as_declared(db: Session, run, live: Iterable) -> bool:
     """Whether the entities declared now (`live`) are, over the run's period, the ones it
-    froze. One inside on no day of it is left out, unless the run counted lines of it."""
+    froze. One inside on no day of it is left out, unless the run counted something of it."""
     start, end = period_days(db, run)
     rows = [r for r in frozen_entities(db, run) if r.entity_id is not None]
-    counted = {r.entity_id for r in rows if r.line_count}
+    counted = {r.entity_id for r in counted_outside(db, run, rows)}
 
     def over(entities, name):
         found = {getattr(e, name): (facts(e), days_inside(e, start, end)) for e in entities}
@@ -101,9 +153,10 @@ def compare(db: Session, run_a, run_b) -> Tuple[bool, List[str]]:
     """How the entities of two runs differ: (one was restated, or is missing from a run that
     computing again would put it in; the names of those that JOINED OR LEFT between the two).
 
-    The second is what computing again cannot clear: the entity was inside for more of one
-    period than of the other, and one of the runs counted it. One that neither counted moves
-    no total. An entity counted outside its days is in that total, so there it is inside."""
+    The second is what computing again cannot clear: on the days the LATER run froze, the
+    entity was still inside for more of one period than of the other, and one of the runs
+    counted it. Where those days are the same in both, the earlier run is only behind. One
+    that neither counted moves no total."""
     a, b = ({r.entity_key: r for r in frozen_entities(db, run)} for run in (run_a, run_b))
     if run_a.reporting_period_id is None or run_b.reporting_period_id is None:
         def declared(rows):
@@ -113,13 +166,25 @@ def compare(db: Session, run_a, run_b) -> Tuple[bool, List[str]]:
     restated, moved = False, set()
     for key in {**a, **b}:
         x, y = a.get(key), b.get(key)
+
+        def held(on_a, on_b) -> tuple:
+            """(what run A holds, what run B holds, whether that is the same)"""
+            one, other = (COUNTED if days is None and mine is not None and mine.line_count
+                          else days for mine, days in ((x, days_inside(on_a, *span_a)),
+                                                       (y, days_inside(on_b, *span_b))))
+            # The same part of two overlapping years is more of the one than of the other.
+            return one, other, one == other and (
+                span_a == span_b or one in (None, THROUGHOUT, COUNTED))
         # A run computed before the entity was declared would find it on the days it has now.
-        in_a, in_b = (THROUGHOUT if mine is not None and mine.line_count and days is None
-                      else days for mine, days in ((x, days_inside(x or y, *span_a)),
-                                                   (y, days_inside(y or x, *span_b))))
-        if in_a != in_b:
-            if _counts(x) or _counts(y):
+        in_a, in_b, same = held(x or y, y or x)
+        last = y if run_b.id > run_a.id else x              # None: withdrawn between the two
+        if not same and (_counts(x) or _counts(y)):
+            if last is None or span_a == span_b or held(last, last)[2]:
+                restated = True
+            else:
                 moved.add((x or y).entity_name)
-        elif in_a is not None and (x is None or y is None or facts(x) != facts(y)):
-            restated = True
+        # Moved or not, a run is behind that holds it otherwise than the later one states it.
+        restated = restated or any(
+            days is not None and (row is None or last is None or facts(row) != facts(last))
+            for row, days in ((x, in_a), (y, in_b)))
     return restated, sorted(moved)

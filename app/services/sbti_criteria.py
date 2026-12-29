@@ -440,10 +440,12 @@ def _base_run_currency(db: Session, run) -> Optional[str]:
     declared now, else why its Scope 3 share cannot stand for the base year. A late bill for
     the base period moved the share from 21.37% to 74.93% and C4 stayed met on the frozen
     figure; so did a venture's share corrected from 40% to 90% (29.29% to 44.28%). Read
-    through the staleness rule every renderer uses (reports.summary.coverage), and the one
-    boundary rule."""
+    through the staleness rule every renderer uses (reports.summary.coverage), and the two
+    boundary rules a claim is held to (`run_integrity.boundary_gate`)."""
     from ..reports.summary import coverage
     from .boundary import boundary_edited_since_run
+    from .boundary_days import counted_outside, frozen_entities
+    from .remedies import place_in_time
     cov = coverage(db, run)
     whys = []
     if not cov["staleness_assessable"]:
@@ -453,10 +455,16 @@ def _base_run_currency(db: Session, run) -> Optional[str]:
         whys.append("is STALE: activity data of its period changed after it was computed")
     if boundary_edited_since_run(db, run):
         whys.append("froze an organisational boundary that has been edited since")
+    apart = counted_outside(db, run, frozen_entities(db, run))
+    if apart:
+        whys.append(f"counted entities {sorted(r.entity_name for r in apart)}, inside the "
+                    f"boundary on no day of its period")
     if not whys:
         return None
     from .run_integrity import recompute_call
-    why, again = " and ".join(whys), recompute_call(db, run, what="base period")
+    first = place_in_time(db, run, [r.entity_id for r in apart])
+    why, again = " and ".join(whys), ((f"{first}; then " if first else "")
+                                      + recompute_call(db, run, what="base period"))
     return (f"the base run #{run.id} {why}, so its Scope 3 share is not shown to be the "
             f"base year's. {again[0].upper()}{again[1:]} and set the target on the new run "
             f"(POST /targets with base_run_id)")

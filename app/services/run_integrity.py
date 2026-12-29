@@ -248,7 +248,8 @@ def boundary_gate(db: Session, run, *, label: str, quantity: str) -> Optional[st
     neutral at 1,758.336 kg and its target on track; computed again the period is
     2,582.556 kg, neither neutral nor on track. The test and its words are the one shared
     rule, `boundary.boundary_edited_since_run`; this says which run, and what would rest
-    on it.
+    on it. Nor is it a total of that boundary where the run counted an entity inside it on no
+    day of the period (`boundary_days.refusal`), edited since or not.
 
     For a CLAIM made now over a run's total. Not part of `run_integrity_gate`, whose other
     callers have the question answered already: a disclosure asks it through
@@ -260,10 +261,11 @@ def boundary_gate(db: Session, run, *, label: str, quantity: str) -> Optional[st
     such run is older than the current activity fingerprint, and `currency_gate` refuses it.
     """
     from .boundary import boundary_edited_since_run     # it reads the remedies here at load
-    edited = boundary_edited_since_run(db, run)
-    if edited is None:
+    from .boundary_days import refusal
+    why = [w for w in (boundary_edited_since_run(db, run), refusal(db, run)) if w]
+    if not why:
         return None
-    return (f"the {label} run #{run.id} cannot carry {quantity}: {edited}")
+    return f"the {label} run #{run.id} cannot carry {quantity}: {'; and '.join(why)}"
 
 
 def run_integrity_gate(db: Session, run, *, label: str, quantity: str,
@@ -332,9 +334,16 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
     memo = {} if memo is None else memo
     if "boundary" not in memo:
         memo["boundary"] = live_boundary_fingerprint(db, base_run.organisation_id)
+
+    def matches(r):
+        # What the answer reads of a sound run: many of one period differ in none of it.
+        key = ("boundary", r.consolidation_fingerprint, r.activities_fingerprint,
+               r.removals_fingerprint, r.reporting_period_id)
+        if key not in memo:
+            memo[key] = boundary_matches(db, r, live=memo["boundary"])
+        return memo[key]
     for r in later:
-        if (sound_and_current(db, r, memo=memo)
-                and boundary_matches(db, r, live=memo["boundary"]) is not False):
+        if sound_and_current(db, r, memo=memo) and matches(r) is not False:
             return r if clears is None or clears(r) else None
     return None
 

@@ -139,7 +139,7 @@ def boundary_difference(db: Session, run_a, run_b) -> Optional[str]:
 
     Codes: 'legacy' (one run predates the boundary dimension, so nothing can be
     compared), 'approach' (the consolidation approach changed), 'moved' (an entity one of
-    them counted was inside for more of its period than of the other's), 'entities' (an
+    them counted is inside for more of its period than of the other's), 'entities' (an
     entity declared, withdrawn, or its ownership/control restated, between the two runs).
     Computing again clears the last and never 'moved', which is therefore said first.
 
@@ -257,13 +257,15 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
                 f"report a boundary change as abatement; restate the {label_a} run on one "
                 f"approach first (GHG Protocol Ch.5)")
     if code == "moved":
+        behind = (f". An entity's facts were restated between the two runs too: restate the "
+                  f"{label_a} run on the current boundary first")
         return (f"{_moved(db, run_a, run_b)} between the {label_a} period and the {label_b} "
                 f"period, or during one of them: what they emitted is in one total and not, or "
                 f"for less of the period, in the other, so {quantity} would report a change of "
                 f"ownership as abatement (GHG Protocol Ch.5). Computing either run again does "
                 f"not change that: compare runs of two periods with the same entities inside "
                 f"throughout, and set a target on such a run (POST /targets with its "
-                f"base_run_id)")
+                f"base_run_id)" + (behind if boundary_days.compare(db, run_a, run_b)[0] else ""))
     if code == "entities":
         return (f"the entity population changed between the {label_a} run and the "
                 f"{label_b} run — an entity was acquired, divested, or its "
@@ -357,10 +359,10 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
     rows = db.query(RunEntityBoundary).filter(RunEntityBoundary.run_id == run.id).all()
     declared = len([r for r in rows if r.entity_key != "self"])
     # Nothing below is asked of an entity inside the boundary on no day of the period, unless
-    # the run counted lines of it all the same.
-    apart = boundary_days.outside(db, run, rows)
-    counted = [r for r in apart if r.line_count]
-    rows = [r for r in rows if r not in apart or r in counted]
+    # the run counted lines or removals of it all the same.
+    counted = boundary_days.counted_outside(db, run, rows)
+    apart = [r for r in boundary_days.outside(db, run, rows) if r not in counted]
+    rows = [r for r in rows if r not in apart]
 
     # B2 — unknown approach.
     if run.consolidation_approach not in APPROACHES:
@@ -470,7 +472,7 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
     # for only part of it.
     if counted:
         blockers.refuse(
-            "outside", boundary_days.counted_outside(counted),
+            "outside", boundary_days.says(db, run, counted),
             lambda: again("outside", remedies.place_in_time(
                 db, run, [r.entity_id for r in counted])))
     blockers.extend(boundary_days.for_part_of(db, run, [r for r in rows if r not in counted]))

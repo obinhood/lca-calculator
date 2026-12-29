@@ -19,6 +19,7 @@ from ..models import (
 from ..reports.summary import summary
 from .assurance_standards import applicable_standards, run_period_start
 from .boundary import boundary_edited_since_run
+from .boundary_days import readiness_check
 from .calc import credential_expired, parse_instant
 from .frozen import parse_detail, parse_optional
 from .run_coverage import coverage_blocker, coverage_shown
@@ -354,6 +355,7 @@ def readiness_assessment(db: Session, run: CalculationRun) -> dict:
         "GHG Protocol Ch. 3 — the run was consolidated under the boundary declared now",
         edited or ("edited=False" if run.consolidation_fingerprint else "cannot be "
                    "determined: the run froze no boundary fingerprint; recompute it"))
+    chk(*readiness_check(db, run))
     chk("data_quality_quantified", bool(dq.get("has_data")),
         "quantified data-quality (ecoinvent pedigree) supporting the estimate",
         f"score={dq.get('emissions_weighted_score')}")
@@ -403,9 +405,8 @@ def readiness_assessment(db: Session, run: CalculationRun) -> dict:
     period_start = run_period_start(db, run)
     return {"ready": ready, "checks": checks,
             "assurance_standard": applicable_standards(period_start),
-            "note": "Automated readiness against assurance criteria; does not "
-                    "constitute assurance — an accredited assuror must perform the "
-                    "engagement."}
+            "note": "Automated readiness against assurance criteria; does not constitute "
+                    "assurance — an accredited assuror must perform the engagement."}
 
 
 def _verdicts(readiness) -> dict:

@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from ..models import ReportingPeriod
 from .calc import _parse_iso_date
+from . import boundary_days
 from .boundary import boundary_comparable
 from .residual_mix import residual_mix_comparable
 from .run_integrity import run_integrity_gate
@@ -410,6 +411,11 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         *run_integrity_gate(db, run_a, label=label_a, quantity=quantity, live=live,
                             select=select_a),
         *run_integrity_gate(db, run_b, label=label_b, quantity=quantity, live=False),
+        # Nor may the first run's total hold an entity on no day of its period. The callers
+        # that ask currency in their own terms ask this so too (`run_integrity.boundary_gate`),
+        # and the second run's is its own report's question.
+        f"the {label_a} run #{run_a.id} cannot carry {quantity}: {_outside}"
+        if live and (_outside := boundary_days.refusal(db, run_a)) else None,
         # Elapsed time — the dimension the arithmetic is blindest to, since both totals
         # are correct for the span they cover.
         period_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b,

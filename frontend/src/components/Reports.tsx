@@ -382,6 +382,9 @@ function Runner({ fw, settings, runId, back }:
 // block exists. So: a neutral note, a warning, and a refusal with every reason listed.
 function Comparative({ block }: { block: any }) {
   const computed = block.status === "computed";
+  // Both years stated, and some or every change withheld with the reason: a company bought
+  // or sold between them, or a Scope 2 pricing change. Not a pair to call comparable.
+  const withheld = computed && !!block.reason_code;
   const firstYear = block.reason_code === "no_prior_period_on_file";
   const periods = block.period_comparability;
 
@@ -395,7 +398,9 @@ function Comparative({ block }: { block: any }) {
       <h4 style={{ marginBottom: 6 }}>
         {block.clause}
         {computed
-          ? <span className="badge ok" style={{ marginLeft: 8 }}>✓ comparable</span>
+          ? withheld
+            ? <span className="badge warn" style={{ marginLeft: 8 }}>change not stated</span>
+            : <span className="badge ok" style={{ marginLeft: 8 }}>✓ comparable</span>
           : firstYear
             ? <span className="badge" style={{ marginLeft: 8 }}>first reporting period</span>
             : <span className="badge warn" style={{ marginLeft: 8 }}>cannot determine</span>}
@@ -425,6 +430,8 @@ function Comparative({ block }: { block: any }) {
               as a substantiated reduction. */}
         </div>
       )}
+
+      {withheld && <div className="callout"><p style={{ margin: 0 }}>{block.reason}</p></div>}
 
       {computed && (
         <table>

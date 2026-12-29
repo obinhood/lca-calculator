@@ -654,11 +654,15 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
 def _s10_readiness_and_standard(db: Session, run: CalculationRun) -> dict:
     """The readiness checks. The one about the boundary AS IT STANDS NOW is listed only where
     it fails, so the section of a run nothing has happened to is the one it was filed with;
-    where it fails the section says so, and `_as_computed` leaves it out of the stamp."""
+    where it fails the section says so, and `_as_computed` leaves it out of the stamp. The one
+    about entities counted outside their days reads what the run froze: listed where it fails,
+    which is a pack of evp-v17, and stamped."""
     from .assurance import BOUNDARY_CHECK, readiness_assessment
+    from .boundary_days import DAYS_CHECK
     r = readiness_assessment(db, run)
     return {"ready": r["ready"],
-            "checks": [c for c in r["checks"] if c["check"] != BOUNDARY_CHECK or not c["pass"]],
+            "checks": [c for c in r["checks"]
+                       if c["check"] not in (BOUNDARY_CHECK, DAYS_CHECK) or not c["pass"]],
             "applicable_standard": r.get("assurance_standard"),
             "note": r["note"]}
 

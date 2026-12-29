@@ -16,6 +16,7 @@ import pytest
 from app.models import CalculationRun, RunEntityBoundary
 from app.services.boundary import (base_year_recalculation, boundary_comparable,
                                    boundary_edited_since_run)
+from app.services.sbti_criteria import _base_run_currency
 from tests.refusal_cases_util import names_only_routes, pack, texts
 from tests.report_gates_util import EQUITY, GAS_KG_PER_KWH, seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
@@ -31,10 +32,11 @@ NO_DAY, MOVED = "on no day of the reporting period", "joined or left the organis
 class Years:
     """10,000 kWh of the organisation's own each year; a plant's 5,000 kWh in `plant_in`."""
 
-    def __init__(self, api, plant_in=(), name="Group", **facts):
+    def __init__(self, api, plant_in=(), name="Group", approach="operational_control",
+                 **facts):
         self.api, self.o = api, api.org(name)
         o = self.o
-        o.consolidate("operational_control", EQUITY)
+        o.consolidate(approach, EQUITY)
         self.p = {y: o.period(f"FY{y}", f"{y}-01-01", f"{y}-12-31") for y in (2024, 2025, 2026)}
         o.upload([(f"{y}-02-15", "gas", "", "own", 10000, "kWh", "GB") for y in self.p])
         self.plant = self.declare("Plant", **facts) if plant_in or facts else None
@@ -69,6 +71,21 @@ class Years:
     def moved(self, a, b):
         return self.ask(lambda db, x, y: boundary_comparable(
             db, x, y, label_a="base", label_b="reporting", quantity="the reduction"), a, b)
+
+
+    def late_bill(self):
+        """10 kWh of the plant's own, in January 2025."""
+        self.o.upload([("2025-01-15", "gas", "", "late", 10, "kWh", "GB")], "late.csv")
+        last = max(a["id"] for a in self.o.ok(self.o.get("/activities"))["items"])
+        self.o.ok(self.o.post("/activities/entity", entity_id=self.plant,
+                              activity_ids=str(last)))
+        return last
+
+    def sbti(self, base, current):
+        t = self.o.ok(self.o.post(
+            "/targets", name=f"{base}-{current}", target_type="near_term", base_run_id=base,
+            base_year=2024, target_year=2032, target_reduction_pct=0.42, ambition="1.5C"))["id"]
+        return self.o.report("sbti", target_id=t, current_run_id=current, current_year=2025)
 
 
 def kg(o, run):
@@ -289,3 +306,195 @@ def test_the_rows_a_run_froze_are_all_kept(live):  # noqa: F811
     with live.Session() as db:
         assert {r.entity_name for r in db.query(RunEntityBoundary).filter_by(run_id=run)} == {
             "Group", "Later"}
+
+
+# --- removals are weighted by a share too --------------------------------------------------
+
+def test_a_removal_counted_outside_its_entitys_days_counts_as_counted(live):  # noqa: F811
+    """1 t held at 40% is 400 kg. Corrected to 90% the run still stood, ready, at 400."""
+    y = Years(live, approach="equity_share", equity_share_pct=40, effective_to="2024-12-31")
+    o = y.o
+    removal = o.ok(o.post("/removals", removal_category="technological", method="daccs",
+                          scope="1", quantity_tco2e=1.0, quantification_method="metered",
+                          monitoring_method="Metered at the well", entity_id=y.plant,
+                          expected_durability_years=1000, reporting_period_id=y.p[2025]))["id"]
+    run = y.run(2025)
+    (text,) = y.says(run, NO_DAY)
+    names_only_routes(text)
+    assert "1 removal record(s)" in text
+    assert f"removals {removal}: POST /removals/{{removal_id}}/void" in text
+
+    def refuses(report):
+        return [b for b in o.report(report, run_id=run)["blockers"] if NO_DAY in b]
+    assert refuses("removals") and refuses("issb_s2")
+    y.correct(equity_share_pct=90)
+    assert y.says(run, EDITED)
+    o.ok(o.post(f"/removals/{removal}/void", {"reason": WHY}))
+    assert "/void" not in y.says(run, NO_DAY)[0]                # done: only the run is left
+    again = y.run(2025)
+    assert not y.says(again, NO_DAY)
+
+
+# --- a claim over one that was counted all the same ------------------------------------------
+
+def test_a_late_bill_does_not_hide_a_sale(live):  # noqa: F811
+    """10 kWh billed in January put the plant "inside" 2025, and a sale read as a third cut."""
+    y = Years(live, plant_in=(2024,), effective_to="2024-12-31")
+    bill = y.late_bill()
+    base, current = y.run(2024), y.run(2025)
+    assert kg(y.o, current) == pytest.approx(10_010 * GAS_KG_PER_KWH)
+    report = y.sbti(base, current)
+    assert (report["ok"], report["trajectory"]) == (False, None)
+    assert MOVED in y.moved(base, current)
+    assert [b for b in report["blockers"] if NO_DAY in b and "/void" in b]
+    # Nor is its Scope 3 share the base year's, whatever it was (C4).
+    said = y.ask(_base_run_currency, current)
+    assert "'Plant'" in said and "on no day of its period" in said and "/void" in said
+    names_only_routes(said)
+    assert y.ask(_base_run_currency, base) is None
+    # Of one year, a run with the bill and one without: the first is behind.
+    y.o.ok(y.o.post(f"/activities/{bill}/void", {"reason": WHY}))
+    assert "entity population changed" in y.moved(current, y.run(2025))
+
+
+def test_no_claim_stands_over_an_entity_counted_outside_its_days(live):  # noqa: F811
+    y = Years(live, plant_in=(2024, 2025))
+    o, first = y.o, y.run(2025)
+    y.correct(effective_to="2024-12-31")
+    assert y.says(first, EDITED)
+    run = y.run(2025)                                           # what the text said to do
+    ready = o.report("assurance_readiness", run_id=run)
+    failed = [c for c in ready["checks"] if not c["pass"]]
+    assert ready["ready"] is False
+    assert [c["check"] for c in failed if NO_DAY in c["detail"]] == [
+        "entities_counted_on_their_days"]
+    for report, more in (("neutrality", {}), ("removals", {}), ("ets_mrv", dict(
+            installation_id="GB-1", permit_id="P-1", scheme="UK ETS"))):
+        said = o.report(report, run_id=run, **more)
+        assert [b for b in said["blockers"] if NO_DAY in b], (report, said["blockers"])
+    # Of a base year too, once, by each report that subtracts it.
+    later = y.run(2026)
+    said = o.report("gri", run_id=later, base_run_id=run)["blockers"]
+    assert len([b for b in said if "305-5" in b and NO_DAY in b]) == 1, said
+    said = y.sbti(run, later)["blockers"]
+    assert len([b for b in said if NO_DAY in b]) == 1, said
+    assert MOVED in y.moved(run, later)                         # it is in the one total only
+
+    pack10 = pack(o, run)["sections"]["10_readiness_and_standard"]
+    assert [c["check"] for c in pack10["checks"] if NO_DAY in c["detail"]] == [
+        "entities_counted_on_their_days"]
+    clean = pack(o, y.run(2024))["sections"]["10_readiness_and_standard"]
+    assert "entities_counted_on_their_days" not in [c["check"] for c in clean["checks"]]
+
+
+# --- which of two runs is behind, and what clears it -----------------------------------------
+
+def test_days_typed_wrong_are_cleared_by_computing_the_first_run_again(live):  # noqa: F811
+    """The answer was "Computing either run again does not change that", and it did."""
+    y = Years(live, plant_in=(2024, 2025), effective_from="2024-07-01")
+    base, same = y.run(2024), y.run(2025)
+    y.correct(effective_from="2014-07-01")
+    current = y.run(2025)
+    assert "entity population changed" in y.moved(base, current)
+    assert "entity population changed" in y.moved(current, base)
+    assert "re-base the target" in y.ask(base_year_recalculation, base, current)
+    assert y.moved(y.run(2024), current) is None
+    assert y.moved(same, current) is None                       # inside all of 2025, both times
+
+
+def test_two_runs_of_one_period_never_differ_by_a_sale(live):  # noqa: F811
+    y = Years(live, plant_in=(2025,), effective_from="2025-03-01")
+    first = y.run(2025)
+    assert y.moved(first, y.run(2025)) is None                  # the same part of one year
+    y.correct(effective_from="2015-03-01")
+    assert "entity population changed" in y.moved(first, y.run(2025))
+
+
+def test_a_part_of_two_overlapping_years_is_not_the_same_part(live):  # noqa: F811
+    y = Years(live, plant_in=(2024,), effective_to="2024-06-30")    # six months, and three
+    fiscal = y.o.period("FY24/25", "2024-04-01", "2025-03-31")
+    y.o.upload([("2024-05-20", "gas", "", "own", 1000, "kWh", "GB")], "may.csv")
+    assert MOVED in y.moved(y.run(2024), y.o.run(fiscal))
+
+
+@pytest.mark.parametrize("days", [dict(effective_to="2024-12-31"), {}])
+def test_an_entity_withdrawn_between_the_runs_did_not_leave(live, days):  # noqa: F811
+    y = Years(live, plant_in=(2024,), **days)
+    base = y.run(2024)
+    y.o.ok(y.o.post("/activities/entity", from_entity_id=y.plant, to_organisation=True))
+    y.o.ok(y.o.post(f"/entities/{y.plant}/withdraw", {"reason": "Never a company."}))
+    current = y.run(2025)
+    assert "entity population changed" in y.moved(base, current)
+    assert y.moved(y.run(2024), current) is None
+
+
+@pytest.mark.parametrize("report", ["secr", "esrs_e1"])
+@pytest.mark.parametrize("plant_in, days", [((2025,), dict(effective_from="2025-01-01")),
+                                            ((2024,), dict(effective_to="2024-12-31"))])
+def test_a_year_with_a_purchase_or_a_sale_still_states_the_year_before(
+        live, report, plant_in, days):  # noqa: F811
+    """Nothing cleared the refusal of a mandatory comparative: both years are stated, and the
+    change is withheld with why."""
+    y = Years(live, plant_in=plant_in, **days)
+    prior, run = y.run(2024), y.run(2025)
+    body = y.o.report(report, run_id=run, comparative_run_id=prior)
+    assert not [b for b in body["blockers"] if MOVED in b], body["blockers"]
+    block = found(body, "comparative_run")
+    assert (block["status"], block["reason_code"]) == ("computed", "ownership_changed")
+    assert MOVED in block["reason"] and block["blockers"] == []
+    for f in block["figures"].values():
+        assert (f["change"], f["change_pct"], f["status"]) == (None, None, "cannot_determine")
+        assert MOVED in f["reason"]
+    assert any(f["current"] and f["prior"] for f in block["figures"].values())
+    # A share corrected since is no such fact of a year that counted it: that run is behind.
+    y.correct(equity_share_pct=90)
+    now = y.run(2025)
+
+    def code(comparative):
+        b = found(y.o.report(report, run_id=now, comparative_run_id=comparative),
+                  "comparative_run")
+        return b["reason_code"], "restated between the two runs too" in str(b["blockers"])
+    assert code(prior) == (("not_comparable", True) if 2024 in plant_in
+                           else ("ownership_changed", False))
+    assert code(y.run(2024)) == ("ownership_changed", False)
+
+
+def found(body, key):
+    """The first dict in `body` that holds `key`."""
+    return next(v for v in body.values() if isinstance(v, dict) and key in v)
+
+
+# --- the edges of a period, and of the work ---------------------------------------------------
+
+@pytest.mark.parametrize("bounds, days", [
+    (dict(end_date="2025-12-31"), dict(effective_from="2020-01-01")),
+    (dict(start_date="2025-01-01"), dict(effective_to="2030-01-01"))])
+def test_a_period_with_an_open_end_is_cut_short_by_no_day_on_that_side(
+        live, bounds, days):  # noqa: F811
+    y = Years(live, plant_in=(2025,), **days)
+    p = y.o.ok(y.o.post("/reporting_periods", label="Open", **bounds))["id"]
+    assert not y.says(y.o.run(p), PART)
+
+
+def test_many_runs_of_one_boundary_are_compared_with_it_once(live, monkeypatch):  # noqa: F811
+    """80 runs over 500 entities took a report from 0.04 s to 4 s."""
+    from app.services import boundary_days
+    y = Years(live)
+    runs = [y.run(2025) for _ in range(6)]
+    y.declare("New")
+    asked, real = [], boundary_days.as_declared
+
+    def counting(db, run, entities):
+        asked.append(run.id)
+        return real(db, run, entities)
+    monkeypatch.setattr(boundary_days, "as_declared", counting)
+    from app.services.run_integrity import base_period_recomputation
+    assert y.ask(base_period_recomputation, runs[0]) is None
+    assert len(asked) == 1
+    # One of ANOTHER boundary is asked for itself: a correction taken back leaves it behind.
+    y = Years(live, plant_in=(2025,), name="Other")
+    first, second = y.run(2025), y.run(2025)
+    y.correct(equity_share_pct=90)
+    y.run(2025)
+    y.correct(equity_share_pct=100)
+    assert y.ask(lambda db, r: base_period_recomputation(db, r).id, first) == second
