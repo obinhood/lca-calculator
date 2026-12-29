@@ -19,6 +19,7 @@ from sqlalchemy.orm import sessionmaker
 from app import main as main_mod
 from app.database import SessionLocal, _make_engine
 from app.models import ActivityRecord, EmissionFactor
+from tests.postgres_util import BACKENDS
 
 ROOT = Path(__file__).resolve().parents[1]
 DESNZ_SAMPLE = ROOT / "app" / "ef_catalog" / "samples" / "defra_flat_sample.csv"
@@ -103,6 +104,22 @@ def live(tmp_path, migrated):
     path = tmp_path / "live.db"
     shutil.copyfile(migrated, path)
     engine = _make_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+    try:
+        yield from _serve(engine)
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(params=BACKENDS)
+def live_both(request):
+    """`live`, and the same app on a PostgreSQL database of the test's own."""
+    if request.param == "sqlite":
+        yield request.getfixturevalue("live")
+    else:
+        yield from _serve(request.getfixturevalue("postgres_engine"))
+
+
+def _serve(engine):
     Session = sessionmaker(**{**SessionLocal.kw, "bind": engine})
 
     def override():
@@ -117,4 +134,3 @@ def live(tmp_path, migrated):
         yield Live(TestClient(main_mod.app), Session)
     finally:
         main_mod.app.dependency_overrides.clear()
-        engine.dispose()

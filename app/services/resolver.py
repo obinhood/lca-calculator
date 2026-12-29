@@ -93,7 +93,8 @@ def scope2_energy(category: Optional[str], declared_scope: Optional[str] = None)
 
 def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
                 org_id: Optional[int] = None, *, activity_year: Optional[int] = None,
-                contractual: bool = True, footprints: bool = False):
+                contractual: bool = True, footprints: bool = False,
+                only: Optional[int] = None):
     """Candidate factors: never superseded, visible to this tenant, deterministically ordered.
 
     `org_id` is the tenant the proposal is for. It gates visibility through
@@ -121,10 +122,12 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     Supersession of a PACT footprint never sets `supersedes_id` — the supplier's
     correction is a new footprint, not a catalogue row — so the first filter alone let an
     upload auto-bind, at basis exact, a figure its supplier had withdrawn.
+
+    `only` is one factor to judge alone, superseded since or not (`proposed_state`).
     """
     method_rank = case(METHOD_RANK, value=method_sql())
     q = db.query(EmissionFactor)\
-        .filter(not_superseded(org_id))\
+        .filter(not_superseded(org_id) if only is None else EmissionFactor.id == only)\
         .filter(usable_factor_clause())\
         .filter(factor_visible_to(org_id))\
         .filter(pact_only(footprints))\
@@ -238,9 +241,10 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
              year: Optional[int],
              org_id: Optional[int] = None,
              unit: Optional[str] = None, *, activity_year: Optional[int] = None,
-             scope2: bool = False) -> Optional[Tuple[EmissionFactor, str, float]]:
+             scope2: bool = False,
+             only: Optional[int] = None) -> Optional[Tuple[EmissionFactor, str, float]]:
     q = _base_query(db, gwp_set, year, org_id, activity_year=activity_year,
-                    contractual=not scope2)
+                    contractual=not scope2, only=only)
     # The upload lowercases a category and a catalogue keeps its publisher's spelling
     # ('Fuels', 'UK electricity'), so categories compare without regard to case (CC-08).
     same_category = func.lower(EmissionFactor.category) == func.lower(category or "")
@@ -286,7 +290,7 @@ def _propose(db: Session, category: str, subcategory: Optional[str],
     if org_id is not None and (subcategory or "").strip() and not scope2:
         fq = supplier_footprints(
             _base_query(db, gwp_set, year, org_id, activity_year=activity_year,
-                        footprints=True), org_id, category or "", subcategory)
+                        footprints=True, only=only), org_id, category or "", subcategory)
         for geog in ((geo or "Global"), None):
             ef = _first_usable(fq if geog is None
                                else fq.filter(EmissionFactor.geography == geog), unit)
@@ -328,17 +332,19 @@ def propose_mapping(db: Session, category: str, subcategory: Optional[str],
                     year: Optional[int] = None,
                     org_id: Optional[int] = None,
                     unit: Optional[str] = None, *, activity_year: Optional[int] = None,
-                    scope2: Optional[bool] = None) -> Optional[Tuple[EmissionFactor, str, float]]:
+                    scope2: Optional[bool] = None,
+                    only: Optional[int] = None) -> Optional[Tuple[EmissionFactor, str, float]]:
     """Best factor proposal as (factor, basis, confidence); None if nothing fits.
 
     `org_id` scopes the candidate set to what this tenant may see (models.
     factor_visible_to). Omitting it proposes from platform reference data only.
     `activity_year` prefers that vintage; `scope2` says the activity is Scope 2 energy
-    (`scope2_energy`), and defaults to what its category alone says.
+    (`scope2_energy`), and defaults to what its category alone says. `only` is the one
+    factor to consider (`proposed_state`).
     """
     if scope2 is None:
         scope2 = scope2_energy(category)
-    kw = {"activity_year": activity_year, "scope2": scope2}
+    kw = {"activity_year": activity_year, "scope2": scope2, "only": only}
     hit = _propose(db, category, subcategory, description, geo, gwp_set, year, org_id, unit,
                    **kw)
     if hit:
@@ -354,8 +360,8 @@ def propose_mapping(db: Session, category: str, subcategory: Optional[str],
     return None
 
 
-def proposed_state(db: Session, activity: ActivityRecord,
-                   gwp_set: str = "AR6") -> Tuple[dict, str]:
+def proposed_state(db: Session, activity: ActivityRecord, gwp_set: str = "AR6",
+                   only: Optional[int] = None) -> Tuple[dict, str]:
     """What the mapping policy makes of `activity` as it is now, without writing anything:
     (the mapping columns as the policy leaves them, the journal action naming the outcome).
 
@@ -368,6 +374,10 @@ def proposed_state(db: Session, activity: ActivityRecord,
     the review queue under the reason it is there. "unmapped" took it out of the queue, and
     a suggestion replaced that reason with an industry average, both before the supplier's
     correction could be materialised and bound.
+
+    With `only`, what it makes of the activity were that factor the whole catalogue: whether
+    the factor may bind by itself, which a better or a newer one beside it does not decide
+    (mapping_decision asks it of the factor a line holds).
     """
     from .mapping_pass import MAPPING_COLUMNS
     from .pact_withdrawal import WITHDRAWN_AUTO_BASIS
@@ -387,7 +397,7 @@ def proposed_state(db: Session, activity: ActivityRecord,
                           org_id=activity.organisation_id,
                           unit=(activity.unit or ""),
                           activity_year=_activity_year(activity),
-                          scope2=scope2_energy(activity.category, activity.scope))
+                          scope2=scope2_energy(activity.category, activity.scope), only=only)
     if hit is not None and hit[2] >= AUTO_BIND_THRESHOLD:
         factor, basis, confidence = hit
         new.update(factor_id=factor.id, suggested_factor_id=None, mapping_status="auto",

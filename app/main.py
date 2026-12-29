@@ -2958,7 +2958,8 @@ def declare_activity_scope(scope: str = Query(...),
     principal that made it (`scope_actor`, services/attribution.py).
 
     `warnings` names the first 50 lines the declaration leaves Scope 2 on a factor no run
-    will price them with, and `activities_warned` counts them. No binding is changed.
+    will price them with, or on one the automatic mapping bound and would now leave for a
+    person to review, and `activities_warned` counts them. No binding is changed.
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
@@ -2996,10 +2997,13 @@ def declare_activity_scope(scope: str = Query(...),
     for a in rows:
         a.scope = _value
         stamp_declaration(a, "scope", who, now)
+    # Asked before anything is written: SQLite has one writer, and this takes seconds over
+    # thousands of different factors.
     warned = bulk_binding_warnings(db, rows)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return {"scope": _value, "activities_updated": len(rows),
-            "activity_ids": [a.id for a in rows], "declared_by": who[0], **warned,
+            "activity_ids": declared, "declared_by": who[0], **warned,
             "note": "Recompute the run to apply: the derived scope is frozen onto the "
                     "line items, never written back onto the activity, so the "
                     "declaration takes effect at the NEXT calculation and an existing "
