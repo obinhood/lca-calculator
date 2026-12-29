@@ -280,6 +280,20 @@ def test_the_page_and_the_way_out_go_by_one_read_of_the_entity():
     assert "Nothing that counts belongs to it any more." in out["again"], out
 
 
+def test_the_places_to_move_to_are_read_again_with_the_entity():
+    """They were read once for the page, so one withdrawn since was offered after a reload."""
+    out = drive(WAY + """
+      const places = () => field("activities to").options.map((o) => o.value).filter(Boolean);
+      await reads(); at.first = places(); at.asked = waiting("/entities").length;
+      await withdraw(); await wrote("/entities/7/withdraw", held, 409);
+      at.again = waiting("/entities").length; await read("/entities/7/history", history({ still_attributed: HELD }));
+      at.kept = places();
+      await read("/entities", list([jv, { ...plant, withdrawn_at: "2026-12-29T10:00:00+00:00" }]));
+      at.now = places(); return at;""")
+    assert (out["first"], out["asked"], out["again"]) == (["org", "8"], 0, 1), out
+    assert (out["kept"], out["now"]) == (["org", "8"], ["org"]), out
+
+
 def test_an_entity_found_withdrawn_is_not_offered_to_be_withdrawn():
     out = drive(WAY + """
       await reads();

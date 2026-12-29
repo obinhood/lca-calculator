@@ -44,7 +44,7 @@ export default function Activities({ settings, version, access, meError, onReche
   const [moved, setMoved] = useState<{ text: string } | null>(null);
   const { sending, alone } = useOneAtATime(setRefused);
   const busy = sending !== null;
-  const entities = useEntities(settings);
+  const entities = useEntities(settings, reload);
   const heading = useRef<HTMLHeadingElement>(null);
 
   // Paging, a filter, a write and a reload each ask again while this is mounted: only the

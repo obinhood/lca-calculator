@@ -147,7 +147,7 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
                               onWithdraw={(reason) => act("withdraw",
                                 () => api.withdrawEntity(settings, id, reason))}>
                 {inTheWay && (
-                  <EntityInTheWay settings={settings} entity={e} done={cleared}
+                  <EntityInTheWay settings={settings} entity={e} reads={reload} done={cleared}
                                   held={asking || loadError ? null : view.still_attributed}
                                   loadError={loadError} busy={sending !== null} sending={sending}
                                   alone={alone} onAsk={again} go={go}

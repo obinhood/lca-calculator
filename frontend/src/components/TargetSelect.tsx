@@ -10,20 +10,23 @@ export type Target = { id: number | null; name: string };
 type Read = { list: ItemsPage<Entity> | null; failed: string | null };
 export type Entities = Read & { again: () => void };
 
-/** The organisation's entities, withdrawn ones included. `list` is null while they are not
- *  read and when the read failed, which `failed` says: never "there is none". `again` asks
- *  for them once more. */
-export function useEntities(settings: Settings): Entities {
+/** The organisation's entities, withdrawn ones included. `list` is null until they are read,
+ *  and `failed` says when a read failed: never "there is none". They are asked for once more
+ *  by `again`, and whenever `page` changes, the count of the page's own reads: a place that
+ *  was withdrawn meanwhile is why it reads again. What was read stays until that is answered. */
+export function useEntities(settings: Settings, page: number): Entities {
   const [read, setRead] = useState<Read>({ list: null, failed: null });
   const [asked, setAsked] = useState(0);
+  // Nothing one credential read is shown under another.
+  useEffect(() => { setRead({ list: null, failed: null }); }, [settings.apiKey, settings.baseUrl]);
   useEffect(() => {
     let live = true;
-    setRead({ list: null, failed: null });
+    setRead(({ list }) => ({ list, failed: null }));
     api.entities(settings, PAGE, 0)
       .then((list) => { if (live) setRead({ list, failed: null }); })
-      .catch((e) => { if (live) setRead({ list: null, failed: e.message }); });
+      .catch((e) => { if (live) setRead(({ list }) => ({ list, failed: e.message })); });
     return () => { live = false; };
-  }, [settings.apiKey, settings.baseUrl, asked]);
+  }, [settings.apiKey, settings.baseUrl, page, asked]);
   return { ...read, again: () => setAsked((n) => n + 1) };
 }
 
@@ -33,7 +36,7 @@ export function EntitiesNote({ entities: { list, failed, again } }: { entities: 
   const note = useRef<HTMLSpanElement>(null);
   return (
     <span ref={note} tabIndex={-1}>
-      {failed ? <> Your entities could not be loaded: {failed}{" "}
+      {failed ? <> Your entities could not be loaded{list && " again"}: {failed}{" "}
         <button type="button" className="link"
                 onClick={() => { again(); pointAt(note.current); }}>Ask again</button></>
         : !list ? " Your entities are still being loaded."
@@ -53,6 +56,10 @@ export function entityText({ list }: Entities, id: number): string {
   const e = list?.items.find((x) => x.id === id);
   return e ? `${e.name} (entity #${id})` : `entity #${id}`;
 }
+
+/** `to`, unless the list as read says it has been withdrawn since it was chosen. */
+export const stillAPlace = ({ list }: Entities, to: Target | null) =>
+  (list?.items.find((e) => e.id === to?.id)?.withdrawn_at ? null : to);
 
 type Choice = { entities: Entities; except?: number | null; value: Target | null; busy: boolean;
                 onChange: (to: Target | null) => void };

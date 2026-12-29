@@ -12,15 +12,16 @@ import type { Alone } from "./useOneAtATime";
 // one at a time. The page asks for it again after each, with the entity itself, because the
 // withdrawal is no question: once nothing is left it withdraws, for good. What the last call
 // did (`done`) is the page's too: it is still to be said if the entity turns out withdrawn.
-export default function EntityInTheWay({ settings, entity, held, loadError, done, busy, sending,
-                                         alone, onCleared, onAsk, go }:
-    { settings: Settings; entity: Entity; held: StillAttributed | null; loadError: string | null;
-      done: { text: string } | null; busy: boolean; sending: string | null; alone: Alone;
-      onCleared: (done: string) => void; onAsk: () => void; go: (p: Page) => void }) {
+export default function EntityInTheWay({ settings, entity, reads, held, loadError, done, busy,
+                                         sending, alone, onCleared, onAsk, go }:
+    { settings: Settings; entity: Entity; reads: number; held: StillAttributed | null;
+      loadError: string | null; done: { text: string } | null; busy: boolean;
+      sending: string | null; alone: Alone; onCleared: (done: string) => void;
+      onAsk: () => void; go: (p: Page) => void }) {
   // Which form is open, and why the last call was refused.
   const [open, setOpen] = useState<string | null>(null);
   const [error, setError] = useState<any>(null);
-  const entities = useEntities(settings);
+  const entities = useEntities(settings, reads);
   const heading = useRef<HTMLHeadingElement>(null);
 
   // Asked afresh, or with the withdrawal tried once more, no form is open and no old refusal

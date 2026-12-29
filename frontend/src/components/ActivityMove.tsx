@@ -2,7 +2,7 @@ import { useRef } from "react";
 import type { Activity } from "../api";
 import { NotMoved } from "./EntityMove";
 import { pointAt } from "./Said";
-import { EntitiesNote, Entities, entityText, Target, TargetChoice } from "./TargetSelect";
+import { EntitiesNote, Entities, entityText, stillAPlace, Target, TargetChoice } from "./TargetSelect";
 
 // Moves the ticked activities to an entity, or to the organisation itself (POST
 // /activities/entity). The page sends the request.
@@ -24,7 +24,7 @@ export default function ActivityMove({ entities, rows, to: asked, busy, sending,
   // Where every ticked row is already (null: the organisation itself), which is no place to
   // move them to. undefined while they are in several places, or none is ticked.
   const all = places.size === 1 ? [...places][0] : undefined;
-  const to = asked?.id === all ? null : asked;
+  const to = asked?.id === all ? null : stillAPlace(entities, asked);
   const ids = to ? rows.filter((a) => a.entity_id !== to.id).map((a) => a.id) : [];
   // Once a place is chosen, only the rows that go there are counted.
   const going = to ? ids.length : count, stay = count - going;

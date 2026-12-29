@@ -234,6 +234,29 @@ def test_a_row_somebody_else_voided_does_not_stop_the_others():
     assert out["erased"] == "Move 1 ticked row to", out
 
 
+def test_a_place_withdrawn_meanwhile_is_not_offered_once_the_list_is_read_again():
+    """The refusal of a move to it offered "Reload the list", which read the rows and not the
+    entities: the same place stayed chosen, and the same move was refused again."""
+    out = drive(ACTIVITIES + """
+      const places = () => field("ticked row").options.map((o) => o.value).filter(Boolean);
+      const at = {};
+      await type("Belongs to", "7"); await press("Show these rows"); await read("/activities", list([row(1)]));
+      await press("Tick activity #1"); await type("ticked row to", "8"); await press("Move them");
+      await wrote("/activities/entity", { detail: "entity 8 was withdrawn", error: { context: {
+        message: "entity 8 was withdrawn", entity_id: 8 } } }, 409);
+      await press("Reload the list"); await read("/activities", list([row(1)]));
+      // What was read stays up while it is asked for again: the filter is still Plant's.
+      at.reading = [places(), field("Belongs to").value, text().includes("still being loaded")];
+      const entities = list([entity(7, "Harbour JV"),
+                             entity(8, "Plant", { withdrawn_at: "2026-12-29T10:00:00+00:00" })]);
+      await read("/entities", entities);
+      at.read = [places(), offered("Move them"), named("Tick activity #1").checked];
+      await type("ticked row to", "7"); at.other = offered("Move them");
+      return at;""")
+    assert out["reading"] == [["7", "8"], "7", False], out
+    assert (out["read"], out["other"]) == ([["7"], False, True], True), out
+
+
 def test_a_row_that_is_there_already_is_not_moved_nor_said_to_be():
     """Of two rows, one of Plant's, "Moved 2 activities to Plant ... any that counted them is out
     of date" was said of both, and Plant was offered to rows that were all Plant's."""
