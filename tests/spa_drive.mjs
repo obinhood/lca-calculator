@@ -201,13 +201,17 @@ try {
       export { createElement } from "react";
       export { createRoot } from "react-dom/client";
       export { default as Activities } from "./src/components/Activities";
-      export { default as Entities } from "./src/components/Entities";` },
+      export { default as Dashboard } from "./src/components/Dashboard";
+      export { default as Entities } from "./src/components/Entities";
+      export { default as Reports } from "./src/components/Reports";
+      export { warningsIn } from "./src/components/Warnings";` },
     bundle: true, format: "cjs", platform: "node", write: false, jsx: "automatic", logLevel: "error",
     loader: { ".css": "empty" }, define: { "process.env.NODE_ENV": '"development"' },
   });
   const file = join(dir, "app.cjs");
   writeFileSync(file, built.outputFiles[0].text);
   const app = createRequire(import.meta.url)(file);
+  tools.app = app;
   let shown = null, version = 0;
   /** Opens a page as App does for a credential that may write; `null` leaves it. */
   tools.open = async (name) => {
@@ -216,6 +220,7 @@ try {
       key: name, version, meError: null, settings: { baseUrl: "http://t", apiKey: "k" },
       access: { mayWrite: true, mayAdminister: true, kind: "org_key", tokenId: null, role: null,
                 scopes: "write", actor: "org_key" },
+      runId: 5, hasRun: true, onSelectRun() {}, claimRun: () => 1,
       onRecheck() {}, go() {}, onChanged() { version += 1; render(); } });
     const render = () => shown.render(name && app.createElement(app[name], props()));
     render();

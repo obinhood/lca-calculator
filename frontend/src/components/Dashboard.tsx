@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
 import type { Page } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
+import Warnings from "./Warnings";
 
 const fmt = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : v.toLocaleString(undefined, { maximumFractionDigits: d });
@@ -299,6 +300,7 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
             {/* A null share is a run with nothing to cover, which is not 0% covered. */}
             {cov?.coverage_pct_reason && <p className="warn">⚠ Coverage not measured: {cov.coverage_pct_reason}.</p>}
             {cov?.warning && <p className="warn">⚠ {cov.warning}</p>}
+            <Warnings of={summary} shown={[cov?.warning]} />
           </div>
 
           <div className="panel">

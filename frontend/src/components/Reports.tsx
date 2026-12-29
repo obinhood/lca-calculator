@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import Derivations from "./Derivations";
+import Warnings from "./Warnings";
 import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
 import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests } from "../frameworks";
 import type { Page } from "../App";
@@ -279,6 +280,8 @@ function Runner({ fw, settings, runId, back }:
               </ul>
             </div>
           )}
+          <Warnings of={report} ready={ready}
+                    shown={[...(ready === true ? [] : blockers), report.derivations?.warning]} />
 
           {emissions && (
             <div className="kpis">
