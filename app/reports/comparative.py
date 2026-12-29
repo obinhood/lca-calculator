@@ -379,14 +379,12 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         db, prior, run, label_a="comparative", label_b="reporting",
         quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
         select_a="comparative_run_id")
-    # The one reason that is a fact of the two years and not a fault of either run. Where a
-    # run is also behind what was declared since, its figures are not the year's to state; nor
-    # are those of a year its own statement refuses, of which this year's asks nothing where
-    # the entity left before it.
+    # The one reason that is a fact of the two years and not a fault of either run. The figures
+    # of a year its own statement refuses, one behind what was declared since among them, are
+    # still not its to state, and this year's asks nothing of an entity that left before it.
     ownership = ([f"{prefix}{clause}: " + boundary_comparable(
         db, prior, run, label_a="comparative", label_b="reporting", quantity=quantity)]
-        if boundary_difference(db, prior, run) == "moved"
-        and not boundary_days.compare(db, prior, run)[0] else [])
+        if boundary_difference(db, prior, run) == "moved" else [])
     gate_reasons = [r for r in gate_reasons if r not in ownership]
     refused = [f"{prefix}{clause}: the comparative run #{prior.id} is refused in its own "
                f"right: {b}" for b in boundary_completeness(db, prior)["blockers"]
