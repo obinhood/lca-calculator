@@ -12,6 +12,7 @@ from ..services.biogenic import run_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
+from ..services.restatement import not_carried_entry
 from ..services.run_coverage import coverage_share
 from ..services.run_integrity import recompute_remedy, run_staleness
 
@@ -356,6 +357,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         "net_co2e_after_removals_kg": (
             (run.total_co2e or 0.0) - (run.total_removals_co2e - (run.removals_reversed_co2e or 0.0))
             if run.total_removals_co2e is not None else None),
+        **not_carried_entry(db, run),
         "by_scope": [{"scope": s or "?", "co2e": v or 0.0} for s, v in by_scope],
         "by_category": [{"category": c or "?", "co2e": v or 0.0} for c, v in by_cat],
         # GHG Protocol Scope 2 Guidance: dual reporting, both bases side by side.

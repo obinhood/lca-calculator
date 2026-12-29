@@ -23,7 +23,8 @@ over exactly the same dates, all or none, each stating what the record states. A
 same removal in another year's books: one sold as a credit is refused as sold in both, and no
 second sale. What the period holds already is left as it is and listed (`_compare`), one voided
 there included, so the call sent again changes nothing. `carry_step` names the call to a reader
-who is sent to the new period, while there is anything to carry.
+who is sent to the new period, while there is anything to carry, and `removals_not_carried`
+warns of what a restated year lacks beside each removals figure that is printed of it.
 """
 import logging
 import math
@@ -38,7 +39,7 @@ from .calc import _parse_iso_date
 from .carbon_register import RegisterRefused
 from .credit_identity import (REMOVAL_IDENTITY_FIELDS, REMOVAL_PROSE_FIELDS, removal_hash_of,
                               removal_submission_hash)
-from .run_integrity import _periods_of_its_dates
+from .run_integrity import _periods_of_its_dates, recompute_call
 
 log = logging.getLogger("app.removals")
 
@@ -143,15 +144,84 @@ def _call(source_id: int, target_id: Optional[int]) -> str:
             + (" the new period's id" if target_id is None else str(target_id)))
 
 
+def _with_those_it_restates(db: Session, period) -> list:
+    return [period] + [db.get(ReportingPeriod, i) for i in restated_periods(
+        db, period.organisation_id, period.id)]
+
+
+def _lacking(db: Session, sources: list, target) -> list:
+    """[(period, its live removals that `target` does not hold)] for the frozen periods
+    `sources`, the latest first, where there are any. What a later one of them holds, or had
+    voided, is judged there: a removal carried from year to year is named once, and one taken
+    out of a restatement is not asked for again in the next."""
+    out = []
+    for n, source in enumerate(sources):
+        missing = _compare(db, source, target)[0]
+        for later in sources[:n]:
+            not_there = {r.id for r in _compare(db, source, later)[0]}
+            missing = [r for r in missing if r.id in not_there]
+        if missing:
+            out.append((source, missing))
+    return out
+
+
+def _steps(lacking: list, target) -> str:
+    return ", ".join(f"carry over the removals of period {source.id} ("
+                     f"{_call(source.id, getattr(target, 'id', None))})" for source, _ in lacking)
+
+
 def carry_step(db: Session, source, target) -> Optional[str]:
-    """The step that carries what the frozen period `source` holds and the open period
-    `target`, None for one not opened yet, does not; None when there is nothing to carry, or
-    `source` says no dates another could be opened over (the call would be refused)."""
-    undated = target is None and None in _days(source)
-    if undated or not _compare(db, source, target)[0]:
+    """The step that carries what the frozen period `source`, and those it restates, hold and
+    the open period `target`, None for one not opened yet, does not; None when there is
+    nothing to carry, or `source` says no dates another could be opened over (the call would
+    be refused)."""
+    if target is None and None in _days(source):
         return None
-    return (f"carry over the removals of period {source.id} ("
-            f"{_call(source.id, getattr(target, 'id', None))})")
+    return _steps(_lacking(db, _with_those_it_restates(db, source), target), target) or None
+
+
+def removals_not_carried(db: Session, run) -> Optional[str]:
+    """The warning over a run of a restated year that does not hold live removals of the frozen
+    year it restates; None when it lacks none. A warning and no blocker: a restated year may
+    really have none, and the filed year's records then stay as they were filed.
+
+    Asked of the ledgers as they stand, of the run's own period: while that is open the call
+    carries them into it, and once it is frozen too, into the next (`recompute_call`)."""
+    own = db.get(ReportingPeriod, run.reporting_period_id) if run.reporting_period_id else None
+    restated = [] if own is None else _with_those_it_restates(db, own)[1:]
+    lacking = _lacking(db, restated, own)
+    if not lacking:
+        return None
+
+    def held(records):
+        said = []
+        for kind in ("removal", "reversal"):
+            of = [r.quantity_tco2e for r in records if r.record_kind == kind]
+            if of:
+                said.append(f"{len(of)} {kind}{'s' * (len(of) > 1)} of "
+                            f"{round(math.fsum(of), 6):,} t")
+        return " and ".join(said)
+    years = "; and ".join(f"period {source.id}, which is frozen and holds {held(missing)} that "
+                          f"period {own.id} does not" for source, missing in lacking)
+    then = recompute_call(db, run) if own.frozen else (
+        f"{_steps(lacking, own)} and {recompute_call(db, run)}")
+    theirs = {r.id for source in restated for r in _compare(db, source, own)[1].values()}
+    others = [] if own.frozen else [str(r.id) for r in _removals(db, own).filter(
+        RemovalRecord.voided_at.is_(None)) if r.id not in theirs]
+    if others:
+        many = len(others) > 1
+        then += (f". Period {own.id} holds record{'s' * many} {', '.join(others)}, which "
+                 f"{'are' if many else 'is'} none of these, field for field: one that corrects "
+                 f"one of these would count beside it once that is carried")
+    return (f"reporting period {own.id} restates {years}: no figure of this run counts them. If "
+            f"they belong in the restated year, {then}")
+
+
+def not_carried_entry(db: Session, run) -> dict:
+    """`removals_not_carried` as the entry of a report that prints a removals figure: a key
+    only where there is something to say."""
+    text = removals_not_carried(db, run)
+    return {"removals_not_carried": text} if text else {}
 
 
 def _refuse_unless_restated(db: Session, source, target) -> None:

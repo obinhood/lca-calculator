@@ -32,6 +32,7 @@ from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.run_integrity import recompute_remedy, stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
+from ..services.restatement import not_carried_entry
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
 
@@ -241,6 +242,7 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
                 "note": "Own removals within the boundary (GHGP LSRG); never netted into "
                         "the gross totals above. ¶36 target-reliance disclosure pending.",
             } if run.total_removals_co2e is not None else None),
+            **not_carried_entry(db, run),
             "gwp_source": f"IPCC {run.gwp_set} GWP-100",
         },
         # IFRS S2 ¶29(a)(iv): Scope 1 and Scope 2 disaggregated between the consolidated

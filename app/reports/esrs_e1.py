@@ -72,7 +72,7 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     """
     from ..services.dates import require_instant
     from ..services.neutrality import claim_credits
-    from ..services.restatement import credits_from_restated_periods
+    from ..services.restatement import credits_from_restated_periods, not_carried_entry
     if as_of is not None:
         as_of = require_instant(as_of, "credits_as_of").isoformat()
     unplaced = []
@@ -105,7 +105,7 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     } if run.total_removals_co2e is not None else {"evaluated": False})
     return {
         # NEW: inventory removals — the org's own sequestration, distinct from credits.
-        "inventory_removals": inventory_removals,
+        "inventory_removals": {**inventory_removals, **not_carried_entry(db, run)},
         # Purchased/retired carbon credits (market instruments), distinct from the above.
         "purchased_credits": {
             "removals_retired_tco2e": round(removals, 6),
