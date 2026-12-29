@@ -87,7 +87,9 @@ def test_the_assuror_reads_it_in_the_engagements_lineage(env):
 
 
 def test_the_note_moves_no_figure_and_no_content_hash(env, monkeypatch):
-    """The same run read with the note and without it: one content_hash."""
+    """The same run read with the note and without it: one content_hash. No record changed
+    between the two, and current_state_hash moved all the same, since section 4 describes the
+    line in more words. The pack told an assuror that a move means a record moved."""
     hdr, s, _ = _tenant(env, UNREAD)
     run = s["run"]["id"]
     noted = _pack(env, hdr, run)
@@ -96,6 +98,9 @@ def test_the_note_moves_no_figure_and_no_content_hash(env, monkeypatch):
     assert "date_note" in str(noted) and "date_note" not in str(bare)
     assert noted["pack"]["content_hash"] == bare["pack"]["content_hash"]
     assert noted["pack"]["pack_version"] == bare["pack"]["pack_version"] == "evp-v13"
+    assert noted["pack"]["current_state_hash"] != bare["pack"]["current_state_hash"]
+    assert ("It also moves when a later version of this platform describes the same records "
+            "differently") in noted["pack"]["hash_note"]
 
 
 def test_a_stored_date_that_is_not_a_date_is_noted_and_a_priced_by_date_line_is_not(env):

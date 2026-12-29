@@ -1137,10 +1137,11 @@ def _current_state_hash(sections: dict, run_id: int,
     Expected to move: it changes when a factor is edited, an activity re-mapped or the
     journal appended to. Comparing it between two packs for one run is how an assuror
     sees that something moved underneath a filed figure — which is the reason those
-    sections are in the pack at all. It also covers `current_state`: everything the pack
-    MEASURES NOW (who made each judgement as the records stand, the journal's coverage,
-    whether the boundary has been edited since the run) — stamped, but by the stamp
-    that is supposed to move.
+    sections are in the pack at all. A release that words those sections differently moves
+    it too, over records nobody touched, and hash_note says so. It also covers
+    `current_state`: everything the pack MEASURES NOW (who made each judgement as the
+    records stand, the journal's coverage, whether the boundary has been edited since the
+    run) — stamped, but by the stamp that is supposed to move.
     """
     return _hash_over(sections, _CURRENT_STATE_SECTIONS, run_id, extra=current_state,
                       extra_key="current_state")
@@ -1295,7 +1296,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                          "it is EXPECTED to move when a factor is edited, an activity "
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "
-                         "underneath a filed figure. generated_at is excluded from both — "
+                         "underneath a filed figure. It also moves when a later version of "
+                         "this platform describes the same records differently, so a move "
+                         "alone does not say that a record changed: compare the sections it "
+                         "covers. generated_at is excluded from both — "
                          "a hash that moved on every render could verify nothing."
                          + (" This run is stale: the data under it changed after it was "
                             "computed, which is not a change to the run, so content_hash is "
