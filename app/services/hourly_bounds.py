@@ -31,6 +31,8 @@ instrument, for the annual market-based Scope 2.
 import math
 from typing import Optional
 
+from .finite import apart
+
 MAX_STATION_KW = 22_500_000.0
 MAX_LOAD_KWH_PER_HOUR = MAX_STATION_KW * 1.0
 MAX_KG_CO2E_PER_KWH = 10.0
@@ -50,9 +52,9 @@ def intensity_refusal(name: str, value: Optional[float]) -> Optional[str]:
     if not math.isfinite(value) or value < 0:
         return f"{name} must be finite and >= 0"
     if value > MAX_KG_CO2E_PER_KWH:
-        return (f"{name} must be at most {MAX_KG_CO2E_PER_KWH:g} kg CO2e/kWh: {value:g} "
-                f"is more than any generation emits (coal, the most carbon-intensive, is "
-                f"under 1)")
+        return (f"{name} must be at most {MAX_KG_CO2E_PER_KWH:g} kg CO2e/kWh: "
+                f"{apart(value, MAX_KG_CO2E_PER_KWH, 6, 'g')[0]} is more than any generation "
+                f"emits (coal, the most carbon-intensive, is under 1)")
     return None
 
 

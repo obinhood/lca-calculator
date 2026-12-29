@@ -636,9 +636,15 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
     run" for a run that had not changed. The gate `as_computed` leaves B7 out, and it is
     reported under current_state.boundary_drift, where moving is expected.
     """
+    from .residual_mix import scope2_residual_mix_completeness
+
     consolidation = summary_payload.get("consolidation")
     if isinstance(consolidation, dict) and "blockers" in consolidation:
         consolidation = dict(consolidation, **_as_filed(boundary_gate))
+    scope2 = summary_payload.get("scope2")
+    if isinstance(scope2, dict) and "residual_mix" in scope2:
+        scope2 = dict(scope2, residual_mix=dict(scope2["residual_mix"], **_as_filed(
+            scope2_residual_mix_completeness(db, run, as_computed=True))))
     return {
         "gwp_set": run.gwp_set,
         "ghgp_standard_version": run.ghgp_standard_version,
@@ -651,7 +657,7 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
                               "since this run froze it is a live question, answered in the "
                               "pack header (pack.changed_since_this_run) and under "
                               "current_state.boundary_drift.",
-        "scope2": summary_payload.get("scope2"),
+        "scope2": scope2,
         "residual_mix": summary_payload.get("residual_mix"),
         "scope_assumptions": summary_payload.get("scope_assumptions"),
         "note": "NULL version sentinels mean the run PREDATES that requirement and its "

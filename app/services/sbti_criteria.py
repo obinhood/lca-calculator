@@ -196,13 +196,13 @@ def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
             return _c(cid, name, clause, True, f"{rate:.2%}/yr clears the strictest "
                       f"floor, {hi:.1%}/yr", minimum_annual_rate=hi, **extra)
         if not clears_rate_floor(rate, lo):
-            return _c(cid, name, clause, False, f"{percent(100 * rate, 2)}/yr is under every floor "
-                      f"that could apply; the loosest is {lo:.1%}/yr",
-                      minimum_annual_rate=lo, **extra)
-        return _c(cid, name, clause, None, f"{rate:.2%}/yr is between the Scope 3 floor "
+            said = percent(100 * rate, 2, beside=100 * lo)
+            return _c(cid, name, clause, False, f"{said}/yr is under every floor that could "
+                      f"apply; the loosest is {lo:.1%}/yr", minimum_annual_rate=lo, **extra)
+        said = percent(100 * rate, 2, beside=100 * hi)
+        return _c(cid, name, clause, None, f"{said}/yr is between the Scope 3 floor "
                   f"({lo:.1%}/yr) and the Scope 1 and 2 floor ({hi:.1%}/yr), and the "
-                  f"target's scope coverage was not given", minimum_annual_rate=None,
-                  **extra)
+                  f"target's scope coverage was not given", minimum_annual_rate=None, **extra)
     floor = hi if s12 else lo
     why = []
     if s12:
@@ -215,9 +215,9 @@ def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
                    "Scope 1 and 2 floor binds")
     ok = clears_rate_floor(rate, floor)
     return _c(cid, name, clause, ok,
-              f"{percent(100 * rate, 2)}/yr linear is {'at or above' if ok else 'below'} the "
-              f"{floor:.1%}/yr floor ({'; '.join(why)})", minimum_annual_rate=floor,
-              **extra)
+              f"{percent(100 * rate, 2, beside=None if ok else 100 * floor)}/yr linear is "
+              f"{'at or above' if ok else 'below'} the {floor:.1%}/yr floor "
+              f"({'; '.join(why)})", minimum_annual_rate=floor, **extra)
 
 
 def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Optional[dict]:
@@ -246,19 +246,20 @@ def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Option
                   "so there is no annual rate to judge", **extra)
     ok = clears_rate_floor(rate, floor)
     return _c(cid, name, clause, ok,
-              f"{percent(100 * rate, 2)}/yr linear is {'at or above' if ok else 'below'} the "
-              f"{floor:.1%}/yr floor of the {ambition} ambition the target declares. "
-              f"The SBTi minimum for each scope is the ambition criterion's", **extra)
+              f"{percent(100 * rate, 2, beside=None if ok else 100 * floor)}/yr linear is "
+              f"{'at or above' if ok else 'below'} the {floor:.1%}/yr floor of the {ambition} "
+              f"ambition the target declares. The SBTi minimum for each scope is the "
+              f"ambition criterion's", **extra)
 
 
 def _long_term_ambition(pct: float) -> dict:
     ok = pct + _TOL >= NET_ZERO_MIN_REDUCTION
+    said = percent(100 * pct, 0, beside=None if ok else 100 * NET_ZERO_MIN_REDUCTION)
     return _c("ambition", "Long-term reduction depth", f"{NZ} C14, C19, C22 (fn 26)", ok,
-              f"an absolute reduction of {percent(100 * pct, 0)} is "
-              f"{'at or above' if ok else 'below'} {NET_ZERO_MIN_REDUCTION:.0%}. The criteria "
-              f"require a residual consistent with 1.5°C pathways (C14); 90% is the depth in "
-              f"the fn 26 worked example and this platform's approximation of it",
-              minimum_reduction_pct=NET_ZERO_MIN_REDUCTION)
+              f"an absolute reduction of {said} is {'at or above' if ok else 'below'} "
+              f"{NET_ZERO_MIN_REDUCTION:.0%}. The criteria require a residual consistent with "
+              f"1.5°C pathways (C14); 90% is the depth in the fn 26 worked example and this "
+              f"platform's approximation of it", minimum_reduction_pct=NET_ZERO_MIN_REDUCTION)
 
 
 def _covers_scope3(coverage: Optional[str]) -> bool:
@@ -337,14 +338,13 @@ def _scope3_coverage(scopes: Optional[set], ev: Optional[dict], long_term: bool)
                   f"({s3 / 1000.0:,.6g} of {(s12 + s3) / 1000.0:,.6g} tCO2e), at or over "
                   f"C4's 40%, and no near-term target of this organisation covers "
                   f"Scope 3", **extra)
+    said = percent(100 * share, 2, beside=100 * SCOPE3_TRIGGER_SHARE)
     if open_bits:
-        return _c(cid, name, clause, None,
-                  f"Scope 3 measures {share:.2%} of Scope 1+2+3, under C4's 40%, but "
-                  + "; ".join(open_bits) + ". Over a Scope 3 figure that is not shown "
-                    "complete, the share may be higher", **extra)
-    return _c(cid, name, clause, True,
-              f"Scope 3 is {share:.2%} of Scope 1+2+3 in the base run, under C4's 40%, "
-              f"{passed}", **extra)
+        return _c(cid, name, clause, None, f"Scope 3 measures {said} of Scope 1+2+3, under "
+                  f"C4's 40%, but {'; '.join(open_bits)}. Over a Scope 3 figure that is not "
+                  f"shown complete, the share may be higher", **extra)
+    return _c(cid, name, clause, True, f"Scope 3 is {said} of Scope 1+2+3 in the base run, "
+              f"under C4's 40%, {passed}", **extra)
 
 
 def assess_criteria(target_reduction_pct: float, base_year: int, target_year: int,
