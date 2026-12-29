@@ -29,7 +29,7 @@ export default function EntityMove({ entities, entity, count, busy, sending, err
 /** A move of activities that failed: refused, or not known to have happened. */
 export function NotMoved({ error }: { error: any }) {
   return (
-    <RefusalNotice error={error} lead={error.status && error.status < 500 ? "Not moved."
+    <RefusalNotice error={error} answers lead={error.status && error.status < 500 ? "Not moved."
       : "No answer from the server, so it is not known whether they were moved. " +
         "Moving them again is safe."} />
   );

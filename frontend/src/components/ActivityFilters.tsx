@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { FilterForm, MATCHES, NO_FILTER } from "../activityFilter";
+import { FilterForm, MATCHES } from "../activityFilter";
 import { EntitiesNote, Entities } from "./TargetSelect";
 
 // Which rows the Activities page shows. Nothing is asked for until "Show these rows", so a
 // date half typed is never read as no date: the browser holds the form back over it.
-export default function ActivityFilters({ entities, shown, busy, onShow }:
-    { entities: Entities; shown: FilterForm; busy: boolean; onShow: (f: FilterForm) => void }) {
+export default function ActivityFilters({ entities, shown, busy, onShow, onEvery }:
+    { entities: Entities; shown: FilterForm; busy: boolean; onShow: (f: FilterForm) => void;
+      onEvery: () => void }) {
   const [form, setForm] = useState<FilterForm>(shown);
   // The page can show every row again by itself: the form then says so too.
   useEffect(() => setForm(shown), [shown]);
@@ -53,8 +54,7 @@ export default function ActivityFilters({ entities, shown, busy, onShow }:
       <div className="row">
         <button className="primary" type="submit" disabled={busy}>Show these rows</button>
         {filtered && (
-          <button type="button" disabled={busy}
-                  onClick={() => onShow(NO_FILTER)}>Show every row</button>
+          <button type="button" disabled={busy} onClick={onEvery}>Show every row</button>
         )}
       </div>
     </form>

@@ -108,7 +108,7 @@ def test_the_form_names_the_entities_and_says_when_they_were_not_read():
     listed = {"items": [{"id": 3, "name": "Plant", "withdrawn_at": None},
                         {"id": 4, "name": "Old", "withdrawn_at": "2026-01-01T00:00:00+00:00"}],
               "total_matched": 2}
-    base = {"shown": BLANK, "busy": False, "onShow": "<fn>"}
+    base = {"shown": BLANK, "busy": False, "onShow": "<fn>", "onEvery": "<fn>"}
     read, failed, filtered = map(text, _render("components/ActivityFilters", [
         {**base, "entities": {"list": listed, "failed": None}},
         {**base, "entities": {"list": None, "failed": "service unavailable"}},

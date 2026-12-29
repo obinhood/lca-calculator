@@ -2,6 +2,7 @@ import { Activity, VoidActivityResult } from "../api";
 import type { Page } from "../App";
 import { activityLine } from "../activityText";
 import FinalForm from "./FinalForm";
+import Said from "./Said";
 
 // Void one activity (POST /activities/{id}/void). The API requires a reason and records who
 // voided it and when. The page sends the request.
@@ -35,7 +36,7 @@ export function VoidOutcome({ r, go, onDismiss }:
   const what = activityLine(r.activity);
   const runs = r.runs_that_froze_it;
   return (
-    <div className="callout info" role="status" style={{ marginBottom: 16 }}>
+    <Said of={r} className="callout info" style={{ marginBottom: 16 }}>
       <b>Voided activity #{r.activity.id}{what && ` (${what})`}.</b>
       <div style={{ marginTop: 6 }}>
         {runs.length > 0
@@ -60,6 +61,6 @@ export function VoidOutcome({ r, go, onDismiss }:
         {runs.length > 0 && <button onClick={() => go("footprint")}>Calculate again</button>}
         <button onClick={onDismiss}>Dismiss</button>
       </div>
-    </div>
+    </Said>
   );
 }

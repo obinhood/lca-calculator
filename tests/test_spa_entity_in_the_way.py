@@ -227,12 +227,15 @@ def test_it_asks_again_after_each_and_a_read_that_failed_is_not_nothing():
         "sending": None, "alone": "<fn>", "onCleared": "<fn>", "go": "<fn>"}])[0])
     assert "Asking what is still in the way…" in first and "Nothing" not in first, first
     effect, = [flat(e) for e in calls(way, "useEffect") if "api.entityHistory(" in e]
-    assert "setHeld(null); setLoadError(null); api.entityHistory(settings, entity.id)" in effect
+    # From nothing: an open form or an old refusal, put back with the new list, would take
+    # the focus from the withdrawal that was just refused again.
+    assert ("setHeld(null); setLoadError(null); show(null); api.entityHistory(settings, "
+            "entity.id)") in effect, effect
     assert calls(effect, ".catch")[0] == ("((e) => { if (live) { setHeld(null); "
                                           "setLoadError(e.message); } })"), effect
     clear = flat(definition(way, "clear"))
-    assert ("alone(what, async () => { setError(null); setDone(await send()); onCleared(); "
-            "askAgain(); }, setError);") in clear, clear
+    assert ("alone(what, async () => { setError(null); setDone({ text: await send() }); "
+            "onCleared(); askAgain(); }, setError);") in clear, clear
     assert "api.withdrawEntity" not in way
     view = flat(source("components/EntityView.tsx"))
     # Offered with the withdrawal, so never to a credential that may not write.

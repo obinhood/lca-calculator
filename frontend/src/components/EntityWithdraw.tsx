@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { Entity } from "../api";
 import RefusalNotice from "./RefusalNotice";
 
@@ -23,6 +23,7 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
       onWithdraw: (reason: string) => void; onReload: () => void; children?: ReactNode }) {
   const [reason, setReason] = useState("");
   const [confirming, setConfirming] = useState(false);
+  const why = useRef<HTMLTextAreaElement>(null);
   // A refusal answers the question: withdrawing again starts from the reason.
   useEffect(() => { if (error) setConfirming(false); }, [error]);
   const held = heldBy(error);
@@ -37,7 +38,7 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
       </p>
       <label className="field" style={{ marginTop: 12, maxWidth: 620 }}>
         Reason for withdrawing (required)
-        <textarea value={reason} rows={2} disabled={busy}
+        <textarea ref={why} value={reason} rows={2} disabled={busy}
                   placeholder="e.g. declared twice under two names"
                   onChange={(e) => { setReason(e.target.value); setConfirming(false); }} />
         <span className="hint">Kept with who withdrew it and when, for your organisation to
@@ -59,7 +60,8 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
                     style={{ background: "var(--bad)", borderColor: "var(--bad)" }}>
               {sending ? "Withdrawing…" : "Yes, withdraw it"}
             </button>
-            <button onClick={() => setConfirming(false)} disabled={busy} autoFocus>
+            <button disabled={busy} autoFocus
+                    onClick={() => { setConfirming(false); why.current?.focus(); }}>
               Keep it
             </button>
           </div>
@@ -67,7 +69,7 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
       )}
 
       {error && (
-        <RefusalNotice error={error} omit={["entity_id", ...held.flatMap(([k, count]) => [k, count])]} lead={
+        <RefusalNotice error={error} answers omit={["entity_id", ...held.flatMap(([k, count]) => [k, count])]} lead={
           error.status && error.status < 500 ? "Not withdrawn."
             : "No answer from the server, so it is not known whether this was withdrawn. " +
               "Reload the entity to see."}>

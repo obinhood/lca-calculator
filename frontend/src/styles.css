@@ -183,6 +183,7 @@ tbody tr:last-child td { border-bottom: none; }
 .callout.info { background: var(--brand-soft); border-color: transparent; color: var(--brand-ink); }
 .callout.warn { background: var(--warn-soft); border-color: transparent; color: var(--warn); }
 .callout.bad { background: var(--bad-soft); border-color: transparent; color: var(--bad); }
+.refusal { margin-top: 12px; }
 .blockers { border-left: 3px solid var(--bad); padding-left: 12px; }
 pre.detail { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
   padding: 11px; font-size: 11.5px; overflow-x: auto; margin: 8px 0; max-height: 420px; }

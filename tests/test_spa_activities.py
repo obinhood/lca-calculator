@@ -132,7 +132,7 @@ def _render_outcome(results):
 def test_write_controls_wait_for_the_server_to_say_the_credential_may_write():
     """The note both this page and Reporting entities show, and the one rule both read."""
     base = {"cannot": "You can see every row.", "actions": "Voiding a row is offered",
-            "onRecheck": "<fn>", "meError": None}
+            "onRecheck": "<fn>", "meError": None, "refused": None}
     writer, reader, unknown, failed = map(text, _render("components/WriteAccess", [
         {**base, "shown": WRITER}, {**base, "shown": READER}, {**base, "shown": None},
         {**base, "shown": None, "meError": "service unavailable"}]))

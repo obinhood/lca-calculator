@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, Entity, Settings, StillAttributed } from "../api";
 import type { Page } from "../App";
 import EntityMove, { movedText } from "./EntityMove";
 import HeldMeters from "./HeldMeters";
 import HeldRemovals, { removalVoided } from "./HeldRemovals";
+import Said, { pointAt } from "./Said";
 import { Entities, useEntities } from "./TargetSelect";
 import type { Alone } from "./useOneAtATime";
 
@@ -22,13 +23,16 @@ export default function EntityInTheWay({ settings, entity, refusals, busy, sendi
   const [reload, setReload] = useState(0);
   // Which form is open, what the last action did, and why the last one was refused.
   const [open, setOpen] = useState<string | null>(null);
-  const [done, setDone] = useState<string | null>(null);
+  const [done, setDone] = useState<{ text: string } | null>(null);
   const [error, setError] = useState<any>(null);
   const entities = useEntities(settings);
+  const heading = useRef<HTMLHeadingElement>(null);
 
+  // Asked afresh, by a button here or by a withdrawal refused once more, no form is open and
+  // no old refusal is up: put back with the new list, either would take the focus.
   useEffect(() => {
     let live = true;
-    setHeld(null); setLoadError(null);
+    setHeld(null); setLoadError(null); show(null);
     api.entityHistory(settings, entity.id)
       .then((v) => { if (live) setHeld(v.still_attributed); })
       .catch((e) => { if (live) { setHeld(null); setLoadError(e.message); } });
@@ -36,26 +40,28 @@ export default function EntityInTheWay({ settings, entity, refusals, busy, sendi
   }, [settings.apiKey, settings.baseUrl, entity.id, refusals, reload]);
 
   const show = (form: string | null) => { setOpen(form); setError(null); };
-  const askAgain = () => { show(null); setReload((n) => n + 1); };
+  const askAgain = () => setReload((n) => n + 1);
   const clear = (what: string, send: () => Promise<string>) => alone(what, async () => {
     setError(null);
-    setDone(await send());
+    setDone({ text: await send() });
     onCleared();
     askAgain();
   }, setError);
+  // Asked for by a button that goes with what is on screen: the focus stays with the answer.
+  const reAsk = () => { askAgain(); pointAt(heading.current); };
 
   return (
     <div style={{ marginTop: 16 }}>
-      <h3>In the way of withdrawing {entity.name}</h3>
-      {done && <div className="callout info" role="status" style={{ marginTop: 10 }}>{done}</div>}
+      <h3 ref={heading} tabIndex={-1}>In the way of withdrawing {entity.name}</h3>
+      {done && <Said of={done} className="callout info" style={{ marginTop: 10 }}>{done.text}</Said>}
       {loadError ? (
         <p className="bad">Could not read what is still in the way: {loadError}{" "}
-          <button onClick={askAgain} disabled={busy}>Ask again</button></p>
+          <button onClick={reAsk} disabled={busy}>Ask again</button></p>
       ) : held === null ? (
         <p className="muted">Asking what is still in the way…</p>
       ) : (
         <StillInTheWay {...{ settings, entities, entity, held, busy, sending, open, error, go }}
-                       onOpen={show} onReload={askAgain} onClear={clear} />
+                       onOpen={show} onReload={reAsk} onClear={clear} />
       )}
     </div>
   );

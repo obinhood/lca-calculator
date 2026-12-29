@@ -3,6 +3,7 @@ import { Entity, HeldMeter, StillAttributed } from "../api";
 import Day from "./Day";
 import FinalForm from "./FinalForm";
 import RefusalNotice from "./RefusalNotice";
+import { useOpener } from "./Said";
 import TargetSelect, { Entities, Target } from "./TargetSelect";
 
 // The hourly meters in the way of withdrawing an entity: registered for another one, or for
@@ -87,6 +88,7 @@ function MeterMove({ entities, entity, m, busy, sending, error, onMove, onCancel
     { entities: Entities; entity: Entity; m: HeldMeter; busy: boolean; sending: boolean;
       error: any; onMove: (to: Target, reason: string) => void; onCancel: () => void;
       onReload: () => void }) {
+  const backToOpener = useOpener();
   const [to, setTo] = useState<Target | null>(null);
   const [reason, setReason] = useState("");
   return (
@@ -110,12 +112,12 @@ function MeterMove({ entities, entity, m, busy, sending, error, onMove, onCancel
                 onClick={() => to && onMove(to, reason.trim())}>
           {sending ? "Moving…" : "Move the meter"}
         </button>
-        <button disabled={busy} onClick={onCancel}>Cancel</button>
+        <button disabled={busy} onClick={() => { onCancel(); backToOpener(); }}>Cancel</button>
         {!(to && reason.trim()) && (
           <span className="muted">Choose where to, and give a reason, first.</span>)}
       </div>
       {error && (
-        <RefusalNotice error={error} lead={error.status && error.status < 500 ? "Not moved."
+        <RefusalNotice error={error} answers lead={error.status && error.status < 500 ? "Not moved."
           : "No answer from the server, so it is not known whether this meter was moved. " +
             "Ask again to see."}>
           <div style={{ marginTop: 8 }}>

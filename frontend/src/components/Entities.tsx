@@ -5,7 +5,7 @@ import { factLabel, factText, FactKey, NOT_STATED } from "../entityFacts";
 import EntityDeclare from "./EntityDeclare";
 import EntityView, { Withdrawal } from "./EntityView";
 import Pager from "./Pager";
-import { useScrollUp } from "./useScrollUp";
+import Said from "./Said";
 import WriteAccessNote, { useWriteAccess } from "./WriteAccess";
 
 const PAGE = 100;
@@ -21,7 +21,7 @@ const SHOWN: FactKey[] = ["accounting_category", "equity_share_pct", "financial_
 export default function Entities({ settings, version, access, meError, onRecheck, go }:
     { settings: Settings; version: number; access: Access | null; meError: string | null;
       onRecheck: () => void; go: (p: Page) => void }) {
-  const { shown, canWrite, setRefused } = useWriteAccess(access);
+  const { shown, canWrite, refused, setRefused } = useWriteAccess(access);
   // null: not read, or the read failed. Never an empty list.
   const [view, setView] = useState<ItemsPage<Entity> | null>(null);
   const [offset, setOffset] = useState(0);
@@ -29,7 +29,6 @@ export default function Entities({ settings, version, access, meError, onRecheck
   const [reload, setReload] = useState(0);
   const [open, setOpen] = useState<number | null>(null);
   const [declaring, setDeclaring] = useState(false);
-  const scrollUp = useScrollUp();
   const [declared, setDeclared] = useState<{ name: string; note: string } | null>(null);
 
   // Paging and a declaration ask again while this is mounted: only the newest answer may
@@ -45,7 +44,7 @@ export default function Entities({ settings, version, access, meError, onRecheck
 
   const again = () => setReload((n) => n + 1);
   const note = (
-    <WriteAccessNote shown={shown} meError={meError} onRecheck={onRecheck}
+    <WriteAccessNote shown={shown} meError={meError} refused={refused} onRecheck={onRecheck}
                      cannot="You can see every entity and its history, but declaring, correcting and withdrawing one need a credential with write access."
                      actions="Declaring, correcting and withdrawing an entity are offered" />
   );
@@ -65,9 +64,9 @@ export default function Entities({ settings, version, access, meError, onRecheck
     <>
       {note}
       {declared && (
-        <div className="callout info" role="status" style={{ marginBottom: 16 }}>
+        <Said of={declared} className="callout info" style={{ marginBottom: 16 }}>
           <b>Declared {declared.name}.</b> {declared.note}
-        </div>
+        </Said>
       )}
 
       <div className="card">
@@ -126,7 +125,6 @@ export default function Entities({ settings, version, access, meError, onRecheck
         <EntityDeclare settings={settings} onReadOnly={setRefused}
                        onDeclared={(r) => {
                          setDeclared(r); setDeclaring(false); setOffset(0); again();
-                         scrollUp();
                        }} />
       )}
     </>

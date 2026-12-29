@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, Entity, EntityCorrection, EntityHistory, EntityWriteResult, Settings } from "../api";
 import type { Page } from "../App";
 import { FACTS, factLabel, factText } from "../entityFacts";
@@ -6,8 +6,8 @@ import { Actor, When } from "./CrosswalkTable";
 import EntityCorrect from "./EntityCorrect";
 import EntityInTheWay from "./EntityInTheWay";
 import EntityWithdraw, { heldBy } from "./EntityWithdraw";
+import Said, { pointAt } from "./Said";
 import { useOneAtATime } from "./useOneAtATime";
-import { useScrollUp } from "./useScrollUp";
 
 /** When, by whom and why an entity was withdrawn; nothing for a live one. */
 export function Withdrawal({ e }: { e: Entity }) {
@@ -36,7 +36,7 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
   // How many withdrawals were refused over what still belongs to the entity.
   const [refusals, setRefusals] = useState(0);
   const { sending, alone } = useOneAtATime(onReadOnly);
-  const scrollUp = useScrollUp();
+  const heading = useRef<HTMLHeadingElement>(null);
 
   // A write reads the entity again while this is mounted: only the newest answer may set it.
   useEffect(() => {
@@ -49,6 +49,8 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
   }, [settings.apiKey, settings.baseUrl, id, reload]);
 
   const again = () => { setFailed(null); setReload((n) => n + 1); };
+  // Asked for by a button that goes with the refusal it is on.
+  const reRead = () => { again(); pointAt(heading.current); };
 
   const act = (action: Action, send: () => Promise<EntityWriteResult>) => alone(action, async () => {
     setFailed(null);
@@ -56,7 +58,6 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
     // What was on screen is no longer what is stored: nothing may be corrected from it.
     setView(null);
     again();
-    scrollUp();
   }, (error) => {
     setFailed({ action, error });
     if (action === "withdraw" && heldBy(error).length > 0) setRefusals((n) => n + 1);
@@ -71,8 +72,8 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
       </div>
 
       {done && (
-        <div className={done.r.boundary_changed ? "callout warn" : "callout info"} role="status"
-             style={{ marginBottom: 16 }}>
+        <Said of={done} className={done.r.boundary_changed ? "callout warn" : "callout info"}
+              style={{ marginBottom: 16 }}>
           <b>{done.action === "correct" ? "Corrected" : "Withdrew"} {done.r.entity.name}.{" "}
             {done.r.boundary_changed ? "This changes your organisational boundary."
               : "This does not change your organisational boundary."}</b>
@@ -81,9 +82,9 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
             {done.r.boundary_changed && (
               <button onClick={() => go("footprint")}>Calculate again</button>
             )}
-            <button onClick={() => setDone(null)}>Dismiss</button>
+            <button onClick={() => { setDone(null); pointAt(heading.current); }}>Dismiss</button>
           </div>
-        </div>
+        </Said>
       )}
 
       {loadError ? (
@@ -95,7 +96,7 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
         <>
           <div className="card">
             <div className="card-head">
-              <h2>{e.name}</h2>
+              <h2 ref={heading} tabIndex={-1}>{e.name}</h2>
               <span className="muted">entity #{e.id}</span>
               {e.withdrawn_at && <span className="badge bad">Withdrawn</span>}
             </div>
@@ -116,13 +117,13 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
               <EntityCorrect key={view.corrections.length} entity={e} busy={sending !== null}
                              sending={sending === "correct"}
                              error={errorOf("correct")}
-                             onReload={again} onCorrect={(fields, reason) => act("correct",
+                             onReload={reRead} onCorrect={(fields, reason) => act("correct",
                                () => api.correctEntity(settings, id, fields, reason))} />
               {/* What is in the way can be taken out of it here: the entity itself is
                   unchanged, so the reason already typed stays. */}
               <EntityWithdraw entity={e} busy={sending !== null}
                               sending={sending === "withdraw"} error={errorOf("withdraw")}
-                              onReload={again}
+                              onReload={reRead}
                               onWithdraw={(reason) => act("withdraw",
                                 () => api.withdrawEntity(settings, id, reason))}>
                 {refusals > 0 && (

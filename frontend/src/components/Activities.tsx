@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Access, Activity, api, ItemsPage, Settings, VoidActivityResult } from "../api";
 import type { Page } from "../App";
 import { FilterForm, filterOf, matchText, NO_FILTER } from "../activityFilter";
@@ -10,9 +10,9 @@ import { Actor, When } from "./CrosswalkTable";
 import Day from "./Day";
 import { movedText } from "./EntityMove";
 import Pager from "./Pager";
+import Said, { pointAt } from "./Said";
 import { Entities, entityText, Target, useEntities } from "./TargetSelect";
 import { useOneAtATime } from "./useOneAtATime";
-import { useScrollUp } from "./useScrollUp";
 import WriteAccessNote, { useWriteAccess } from "./WriteAccess";
 
 const PAGE = 100;
@@ -28,7 +28,7 @@ export default function Activities({ settings, version, access, meError, onReche
                                      onChanged, go }:
     { settings: Settings; version: number; access: Access | null; meError: string | null;
       onRecheck: () => void; onChanged: () => void; go: (p: Page) => void }) {
-  const { shown, canWrite, setRefused } = useWriteAccess(access);
+  const { shown, canWrite, refused, setRefused } = useWriteAccess(access);
   // null: not read, or the read failed. Never an empty list.
   const [view, setView] = useState<ItemsPage<Activity> | null>(null);
   const [offset, setOffset] = useState(0);
@@ -40,11 +40,11 @@ export default function Activities({ settings, version, access, meError, onReche
   const [outcome, setOutcome] = useState<VoidActivityResult | null>(null);
   const [ticked, setTicked] = useState<number[]>([]);
   const [moveError, setMoveError] = useState<any>(null);
-  const [moved, setMoved] = useState<string | null>(null);
+  const [moved, setMoved] = useState<{ text: string } | null>(null);
   const { sending, alone } = useOneAtATime(setRefused);
   const busy = sending !== null;
   const entities = useEntities(settings);
-  const scrollUp = useScrollUp();
+  const heading = useRef<HTMLHeadingElement>(null);
 
   // Paging, a filter, a write and a reload each ask again while this is mounted: only the
   // newest answer may set the list.
@@ -63,6 +63,11 @@ export default function Activities({ settings, version, access, meError, onReche
   const again = () => { leave(); setReload((n) => n + 1); };
   // Rows of another filter are not left up under this one while it is asked for.
   const filterBy = (f: FilterForm) => { leave(); setView(null); setOffset(0); setFilter({ ...f }); };
+  // The buttons of these three go with what they are on: the focus goes to the list instead.
+  const toList = () => pointAt(heading.current);
+  const everyRow = () => { filterBy(NO_FILTER); toList(); };
+  const readAgain = () => { again(); toList(); };
+  const dismiss = () => { setOutcome(null); setMoved(null); toList(); };
 
   // Only a live row on screen is ever moved, whatever was ticked before it changed.
   const live = (view?.items ?? []).filter((a) => !a.voided_at).map((a) => a.id);
@@ -72,7 +77,6 @@ export default function Activities({ settings, version, access, meError, onReche
   const wrote = (ids: number[], now: Partial<Activity>) => {
     setView((v) => v && { ...v, items: v.items.map((x) => (
       ids.includes(x.id) ? { ...x, ...now } : x)) });
-    scrollUp();
     onChanged();
   };
 
@@ -86,7 +90,7 @@ export default function Activities({ settings, version, access, meError, onReche
   const move = (to: Target) => alone("move", async () => {
     setMoveError(null);
     const r = await api.moveTheseActivities(settings, chosen, to.id);
-    setMoved(movedText(r.updated, to)); setOutcome(null); setTicked([]);
+    setMoved({ text: movedText(r.updated, to) }); setOutcome(null); setTicked([]);
     wrote(chosen, { entity_id: to.id });
   }, setMoveError);
 
@@ -94,40 +98,41 @@ export default function Activities({ settings, version, access, meError, onReche
 
   return (
     <>
-      {outcome && <VoidOutcome r={outcome} go={go} onDismiss={() => setOutcome(null)} />}
+      {outcome && <VoidOutcome r={outcome} go={go} onDismiss={dismiss} />}
       {moved && (
-        <div className="callout info" role="status" style={{ marginBottom: 16 }}>
-          {moved}
+        <Said of={moved} className="callout info" style={{ marginBottom: 16 }}>
+          {moved.text}
           <div className="row" style={{ marginTop: 10 }}>
             <button onClick={() => go("footprint")}>Calculate again</button>
-            <button onClick={() => setMoved(null)}>Dismiss</button>
+            <button onClick={dismiss}>Dismiss</button>
           </div>
-        </div>
+        </Said>
       )}
 
-      <WriteAccessNote shown={shown} meError={meError} onRecheck={onRecheck}
+      <WriteAccessNote shown={shown} meError={meError} refused={refused} onRecheck={onRecheck}
                        cannot="You can see every row, but voiding or moving one needs a credential with write access."
                        actions="Voiding and moving rows are offered" />
 
       <div className="card">
-        <h2>Your activities</h2>
+        <h2 ref={heading} tabIndex={-1}>Your activities</h2>
         <p className="lead" style={{ margin: "6px 0 12px" }}>
           Every activity row in this workspace. A row is never edited: a wrong one is voided
           and the right one uploaded, so each figure already reported keeps the row it came
           from.
         </p>
         {(filtered || view?.total_matched !== 0) && (
-          <ActivityFilters entities={entities} shown={filter} busy={busy} onShow={filterBy} />
+          <ActivityFilters entities={entities} shown={filter} busy={busy} onShow={filterBy}
+                           onEvery={everyRow} />
         )}
 
         {loadError ? (
           <p className="bad">Could not load your activities: {loadError}{" "}
-            <button onClick={again}>Try again</button></p>
+            <button onClick={readAgain}>Try again</button></p>
         ) : view === null ? (
           <p className="muted">Loading…</p>
         ) : view.total_matched === 0 && filtered ? (
           <p className="muted">No row matches. <button className="link"
-            onClick={() => filterBy(NO_FILTER)}>Show every row</button></p>
+            onClick={everyRow}>Show every row</button></p>
         ) : view.total_matched === 0 ? (
           <p className="muted">No activities yet.{" "}
             {canWrite && <button className="link" onClick={() => go("data")}>
