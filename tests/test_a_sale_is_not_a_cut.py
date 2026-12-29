@@ -217,7 +217,7 @@ def test_a_boundary_edited_since_the_reporting_run_withholds_the_change(live):  
 def test_a_project_is_no_reduction_against_itself(live):  # noqa: F811
     y = Years(live, plant_in=(2024,))
     run = y.run(2024)
-    withheld(iso(y.o, run, run), "not_comparable", "cannot be its own baseline")
+    withheld(iso(y.o, run, run), "same_run", "cannot be its own baseline")
 
 
 def test_a_scenario_that_counted_a_company_outside_its_days_carries_no_reduction(

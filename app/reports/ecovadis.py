@@ -35,7 +35,7 @@ from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
                                       cross_run_gates,
                                       denominator_period_comparable)
-from ..services.run_change import change_between, reporting_run_behind
+from ..services.run_change import change_between, reporting_run_behind, same_run
 from .summary import summary
 from .secr import _energy_kwh
 
@@ -206,11 +206,10 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
         elif (base.total_co2e or 0.0) <= 0:
             actions_gaps.append("baseline run has no emissions to compare against")
         else:
-            refused = cross_run_gates(
-                db, base, run, label_a="baseline", label_b="current",
-                quantity="the trend", measures="a measured reduction",
-                prefix="trend_vs_baseline: ", market_based=False,
-                select_a="baseline_run_id")
+            _ask = dict(label_a="baseline", label_b="current", quantity="the trend",
+                        prefix="trend_vs_baseline: ", select_a="baseline_run_id")
+            refused = same_run(base, run, **_ask) or cross_run_gates(
+                db, base, run, measures="a measured reduction", market_based=False, **_ask)
             blockers.extend(refused)
             change = change_between(
                 db, base, run, refused, behind=reporting_run_behind(

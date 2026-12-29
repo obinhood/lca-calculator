@@ -40,8 +40,30 @@ class Change(NamedTuple):
                 "reason": "; ".join(self.market_withheld) or None}
 
     def said_of_market(self) -> dict:
-        return {"market_based_status": CANNOT_DETERMINE if self.market_withheld else "computed",
-                "market_based_reason": "; ".join(self.market_withheld) or None}
+        return said_of("market_based", self.market_withheld)
+
+
+def said_of(figure: str, withheld: list) -> dict:
+    """`<figure>_status` and `<figure>_reason`, for one figure with reasons of its own."""
+    return {f"{figure}_status": CANNOT_DETERMINE if withheld else "computed",
+            f"{figure}_reason": "; ".join(withheld) or None}
+
+
+def same_run(run_a, run_b, *, label_a: str, label_b: str, quantity: str, select_a: str,
+             prefix: str = "") -> list:
+    """Why a run cannot be its own base, or [] for two runs.
+
+    GRI 305-5 and EcoVadis took the reporting run as its own base and stated a change of 0.0,
+    ready to file: emissions said to be unchanged since a year nobody named. ISO 14064-2 and
+    the comparatives refused it, each in its own words. No part of `cross_run_gates`: SBTi
+    places the run a target was set on against that target, and in the base year the two are
+    one run and the comparison is right."""
+    if run_a.id != run_b.id:
+        return []
+    return [f"{prefix}the {label_a} run and the {label_b} run are the same run "
+            f"(#{run_b.id}) — a run less itself is zero whatever was emitted, so {quantity} "
+            f"would be a zero that nothing measured. Pass the run of another period as "
+            f"{select_a}, or leave it out."]
 
 
 def reporting_run_behind(db: Session, run, *, label: str, quantity: str,
@@ -63,11 +85,13 @@ def change_between(db: Session, run_a, run_b, refused: list, *, market_only: lis
                    behind: list = ()) -> Change:
     """What may be said of the change from `run_a` to `run_b`.
 
-    `refused`: every reason the two cannot be subtracted (`cross_run_gates`, asked without the
-    market-based total). `market_only`: those it returned besides when asked with it. `behind`:
-    `reporting_run_behind`, for a change published today."""
+    `refused`: every reason the two cannot be subtracted (`same_run`, and `cross_run_gates`
+    asked without the market-based total). `market_only`: those it returned besides when asked
+    with it. `behind`: `reporting_run_behind`, for a change published today."""
     withheld = [*refused, *behind]
-    if refused:
+    if refused and run_a.id == run_b.id:
+        code = "same_run"
+    elif refused:
         # The one refusal that is a fact of the two years and no fault of either run: no
         # computation clears it (the comparatives' own code for it).
         code = ("ownership_changed" if len(refused) == 1

@@ -468,9 +468,13 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
         if isinstance(block, dict):
             # A figure the block withholds, with its `reason`: an empty cell reads as one
             # the document forgot.
-            withheld = block.get("status") == CANNOT_DETERMINE
+            # Any status of the block counts: ISO 14064-2 gives one for each basis and each
+            # net, and a reason that is empty has nothing to state.
+            withheld = any(v == CANNOT_DETERMINE for k, v in block.items()
+                           if k.endswith("status"))
             rows = [[_p(k.replace("_", " ")),
-                     _p("not stated" if v is None and withheld else _fmt(v))]
+                     _p("not stated" if v is None and withheld
+                        and not k.endswith(("reason", "reason_code")) else _fmt(v))]
                     for k, v in block.items() if not isinstance(v, (dict, list))]
             if rows:
                 _table(rows, title)

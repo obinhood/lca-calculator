@@ -41,7 +41,7 @@ from ..services.comparability import (period_comparable, period_payload,
                                       cross_run_gates)
 from ..services.boundary import boundary_comparable, boundary_edited_since_run
 from ..services.boundary_days import refusal
-from ..services.run_change import change_between
+from ..services.run_change import change_between, said_of
 
 # Things a credible 14064-2 assertion requires that a calculation engine does not produce.
 # Listed so their absence is explicit, never implied complete.
@@ -159,8 +159,9 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # reduction). A finite, non-negative figure is required; 0 is a legitimate ASSERTED
     # result of an assessment, a negative 'leakage' is not (it would inflate the reduction).
     leakage = None
+    no_leakage = []         # why there is no leakage figure to subtract
     if leakage_tco2e is None:
-        blockers.append(
+        no_leakage.append(
             "leakage_tco2e not quantified — 14064-2 requires a leakage assessment (emission "
             "increases outside the project boundary caused by the project); pass 0 only if a "
             "documented assessment found none")
@@ -170,15 +171,16 @@ def iso_14064_2_report(db: Session, organisation_id: int,
         except (TypeError, ValueError):
             leakage = float("nan")
         if not (leakage == leakage) or leakage in (float("inf"), float("-inf")):  # NaN/inf
-            blockers.append("leakage_tco2e must be a finite number")
+            no_leakage.append("leakage_tco2e must be a finite number")
             leakage = None
         elif leakage < 0:
-            blockers.append(
+            no_leakage.append(
                 "leakage_tco2e is negative — leakage can only ADD emissions outside the "
                 "boundary (it reduces the net benefit); a negative value would inflate the "
                 "reduction")
             leakage = None   # invalid -> null the net figures (as for NaN/inf); NEVER
             #                  subtract a negative and surface an INFLATED net reduction
+    blockers.extend(no_leakage)
 
     # Comparability gates. Subtracting two whole-organisation runs only measures a
     # PROJECT effect if the runs are otherwise alike: a 12-month baseline minus a 3-month
@@ -203,8 +205,11 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     gross_loc = (None if change.withheld else (base.total_co2e - proj.total_co2e) / 1000.0)
     gross_mkt = (None if change.market_withheld else
                  (base.total_co2e_market - proj.total_co2e_market) / 1000.0)
-    net_loc = (gross_loc - leakage) if leakage is not None and gross_loc is not None else None
-    net_mkt = (gross_mkt - leakage) if leakage is not None and gross_mkt is not None else None
+    # Null with why where the gross is withheld or there is no leakage to take from it.
+    no_net_loc = change.withheld + no_leakage
+    no_net_mkt = change.market_withheld + no_leakage
+    net_loc = None if no_net_loc else gross_loc - leakage
+    net_mkt = None if no_net_mkt else gross_mkt - leakage
 
     # A net INCREASE is a legitimate quantification result — the project didn't reduce. It
     # is NOT a disclosure defect (so not a blocker), but it must never be dressed up as a
@@ -213,11 +218,10 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # is a location reduction but a market-based increase). A single location-only flag next
     # to both net figures would label that market increase as abatement, so each basis
     # carries its own flag and the note says they can diverge.
-    # A withheld reduction is not determined, which is not "no reduction".
-    is_reduction_location_based = (None if change.withheld else
-                                   (net_loc is not None and net_loc > 0))
-    is_reduction_market_based = (None if change.market_withheld else
-                                 (net_mkt is not None and net_mkt > 0))
+    # A net that is not known is not "no reduction": with no leakage given, or a negative one,
+    # both flags were False beside a null net, and the PDF printed "No".
+    is_reduction_location_based = None if net_loc is None else net_loc > 0
+    is_reduction_market_based = None if net_mkt is None else net_mkt > 0
 
     return {
         "framework": "ISO 14064-2 (GHG project quantification)",
@@ -257,13 +261,17 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             "is_reduction_location_based": is_reduction_location_based,
             "is_reduction_market_based": is_reduction_market_based,
             **change.said_of_market(),
+            **said_of("net_location_based", no_net_loc),
+            **said_of("net_market_based", no_net_mkt),
             "note": ("baseline - project - leakage; POSITIVE = a reduction, NEGATIVE = the "
                      "project scenario emitted MORE than the baseline (an increase, not "
                      "abatement). Leakage is subtracted from the gross benefit. Reduction "
                      "status is PER BASIS: the location- and market-based nets can diverge "
                      "in sign (a location reduction can coincide with a market-based "
                      "increase, e.g. when a baseline held contractual instruments the "
-                     "project does not) — read each is_reduction_* flag against its own net."),
+                     "project does not) — read each is_reduction_* flag against its own net. "
+                     "Where a net is not known, it and its flag are null and "
+                     "net_*_based_reason says why; null is not 'no reduction'."),
         },
         "conservativeness_note": (
             "ISO 14064-2 requires that, where assumptions or data are uncertain, values be "

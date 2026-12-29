@@ -37,7 +37,7 @@ from ..services.comparability import (
     PERIOD_TOLERANCE_PCT, period_comparable, period_payload, period_info,
     denominator_period_comparable, cross_run_gates,
 )
-from ..services.run_change import change_between, reporting_run_behind
+from ..services.run_change import change_between, reporting_run_behind, same_run
 from .secr import _energy_kwh
 from ..services.energy_carriers import COUNTED_CARRIERS
 
@@ -131,13 +131,17 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             # the market-based reduction alone — no residual mix moves the location-based
             # one — so it withholds that figure and does not refuse the disclosure.
             _ask = dict(label_a="base", label_b="reporting", quantity="the 305-5 reduction",
-                        measures="abatement", prefix="305-5: ", select_a="base_run_id")
-            _location = cross_run_gates(db, base, run, market_based=False, **_ask)
-            blockers.extend(_location)
+                        prefix="305-5: ", select_a="base_run_id")
+            _location = cross_run_gates(db, base, run, measures="abatement",
+                                        market_based=False, **_ask)
+            # Of a run given as its own base there is that one thing to say here: what else
+            # is wrong with it, the report says of the run it is over.
+            _refused = same_run(base, run, **_ask) or _location
+            blockers.extend(_refused)
             change = change_between(
-                db, base, run, _location,
-                market_only=[r for r in cross_run_gates(db, base, run, **_ask)
-                             if r not in _location],
+                db, base, run, _refused,
+                market_only=[r for r in cross_run_gates(db, base, run, measures="abatement",
+                                                        **_ask) if r not in _location],
                 behind=reporting_run_behind(db, run, label="reporting",
                                             quantity="the 305-5 reduction"))
 
