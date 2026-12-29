@@ -14,12 +14,17 @@ Python and Pydantic read an underscore between digits as a separator. Measured o
 The walk asks every numeric parameter of every operation, so a route added tomorrow is
 asked the same day. Every expected figure is the one written in the request or the file.
 """
+import enum
 import re
-from typing import Annotated, get_args
+from decimal import Decimal
+from typing import Annotated, List, Optional, Union, get_args
 
 import pytest
+from fastapi import FastAPI, Query
+from fastapi.testclient import TestClient
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from app import main as main_mod
 from app.database import Base, _make_engine
 from app.ef_catalog.loaders.base import load_factors
 from app.ef_catalog.loaders.defra import parse_defra_flat_csv
@@ -53,12 +58,25 @@ def _all(env, model):
 
 # --- the path and the query string, on every route ----------------------------------------
 
+def _holds_a_number(schema, doc) -> bool:
+    """An integer or a number at any depth of a parameter's schema, its $ref followed."""
+    if isinstance(schema, list):
+        return any(_holds_a_number(s, doc) for s in schema)
+    if not isinstance(schema, dict):
+        return False
+    if "$ref" in schema:
+        schema = doc["components"]["schemas"][schema["$ref"].rsplit("/", 1)[-1]]
+    return schema.get("type") in ("integer", "number") or any(
+        _holds_a_number(s, doc) for s in schema.values())
+
+
 def test_every_numeric_parameter_refuses_an_underscore_naming_it(env):
-    failures, asked = [], 0
+    failures, asked, doc = [], 0, main_mod.app.openapi()
     for op in operations():
         hdr = env.every(op)
         for where in ("path", "query"):
-            for name in dict.fromkeys(op.params(where, "integer") + op.params(where, "number")):
+            for name in [p["name"] for p in op.doc.get("parameters", [])
+                         if p["in"] == where and _holds_a_number(p["schema"], doc)]:
                 url = op.url(**{name: "1_0"}) if where == "path" else op.url()
                 r = env.c.request(op.method, url, headers=hdr,
                                   params={name: "1_0"} if where == "query" else None)
@@ -68,6 +86,29 @@ def test_every_numeric_parameter_refuses_an_underscore_naming_it(env):
                                     f"{r.status_code} {r.text[:120]}")
     assert asked > 250, asked
     assert failures == [], f"{len(failures)} of {asked}:\n" + "\n".join(failures[:40])
+
+
+class Ten(enum.IntEnum):
+    ten = 10
+
+
+@pytest.mark.parametrize("declared,read", [(List[int], [10]), (Union[int, float], 10),
+                                           (Decimal, 10), (Ten, 10),
+                                           (Optional[List[float]], [10.0])])
+def test_a_number_the_rule_does_not_reach_would_be_asked_by_the_walk(declared, read):
+    """`number_text.number_field` knows an int and a float, Optional or Annotated. These read
+    1_0 as 10, and no route declares one. The walk above asks every parameter whose schema
+    holds a number at any depth, so the first route to declare one of them fails it."""
+    app = FastAPI()
+    app.router.route_class = main_mod.app.router.route_class
+
+    @app.get("/q")
+    def q(n: declared = Query(...)):
+        return n
+
+    [parameter] = app.openapi()["paths"]["/q"]["get"]["parameters"]
+    assert TestClient(app).get("/q", params={"n": "1_0"}).json() == read
+    assert _holds_a_number(parameter["schema"], app.openapi())
 
 
 REMOVAL = {"removal_category": "technological", "method": "dac", "scope": "1",
