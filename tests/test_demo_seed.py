@@ -274,6 +274,8 @@ def _anon(value, name):
         value = re.sub(r"DEMO-(ORG\d+|[0-9a-f]{16})-", "DEMO-<ref>-",
                        value.replace(name, "<org>"))
         value = re.sub(r"\breporting_period_id=\d+", "reporting_period_id=<id>", value)
+        value = re.sub(r"(?<=activity_ids=)[\d,]+", lambda m: re.sub(r"\d+", "<id>", m[0]),
+                       value)
         return _CLOCK.sub("<now>", re.sub(r"\brun #\d+", "run #<id>", value))
     return value
 
