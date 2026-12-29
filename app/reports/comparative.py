@@ -22,8 +22,9 @@ Three properties are load-bearing:
 
 1. **The gate question is asked, never assembled.** `cross_run_gates` returns EVERY reason
    two runs cannot be subtracted — period length, boundary, GWP vintage, pedigree
-   compilation, residual mix — and all of them are surfaced. This module never reaches
-   past it to a component gate, and never adds a sixth of its own invention.
+   compilation, residual mix — and all of them are surfaced. This module never adds one of
+   its own invention, and asks a component only to tell which of the answers is a change of
+   ownership (below).
 
 2. **The same extractor runs over both runs.** A comparative built by reading the current
    figures from one code path and the prior figures from another is a difference between
@@ -39,21 +40,26 @@ Three properties are load-bearing:
        the exact customer this module exists for.
      * `prior_run_not_found` — an id was supplied that is not this organisation's.
      * `not_comparable` — a real prior run was supplied and the shared gates refused it.
+   A company bought or sold between the years is none of these. No computation clears it, and
+   the prior year's figures are due all the same: both years are stated, and every change is
+   withheld with that reason (`ownership_changed`), which blocks nothing.
    Collapsing these into one "unavailable" would hide the only one that is a filer error.
 """
 from typing import Callable, Optional
 
 from sqlalchemy.orm import Session
 
-from . import derivation as D
 from ..models import CalculationRun
+from ..services import boundary_days
+from ..services.boundary import (boundary_comparable, boundary_completeness,
+                                 boundary_difference)
 from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
 from ..services.prior_period import intervening_period_problem
-from ..services.run_integrity import (FINISHED_STATUSES, completeness_gate,
-                                      empty_run_gate, run_integrity_gate,
-                                      sound_and_current)
+from ..services.run_integrity import (FINISHED_STATUSES, boundary_gate, completeness_gate,
+                                      empty_run_gate, of_this_boundary,
+                                      run_integrity_gate, sound_and_current)
 
 # How a comparative reports a figure it cannot compute. Mirrors the engine's convention
 # that a missing input yields a cannot-determine and never a silent zero.
@@ -102,11 +108,13 @@ def prior_period_candidates(db: Session, organisation_id: int,
 
     And SOUND means the builder's own standard — complete, non-empty and current
     against its data (`services.run_integrity`, the question `cross_run_gates` asks of
-    each run). A stale or empty run was offered here and then refused by the builder.
+    each run) — and of the boundary declared now. A stale or empty run, and one of a
+    boundary since edited, was offered here and then refused by the builder.
     """
     memo = {}
     return [_run_descriptor(db, r) for r in _prior_period_runs(db, organisation_id, run)
-            if sound_and_current(db, r, memo=memo)]
+            if sound_and_current(db, r, memo=memo) and of_this_boundary(db, r, memo=memo)
+            and not boundary_days.counted_outside(db, r, boundary_days.frozen_entities(db, r))]
 
 
 def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -> list:
@@ -150,6 +158,8 @@ def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRu
         reasons = run_integrity_gate(db, r, label="comparative", quantity=quantity,
                                      select="comparative_run_id")
         empty = empty_run_gate(r, label="comparative", quantity=quantity)
+        edited = boundary_gate(db, r, label="comparative", quantity=quantity)
+        reasons += [edited] if edited else []
         if [x for x in reasons if x != empty]:
             out.append(((period_info(db, r) or {}).get("label"), r, reasons))
     return out
@@ -369,6 +379,17 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         db, prior, run, label_a="comparative", label_b="reporting",
         quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
         select_a="comparative_run_id")
+    # The one reason that is a fact of the two years and not a fault of either run. The figures
+    # of a year its own statement refuses, one behind what was declared since among them, are
+    # still not its to state, and this year's asks nothing of an entity that left before it.
+    ownership = ([f"{prefix}{clause}: " + boundary_comparable(
+        db, prior, run, label_a="comparative", label_b="reporting", quantity=quantity)]
+        if boundary_difference(db, prior, run) == "moved" else [])
+    gate_reasons = [r for r in gate_reasons if r not in ownership]
+    refused = [f"{prefix}{clause}: the comparative run #{prior.id} is refused in its own "
+               f"right: {b}" for b in boundary_completeness(db, prior)["blockers"]
+               if not any(b in r for r in gate_reasons)] if ownership else []
+    gate_reasons += refused
 
     # The period block is published whether or not the gates passed: a reader of a
     # COMPARABLE delta needs both windows just as much as a reader of a refused one.
@@ -384,12 +405,12 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     # question returned that the same question, asked without the market-based total,
     # did not. Asked of the shared function twice rather than assembled from its parts.
     market_only = []
-    if gate_reasons and market_figures:
+    if gate_reasons and market_figures and not refused:
         location_reasons = cross_run_gates(
             db, prior, run, label_a="comparative", label_b="reporting",
             quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
             market_based=False, select_a="comparative_run_id")
-        if not location_reasons:
+        if not [r for r in location_reasons if r not in ownership]:
             market_only = [r for r in gate_reasons if r not in location_reasons]
 
     if gate_reasons and not market_only:
@@ -430,15 +451,17 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         out["comparative"]["period_comparability"] = periods
         return out
 
-    def _withheld(name: str) -> dict:
+    def _figure(name: str) -> dict:
+        why = ownership + (market_only if name in market_figures else [])
+        if not why:
+            return _delta(cur_figs[name], prior_figs[name])
         return {"current": cur_figs[name], "prior": prior_figs[name], "change": None,
-                "change_pct": None, "status": CANNOT_DETERMINE,
-                "reason": "; ".join(market_only)}
+                "change_pct": None, "status": CANNOT_DETERMINE, "reason": "; ".join(why)}
 
-    figures = {name: (_withheld(name) if market_only and name in market_figures
-                      else _delta(cur_figs[name], prior_figs[name]))
-               for name in sorted(cur_figs)}
+    figures = {name: _figure(name) for name in sorted(cur_figs)}
     scoped = {
+        "reason_code": "ownership_changed", "reason": "; ".join(ownership + market_only),
+    } if ownership else {
         "reason_code": "market_based_not_comparable",
         "reason": (f"the market-based figures ({', '.join(sorted(market_figures))}) are "
                    f"NOT differenced — {len(market_only)} comparability gate(s) refused "
@@ -469,31 +492,3 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         },
         "blockers": list(market_only),
     }
-
-
-def comparative_derivations(block: dict, *, unit: str, figures: tuple) -> list:
-    """Worked differences for the comparative figures a report leads with.
-
-    A refused comparative gets `D.blocked` rather than no derivation at all: the reason
-    the arithmetic is not shown belongs beside the figures, where a reader deciding
-    whether to rely on them will see it.
-    """
-    if block.get("status") != "computed":
-        return [D.blocked(f"Comparative — {block.get('clause')}",
-                          str(block.get("reason") or "comparative not available"),
-                          unit=unit)]
-    out = []
-    for name, label in figures:
-        f = (block.get("figures") or {}).get(name)
-        if not f:
-            continue
-        if f.get("status") != "computed":
-            out.append(D.blocked(f"Change in {label}", str(f.get("reason")), unit=unit))
-            continue
-        out.append(D.difference(
-            f"Change in {label}",
-            [("Reporting period", f["current"]), ("Comparative period", f["prior"])],
-            unit=unit, stated_value=f["change"],
-            note="Current minus prior, between two immutable runs the shared "
-                 "comparability gates accepted; a negative value is a fall."))
-    return out

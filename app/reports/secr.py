@@ -32,7 +32,7 @@ from ..services.comparability import denominator_period_comparable, period_scope
 from ..services.calc import scope_declaration_completeness
 from ..services.energy_carriers import COUNTED_CARRIERS, carries_energy
 from ..services.run_electricity import ELECTRICITY, ElectricityRead, scope2_lines
-from .comparative import comparative_derivations, prior_period_comparative
+from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
 from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail
@@ -454,7 +454,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                 stated_value=energy["total_kwh"], basis=energy.get("basis"), note=_note))
     # Worked year-on-year differences, or ONE blocked derivation carrying the reason the
     # arithmetic is not shown — never an absent section, which reads as nothing to report.
-    derivations.extend(comparative_derivations(
+    derivations.extend(D.comparative_derivations(
         comparative, unit="tCO2e",
         figures=(("scope1_and_2_location_tco2e", "Scope 1 + 2 (location-based)"),
                  ("total_location_based_tco2e", "Total (location-based)"))))

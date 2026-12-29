@@ -296,7 +296,8 @@ def boundary_gate(db: Session, run, *, label: str, quantity: str) -> Optional[st
     neutral at 1,758.336 kg and its target on track; computed again the period is
     2,582.556 kg, neither neutral nor on track. The test and its words are the one shared
     rule, `boundary.boundary_edited_since_run`; this says which run, and what would rest
-    on it.
+    on it. Nor is it a total of that boundary where the run counted an entity inside it on no
+    day of the period (`boundary_days.refusal`), edited since or not.
 
     For a CLAIM made now over a run's total. Not part of `run_integrity_gate`, whose other
     callers have the question answered already: a disclosure asks it through
@@ -308,10 +309,11 @@ def boundary_gate(db: Session, run, *, label: str, quantity: str) -> Optional[st
     such run is older than the current activity fingerprint, and `currency_gate` refuses it.
     """
     from .boundary import boundary_edited_since_run     # it reads the remedies here at load
-    edited = boundary_edited_since_run(db, run)
-    if edited is None:
+    from .boundary_days import refusal
+    why = [w for w in (boundary_edited_since_run(db, run), refusal(db, run)) if w]
+    if not why:
         return None
-    return (f"the {label} run #{run.id} cannot carry {quantity}: {edited}")
+    return f"the {label} run #{run.id} cannot carry {quantity}: {'; and '.join(why)}"
 
 
 def run_integrity_gate(db: Session, run, *, label: str, quantity: str,
@@ -344,6 +346,19 @@ def sound_and_current(db: Session, run, *, memo: Optional[dict] = None) -> bool:
         return False
     st = run_staleness(db, run, memo=memo)
     return st["assessable"] and not st["stale"]
+
+
+def of_this_boundary(db: Session, run, *, memo: dict) -> bool:
+    """Whether a sound run froze the boundary declared now, for a caller asking it of many
+    runs. `memo` as for `run_staleness`: many of one period differ in nothing this reads."""
+    from .boundary import boundary_matches, live_boundary_fingerprint
+    if "boundary" not in memo:
+        memo["boundary"] = live_boundary_fingerprint(db, run.organisation_id)
+    key = ("boundary", run.consolidation_fingerprint, run.activities_fingerprint,
+           run.removals_fingerprint, run.reporting_period_id)
+    if key not in memo:
+        memo[key] = boundary_matches(db, run, live=memo["boundary"]) is not False
+    return memo[key]
 
 
 # --- The base year, recomputed --------------------------------------------------------
@@ -383,15 +398,9 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
                      CalculationRun.gwp_set == (gwp_set or base_run.gwp_set),
                      CalculationRun.id > base_run.id)
              .order_by(CalculationRun.id.desc()).all())
-    if not later:
-        return None
-    from .boundary import boundary_matches, live_boundary_fingerprint
     memo = {} if memo is None else memo
-    if "boundary" not in memo:
-        memo["boundary"] = live_boundary_fingerprint(db, base_run.organisation_id)
     for r in later:
-        if (sound_and_current(db, r, memo=memo)
-                and boundary_matches(db, r, live=memo["boundary"]) is not False):
+        if sound_and_current(db, r, memo=memo) and of_this_boundary(db, r, memo=memo):
             return r if clears is None or clears(r) else None
     return None
 

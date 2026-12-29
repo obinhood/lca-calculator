@@ -188,6 +188,7 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
         "Every run already computed keeps the facts, shares and figures it froze. Every report "
         "that rests on the organisational boundary, neutrality, removals, SBTi and ETS MRV "
         "included, refuses disclosure over a run that froze another one than is declared now. "
+        "A day that moves outside a run's own period is no change to that run. "
         "ISO 14064-2 goes on, and notes it, because its scenarios are kept as they were; a "
         "run's own uncertainty and lineage describe it as it was computed. "
         "So compute again each run you still report from (POST /calculate/run), the base year "

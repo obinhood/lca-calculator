@@ -61,7 +61,7 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
     data it covers (services.run_integrity) — or the net is a claim over missing or
     superseded figures; a partial run's statement was ready at 1,840 kg against a true
     3,540 kg. And it must be the gross of the boundary declared now: one corrected since
-    the run moves the gross, though not a removal, which no share weights. Over either the
+    the run moves the gross, and each removal, counted at its entity's share. Over either the
     gross is UNKNOWN, and the statement gives null for it and for the net
     (`run_integrity_blockers` says why). The frameworks that fold these removal blockers
     into their own list (ESRS E1, ISSB S2) ask the run's integrity and boundary

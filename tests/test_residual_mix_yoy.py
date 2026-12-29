@@ -115,6 +115,31 @@ def test_grid_to_residual_is_still_refused_but_only_for_the_market_figures(api):
     assert figs["total_location_based_tco2e"]["status"] == "computed"
 
 
+def test_a_company_bought_and_a_new_scope_2_price_are_each_said_of_what_they_bear_on(api):
+    """Every change is withheld for the purchase, which nothing clears and which blocks
+    nothing; the market figures for the price too, which does block."""
+    o, p24, p25 = _filer(api, "BoughtAndRepriced")
+    e = o.post("/entities", name="Bought", accounting_category="subsidiary",
+               equity_share_pct=100, financial_control=True, joint_financial_control=False,
+               operational_control=True, in_consolidated_accounting_group=True,
+               effective_from="2025-01-01")["id"]
+    o.upload([("2025-04-01", "gas", "", 1_000, "kWh", "GB")], "bought.csv")
+    last = max(a["id"] for a in o.get("/activities")["items"])
+    o.post("/activities/entity", entity_id=e, activity_ids=str(last))
+    r24 = o.run(p24)
+    api.residual_mix("GB", 2025, 0.35)
+    body = _esrs(o, o.run(p25), r24)
+    comp = body["e1_6_comparative"]
+    assert (comp["status"], comp["reason_code"]) == ("computed", "ownership_changed")
+    bought = "'Bought'] joined or left the organisational boundary"
+    for name, f in comp["figures"].items():
+        assert (f["change"], bought in f["reason"]) == (None, True), name
+        assert (MARKET_REASON in f["reason"]) is ("market" in name), name
+    for blockers in (body["blockers"], comp["blockers"]):
+        assert not any(bought in b for b in blockers)
+        assert any(MARKET_REASON in b for b in blockers)
+
+
 def test_secr_withholds_only_its_market_based_comparative(api):
     o, p24, p25 = _filer(api, "SecrGridToResidual")
     r24 = o.run(p24)

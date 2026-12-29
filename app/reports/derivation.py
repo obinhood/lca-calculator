@@ -423,3 +423,31 @@ def to_lines(block: dict) -> list:
         if not d.get("reconciles") and d["operation"] != BLOCKED:
             out.append((1, f"!! {d['reconciliation_error']}"))
     return out
+
+
+def comparative_derivations(block: dict, *, unit: str, figures: tuple) -> list:
+    """Worked differences for the comparative figures a report leads with.
+
+    A refused comparative gets `D.blocked` rather than no derivation at all: the reason
+    the arithmetic is not shown belongs beside the figures, where a reader deciding
+    whether to rely on them will see it.
+    """
+    if block.get("status") != "computed":
+        return [blocked(f"Comparative — {block.get('clause')}",
+                        str(block.get("reason") or "comparative not available"),
+                        unit=unit)]
+    out = []
+    for name, label in figures:
+        f = (block.get("figures") or {}).get(name)
+        if not f:
+            continue
+        if f.get("status") != "computed":
+            out.append(blocked(f"Change in {label}", str(f.get("reason")), unit=unit))
+            continue
+        out.append(difference(
+            f"Change in {label}",
+            [("Reporting period", f["current"]), ("Comparative period", f["prior"])],
+            unit=unit, stated_value=f["change"],
+            note="Current minus prior, between two immutable runs the shared "
+                 "comparability gates accepted; a negative value is a fall."))
+    return out
