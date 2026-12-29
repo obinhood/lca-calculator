@@ -15,6 +15,7 @@ import re
 import pytest
 
 from app.models import EmissionFactor
+from tests import recompute_reports_cases_util as reports
 from tests import recompute_scope2_cases_util as scope2
 from tests.recompute_cases_util import (COPIED, GRID, INTEGRITY, REMOVALS, figure,
                                          names_every_computation, open_again, said)
@@ -22,7 +23,7 @@ from tests.refusal_cases_util import calls, compute, names_only_routes
 from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
-CASES = {**INTEGRITY, **REMOVALS, **scope2.SCOPE_2, **scope2.SCOPES}
+CASES = {**INTEGRITY, **REMOVALS, **scope2.SCOPE_2, **scope2.SCOPES, **reports.ENERGY}
 
 
 def refused(live, case, gwp_set="AR6", scoped=True):  # noqa: F811

@@ -321,6 +321,15 @@ def declare_scope(db: Session, run) -> Optional[str]:
             f"(POST /activities/scope?scope=&activity_ids=)")
 
 
+def bought(db: Session, ids) -> Optional[str]:
+    """Those of the activities `ids`, named as electricity, still counted as Scope 1."""
+    from .calc import scope_of
+    ids, left = _first(a.id for a in _live(db, ids)
+                       if scope_of(a.scope, a.category)[0] == "1")
+    return (f"if it was bought, declare it (POST /activities/scope?scope=2&activity_ids="
+            f"{','.join(ids)}{_rest(left)})") if ids else None
+
+
 def scope_again(db: Session, run, key: str = "assumed", *,
                 select: Optional[str] = "run_id") -> str:
     """What clears `calc.scope_gate`'s refusal `key`."""

@@ -31,6 +31,7 @@ from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from ..services.calc import scope_declaration_completeness
 from ..services.energy_carriers import COUNTED_CARRIERS, carries_energy
+from ..services.remedy_steps import scope_again
 from ..services.run_electricity import ELECTRICITY, ElectricityRead, scope2_lines
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
@@ -96,7 +97,7 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None, consolidated: boo
         q = q.filter(EmissionLineItem.scope.in_(scopes))
     rows = q.all()
     scope2 = scope2_lines(db, run)
-    electricity = ElectricityRead() if electricity is None else electricity
+    electricity = ElectricityRead(db, run) if electricity is None else electricity
     out = {c: 0.0 for c in COUNTED_CARRIERS}
     notes = []
     weighted_any = False
@@ -233,12 +234,11 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None, consolidated: boo
                 f"measured from this run: {'; '.join(_why)}. The kWh total is the sum of "
                 f"the line items the scope filter matched, and it matched {len(rows)} "
                 f"line item(s) — so {round(out['total_kwh'], 3)} kWh is what the filter "
-                f"happened to find, not a measurement that no such energy was "
-                f"consumed, and an "
-                f"empty omitted-carrier list means nothing was EXAMINED rather than "
+                f"happened to find, not a measurement that no such energy was consumed, "
+                f"and an empty omitted-carrier list means nothing was EXAMINED rather than "
                 f"nothing omitted. A completeness claim over it would certify a figure "
-                f"the engine never observed. Declare the scope (POST /activities/scope) "
-                f"or map the category to a scope rule, then recompute")
+                f"the engine never observed. "
+                + scope_again(db, run, "assumed" if _assumed else "unrecorded"))
             blockers.append(_msg)
             notes.append(_msg)
     out["determinable"] = determinable
@@ -262,7 +262,7 @@ def _secr_comparative_figures(db: Session, run: CalculationRun) -> dict:
     by_scope = {row["scope"]: row["co2e"] for row in s["by_scope"]}
     scope1 = by_scope.get("1", 0.0) / 1000.0
     scope2_loc = s["scope2"]["location_based"] / 1000.0
-    electricity = ElectricityRead()
+    electricity = ElectricityRead(db, run)
     energy = _energy_kwh(db, run, electricity=electricity)
     return {
         "scope1_tco2e": round(scope1, 6),

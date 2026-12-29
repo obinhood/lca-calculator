@@ -69,6 +69,8 @@ class ElectricityRead:
     """What one energy total holds of the run's electricity. `_energy_kwh` fills it line by
     line, with the share it weights each line by, so the certificates' numerator and the
     electricity they are divided by cover the same lines on the same basis."""
+    db: Session
+    run: CalculationRun
     renewable_gross_kwh: float = 0.0
     renewable_kwh: float = 0.0          # on the total's own basis
     lines_without_share: int = 0
@@ -110,40 +112,50 @@ class ElectricityRead:
         """Why an older run's total leaves out Scope 2 lines a run now may count, or None."""
         if not self.unrecorded:
             return None
+        return f"{self._not_recorded()}. {self._again()}"
+
+    def _not_recorded(self) -> str:
         return (f"this run does not record whether {_named(self.unrecorded)} is electricity, "
-                f"so it is not in the total. Recompute the period (POST /calculate/run): a "
-                f"run now records what each Scope 2 line carries, and counts electricity "
-                f"under any name")
+                f"so it is not in the total; a run now records what each Scope 2 line carries, "
+                f"and counts electricity under any name")
+
+    def _again(self, first: Optional[str] = None) -> str:
+        """The computation that restates the total. No run on file does while a step is left
+        to take, nor one that does not say what its own lines carry."""
+        from .run_integrity import recompute_remedy
+        return recompute_remedy(
+            self.db, self.run, select="run_id", first=first,
+            clears=lambda r: first is None and all(
+                ln.stated for ln in scope2_lines(self.db, r).values()))
 
     def share_pct(self, electricity_kwh: float) -> tuple:
         """(share, None), or (None, why it is not stated). Never above 100: a share needs
         every line that is or may be electricity in the total it divides by."""
-        why = [self.unrecorded_reason()] if self.unrecorded else []
+        from . import remedies, remedy_steps
+        why = [self._not_recorded()] if self.unrecorded else []
         if self.unidentified:
-            ids = sorted(self.unidentified)
-            why.append(f"nothing identifies the energy {_named(self.unidentified)} carries. "
-                       f"Bind each line to a factor that names it "
-                       f"(POST /mappings/{ids[0]}/override?factor_id=), then recompute")
+            why.append(f"nothing identifies the energy {_named(self.unidentified)} carries")
         if self.unconverted:
             why.append(f"{_named(self.unconverted)} is electricity recorded in a unit this "
                        f"build cannot convert to kWh")
         if self.scope1:
             why.append(f"{_named(self.scope1)} names electricity and is in Scope 1, where "
-                       f"no run prices it as electricity. If it was bought, declare it "
-                       f"(POST /activities/scope?scope=2&activity_ids="
-                       f"{sorted(self.scope1)[0]}), then recompute")
+                       f"no run prices it as electricity")
         if why:
+            again = self._again(remedies.steps(
+                remedy_steps.name_the_carrier(self.db, self.unidentified),
+                remedy_steps.in_kwh(self.db, self.unconverted),
+                remedy_steps.bought(self.db, self.scope1)))
             return None, ("the electricity total leaves out lines that are or may be "
                           "electricity, so a share of it is not the renewable share of the "
-                          "electricity consumed: " + "; ".join(why) + ".")
+                          f"electricity consumed: {'; '.join(why)}. {again}")
         if electricity_kwh <= 0:
             return None, "no electricity consumption is in the total, so it has no share"
         pct = round(100.0 * self.renewable_kwh / electricity_kwh, 2)
         if pct > 100.0:
             return None, (f"the run's certificates cover {self.renewable_kwh:.3f} kWh of an "
                           f"electricity total of {electricity_kwh:.3f} kWh, so the two do "
-                          f"not describe the same consumption. Recompute the period "
-                          f"(POST /calculate/run)")
+                          f"not describe the same consumption. {self._again()}")
         return pct, None
 
 

@@ -250,7 +250,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     # ESRS E1-5's scope follows the consolidation scope, so energy must be on the
     # SAME basis as the E1-6 emissions beside it — otherwise the payload implies
     # a wrong intensity (gross kWh over consolidated tCO2e).
-    electricity = ElectricityRead()
+    electricity = ElectricityRead(db, run)
     energy_kwh = _energy_kwh(db, run, scopes=("1", "2"), consolidated=True,
                              electricity=electricity)
     # E1-5 is its own datapoint, so it carries its own refusal: the MWh figure is the sum

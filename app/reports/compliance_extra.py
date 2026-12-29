@@ -139,7 +139,7 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
     run = db.get(CalculationRun, run_info["id"])
     # ESOS audits significant energy USE (gross physical energy at operated sites),
     # but its emissions context is consolidated — gate on the boundary.
-    electricity = ElectricityRead()
+    electricity = ElectricityRead(db, run)
     energy = _energy_kwh(db, run, electricity=electricity)
     total_kwh = energy["total_kwh"]
     by_carrier = {c: energy[c] for c in COUNTED_CARRIERS}
