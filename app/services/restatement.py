@@ -24,7 +24,9 @@ same removal in another year's books: one sold as a credit is refused as sold in
 second sale. What the period holds already is left as it is and listed (`_compare`), one voided
 there included, so the call sent again changes nothing. `carry_step` names the call to a reader
 who is sent to the new period, while there is anything to carry, and `removals_not_carried`
-warns of what a restated year lacks beside each removals figure that is printed of it.
+warns of what a restated year lacks beside each removals figure that is printed of it. Both
+name the records recorded there that are none of those: one that puts a filed removal right is
+that removal, and equal to it in no comparison of fields (`_unless`).
 """
 import logging
 import math
@@ -46,6 +48,8 @@ log = logging.getLogger("app.removals")
 _STATED = REMOVAL_IDENTITY_FIELDS + REMOVAL_PROSE_FIELDS
 # How often a carry is begun again after a removal it was about to copy was typed in.
 _TRIES = 5
+# How many records a text names one by one.
+_NAMED = 10
 
 
 def restated_periods(db: Session, organisation_id: int, period_id: Optional[int]) -> list:
@@ -111,6 +115,10 @@ def _removals(db: Session, period):
         RemovalRecord.reporting_period_id == period.id).order_by(RemovalRecord.id)
 
 
+def _live(db: Session, period) -> list:
+    return _removals(db, period).filter(RemovalRecord.voided_at.is_(None)).all()
+
+
 def _compare(db: Session, source, target) -> tuple:
     """(missing, there, gone) for the live removals of `source`, oldest first: the records
     `target` does not hold; {id: its record} for those it does; {id: its voided record} for
@@ -121,7 +129,7 @@ def _compare(db: Session, source, target) -> tuple:
     removal it re-emits: one typed in again may name the filed year's record or the new
     period's, and either is that reversal. A voided record is one somebody took out of the
     period, saying why, and is not put back. `target` None: a period not opened yet."""
-    records = _removals(db, source).filter(RemovalRecord.voided_at.is_(None)).all()
+    records = _live(db, source)
     held, missing, there, gone = {}, [], {}, {}
     for r in _removals(db, target).all() if target is not None else ():
         held.setdefault(removal_hash_of(r), []).append(r)
@@ -176,9 +184,39 @@ def _lacking(db: Session, sources: list, target) -> list:
     return out
 
 
-def _steps(lacking: list, target) -> str:
-    return ", ".join(f"carry over the removals of period {source.id} ("
-                     f"{_call(source.id, getattr(target, 'id', None))})" for source, _ in lacking)
+def _unless(db: Session, source, missing: list, others: list) -> str:
+    """The condition on carrying `missing`, the live removals of `source`: that no record of
+    `others`, [(period, its live records)], stands for them already. "" where each of those is
+    one of `source`'s, field for field. 5 t put right as 4 t in the restated year was told to
+    be carried like any other, and followed word for word that gave 9 t. Only the reader knows
+    whether one puts another right, so the text names it and says what to do in either case."""
+    named, last = [], []
+    for period, records in others:
+        same = {r.id for r in _compare(db, source, period)[1].values()}
+        if ids := [str(r.id) for r in records if r.id not in same]:
+            more = f" and {len(ids) - _NAMED} more" if len(ids) > _NAMED else ""
+            named.append(f"record{'s' * (len(ids) > 1)} {', '.join(ids[:_NAMED])}{more} of "
+                         f"period {period.id}")
+            last = ids
+    if not named:
+        return ""
+    some = " (if for some only, void the copies of those: POST /removals/{id}/void)"
+    return (f", unless {' or '.join(named)} {'stand' if len(last) > 1 else 'stands'} for them"
+            + some * (len(missing) > 1))
+
+
+def _steps(db: Session, lacking: list, target) -> str:
+    """The calls that carry `lacking` (`_lacking`) into `target`, None for a period not opened
+    yet, each with its condition: a record of `target`, or one of a later filed year that is
+    carried with it, may stand for what is carried. It ends with a comma where a condition is
+    last, for what the caller says next."""
+    own = [] if target is None else [(target, _live(db, target))]
+    said, unless = [], ""
+    for n, (source, missing) in enumerate(lacking):
+        unless = _unless(db, source, missing, own + lacking[:n])
+        said.append(f"carry over the removals of period {source.id} ("
+                    f"{_call(source.id, getattr(target, 'id', None))}){unless}")
+    return ", ".join(said) + ("," if unless else "")
 
 
 def carry_step(db: Session, source, target) -> Optional[str]:
@@ -188,7 +226,7 @@ def carry_step(db: Session, source, target) -> Optional[str]:
     be refused)."""
     if target is None and None in _days(source):
         return None
-    return _steps(_lacking(db, _with_those_it_restates(db, source), target), target) or None
+    return _steps(db, _lacking(db, _with_those_it_restates(db, source), target), target) or None
 
 
 def removals_not_carried(db: Session, run) -> Optional[str]:
@@ -199,8 +237,7 @@ def removals_not_carried(db: Session, run) -> Optional[str]:
     Asked of the ledgers as they stand, of the run's own period: while that is open the call
     carries them into it, and once it is frozen too, into the next (`recompute_call`)."""
     own = db.get(ReportingPeriod, run.reporting_period_id) if run.reporting_period_id else None
-    restated = [] if own is None else _with_those_it_restates(db, own)[1:]
-    lacking = _lacking(db, restated, own)
+    lacking = [] if own is None else _lacking(db, _with_those_it_restates(db, own)[1:], own)
     if not lacking:
         return None
 
@@ -215,15 +252,7 @@ def removals_not_carried(db: Session, run) -> Optional[str]:
     years = "; and ".join(f"period {source.id}, which is frozen and holds {held(missing)} that "
                           f"period {own.id} does not" for source, missing in lacking)
     then = recompute_call(db, run) if own.frozen else (
-        f"{_steps(lacking, own)} and {recompute_call(db, run)}")
-    theirs = {r.id for source in restated for r in _compare(db, source, own)[1].values()}
-    others = [] if own.frozen else [str(r.id) for r in _removals(db, own).filter(
-        RemovalRecord.voided_at.is_(None)) if r.id not in theirs]
-    if others:
-        many = len(others) > 1
-        then += (f". Period {own.id} holds record{'s' * many} {', '.join(others)}, which "
-                 f"{'are' if many else 'is'} none of these, field for field: one that corrects "
-                 f"one of these would count beside it once that is carried")
+        f"{_steps(db, lacking, own)} and {recompute_call(db, run)}")
     return (f"reporting period {own.id} restates {years}: no figure of this run counts them. If "
             f"they belong in the restated year, {then}")
 
@@ -260,7 +289,9 @@ def _refuse_unless_restated(db: Session, source, target) -> None:
             + ("Open another over the same dates (POST /reporting_periods) and carry them there"
                if there is None else
                f"Period {there.id}, over the same dates, is open: carry them there")
-            + f" ({_call(source.id, there and there.id)})"))
+            + f" ({_call(source.id, there and there.id)})"
+            + ("" if there is None else _unless(
+                db, source, _compare(db, source, there)[0], [(there, _live(db, there))]))))
 
 
 def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *, actor: str,
@@ -284,7 +315,7 @@ def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *, 
         _refuse_unless_restated(db, source, target)
         missing, there, gone = _compare(db, source, target)
         own = {r.id for r in there.values()}
-        live = _removals(db, target).filter(RemovalRecord.voided_at.is_(None)).all()
+        live = _live(db, target)
         others = [r.id for r in live if r.id not in own]
         taken, copies = {removal_hash_of(r) for r in live}, []
         now_there = {i: r.id for i, r in there.items()}
@@ -326,9 +357,10 @@ def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *, 
     if others:
         note.append(
             f"Removals {', '.join(map(str, others))} of the period are none of period "
-            f"{source_id}'s, field for field, and count beside them: void one that is the same "
-            f"removal (" + ", ".join(f"POST /removals/{i}/void" for i in others)
-            + ", with a reason).")
+            f"{source_id}'s, field for field, and count beside them: where one is the same "
+            f"removal, void the wrong one of the two, with a reason: it ("
+            + ", ".join(f"POST /removals/{i}/void" for i in others)
+            + ") or its copy (POST /removals/{id}/void, by the copy's id in this answer).")
     return {"from_reporting_period_id": source_id, "reporting_period_id": target_id,
             "carried": copies,
             "already_there": [{"filed_id": i, "id": r.id} for i, r in there.items()],

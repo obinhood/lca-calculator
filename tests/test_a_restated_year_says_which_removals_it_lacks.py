@@ -81,24 +81,25 @@ def test_it_names_what_is_missing_and_no_more(live):  # noqa: F811
     o.ok(o.post(f"/removals/{void}/void", VOID))
     run = o.run(second)
     text = warned(o, run)
-    assert "holds 1 reversal of 1.0 t that" in text and "none of these" not in text, text
+    assert "holds 1 reversal of 1.0 t that" in text and "unless" not in text, text
     assert stated(o, followed(o, text)) == pytest.approx((18316, 5000, 1000, 4000, 14316))
 
 
 def test_one_typed_in_corrected_is_named_beside_what_it_corrects(live):  # noqa: F811
     """4 t is recorded in the restated year in place of the filed 5 t. Carried too, the 5 t
-    would count beside it, so the warning names the record, and so does the carry."""
+    would count beside it, so the step is conditional and names the record, and so does the
+    carry (test_a_carry_leaves_out_what_was_put_right)."""
     o = filed_year(live)
     second = o.period("FY25 restated")
     o.screen(second)
     corrected = removal(o, second, 4)
     text = warned(o, o.run(second))
     assert f"holds {ALL_THREE} that" in text, text
-    assert f"Period {second} holds record {corrected}, which is none of these" in text, text
+    assert f"unless record {corrected} of period {second} stands for them (if for some" in text
     names_only_routes(text)
     ((source, target),) = re.findall(CARRY, text)
     assert o.ok(carry(o, int(target), int(source)))["others_there"] == [corrected]
-    assert "none of these" not in (warned(o, compute(o, text)) or "")
+    assert warned(o, compute(o, text)) is None
 
 
 @pytest.mark.parametrize("why", ["it has none", "voided since", "still open", "a day less",
