@@ -69,7 +69,8 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
     again();
   }, (error) => {
     setFailed({ action, error });
-    if (action === "withdraw" && heldBy(error).length > 0) { setInTheWay(true); ask(); }
+    // Once that way is offered, whatever refuses the next try may have changed what it says.
+    if (action === "withdraw" && (inTheWay || heldBy(error).length > 0)) { setInTheWay(true); ask(); }
   });
 
   const e = view?.entity;

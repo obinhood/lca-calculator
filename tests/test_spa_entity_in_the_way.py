@@ -310,13 +310,31 @@ def test_an_entity_found_withdrawn_is_not_offered_to_be_withdrawn():
     assert "Withdrawn 2026-12-29 10:00 UTC by user:b: dup" in out["page"], out
 
 
+def test_a_withdrawal_refused_as_done_already_is_not_offered_again_beside_it():
+    """ "Not withdrawn. entity 7 was withdrawn" stood over "You can withdraw it above": only a
+    refusal over what is held read the entity again. One with no answer may have withdrawn it."""
+    out = drive(WAY + """
+      const gone = { still_attributed: NONE, entity: { ...jv, withdrawn_at: "2026-12-29T10:00:00+00:00",
+                                                       withdrawn_actor: "user:b", withdrawn_reason: "dup" } };
+      await reads(NONE); at.clear = way();
+      await withdraw(); await fail("/entities/7/withdraw", "POST"); at.silent = way(); await reads(NONE);
+      await withdraw(); await wrote("/entities/7/withdraw", { detail: "entity 7 was withdrawn" }, 409);
+      at.refused = way(); at.why = text().includes("Not withdrawn. entity 7 was withdrawn");
+      await read("/entities/7/history", history(gone)); at.then = [way(), focus(), text().includes("Not withdrawn")];
+      return at;""")
+    assert "You can withdraw it above." in out["clear"] and out["why"] is True, out
+    assert out["silent"] == out["refused"] == "Asking what is still in the way…", out
+    assert out["then"][0] is None and out["then"][2] is False, out
+    assert out["then"][1].startswith("Harbour JV has been withdrawn since."), out
+
+
 def test_a_refused_step_is_not_left_beside_a_newer_withdrawal():
     out = drive(WAY + """
       await reads();
       await type("activities to", "8"); await press("Move them");
       await wrote("/activities/entity", { detail: "entity 8 was withdrawn" }, 409); at.step = way();
       await withdraw(); at.sent = way();
-      await wrote("/entities/7/withdraw", { detail: "name the reason" }, 409); at.refused = way();
+      await wrote("/entities/7/withdraw", { detail: "name the reason" }, 409); await reads(); at.refused = way();
       return at;""")
     assert "Not moved. entity 8 was withdrawn" in out["step"], out
     for then in ("sent", "refused"):
