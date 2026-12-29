@@ -5,13 +5,17 @@
 report could not count makes 19,000, of which the certificate covers 4,000: 21.05%.
 """
 import json
+import re
+from urllib.parse import parse_qsl
 
-from app.models import ActivityRecord, EmissionLineItem
-from tests.recompute_cases_util import Case, bind_the_grid, empty, over, upload, void_and_upload
+from app.models import ActivityRecord, EmissionLineItem, RunScope3Declaration
+from tests.recompute_cases_util import (Case, before, bind_the_grid, empty, over, upload,
+                                         void_and_upload)
 from tests.recompute_scope2_cases_util import (bind_to_the_grid, bound_to, carrier_unsaid,
                                                 certificate, declare_scope_2, in_tonnes, nothing,
                                                 printed)
-from tests.refusal_cases_util import POWER, edit, org
+from tests.refusal_cases_util import POSITION, POWER, WASTE, categorise, edit, numbered, org
+from tests.report_gates_util import ADMIN, METHOD
 
 SHARE = "esrs_e1:e1_5_energy_consumption.electricity_renewable_share_pct"
 OF_19_MWH = {SHARE: lambda g: 21.05,                                    # 4,000 / 19,000
@@ -100,4 +104,50 @@ COVERAGE = {
     "none of it": Case(
         empty, "sb253", "it shows are an absence of data", upload(POWER),
         {"total_co2e": lambda g: 10000 * g}),
+}
+
+
+# --- the Scope 3 screen -------------------------------------------------------------------
+
+DENOMINATOR = "sbti_v2:significance.denominator_tco2e"
+
+
+def with_waste(screened):
+    """1,000 kg of waste to landfill at 0.480 kg/kg: 0.48 t of Scope 3, in Cat 5 once it is
+    said to be."""
+    def setup(api):
+        o = org(api, POWER, WASTE, screened=False)
+        o.included = (5,)
+        if screened:
+            o.screen(o.p, included=o.included)
+        else:
+            o.ok(o.post("/activities/ghgp-categories", category="waste", ghgp_category=5))
+        return o
+    return setup
+
+
+def decide_on_all(o, text):
+    """Every category the text names, in the period it names."""
+    if o.fresh != o.p:                          # opened as the text says, and screened
+        return
+    asked = printed(text, "POST /scope3/declarations")
+    assert numbered(text, "categories") == list(range(1, 16)), text
+    o.screen(int(asked["reporting_period_id"]), included=o.included)
+
+
+def no_screen_kept(api, o, run):
+    """`after`: the run as one computed before it froze its Scope 3 screen."""
+    edit(api, lambda db: db.query(RunScope3Declaration).filter_by(run_id=run).delete())
+
+
+SCREEN = {
+    "categories nobody decided on": Case(
+        with_waste(screened=False), "sbti_v2", "cannot be shown to sit below 5%", decide_on_all,
+        {DENOMINATOR: lambda g: 0.48}, gwp_sets=("AR6", "AR6")),
+    "waste of no category": Case(
+        with_waste(screened=True), "sbti_v2", "to a significant category", categorise,
+        {DENOMINATOR: lambda g: 0.48}, gwp_sets=("AR6", "AR6")),
+    "a run that kept no screen": Case(
+        over(POWER), "sbti_v2", "This run predates frozen Scope 3 declarations", nothing,
+        {"sbti_v2:significance.denominator_tco2e": lambda g: 0}, no_screen_kept),
 }

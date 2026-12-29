@@ -24,7 +24,7 @@ from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
 CASES = {**INTEGRITY, **REMOVALS, **scope2.SCOPE_2, **scope2.SCOPES, **reports.ENERGY,
-         **reports.COVERAGE}
+         **reports.COVERAGE, **reports.SCREEN}
 
 
 def refused(live, case, gwp_set="AR6", scoped=True):  # noqa: F811
@@ -34,6 +34,13 @@ def refused(live, case, gwp_set="AR6", scoped=True):  # noqa: F811
     if case.after:
         case.after(live, o, run)
     return o, run
+
+
+def asked_now(o, run, case):
+    """The refusal once its steps are done, or, of a report that refuses a stale run before
+    all else, that the data has moved from under it."""
+    return (said(o, run, case.report, case.words)
+            or said(o, run, case.report, "run is STALE"))
 
 
 def holds(o, run, case, gwp_set="AR6"):
@@ -52,11 +59,11 @@ def test_the_text_followed_to_the_letter_clears_the_refusal(live, case, frozen):
     text = said(o, run, c.report, c.words)
     names_only_routes(text)
     names_every_computation(text)
-    o.fresh = open_again(o, text) if frozen else o.p
+    o.fresh = open_again(o, text, getattr(o, "included", ())) if frozen else o.p
     c.act(o, text)
 
     # Once done, a step is not asked for again: the computation is all that is left.
-    left = said(o, run, c.report, c.words)
+    left = asked_now(o, run, c)
     assert calls(left) == [("POST", "/calculate/run")], left
     if frozen:
         text = left
@@ -66,7 +73,7 @@ def test_the_text_followed_to_the_letter_clears_the_refusal(live, case, frozen):
     assert (made["reporting_period_id"], made["gwp_set"]) == (o.fresh, gwp_set)
     assert said(o, again, c.report, c.words) is None
     holds(o, again, c, gwp_set)
-    assert f"Run #{again} is a sound, current" in said(o, run, c.report, c.words)
+    assert f"Run #{again} is a sound, current" in asked_now(o, run, c)
 
 
 @pytest.mark.parametrize("case", {**INTEGRITY, **scope2.SCOPE_2, **scope2.SCOPES})

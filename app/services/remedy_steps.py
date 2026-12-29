@@ -336,6 +336,27 @@ def name_the_carrier(db: Session, ids) -> Optional[str]:
             f"to it, a heat, steam or cooling one states that they do not apply")
 
 
+# --- the Scope 3 screen -------------------------------------------------------------------
+
+def screen(db: Session, run) -> Optional[str]:
+    """Those of the fifteen categories the screen of the run's next period decides nothing on
+    still. A period not opened yet has none: the computation asks for all of it."""
+    from ..models import Scope3CategoryDeclaration as Declared
+    from .ghgp import CATEGORIES, PASSING_STATUSES
+    period = next_period(db, run)
+    if period is None:
+        return None
+    decided = {c for c, status in db.query(Declared.category, Declared.status).filter(
+        Declared.organisation_id == run.organisation_id,
+        Declared.reporting_period_id == period.id) if status in PASSING_STATUSES}
+    left = [c for c in CATEGORIES if c not in decided]
+    if not left:
+        return None
+    return (f"declare each of categories {named(left)}: included, once its activities are "
+            f"uploaded, or not_applicable or not_material, with its justification (POST "
+            f"/scope3/declarations?reporting_period_id={period.id}&category=&status=)")
+
+
 # --- the split between scopes -------------------------------------------------------------
 
 def declare_scope(db: Session, run) -> Optional[str]:
