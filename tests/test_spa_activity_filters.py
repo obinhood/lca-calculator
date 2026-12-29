@@ -123,13 +123,15 @@ def test_the_form_names_the_entities_and_says_when_they_were_not_read():
 
 
 def test_a_move_is_offered_once_a_place_is_chosen_and_an_unknown_is_not_a_refusal():
-    base = {"entities": {"list": None, "failed": None}, "count": 3, "to": None, "busy": False,
-            "sending": False, "onTo": "<fn>", "onMove": "<fn>", "onClear": "<fn>", "error": None}
+    rows = [{"id": i, "entity_id": 7} for i in (1, 2, 3)]
+    base = {"entities": {"list": None, "failed": None}, "rows": rows, "to": None, "busy": False,
+            "sending": False, "onTo": "<fn>", "onMove": "<fn>", "onClear": "<fn>",
+            "onReload": "<fn>", "error": None}
     org = {"id": None, "name": "the organisation itself"}
     plain, silent, refused, ready, none = _render("components/ActivityMove", [
         base, {**base, "error": {"message": "Failed to fetch"}},
         {**base, "error": {"status": 409, "message": "activities already voided"}},
-        {**base, "to": org}, {**base, "to": org, "count": 0}])
+        {**base, "to": org}, {**base, "to": org, "rows": []}])
     assert "Move 3 ticked rows to" in text(plain), text(plain)
     # Nothing to press without a place, nor without a row; there all the same (below).
     held = r"<button[^>]* disabled=\"\"[^>]*>Move them"
@@ -148,9 +150,9 @@ def test_only_live_rows_on_screen_are_ticked_and_only_by_a_writer():
             "const chosen = live.filter((id) => ticked.includes(id));") in page, page
     assert "{canWrite && ( <td>{!a.voided_at && ( <input type=\"checkbox\"" in page, page
     move = flat(definition(source("components/Activities.tsx"), "move"))
-    assert "api.moveTheseActivities(settings, chosen, to.id);" in move, move
+    assert "api.moveTheseActivities(settings, ids, to.id);" in move, move
     # The place goes with the move it was chosen for: the bar stays, and would keep it.
-    assert ("setTicked([]); setTo(null); wrote(chosen, { entity_id: to.id }); }, (e) =>"
+    assert ("setTicked([]); setTo(null); wrote(ids, { entity_id: to.id }); }, (e) =>"
             ) in move, move
     # The rows on screen go with the page and the filter they were ticked under.
     assert "const leave = () => { show(null); tick([]); };" in page, page
@@ -230,6 +232,47 @@ def test_a_row_somebody_else_voided_does_not_stop_the_others():
     assert out["reloading"].startswith("What belongs to the organisation itself"), out
     assert (out["boxes"], out["sent"]) == ([True, None, True], "3,1"), out
     assert out["erased"] == "Move 1 ticked row to", out
+
+
+def test_a_row_that_is_there_already_is_not_moved_nor_said_to_be():
+    """Of two rows, one of Plant's, "Moved 2 activities to Plant ... any that counted them is out
+    of date" was said of both, and Plant was offered to rows that were all Plant's."""
+    out = drive("""
+      const at = {}, bar = () => text(root.all((e) => e.className === "move-bar")[0]);
+      const places = () => field("ticked row").options.map((o) => o.value).filter(Boolean);
+      await open("Activities");
+      await read("/entities", list([entity(7, "Plant"), entity(8, "Depot")]));
+      await read("/activities", list([row(4, { entity_id: 7 }), row(3, { entity_id: 7 }), row(2), row(1)]));
+      at.none = places();
+      await press("Tick activity #4"); at.plants = [places(), bar()];
+      await press("Tick activity #3"); at.both = bar();
+      await press("Tick activity #2"); at.mixed = places();
+      await type("ticked rows to", "7"); at.told = [bar(), offered("Move them")];
+      // The place chosen is no place once only its own rows are ticked, and is one again after.
+      await press("Tick activity #2"); at.stay = offered("Move them");
+      await press("Tick activity #2"); await press("Move them");
+      at.sent = sent.at(-1).query;
+      await wrote("/activities/entity", { updated: 1, note: "" }); at.said = focus();
+      await read("/activities", list([row(4, { entity_id: 7 }), row(3, { entity_id: 7 }),
+                                      row(2, { entity_id: 7 }), row(1)]));
+      await press("Tick activity #1"); at.org = places();
+      await press("Tick activity #2"); await press("Tick activity #3");
+      await type("ticked rows to", "org"); await press("Move them");
+      await wrote("/activities/entity", { updated: 2, note: "" }); at.two = focus();
+      return at;""")
+    assert (out["none"], out["mixed"]) == (["org", "7", "8"], ["org", "7", "8"]), out
+    places, said = out["plants"]
+    assert places == ["org", "8"] and "It belongs to Plant (entity #7) now." in said, out
+    assert "They all belong to Plant (entity #7) now." in out["both"], out
+    # Counted once the place is chosen: 1 of the 3 goes, and the other 2 are accounted for.
+    assert out["told"][0].startswith("Move 1 ticked row to"), out
+    assert "2 other ticked rows belong to Plant already." in out["told"][0], out
+    assert (out["told"][1], out["stay"]) == (True, False), out
+    assert out["sent"] == {"activity_ids": "2", "entity_id": "7"}, out
+    assert out["said"].startswith("Moved 1 activity to Plant. A footprint already"), out
+    # The organisation itself is a place like another: no move for its own rows.
+    assert out["org"] == ["7", "8"], out
+    assert out["two"].startswith("Moved 2 activities to the organisation itself."), out
 
 
 def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():

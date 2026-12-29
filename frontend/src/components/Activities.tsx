@@ -75,6 +75,7 @@ export default function Activities({ settings, version, access, meError, onReche
   // Only a live row on screen is ever moved, whatever was ticked before it changed.
   const live = (view?.items ?? []).filter((a) => !a.voided_at).map((a) => a.id);
   const chosen = live.filter((id) => ticked.includes(id));
+  const rows = (view?.items ?? []).filter((a) => chosen.includes(a.id));
 
   // What a write did is on screen at once, so no row reads as it was if the next read fails.
   const wrote = (ids: number[], now: Partial<Activity>) => {
@@ -90,11 +91,11 @@ export default function Activities({ settings, version, access, meError, onReche
     wrote([r.activity.id], r.activity);
   }, setVoidError);
 
-  const move = (to: Target) => alone("move", async () => {
+  const move = (ids: number[], to: Target) => alone("move", async () => {
     setMoveError(null);
-    const r = await api.moveTheseActivities(settings, chosen, to.id);
+    const r = await api.moveTheseActivities(settings, ids, to.id);
     setMoved({ text: movedText(r.updated, to) }); setOutcome(null); setTicked([]); setTo(null);
-    wrote(chosen, { entity_id: to.id });
+    wrote(ids, { entity_id: to.id });
   }, (e) => {
     setMoveError(e);
     // The refusal names the rows somebody else voided or erased meanwhile: left ticked, they
@@ -203,7 +204,7 @@ export default function Activities({ settings, version, access, meError, onReche
               </tbody>
             </table>
             {canWrite && (
-              <ActivityMove entities={entities} count={chosen.length} to={to} busy={busy}
+              <ActivityMove entities={entities} rows={rows} to={to} busy={busy}
                             sending={sending === "move"} error={moveError} onTo={setTo}
                             onMove={move} onClear={() => tick([])}
                             onReload={readRows} />

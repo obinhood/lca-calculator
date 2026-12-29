@@ -42,11 +42,11 @@ export function entityText({ list }: Entities, id: number): string {
   return e ? `${e.name} (entity #${id})` : `entity #${id}`;
 }
 
-type Choice = { entities: Entities; except: number | null; value: Target | null; busy: boolean;
+type Choice = { entities: Entities; except?: number | null; value: Target | null; busy: boolean;
                 onChange: (to: Target | null) => void };
 
-/** Where a record can go: the organisation itself, or an entity still in the boundary other
- *  than the one it is being taken from (`except`). */
+/** Where a record can go: the organisation itself, or an entity still in the boundary, other
+ *  than where it is now (`except`; null is the organisation itself). */
 export function TargetChoice({ entities, except, value, busy, onChange }: Choice) {
   const targets = (entities.list?.items ?? []).filter((e) => !e.withdrawn_at && e.id !== except);
   const choose = (v: string) => {
@@ -58,7 +58,7 @@ export function TargetChoice({ entities, except, value, busy, onChange }: Choice
     <select disabled={busy} onChange={(ev) => choose(ev.target.value)}
             value={value === null ? "" : value.id === null ? "org" : String(value.id)}>
       <option value="">Choose…</option>
-      <option value="org">The organisation itself</option>
+      {except !== null && <option value="org">The organisation itself</option>}
       {targets.map((e) => <option key={e.id} value={e.id}>{e.name} (#{e.id})</option>)}
     </select>
   );
