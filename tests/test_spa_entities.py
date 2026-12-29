@@ -17,7 +17,7 @@ import pytest
 from app.services.boundary import ACCOUNTING_CATEGORIES
 from app.services.entity_corrections import CORRECTABLE
 from tests.spa_source_util import calls, definition, flat, source
-from tests.test_spa_activities import READER, S, WRITER, reader_of, sent_by_the_page, text
+from tests.test_spa_activities import HEAD, READER, S, WRITER, reader_of, sent_by_the_page, text
 from tests.test_spa_unknown_is_not_no import _call, _render, env  # noqa: F401
 
 BLANK = {k: "" for k in CORRECTABLE}
@@ -131,20 +131,74 @@ def test_the_withdrawal_carries_its_reason_in_the_body_only(env, key):  # noqa: 
 
 
 def test_a_refused_withdrawal_lists_what_still_names_the_entity():
-    base = {"entity": STORED, "busy": False, "sending": False, "onWithdraw": "<fn>",
-            "onReload": "<fn>", "go": "<fn>", "error": None}
+    base = {"settings": {**S, "apiKey": "k"}, "entity": STORED, "busy": False,
+            "sending": False, "onWithdraw": "<fn>", "onReload": "<fn>", "error": None,
+            "moving": False, "moveError": None, "moved": None, "onMove": "<fn>"}
     refused = {"status": 409, "message": "still in use", "context": {
         "message": "still in use", "activity_ids": [4, 9], "activities": 60,
         "meter_ids": [2], "meters": 1}}
-    plain, held, meters, silent = map(text, _render("components/EntityWithdraw", [
-        base, {**base, "error": refused},
+    plain, held, moved, meters, silent = map(text, _render("components/EntityWithdraw", [
+        base, {**base, "error": refused}, {**base, "moved": "Moved 60 activities to Plant."},
         {**base, "error": {**refused, "context": {"meter_ids": [2]}}},
         {**base, "error": {"message": "Failed to fetch"}}]))
     assert "This is final: a withdrawn entity cannot be brought back." in plain, plain
     assert "Not withdrawn. still in use" in held and "Activities: #4, #9 and 58 more" in held, held
-    assert "Hourly meters: #2 " in held and "Open activities" in held, held
-    assert "Hourly meters: #2" in meters and "Open activities" not in meters, meters
+    # The way out is on the refusal itself: all of them, not only the ones it lists.
+    assert "Hourly meters: #2 " in held and "Move all 60 activities to" in held, held
+    assert "Hourly meters: #2" in meters and "activities to" not in meters, meters
+    assert "Moved 60 activities to Plant." in moved and "Moved" not in plain, moved
     assert "it is not known whether this was withdrawn" in silent, silent
+
+
+def test_the_activities_in_the_way_are_moved_from_the_page(env, key):  # noqa: F811
+    def entity(name):
+        return env.post("/entities", headers={"X-API-Key": key}, params={
+            "name": name, "accounting_category": "subsidiary"}).json()["id"]
+
+    def withdraw(eid):
+        return sent_by_the_page(env, key, "api.withdrawEntity", eid, "declared twice")[1]
+    twice, plant = entity("Plant (again)"), entity("Plant")
+    up = env.post("/activities/upload_csv", headers={"X-API-Key": key}, files={"file": (
+        "a.csv", HEAD + "".join(f"2025-0{m}-15,electricity,,HQ,10,kWh,GB\n" for m in (1, 2, 3))
+        + "2025-04-15,natural_gas,,HQ,10,kWh,GB\n", "text/csv")})
+    assert up.status_code == 200, up.text
+    env.post("/activities/entity", headers={"X-API-Key": key},
+             params={"entity_id": twice, "category": "electricity"})
+    assert (withdraw(twice).status_code, withdraw(plant).status_code) == (409, 200)
+
+    # Refused, and nothing moved: to a withdrawn entity, by a read-only credential.
+    for k, to, status in ((key, plant, 409), (reader_of(env, key), None, 403)):
+        _, r = sent_by_the_page(env, k, "api.moveActivities", twice, to)
+        assert r.status_code == status, r.text
+    assert withdraw(twice).json()["error"]["context"]["activities"] == 3
+
+    real = entity("Plant")
+    req, r = sent_by_the_page(env, key, "api.moveActivities", twice, real)
+    assert r.json()["updated"] == 3 and "to_organisation" not in req["url"], (req, r.text)
+    # Its own and no other: the gas line, the organisation's, stays where it was.
+    rows = env.get("/activities", headers={"X-API-Key": key}).json()["items"]
+    assert sorted(((a["category"], a["entity_id"]) for a in rows), key=str) == \
+        [("electricity", real)] * 3 + [("natural_gas", None)], rows
+    # The organisation itself is said, never an entity left out.
+    req, r = sent_by_the_page(env, key, "api.moveActivities", real, None)
+    assert r.json()["updated"] == 3 and "to_organisation=true" in req["url"], (req, r.text)
+    assert (withdraw(twice).status_code, withdraw(real).status_code) == (200, 200)
+
+
+def test_moving_offers_no_target_until_one_is_chosen():
+    props = {"settings": {**S, "apiKey": "k"}, "entity": STORED, "count": 1, "busy": False,
+             "sending": False, "error": None, "onMove": "<fn>"}
+    one, silent = _render("components/EntityMove", [
+        props, {**props, "error": {"message": "Failed to fetch"}}])
+    assert "Move this activity to" in text(one) and "The organisation itself" in text(one), one
+    assert re.search(r"<button[^>]* disabled=\"\"[^>]*>Move them", one), one
+    assert "it is not known whether they were moved" in text(silent), text(silent)
+    page = flat(source("components/EntityMove.tsx"))
+    # Neither the entity being emptied nor a withdrawn one is a place to move to.
+    assert "filter((e) => !e.withdrawn_at && e.id !== entity.id)" in page, page
+    move = flat(definition(source("components/EntityView.tsx"), "move"))
+    assert "if (acting.current) return; acting.current = true;" in move, move
+    assert "if (e?.status === 403) onReadOnly(e.message); else setMoveError(e);" in move, move
 
 
 def test_a_withdrawn_entity_says_so_and_is_offered_nothing():
@@ -199,7 +253,7 @@ def test_one_action_at_a_time_and_none_outlives_its_credential():
     assert "<Entities key={mine} settings={settings}" in flat(source("App.tsx"))
     act = flat(definition(source("components/EntityView.tsx"), "act"))
     assert ("{ if (acting.current) return; acting.current = true; setSending(action); "
-            "setFailed(null); try { setDone({ action, r: await send() }); setView(null); again();"
+            "setFailed(null); setMoveError(null); try { setDone({ action, r: await send() }); setView(null); again();"
             ) in act, act
     assert "if (e?.status === 403) onReadOnly(e.message); else setFailed({ action, error: e });" \
         in act, act

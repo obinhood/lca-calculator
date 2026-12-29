@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Entity } from "../api";
-import type { Page } from "../App";
+import { Entity, Settings } from "../api";
+import EntityMove, { Target } from "./EntityMove";
 import RefusalNotice from "./RefusalNotice";
 
 // What the server names when something live still counts on the entity: its ids (it lists
@@ -12,11 +12,13 @@ const HELD_BY: [string, string, string][] = [
 ];
 
 // Withdraw an entity declared by mistake (POST /entities/{id}/withdraw). Final, so it asks
-// for the reason, says what it does, and asks once more. The page sends the request.
-export default function EntityWithdraw({ entity, busy, sending, error, onWithdraw, onReload,
-                                         go }:
-    { entity: Entity; busy: boolean; sending: boolean; error: any;
-      onWithdraw: (reason: string) => void; onReload: () => void; go: (p: Page) => void }) {
+// for the reason, says what it does, and asks once more. Refused while activities are still
+// attributed to it, it offers to move them. The page sends each request.
+export default function EntityWithdraw({ settings, entity, busy, sending, error, onWithdraw,
+                                         onReload, moving, moveError, moved, onMove }:
+    { settings: Settings; entity: Entity; busy: boolean; sending: boolean; error: any;
+      onWithdraw: (reason: string) => void; onReload: () => void;
+      moving: boolean; moveError: any; moved: string | null; onMove: (to: Target) => void }) {
   const [reason, setReason] = useState("");
   const [confirming, setConfirming] = useState(false);
   // A refusal answers the question: withdrawing again starts from the reason.
@@ -62,6 +64,10 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
         </div>
       )}
 
+      {moved && !error && (
+        <div className="callout info" role="status" style={{ marginTop: 12 }}>{moved}</div>
+      )}
+
       {error && (
         <RefusalNotice error={error} omit={["entity_id", ...held.flatMap(([k, count]) => [k, count])]} lead={
           error.status && error.status < 500 ? "Not withdrawn."
@@ -77,11 +83,13 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
               </div>
             );
           })}
+          {Array.isArray(error.context?.activity_ids) && (
+            <EntityMove settings={settings} entity={entity} busy={busy} sending={moving}
+                        error={moveError} onMove={onMove}
+                        count={error.context.activities ?? error.context.activity_ids.length} />
+          )}
           <div className="row" style={{ marginTop: 8 }}>
-            {held.some(([k]) => k === "activity_ids") && (
-              <button onClick={() => go("activities")}>Open activities</button>
-            )}
-            <button onClick={onReload}>Reload the entity</button>
+            <button onClick={onReload} disabled={busy}>Reload the entity</button>
           </div>
         </RefusalNotice>
       )}

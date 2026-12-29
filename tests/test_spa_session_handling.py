@@ -342,6 +342,7 @@ GUARDED = {
     ("components/Entities.tsx",
      "[settings.apiKey, settings.baseUrl, version, offset, reload]"),
     ("components/EntityView.tsx", "[settings.apiKey, settings.baseUrl, id, reload]"),
+    ("components/EntityMove.tsx", "[settings.apiKey, settings.baseUrl]"),
 }
 # Effects whose inputs cannot change while the component is mounted, and why.
 UNGUARDED = {
