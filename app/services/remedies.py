@@ -190,24 +190,28 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
     from ..models import ActivityRecord, EmissionLineItem, RemovalRecord, RunRemovalLine
     from .activity_void import live
     from .boundary_days import days_inside, period_days
+    from .entity_withdrawal import void_order
     still = [e.id for e in _entities(db, run, entity_ids)
              if days_inside(e, *period_days(db, run)) is None]
     emitted = db.query(ActivityRecord.id, ActivityRecord.entity_id).join(
         EmissionLineItem, EmissionLineItem.activity_id == ActivityRecord.id).filter(
         EmissionLineItem.run_id == run.id, ActivityRecord.entity_id.in_(still), live()).all()
-    removed = db.query(RemovalRecord.id, RemovalRecord.entity_id, RemovalRecord.record_kind).join(
+    removed = db.query(RemovalRecord.id, RemovalRecord.entity_id).join(
         RunRemovalLine, RunRemovalLine.removal_record_id == RemovalRecord.id).filter(
         RunRemovalLine.run_id == run.id, RemovalRecord.entity_id.in_(still),
         RemovalRecord.voided_at.is_(None)).all()
     if not (emitted or removed):
         return None
-    calls = "; ".join(f"POST /entities/{i}/correct" for i in sorted(
-        {r.entity_id for r in (*emitted, *removed)})[:_NAMED])
+    whose = sorted({r.entity_id for r in (*emitted, *removed)})
+    calls = ("; ".join(f"POST /entities/{i}/correct" for i in whose[:_CORRECTED])
+             + _rest(max(len(whose) - _CORRECTED, 0), "; "))
     what = [f"activities {named(r.id for r in emitted)}: {VOID}"] if emitted else []
     if removed:
-        first = (", a reversal before what it reverses"
-                 if any(r.record_kind == "reversal" for r in removed) else "")
-        what.append(f"removals {named(r.id for r in removed)}: {VOID_REMOVAL}{first}")
+        # A record that reverses one may be of another period or of another entity.
+        ids, order = void_order(db, run.organisation_id, [r.id for r in removed],
+                                others_are="not counted of theirs in this run")
+        shown, left = _first(ids)
+        what.append(f"removals {', '.join(shown)}{_rest(left)}: {VOID_REMOVAL}{order or ''}")
     return (f"correct their days, if those are wrong ({calls} with effective_from or "
             f"effective_to, in JSON with a reason; null leaves it open), or void what is "
             f"counted of theirs, if it is not the organisation's to report "

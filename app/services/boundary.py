@@ -207,8 +207,7 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
                     "this structural change triggers a base-year recalculation; re-base the target "
                     "rather than comparing a trajectory across boundaries (organic growth would not)")
     # Lazy: run_integrity reads calc, and calc imports this module at load time.
-    from .run_integrity import (base_period_recomputation, recompute_call, run_staleness,
-                                whose_dates)
+    from .run_integrity import base_period_recomputation, recompute_call, run_staleness, whose_dates
     st = run_staleness(db, base_run)
     if st["assessable"] and not st["stale"]:
         return None
@@ -259,15 +258,13 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
                 f"report a boundary change as abatement; restate the {label_a} run on one "
                 f"approach first (GHG Protocol Ch.5)")
     if code == "moved":
-        behind = (f". An entity's facts were restated between the two runs too: restate the "
-                  f"{label_a} run on the current boundary first")
         return (f"{_moved(db, run_a, run_b)} between the {label_a} period and the {label_b} "
                 f"period, or during one of them: what they emitted is in one total and not, or "
                 f"for less of the period, in the other, so {quantity} would report a change of "
                 f"ownership as abatement (GHG Protocol Ch.5). Computing either run again does "
                 f"not change that: compare runs of two periods with the same entities inside "
                 f"throughout, and set a target on such a run (POST /targets with its "
-                f"base_run_id)" + (behind if boundary_days.compare(db, run_a, run_b)[0] else ""))
+                f"base_run_id)")
     if code == "entities":
         return (f"the entity population changed between the {label_a} run and the "
                 f"{label_b} run — an entity was acquired, divested, or its "

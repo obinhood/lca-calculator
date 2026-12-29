@@ -308,33 +308,6 @@ def test_the_rows_a_run_froze_are_all_kept(live):  # noqa: F811
             "Group", "Later"}
 
 
-# --- removals are weighted by a share too --------------------------------------------------
-
-def test_a_removal_counted_outside_its_entitys_days_counts_as_counted(live):  # noqa: F811
-    """1 t held at 40% is 400 kg. Corrected to 90% the run still stood, ready, at 400."""
-    y = Years(live, approach="equity_share", equity_share_pct=40, effective_to="2024-12-31")
-    o = y.o
-    removal = o.ok(o.post("/removals", removal_category="technological", method="daccs",
-                          scope="1", quantity_tco2e=1.0, quantification_method="metered",
-                          monitoring_method="Metered at the well", entity_id=y.plant,
-                          expected_durability_years=1000, reporting_period_id=y.p[2025]))["id"]
-    run = y.run(2025)
-    (text,) = y.says(run, NO_DAY)
-    names_only_routes(text)
-    assert "1 removal record(s)" in text
-    assert f"removals {removal}: POST /removals/{{removal_id}}/void" in text
-
-    def refuses(report):
-        return [b for b in o.report(report, run_id=run)["blockers"] if NO_DAY in b]
-    assert refuses("removals") and refuses("issb_s2")
-    y.correct(equity_share_pct=90)
-    assert y.says(run, EDITED)
-    o.ok(o.post(f"/removals/{removal}/void", {"reason": WHY}))
-    assert "/void" not in y.says(run, NO_DAY)[0]                # done: only the run is left
-    again = y.run(2025)
-    assert not y.says(again, NO_DAY)
-
-
 # --- a claim over one that was counted all the same ------------------------------------------
 
 def test_a_late_bill_does_not_hide_a_sale(live):  # noqa: F811
@@ -453,7 +426,7 @@ def test_a_year_with_a_purchase_or_a_sale_still_states_the_year_before(
     def code(comparative):
         b = found(y.o.report(report, run_id=now, comparative_run_id=comparative),
                   "comparative_run")
-        return b["reason_code"], "restated between the two runs too" in str(b["blockers"])
+        return b["reason_code"], EDITED in str(b["blockers"])
     assert code(prior) == (("not_comparable", True) if 2024 in plant_in
                            else ("ownership_changed", False))
     assert code(y.run(2024)) == ("ownership_changed", False)

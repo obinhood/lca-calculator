@@ -64,7 +64,8 @@ def attributed_to(db: Session, organisation_id: int, entity_id: int):
 
 # --- the withdrawal -----------------------------------------------------------------------
 
-def _void_order(db: Session, organisation_id: int, ids: list) -> tuple:
+def void_order(db: Session, organisation_id: int, ids: list, *,
+               others_are: str = "not attributed to this entity") -> tuple:
     """(`ids`, live removal records, as they can be voided one after another; how the text
     says so, or None where any order will do).
 
@@ -86,7 +87,7 @@ def _void_order(db: Session, organisation_id: int, ids: list) -> tuple:
     others = ", ".join(str(i) for i in order if i not in set(ids))
     return own, (f", in the order {', '.join(map(str, order[:_LISTED]))} (a removal is not "
                  f"voided while a live record reverses it"
-                 + (f"; {others}, not attributed to this entity, does" if others else "") + ")")
+                 + (f"; {others}, {others_are}, does" if others else "") + ")")
 
 
 def _refuse_while_attributed(db: Session, e: ReportingEntity) -> None:
@@ -112,7 +113,7 @@ def _refuse_while_attributed(db: Session, e: ReportingEntity) -> None:
             in_force).order_by(model.id)]
         if ids:
             if model is RemovalRecord:
-                ids, order = _void_order(db, e.organisation_id, ids)
+                ids, order = void_order(db, e.organisation_id, ids)
                 remedy = remedy.format(order=order or "", also=(
                     ", a reversal after the removal it reverses and with its new id"
                     if order else ""))
