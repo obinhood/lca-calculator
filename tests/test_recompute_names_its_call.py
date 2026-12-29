@@ -44,6 +44,12 @@ def asked_now(o, run, case):
             or said(o, run, case.report, "run is STALE"))
 
 
+def stamp(o, run):
+    """The hash the run was filed under. The words it covers are those of 59c95f48; a text
+    served beside them changes as its steps are done, so one that got in would move it."""
+    return o.ok(o.get("/assurance/evidence_pack", run_id=run))["pack"]["content_hash"]
+
+
 def holds(o, run, case, gwp_set="AR6"):
     for path, by_hand in case.figures.items():
         assert figure(o, run, path) == pytest.approx(by_hand(GRID[gwp_set])), path
@@ -60,6 +66,7 @@ def test_the_text_followed_to_the_letter_clears_the_refusal(live, case, frozen):
     text = said(o, run, c.report, c.words)
     names_only_routes(text)
     names_every_computation(text)
+    filed = stamp(o, run)
     o.fresh = open_again(o, text, getattr(o, "included", ())) if frozen else o.p
     c.act(o, text)
 
@@ -75,6 +82,7 @@ def test_the_text_followed_to_the_letter_clears_the_refusal(live, case, frozen):
     assert said(o, again, c.report, c.words) is None
     holds(o, again, c, gwp_set)
     assert f"Run #{again} is a sound, current" in asked_now(o, run, c)
+    assert stamp(o, run) == filed
 
 
 @pytest.mark.parametrize("case", {**INTEGRITY, **scope2.SCOPE_2, **scope2.SCOPES})
