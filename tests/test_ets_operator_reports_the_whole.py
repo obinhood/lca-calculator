@@ -139,6 +139,23 @@ def test_a_plant_nobody_said_who_operates_leaves_the_figure_unknown(  # noqa: F8
     assert done["direct_emissions_tco2e"] == 2.747
 
 
+def test_a_plant_withdrawn_since_the_run_is_not_to_be_corrected(api):  # noqa: F811
+    """A withdrawn entity takes no correction (409), so the refusal over a run that froze it
+    asks for the run alone. Moved to the group before the withdrawal, all 15,000 kWh are the
+    group's own: 2,747.4 kg."""
+    g, run = held(api, "Withdrawn", operational_control=None, equity_share_pct=40)
+    g.o.ok(g.o.post("/activities/entity", from_entity_id=g.jv, to_organisation=True))
+    g.o.ok(g.o.post(f"/entities/{g.jv}/withdraw", {"reason": "It was never a venture."}))
+    refused = correct(g.o, g.jv, "As the agreement states.", operational_control=True)
+    assert refused.status_code == 409
+    said = " ".join(ets(g.o, run)["blockers"])
+    assert UNKNOWN in said and "/correct" not in said
+    assert f"POST /calculate/run with reporting_period_id={g.fy25} and gwp_set=AR6" in said
+    done = ets(g.o, g.compute()[1])
+    assert done["report_ready"] is True, done["blockers"]
+    assert done["direct_emissions_tco2e"] == 2.747
+
+
 def test_the_groups_other_reports_stand_beside_it(api):  # noqa: F811
     """One run, consolidated under equity share, carries both. The report used to ask for the
     whole organisation to be switched to operational control, which refused every other one."""

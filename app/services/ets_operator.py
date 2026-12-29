@@ -176,7 +176,9 @@ def _unknown(db: Session, run, unknown: list, unplaced: list) -> tuple:
             continue
         whys.append(f"who operates {e.entity_name} is not asserted")
         now = db.get(ReportingEntity, e.entity_id)
-        if now is not None and now.operational_control is None:
+        # A withdrawn one takes no correction, and is in no run computed from now on.
+        if (now is not None and now.withdrawn_at is None
+                and now.operational_control is None):
             steps.append(f"state who operates {e.entity_name} (POST /entities/{e.entity_id}"
                          f"/correct with operational_control true or false, and a reason, in "
                          f"the JSON body)")
