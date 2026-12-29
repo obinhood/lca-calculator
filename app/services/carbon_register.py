@@ -163,7 +163,8 @@ def retire_credit(db: Session, org_id: int, credit_id: int, run_id: int, now: st
     c = own_row(db, org_id, CarbonCredit, credit_id)
     if c is None:
         raise RegisterRefused(404, "credit not found for this organisation")
-    if own_row(db, org_id, CalculationRun, run_id) is None:
+    run = own_row(db, org_id, CalculationRun, run_id)
+    if run is None:
         raise RegisterRefused(404, "run_id not found for this organisation")
     if c.voided_at is None and not c.retired:
         # Conditional, so a void or a retirement made meanwhile is never overwritten.
@@ -181,7 +182,14 @@ def retire_credit(db: Session, org_id: int, credit_id: int, run_id: int, now: st
             f"credit {c.id} was voided at {c.voided_at}: a voided entry counts toward no "
             f"claim and is never retired. If the credit is genuinely held, register it "
             f"again (POST /credits) and retire that entry"), voided_at=c.voided_at)
-    raise RegisterRefused(409, "credit already retired")
+    # Imported here: restatement reads this module.
+    from .restatement import counts_there_too
+    held_for = db.query(CalculationRun.reporting_period_id).filter(
+        CalculationRun.id == c.applied_to_run_id).scalar()
+    raise RegisterRefused(409, "credit already retired" + counts_there_too(
+        db, org_id, held_for, run.reporting_period_id, (
+            f"the credit counts toward a claim over run {run_id} as it does toward one over "
+            f"run {c.applied_to_run_id}")))
 
 
 def void_credit(db: Session, org_id: int, credit_id: int, *, reason: Optional[str],

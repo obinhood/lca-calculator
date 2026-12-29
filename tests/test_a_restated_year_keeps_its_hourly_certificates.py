@@ -104,6 +104,36 @@ def test_a_restated_day_counts_what_was_retired_for_the_filed_one(live):  # noqa
     assert (figures(r), len(of_filed(r))) == (TWO, 2)
 
 
+def test_retiring_it_again_says_it_counts_in_the_restated_day_already(live):  # noqa: F811
+    """Refused, as it must be, and there is nothing left to do: said only where it is so. While
+    the first day is open neither restates the other, and the filed one never counts what is
+    retired for its restatement."""
+    o = day_of(live)
+    first = retired(o, o.p)
+    o.run(o.p)
+    second = another(o)
+
+    def again(c, p):
+        r = o.post(f"/hourly/certificates/{c}/retire", reporting_period_id=p)
+        assert r.status_code == 409, r.text
+        return r.json()["detail"]
+    held = (f"certificate already retired against period {o.p}; retiring it again would be the "
+            f"double count this guard prevents")
+    assert (again(first, second), figures(hourly(o, second))) == (held, NONE)
+    freeze(o, o.p)
+    for then in (o.run, lambda p: freeze(o, p)):        # not computed yet, and computed
+        assert again(first, second) == (
+            f"{held}. Reporting period {second} restates period {o.p}, which is frozen, so the "
+            f"certificate counts in the hourly report of period {second} as it does in that of "
+            f"period {o.p}: there is nothing to do")
+        assert figures(hourly(o, second)) == figures(hourly(o, o.p)) == ONE
+        then(second)
+    third = another(o, "D1 restated again")
+    later = retired(o, third, "GC-0002", hour=1)
+    assert "nothing to do" not in again(later, second)
+    assert figures(hourly(o, second)) == ONE
+
+
 @pytest.mark.parametrize("why", ["open", "a day more", "next day", "undated"])
 def test_another_period_gives_the_restated_one_nothing(live, why):  # noqa: F811
     """One still open, and frozen ones over other dates: its own certificate is not theirs."""

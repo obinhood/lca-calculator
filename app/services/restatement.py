@@ -76,6 +76,17 @@ def restated_periods(db: Session, organisation_id: int, period_id: Optional[int]
     return sorted((p for p in frozen if last.get(p, mine) < mine), key=last.get, reverse=True)
 
 
+def counts_there_too(db: Session, organisation_id: int, held_for: Optional[int],
+                     period_id: Optional[int], how: str) -> str:
+    """What the refusal to retire again, for period `period_id`, what is retired for period
+    `held_for` goes on to say when the first restates the second: that it counts there already,
+    `how`. "" otherwise: it does not."""
+    if held_for not in restated_periods(db, organisation_id, period_id):
+        return ""
+    return (f". Reporting period {period_id} restates period {held_for}, which is frozen, so "
+            f"{how}: there is nothing to do")
+
+
 def credits_from_restated_periods(db: Session, run, credits: list) -> list:
     """Of the credits a claim over `run` counts, those retired against a run of a period it
     restates: by period, with the runs and the credits, so a reader can find them there."""

@@ -85,6 +85,36 @@ def test_a_restated_year_counts_what_was_retired_for_the_filed_one(live):  # noq
         "credits_from_restated_periods"]] == [o.p, second]
 
 
+def test_retiring_it_again_says_it_counts_in_the_restated_year_already(live):  # noqa: F811
+    """Refused, as it must be, and there is nothing left to do: said only where it is so. While
+    the first year is open neither restates the other, and the filed one never counts what is
+    retired for its restatement."""
+    o = year_of(live)
+    filed = o.run(o.p)
+    first = retired(o, filed, 10, "PURO-1")
+    second = o.period("FY25 restated")
+    restated = o.run(second)
+
+    def again(credit, run):
+        r = o.post(f"/credits/{credit}/retire", run_id=run)
+        assert r.status_code == 409, r.text
+        return r.json()["detail"]
+    assert again(first, restated) == "credit already retired"
+    assert claim(o, restated) == pytest.approx((18.316, 0.0, 18.316))
+    freeze(o, o.p)
+    assert again(first, restated) == (
+        f"credit already retired. Reporting period {second} restates period {o.p}, which is "
+        f"frozen, so the credit counts toward a claim over run {restated} as it does toward one "
+        f"over run {filed}: there is nothing to do")
+    assert claim(o, restated) == claim(o, filed) == pytest.approx((18.316, 10.0, 8.316))
+
+    later = retired(o, restated, 3, "PURO-2")
+    assert again(later, filed) == "credit already retired"
+    assert claim(o, filed) == pytest.approx((18.316, 10.0, 8.316))
+    # A run of no period is of no restatement.
+    assert again(first, o.run(None)) == "credit already retired"
+
+
 @pytest.mark.parametrize("why, dates, frozen", [
     ("open", YEAR, False), ("a day short", ("2025-01-01", "2025-12-30"), True),
     ("a day more", ("2024-12-31", "2025-12-31"), True), ("undated", (None, None), True)])

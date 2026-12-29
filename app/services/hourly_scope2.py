@@ -94,7 +94,9 @@ from .hourly_retirements import block as retired_for_no_period, for_restated
 
 # v2: a multi-hour certificate's apportionment is quantified (certificates.apportioned)
 # instead of counted under `excluded`, and certificates are spent in a stated order.
-HOURLY_SCOPE2_VERSION = "s2h-v2"
+# v3: certificates retired for a frozen period of the same dates count in the one that
+# restates it (certificates.retired_for_restated_periods), where v2 matched none of them.
+HOURLY_SCOPE2_VERSION = "s2h-v3"
 
 # Certificates whose production window spans more than one hour are apportioned at an
 # EVEN RATE over the window: each hour takes the fraction of the window it covers (for
