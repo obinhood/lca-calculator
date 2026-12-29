@@ -144,6 +144,30 @@ def test_a_disclosure_of_a_period_says_how_a_run_of_one_is_computed(live, gwp_se
     assert figure(o, again, "total_co2e") == pytest.approx(10000 * GRID[gwp_set])
 
 
+def test_a_scope_3_statement_of_a_run_of_no_period_asks_for_a_run_of_one(live):  # noqa: F811
+    """1,000 kg of waste given Category 5, in a run of no period: a screen is of a period, so
+    the run holds no decision to measure the 5 % test on, and one from before the categories
+    no statement either. Each says to compute a run of a period, and that run has 0.48 t."""
+    o = org(live, WASTE)
+    (row,) = o.ok(o.get("/activities"))["items"]
+    o.ok(o.post("/activities/ghgp-categories", ghgp_category=5, activity_ids=str(row["id"])))
+    o.ok(o.post("/scope3/declarations", {"method_description": METHOD}, category=5,
+                reporting_period_id=o.p, status="included"))
+    run = o.run(None)
+    texts = {"sbti_v2": said(o, run, "sbti_v2", "cannot be shown to sit below 5%")}
+    reports.before("ghgp_standard_version")(live, o, run)
+    texts["scope3_inventory"] = said(o, run, "scope3_inventory",
+                                     "It has no Scope 3 completeness statement")
+    for report, text in texts.items():
+        assert text, report
+        names_only_routes(text)
+        names_every_computation(text)
+        again = compute(o, text, reporting_period_id=o.p)
+        assert said(o, again, report, "cannot be shown to sit") is None
+        assert said(o, again, report, "It has no Scope 3 completeness") is None
+        assert figure(o, again, "scope3_ghgp.categories.5.tco2e") == pytest.approx(0.48)
+
+
 def test_a_run_refused_over_an_infinite_figure_names_the_run_that_was_asked_for(live):  # noqa: F811
     """1,000 L of diesel was filed, and the row's quantity is 1e308 now. "Compute the run
     again" named no call, and a bare one is a run of no period. 4 L in the row's place, at
