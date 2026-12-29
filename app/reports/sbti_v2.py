@@ -13,7 +13,8 @@ from ..services.comparability import cross_run_gates
 from ..services.calc import scope_declaration_completeness
 from ..services.ghgp import PASSING_STATUSES, UNASSIGNED_SOURCES
 from ..services.run_integrity import (
-    base_period_recomputation, currency_gate, run_integrity_gate, scope_variation,
+    base_period_recomputation, boundary_gate, currency_gate, run_integrity_gate,
+    scope_variation,
 )
 from ..services.sbti_v2 import (
     SBTI_V2_VERSION, HIGH_INCOME_SCOPE12_TCO2E,
@@ -166,15 +167,24 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     # categories 5 and 6 "significant" at 77% and 23% of a 6.25 t denominator whose true
     # value was 108.85 t, with category 7 — 94% of it — gone. Stale and empty runs are the
     # same refusal for the same reason; one gate asks all three (services.run_integrity).
+    # And it must be the total of the boundary declared now. Each entity's Scope 3 is counted
+    # at its share, so correcting one moves every category's share of the denominator: a
+    # category at 5.17% with a venture counted at 40% is 2.37% with it at 90%.
     _integrity = run_integrity_gate(db, run, label="current",
                                     quantity="the 5% significance test", select="run_id")
+    _edited = boundary_gate(db, run, label="current", quantity="the 5% significance test")
+    _unsound = " and ".join(
+        (["an inventory missing what the run did not cover"] if _integrity else [])
+        + (["consolidation shares no longer declared"] if _edited else []))
+    if _edited:
+        _integrity.append(_edited)
     if _integrity and not _scope_gate["blockers"]:
         sig = {
             "determinable": False,
             "reason": "the run is not a sound measurement of its own period — "
                       + "; ".join(_integrity)
                       + ". Every share and the categories 1-14 denominator would be "
-                        "computed over an inventory missing what the run did not cover.",
+                        f"computed over {_unsound}.",
             "denominator_tco2e": None,
             "significant": [], "shares": {},
             "categories_not_inventoried": [],
@@ -228,6 +238,14 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         blockers += [b for b in run_integrity_gate(
             db, run, label="current", quantity="the C8.3 recalculation test",
             select="run_id") if b not in blockers]
+        # Each run against the boundary declared now, not only against the other
+        # (`cross_run_gates`): two that froze one outdated boundary match, and "no
+        # recalculation required" is then said of a base year nobody declares any more.
+        # Refused, not measured as a stale base year is below: C8.3's test needs both runs
+        # on one boundary, so the edited one has to be computed again whatever it showed.
+        blockers += [b for b in (
+            boundary_gate(db, _r, label=_label, quantity="the C8.3 recalculation test")
+            for _label, _r in (("base", base_run), ("current", run))) if b]
         # `cross_run_gates` DOES now carry a scope gate (#106's `scope_basis_comparable`),
         # and it is not this one. That one asks whether the two runs share a scope BASIS,
         # so it fires on declared-vs-assumed and is SILENT when both runs are assumed —
@@ -338,8 +356,8 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                       + ("every tonne that would answer it was assumed into Scope 3, so B "
                          "cannot be distinguished from an A whose emissions were misfiled"
                          if _scope_gate["blockers"] else
-                         "the run's Scope 1 + 2 total is not the period's, so B cannot be "
-                         "distinguished from an A whose emissions the run did not cover")
+                         f"the run's Scope 1 + 2 total is over {_unsound}, so B cannot be "
+                         "distinguished from an A")
                       + ("" if high_income_country else
                          ". high_income_country was not supplied either, so neither half "
                          "of that test is known; pass False to state the group is not in "

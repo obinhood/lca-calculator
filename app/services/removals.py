@@ -60,8 +60,12 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
     be a sound measurement of the period — complete, non-empty and current against the
     data it covers (services.run_integrity) — or the net is a claim over missing or
     superseded figures; a partial run's statement was ready at 1,840 kg against a true
-    3,540 kg. The frameworks that fold these removal blockers into their own list (ESRS
-    E1, ISSB S2) ask the run's integrity themselves, so they leave it False.
+    3,540 kg. And it must be the gross of the boundary declared now: one corrected since
+    the run moves the gross, though not a removal, which no share weights. Over either the
+    gross is UNKNOWN, and the statement gives null for it and for the net
+    (`run_integrity_blockers` says why). The frameworks that fold these removal blockers
+    into their own list (ESRS E1, ISSB S2) ask the run's integrity and boundary
+    themselves, so they leave it False.
 
     And the gross must have measured something: a run whose every record is a zero
     quantity computes a 0.0 gross, and a net after removals stated against it is a claim
@@ -70,9 +74,12 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
     g = _removal_gates(db, run)
     if not statement:
         return g
-    from .run_integrity import run_integrity_gate, zero_quantity_gate
+    from .run_integrity import boundary_gate, run_integrity_gate, zero_quantity_gate
     integrity = run_integrity_gate(db, run, label="reporting",
                                    quantity="the removals statement", select="run_id")
+    edited = boundary_gate(db, run, label="reporting", quantity="the removals statement")
+    if edited:
+        integrity.append(edited)
     zero = zero_quantity_gate(db, run, label="reporting",
                               quantity="the removals statement")
     return {**g, "blockers": integrity + ([zero] if zero else [])

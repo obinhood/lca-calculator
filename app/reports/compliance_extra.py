@@ -12,7 +12,7 @@ from ..models import TaxonomyActivity, CalculationRun
 from ..services.boundary import boundary_completeness
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import period_scope_gate
-from ..services.run_integrity import stale_run_blocker
+from ..services.run_integrity import boundary_gate, stale_run_blocker
 from .summary import summary
 from .secr import _energy_kwh
 from ..services.energy_carriers import COUNTED_CARRIERS
@@ -78,6 +78,14 @@ def ets_mrv_report(db: Session, organisation_id: int, scheme: str,
         blockers.append(f"run is PARTIAL — {s['partial_reasons']}")
     if s["coverage"]["stale"]:
         blockers.append(stale_run_blocker(db, run))
+    # The direct figure is the run's CONSOLIDATED Scope 1: a share or a control judgement
+    # corrected since moves it, and it stayed ready at 1.758 t where the period computed
+    # again is 2.583 t. The boundary findings beside this one (a reason for the approach, the
+    # S2 disaggregation, the Scope 3 home of what was excluded) are the inventory's to
+    # answer: no allowance is surrendered over them.
+    if (_edited := boundary_gate(db, run, label="reporting",
+                                 quantity="the direct emissions of the period")):
+        blockers.append(_edited)
     if not verified:
         blockers.append("ETS requires accredited third-party verification — set "
                         "verified=true once an accredited verifier has issued an opinion")

@@ -7,8 +7,9 @@ carry a CLAIM is a separate question, answered in `blockers`, because each of th
 once answered "yes" by default:
 
   * the inventory — the run must be complete, non-empty and current against the data it
-    covers (services.run_integrity). A run missing a line, a run that measured nothing,
-    and a run superseded by a late bill were each certified neutral.
+    covers (services.run_integrity), and consolidated under the boundary declared now. A
+    run missing a line, a run that measured nothing, a run superseded by a late bill and a
+    run that counted 40% of a venture owned at 90% were each certified neutral.
   * the period — a neutrality claim is made FOR a period, and the payload states it
     (`claim_period`). An unscoped run is a whole-history total; presented as a period's
     footprint it was neutral against two years of emissions.
@@ -38,7 +39,7 @@ from sqlalchemy.orm import Session
 from ..models import CarbonCredit, CalculationRun
 from .calc import _parse_iso_date
 from .comparability import period_info, period_scope_gate
-from .run_integrity import run_integrity_gate, zero_quantity_gate
+from .run_integrity import boundary_gate, run_integrity_gate, zero_quantity_gate
 
 FRAMEWORK = "ISO 14068-1 carbon neutrality"
 
@@ -174,6 +175,12 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     # What the gross rests on. Each refusal leaves the gross UNKNOWN.
     blockers = run_integrity_gate(db, run, label="reporting", quantity="the neutrality claim",
                                   select="run_id")
+    # The gross is the run's consolidated total, so a share corrected since moves it. Only
+    # that boundary question is asked: an entity whose share is unresolved is counted at
+    # 100%, which overstates the gross and makes neutrality harder to reach, not easier.
+    if (_edited := boundary_gate(db, run, label="reporting",
+                                 quantity="the neutrality claim")):
+        blockers.append(_edited)
     blockers += period_scope_gate(db, run, framework=FRAMEWORK,
                                   requirement="the neutrality claim")
     # PCAF financed emissions are Scope 3 Category 15 and live outside the line items,

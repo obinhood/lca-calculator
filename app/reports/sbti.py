@@ -14,7 +14,7 @@ from ..services.calc import scope_declaration_completeness
 from ..services.comparability import (
     cross_run_gates, period_payload, period_info, year_within_period,
 )
-from ..services.run_integrity import run_integrity_gate
+from ..services.run_integrity import boundary_gate, run_integrity_gate
 
 
 def _trajectory_gates(db: Session, target, base_run, current, current_year: int,
@@ -36,9 +36,14 @@ def _trajectory_gates(db: Session, target, base_run, current, current_year: int,
     gates = list(base_gates)
     # The current run supplies the actual, judged TODAY: it must be complete, non-empty
     # and current against the data it covers, or "on track" is a claim over missing or
-    # superseded figures.
+    # superseded figures. And of the boundary declared now, as the base run is asked in
+    # `base_gates`: `cross_run_gates` compares the two runs with each other, and two that
+    # froze one outdated boundary match.
     gates += run_integrity_gate(db, current, label="current", quantity="the trajectory",
                                 select="current_run_id")
+    if current.id != base_run.id:
+        gates.append(boundary_gate(db, current, label="current",
+                                   quantity="the trajectory"))
     gates += cross_run_gates(db, base_run, current, label_a="base", label_b="current",
                              quantity="the trajectory",
                              measures="progress against the target", market_based=False,
@@ -120,11 +125,18 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
     # PARTIAL (a base year missing lines makes every later year look worse or better by
     # what is missing), not EMPTY, and not STALE — data corrected after the base run was
     # computed is a base-year error, which GHG Protocol ch.5 and SBTi C8.3 treat as a
-    # recalculation trigger (`base_year_recalculation`). These are properties of the
+    # recalculation trigger (`base_year_recalculation`). So is a boundary edited since the
+    # base run froze it: a venture counted at 40% and owned at 90% left base and actual both
+    # at 40%, on track, where both recomputed are not. These are properties of the
     # target's own anchor, so they are asked whether or not a current run is supplied.
+    base_edited = boundary_gate(db, base_run, label="base", quantity="the trajectory")
     base_gates = [*run_integrity_gate(db, base_run, label="base", quantity="the trajectory",
                                       live=False),
-                  base_year_recalculation(db, base_run)]
+                  base_year_recalculation(db, base_run),
+                  # A target keeps the base run it was set on, so a new run alone changes
+                  # nothing here: the target is set on it.
+                  base_edited and f"{base_edited}. Then re-base the target on the "
+                                  f"recomputed base run (POST /targets with its base_run_id)"]
     base_gates = [g for g in base_gates if g]
     blockers.extend(base_gates)
 

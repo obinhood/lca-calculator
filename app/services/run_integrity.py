@@ -37,6 +37,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import CalculationRun, EmissionLineItem, ReportingPeriod
+from .boundary import boundary_edited_since_run
 
 # The four buckets `compute_co2e` drops an activity into when it could not be computed.
 EXCLUSION_BUCKETS = ("unmapped", "unit_errors", "data_errors", "gwp_mismatch")
@@ -208,6 +209,30 @@ def currency_gate(db: Session, run, *, label: str, quantity: str,
                 f"re-mapped or voided), so {quantity} would rest on superseded figures. "
                 f"{recompute_remedy(db, run, select=select)}")
     return None
+
+
+def boundary_gate(db: Session, run, *, label: str, quantity: str) -> Optional[str]:
+    """Why the run's total is not one of the organisational boundary declared now, or None.
+
+    A joint venture corrected from 40% to 90% left the run that had counted 40% of it
+    neutral at 1,758.336 kg and its target on track; computed again the period is
+    2,582.556 kg, neither neutral nor on track. The test and its words are the one shared
+    rule, `boundary.boundary_edited_since_run`; this says which run, and what would rest
+    on it.
+
+    For a CLAIM made now over a run's total. Not part of `run_integrity_gate`, whose other
+    callers have the question answered already: a disclosure asks it through
+    `boundary.boundary_completeness`, and a pair of runs is asked whether the two froze one
+    boundary (`boundary_comparable`). That pair test is silent when both froze the same
+    outdated one, so a claim over two runs asks this of each.
+
+    None also for a run that froze no boundary fingerprint. No claim passes on that: every
+    such run is older than the current activity fingerprint, and `currency_gate` refuses it.
+    """
+    edited = boundary_edited_since_run(db, run)
+    if edited is None:
+        return None
+    return (f"the {label} run #{run.id} cannot carry {quantity}: {edited}")
 
 
 def run_integrity_gate(db: Session, run, *, label: str, quantity: str,
