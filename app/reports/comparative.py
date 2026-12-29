@@ -163,18 +163,19 @@ def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRu
     return out
 
 
-def _pairing_problem(db: Session, prior: CalculationRun,
-                     run: CalculationRun) -> Optional[str]:
+def _pairing_problem(db: Session, prior: CalculationRun, run: CalculationRun,
+                     on_file: list = ()) -> Optional[str]:
     """A reason this pair is not a (current, prior) pair at all, or None.
 
-    Two questions of `services.prior_period`: whether the comparative lies before the
-    reporting period at all, which GRI 305-5 and EcoVadis ask of a base run too, and whether
-    it is the period IMMEDIATELY before, which only a comparative has to be.
+    Two questions of `services.prior_period`: whether the comparative ends before the
+    reporting period begins (a base run of GRI 305-5 or EcoVadis has only to begin and end
+    earlier than it does), and whether it is the period IMMEDIATELY before.
     """
     why = not_earlier(db, prior, run, label_a="comparative", label_b="reporting",
                       measures="a year-on-year change",
                       published="current minus comparative",
-                      unchanged="no change year on year")
+                      unchanged="no change year on year", comparative="comparative_run_id",
+                      on_file=on_file)
     if why:
         return why
     p_prior, p_run = run_period(db, prior), run_period(db, run)
@@ -335,7 +336,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                       f"inventory — {_incomplete}"],
             prior=_run_descriptor(db, prior))
 
-    _pairing = _pairing_problem(db, prior, run)
+    _pairing = _pairing_problem(db, prior, run, candidates)
     if _pairing:
         return _cannot("not_a_prior_period", _pairing,
                        blockers=[f"{prefix}{clause}: {_pairing}"],

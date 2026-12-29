@@ -35,7 +35,8 @@ from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
                                       cross_run_gates,
                                       denominator_period_comparable)
-from ..services.run_change import change_between, reporting_run_behind, base_not_earlier
+from ..services.run_change import (base_not_earlier, change_between, counted_twice,
+                                   reporting_run_behind)
 from .summary import summary
 from .secr import _energy_kwh
 
@@ -199,22 +200,27 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # residual-mix gate is not asked: it refused a trend it could not change.
     trend = None
     trend_comparability = None
+    warnings = []
     if baseline_run_id is not None:
         base = _own_run(db, organisation_id, baseline_run_id)
         _ask = dict(label_a="baseline", label_b="current", measures="a measured reduction",
                     prefix="trend_vs_baseline: ", select_a="baseline_run_id")
+        # Whether it is a baseline is asked before what its total is. A run that left out every
+        # activity it had, one over none, and one computed before its year's bills came each
+        # hold 0, and each was passed over as a year without emissions, the assessment ready.
         not_earlier = base_not_earlier(
             db, base, run, **_ask, published="current minus baseline") if base else []
+        refused = not_earlier or (cross_run_gates(
+            db, base, run, quantity="the trend", market_based=False, **_ask) if base else [])
+        blockers.extend(refused)
         if base is None:
             blockers.append("baseline_run_id not found for this organisation")
-        elif (base.total_co2e or 0.0) <= 0:
-            # No change is stated from it, and it is no baseline where it is not earlier.
-            blockers.extend(not_earlier)
+        elif not refused and (base.total_co2e or 0.0) <= 0:
             actions_gaps.append("baseline run has no emissions to compare against")
         else:
-            refused = not_earlier or cross_run_gates(
-                db, base, run, quantity="the trend", market_based=False, **_ask)
-            blockers.extend(refused)
+            if not not_earlier:
+                warnings = counted_twice(db, base, run, label_a="baseline", label_b="current",
+                                         prefix="trend_vs_baseline: ")
             change = change_between(
                 db, base, run, refused, out_of_order=bool(not_earlier),
                 behind=reporting_run_behind(
@@ -224,21 +230,26 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                 note="A trend is only evidence of action if the two runs cover the same "
                      "length of time; a 12-month baseline against a 3-month current run "
                      "shows a 75% 'reduction' that is entirely elapsed time.")
-            delta = (run.total_co2e or 0.0) - base.total_co2e
-            pct = 100.0 * delta / base.total_co2e
+            base_kg = base.total_co2e or 0.0
+            delta = (run.total_co2e or 0.0) - base_kg
+            # Read off the figure as it is published: 0.0000002 t less was a "reduction" of
+            # 0.0, and evidence of one.
+            delta_t = round(delta / 1000.0, 6) or 0.0
+            pct = None if change.withheld else 100.0 * delta / base_kg if delta_t else 0.0
             trend = {
                 "baseline_run_id": base.id,
-                "baseline_tco2e": round(base.total_co2e / 1000.0, 6),
+                "baseline_tco2e": round(base_kg / 1000.0, 6),
                 "current_tco2e": round((run.total_co2e or 0.0) / 1000.0, 6),
                 **change.said(),
-                "change_tco2e": None if change.withheld else round(delta / 1000.0, 6),
+                "change_tco2e": None if change.withheld else delta_t,
                 "change_pct": None if change.withheld else round(pct, 2),
-                "direction": (None if change.withheld else "reduction" if delta < 0
-                              else "increase" if delta > 0 else "flat"),
+                "direction": (None if change.withheld else "reduction" if delta_t < 0
+                              else "increase" if delta_t > 0 else "flat"),
                 "baseline_gwp_set": base.gwp_set,
                 "current_gwp_set": run.gwp_set,
-                "comparability_note": "Stated only where the baseline run's period ends "
-                                      "before the current one begins, and the two runs "
+                "comparability_note": "Stated only where the baseline run's period begins "
+                                      "and ends before the current one does (days in both "
+                                      "are named in `warnings`), and the two runs "
                                       "are each sound and current, and share a GWP set, an "
                                       "organisational boundary and a comparable period "
                                       "length; where one of these fails the change is "
@@ -252,7 +263,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                     f"the change in emissions vs baseline run #{base.id} cannot be "
                     f"determined, so no measured reduction is evidenced — "
                     f"trend_vs_baseline gives the reason")
-            elif delta < 0:
+            elif delta_t < 0:
                 actions_evidence.append(
                     f"Measured reduction of {abs(pct):.1f}% vs baseline run #{base.id}")
             else:
@@ -333,6 +344,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
         "framework": "EcoVadis (Environment theme — carbon & energy readiness)",
         "assessment_ready": not blockers,
         "blockers": blockers,
+        "warnings": warnings,
         # The KPIs below are reported per scope; an assumed scope is a caveat on the
         # evidence, and evidence submitted without it overstates what was verified.
         # None when nothing was assumed.

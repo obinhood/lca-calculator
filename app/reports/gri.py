@@ -37,7 +37,8 @@ from ..services.comparability import (
     PERIOD_TOLERANCE_PCT, period_comparable, period_payload, period_info,
     denominator_period_comparable, cross_run_gates,
 )
-from ..services.run_change import change_between, reporting_run_behind, base_not_earlier
+from ..services.run_change import (base_not_earlier, change_between, counted_twice,
+                                   reporting_run_behind)
 from .secr import _energy_kwh
 from ..services.energy_carriers import COUNTED_CARRIERS
 
@@ -113,6 +114,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     # that figure alone.
     reductions = None
     period_comparability = None
+    warnings = []
     if base_run_id is not None:
         base = db.query(CalculationRun).filter(
             CalculationRun.id == base_run_id,
@@ -140,6 +142,9 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             _refused = _not_earlier or cross_run_gates(db, base, run, market_based=False,
                                                        **_gates)
             blockers.extend(_refused)
+            if not _not_earlier:
+                warnings = counted_twice(db, base, run, label_a="base", label_b="reporting",
+                                         prefix="305-5: ")
             change = change_between(
                 db, base, run, _refused, out_of_order=bool(_not_earlier),
                 market_only=[] if _not_earlier else [
@@ -169,8 +174,9 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                     else _t(base.total_co2e_market - run.total_co2e_market)),
                 **change.said_of_market(),
                 "note": "Exact difference between two immutable calculation runs; "
-                        "positive = reduction. Stated only where the base run's period ends "
-                        "before the reporting one begins, and the two runs are each "
+                        "positive = reduction. Stated only where the base run's period "
+                        "begins and ends before the reporting one does (days in both are "
+                        "named in `warnings`), and the two runs are each "
                         "sound and current, and share a GWP set, a consolidation "
                         "approach and entity population, and a comparable period length. "
                         "Where one of these fails the difference is not a reduction, and "
@@ -225,6 +231,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         "framework": "GRI 305 Emissions / GRI 302 Energy",
         "disclosure_ready": not blockers,
         "blockers": blockers,
+        "warnings": warnings,
         # 305-1/2/3 are three per-scope disclosures; an assumed scope decides which of
         # them an activity lands in. None when nothing was assumed.
         "scope_assumptions": s.get("scope_assumptions"),
