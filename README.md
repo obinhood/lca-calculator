@@ -64,6 +64,9 @@ produced.
   are spent highest intensity first, so registration order never moves a score or
   total; between certificates of equal intensity, which one a match is attributed
   to follows the lowest certificate id.
+  A certificate retired where it counts in no period's report (a period it was
+  not produced in, or one with no dates) is named with the reason and the
+  remedy in `certificates.retired_for_no_period`.
   A missing hour is unknown consumption,
   not zero, and coverage is counted per meter: every meter with load in the
   period is expected in every hour of it, and the period's hourly emissions total
