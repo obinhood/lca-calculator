@@ -46,7 +46,7 @@ MISSING = "What's missing before this can be filed"
 
 def test_a_ready_report_with_a_warning_is_ready_and_shows_it():
     out = drive(REPORT + f"""
-      const lacks = {{ removals_not_carried: {LACKS!r} }};
+      const lacks = {{ removals_not_carried_warning: {LACKS!r} }};
       return {{
         gri: await report("GRI 305", "gri", {{ disclosure_ready: true, blockers: [],
           warnings: [{BOTH!r}] }}),
@@ -182,7 +182,7 @@ def test_the_footprint_shows_the_summarys_warnings_and_the_coverage_one_once():
       }};
       const coverage = {{ coverage_pct: 80, period_scoped: true, warning: "2 activities EXCLUDED" }};
       return [
-        await page({{ coverage, removals_not_carried: {LACKS!r},
+        await page({{ coverage, removals_not_carried_warning: {LACKS!r},
           scope2: {{ residual_mix: {{ warnings: [{UNPRICED!r}] }}, declared_volume: {{ warnings: [] }} }},
           consolidation: {{ warnings: ["declared without a reason"] }} }}),
         await page({{ coverage }}),
@@ -201,7 +201,7 @@ def test_a_call_named_in_a_notice_does_not_widen_the_page():
 
 def test_the_page_reads_the_warnings_its_pdf_prints():
     """One rule in two languages: `reasons` (app/services/filed_document.py) reads them for the
-    PDF. The page names one key besides, which does not say in its last word what it holds."""
+    PDF."""
     payload = {
         "warnings": ["a", "b"], "Warning": "c", "claim_warnings": ["d", "a"],
         "double_counting_warning": "e", "blockers": ["f"], "warnings_note": "g",
@@ -209,7 +209,6 @@ def test_the_page_reads_the_warnings_its_pdf_prints():
         "deep": [{"warnings": ["j", ["k"], 4]}, {"x": {"y": {"warning": "l"}}}],
         "early": {"validation_warnings": ["m"]}}
     said = drive(f"return [app.warningsIn({json.dumps(payload)}), "
-                 f"app.warningsIn({json.dumps({'removals_not_carried': LACKS})}), "
                  f"app.warningsIn(null)];")
     printed = [text.rsplit(": ", 1)[-1] for text in reasons(payload)[1]]
-    assert said == [printed, [LACKS], []] and len(printed) == 8, (said, printed)
+    assert said == [printed, []] and len(printed) == 8, (said, printed)

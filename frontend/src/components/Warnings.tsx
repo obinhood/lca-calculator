@@ -4,8 +4,8 @@
 // that its JSON and its PDF both carry.
 
 // The keys that hold a warning or a blocker: those whose last word says so, as the PDF reads
-// them (`_kind` in app/services/filed_document.py), and by name one whose last word does not.
-const WARNS = /(^|_)warnings?$|^removals_not_carried$/i;
+// them (`_kind` in app/services/filed_document.py).
+const WARNS = /(^|_)warnings?$/i;
 const BLOCKS = /(^|_)blockers?$/i;
 
 /** Every text under a key that `names`, at any depth, the shallowest first, each once. */
