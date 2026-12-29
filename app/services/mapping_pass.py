@@ -55,6 +55,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from ..models import ActivityRecord, EmissionFactor
+from .activity_void import live
 
 # What a pass writes, and all a write compares (see THE INPUTS ARE NOT COMPARED).
 MAPPING_COLUMNS = ("factor_id", "suggested_factor_id", "mapping_status", "mapping_basis",
@@ -95,13 +96,13 @@ def hold_rows(db: Session, ids) -> None:
 
 @lru_cache(maxsize=None)
 def _compare_and_set(rests_on_a_factor: bool):
-    """UPDATE activities SET <MAPPING_COLUMNS> WHERE id = ? AND each of MAPPING_COLUMNS IS
-    what was read [AND the factor the new state rests on is usable, share-locking it]: run
-    over many rows at once (executemany). Against the table, not the entity, so the ORM's
-    bulk-update machinery stays out of it."""
+    """UPDATE activities SET <MAPPING_COLUMNS> WHERE id = ? AND it is not voided AND each of
+    MAPPING_COLUMNS IS what was read [AND the factor the new state rests on is usable,
+    share-locking it]: run over many rows at once (executemany). Against the table, not the
+    entity, so the ORM's bulk-update machinery stays out of it."""
     from .pact_factor import usable_factor_clause
     t = ActivityRecord.__table__
-    where = [t.c.id == bindparam("cas_id"),
+    where = [t.c.id == bindparam("cas_id"), t.c.voided_at.is_(None),
              *(t.c[c].is_not_distinct_from(bindparam(f"was_{c}")) for c in MAPPING_COLUMNS)]
     if rests_on_a_factor:       # and only while the factor may still price a line
         where.append(select(EmissionFactor.id).where(
@@ -152,12 +153,14 @@ def _event(activity: ActivityRecord, read: dict, new: dict, action: str):
 
 
 def still_as_read(db: Session, reads: dict) -> set:
-    """Of `reads` ({activity id: read_state}), the ids whose rows are still as read."""
+    """Of `reads` ({activity id: read_state}), the ids whose rows are still as read. A row
+    voided meanwhile is not: a void leaves every mapping column, so the columns alone would
+    bind it, or count it as one this pass decided."""
     ids, same = list(reads), set()
     columns = [getattr(ActivityRecord, c) for c in MAPPING_COLUMNS]
     for i in range(0, len(ids), _BATCH):
         for row in db.execute(select(ActivityRecord.id, *columns).where(
-                ActivityRecord.id.in_(ids[i:i + _BATCH]))):
+                ActivityRecord.id.in_(ids[i:i + _BATCH]), live())):
             if dict(zip(MAPPING_COLUMNS, row[1:])) == reads[row[0]]:
                 same.add(row[0])
     return same
@@ -227,8 +230,8 @@ def settle(db: Session, plans: list) -> dict:
 
 
 def map_pending(db: Session, organisation_id: int, gwp_set: str = "AR6") -> dict:
-    """The automatic mapping pass over one organisation's activities that are not bound,
-    are unmapped or awaiting review, and were not released for a person to rebind
+    """The automatic mapping pass over one organisation's activities that are not voided,
+    not bound, are unmapped or awaiting review, and were not released for a person to rebind
     (`pact_withdrawal.reproposable`): exact matches bind, coarser ones are suggested.
 
     Returns ``{"mapping": {status: count}, "skipped": [activity id, ...]}``. `mapping`
@@ -242,7 +245,7 @@ def map_pending(db: Session, organisation_id: int, gwp_set: str = "AR6") -> dict
     from .pact_withdrawal import reproposable
     db.flush()
     rows = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id,
+        ActivityRecord.organisation_id == organisation_id, live(),
         ActivityRecord.factor_id.is_(None),
         # As before; note that NULL in an IN list matches nothing, so a NULL status is not
         # selected.
@@ -270,13 +273,13 @@ def skipped_note(ids: list) -> str:
         return (f"1 row was left as it is by this upload's mapping pass and is not counted "
                 f"in `mapping`: activity {named}. After the pass read it, another writer "
                 f"changed or erased it (another mapping pass, a person's decision, "
-                f"a supplier correction's release, or an erasure), or its supplier "
+                f"a supplier correction's release, a void, or an erasure), or its supplier "
                 f"withdrew the factor the pass proposed for it. GET /mappings/audit?"
                 f"activity_id={ids[0]} shows its mapping journal while it exists.")
     return (f"{n} rows were left as they are by this upload's mapping pass and are not "
             f"counted in `mapping`: activities {named}. After the pass read them, another "
             f"writer changed or erased each (another mapping pass, a person's decision, "
-            f"a supplier correction's release, or an erasure), or its supplier "
+            f"a supplier correction's release, a void, or an erasure), or its supplier "
             f"withdrew the factor the pass proposed for it. GET /mappings/audit?"
             f"activity_id=<id> shows the mapping journal of each that still exists.")
 

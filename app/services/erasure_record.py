@@ -22,7 +22,8 @@ from .lifecycle import REDACTED_FIELDS
 
 # How every tombstone `lifecycle.tombstone` writes begins, the activity-id form and the
 # earlier one without it alike. A redacted row's free-text field holds one, or is as empty
-# as it was: nothing writes free text to an activity once it is stored.
+# as it was: once an activity is stored, the only free text written to it is the reason of
+# a void, which may come after a redaction (`text_since_redaction`).
 TOMBSTONE_START = "[redacted "
 
 # Why erased_activities is null. Until 6504789 a redaction wrote "[redacted <time> -
@@ -46,11 +47,13 @@ EXPORT_NOTE = (
     "erased_activities_unknown_reason says how many there are.")
 
 
-def kept_row_note(out: dict, blocking_runs: int) -> str:
+def kept_row_note(out: dict, blocking_runs: int, voided: bool) -> str:
     """The note of a mode=auto erasure that kept the row, because filed runs froze it.
 
     `out` is what `redact_activity` answered: `already_redacted`, or `redacted` with the
-    fields it cleared, none when the row held no free text."""
+    fields it cleared, none when the row held no free text. A row that is not `voided` goes
+    on counting, which a caller deleting a mistyped one had to find in the next run's
+    total, so the note says it and names the route that stops it."""
     if out["action"] == "already_redacted":
         did = "it was redacted already, at {}, so this request changed nothing".format(
             out["redacted_at"])
@@ -58,18 +61,36 @@ def kept_row_note(out: dict, blocking_runs: int) -> str:
         did = "it held no free text, so no field was overwritten and nothing was erased"
     else:
         did = "its free text was erased ({})".format(", ".join(out["fields_cleared"]))
+    counts = "" if voided else (
+        ". Later runs still count it: if it was entered by mistake, void it (POST "
+        "/activities/{}/void, with the reason in the JSON body)".format(out["activity_id"]))
     return ("hard delete was not available: {} filed run(s) froze this activity, and the "
-            "row was kept so those runs stay reproducible; {}".format(blocking_runs, did))
+            "row was kept so those runs stay reproducible; {}{}".format(
+                blocking_runs, did, counts))
+
+
+def _own_tombstone(activity_id: int, field) -> bool:
+    return isinstance(field, str) and field.startswith(TOMBSTONE_START) \
+        and field.endswith(f" - activity {activity_id}]")
+
+
+def text_since_redaction(activity: ActivityRecord) -> bool:
+    """Whether a redacted row holds free text again: it was voided afterwards, and the
+    void's reason is what somebody typed. Read as redacted already, that text could be
+    erased by no request and no retention sweep."""
+    return (activity.redacted_at is not None and bool(activity.void_reason)
+            and not _own_tombstone(activity.id, activity.void_reason))
 
 
 def _erased(activity_id: int, fields) -> Optional[bool]:
     """Whether a redaction erased free text from a redacted row: a field carries the
-    tombstone `lifecycle.tombstone` writes for this row, or none does. None when one carries
-    the earlier tombstone, which named no activity and was written over every field."""
-    marks = [f for f in fields if isinstance(f, str) and f.startswith(TOMBSTONE_START)]
-    if any(not m.endswith(f" - activity {activity_id}]") for m in marks):
-        return None
-    return bool(marks)
+    tombstone `lifecycle.tombstone` writes for this row, or none does. None when all that
+    one carries is the earlier tombstone, which named no activity and was written over
+    every field."""
+    if any(_own_tombstone(activity_id, f) for f in fields):
+        return True
+    return None if any(isinstance(f, str) and f.startswith(TOMBSTONE_START)
+                       for f in fields) else False
 
 
 def redaction_counts(db: Session, organisation_id: int) -> dict:

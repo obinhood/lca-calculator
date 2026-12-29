@@ -5,6 +5,7 @@ from datetime import date as date_cls, datetime, timezone
 from typing import Optional, List, Tuple
 from sqlalchemy.orm import Session
 from . import sectors
+from .activity_void import live
 from ..models import (
     ActivityRecord, EmissionFactor, CalculationRun, EmissionLineItem, ReportingPeriod,
     MarketInstrument, Scope3CategoryDeclaration, RunScope3Declaration,
@@ -206,8 +207,8 @@ def activities_fingerprint(acts: List[ActivityRecord]) -> str:
 
 def activities_in_scope(db: Session, organisation_id: int,
                         period: Optional[ReportingPeriod]) -> List[ActivityRecord]:
-    """The activity set a run covers: the org's activities, filtered to the reporting
-    period when one is set.
+    """The activity set a run covers: the org's activities that are not voided
+    (services/activity_void.py), filtered to the reporting period when one is set.
 
     Rows with a missing/malformed date are KEPT (they become data_errors — they must
     not silently vanish from the run). This is the SINGLE definition of a run's
@@ -218,9 +219,15 @@ def activities_in_scope(db: Session, organisation_id: int,
     # Ordered by id so a run is fully DETERMINISTIC — market-instrument allocation
     # consumes a shared instrument pool cumulatively, so an unspecified row order
     # could otherwise change which consumption a REC covers and thus the market total.
-    acts = db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id)\
-        .order_by(ActivityRecord.id).all()
+    return covered_by(db.query(ActivityRecord).filter(
+        ActivityRecord.organisation_id == organisation_id, live())
+        .order_by(ActivityRecord.id).all(), period)
+
+
+def covered_by(acts: List[ActivityRecord],
+               period: Optional[ReportingPeriod]) -> List[ActivityRecord]:
+    """Those of `acts` a run of `period` covers: activities_in_scope's rule for the dates,
+    which it alone applied, also asked of rows voided since a run was computed."""
     if period is None:
         return acts
     p_start = _parse_iso_date(period.start_date)

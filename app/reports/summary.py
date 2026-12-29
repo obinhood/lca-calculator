@@ -7,6 +7,7 @@ from sqlalchemy import func
 from ..models import (
     ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
+from ..services.activity_void import live
 from ..services.biogenic import run_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.frozen import parse_detail, parse_list
@@ -682,9 +683,9 @@ def coverage(db: Session, run: CalculationRun):
     n_calc = run.mapped or 0
     uncovered = n_total - n_calc
 
-    # Current org state, for diagnostics + staleness.
+    # Current org state, for diagnostics + staleness. A voided row is no gap to close.
     n_unmapped_now = db.query(func.count(ActivityRecord.id))\
-        .filter(ActivityRecord.organisation_id == run.organisation_id,
+        .filter(ActivityRecord.organisation_id == run.organisation_id, live(),
                 ActivityRecord.factor_id.is_(None)).scalar() or 0
     # Compare like with like: a PERIOD-scoped run's fingerprint was taken over the
     # in-period activities, so it must be re-checked against the same filtered set.
@@ -744,13 +745,13 @@ def coverage(db: Session, run: CalculationRun):
                             f"supersede factors, never edit them")
 
     unmapped_by_cat = db.query(ActivityRecord.category, func.count(ActivityRecord.id))\
-        .filter(ActivityRecord.organisation_id == run.organisation_id,
+        .filter(ActivityRecord.organisation_id == run.organisation_id, live(),
                 ActivityRecord.factor_id.is_(None))\
         .group_by(ActivityRecord.category).all()
 
     largest_unmapped = db.query(
         ActivityRecord.category, ActivityRecord.quantity, ActivityRecord.unit)\
-        .filter(ActivityRecord.organisation_id == run.organisation_id,
+        .filter(ActivityRecord.organisation_id == run.organisation_id, live(),
                 ActivityRecord.factor_id.is_(None), ActivityRecord.quantity.isnot(None))\
         .order_by(ActivityRecord.quantity.desc()).limit(5).all()
 
@@ -760,7 +761,7 @@ def coverage(db: Session, run: CalculationRun):
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
                         f"(now {n_activities_now} activities vs {n_total} at run time, "
-                        f"or an activity was re-mapped/edited). "
+                        f"or an activity was re-mapped, edited or voided). "
                         f"{recompute_remedy(db, run, select='run_id')}.")
     if not staleness_assessable:
         warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "

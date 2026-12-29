@@ -37,6 +37,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, ScreeningPass
+from .activity_void import live
 
 # Every activity column the screen reads: the checks' signatures and windows, and the
 # bound factor its effects are costed with. A change to any of them can change a finding
@@ -50,9 +51,11 @@ SCREENED_COLUMNS = ("id", "entity_id", "category", "subcategory", "geo", "unit",
 def screened_rows(db: Session, organisation_id: int) -> list:
     """The organisation's activities as the screen reads them: SCREENED_COLUMNS in id
     order, from one column query, so they are the stored values whatever objects the
-    session holds. The screen checks these rows and its pass hashes these rows."""
+    session holds. The screen checks these rows and its pass hashes these rows. A voided
+    row is in no run, so it is not among them, and a void after a pass changes the data
+    from what that pass read."""
     cols = [getattr(ActivityRecord, c) for c in SCREENED_COLUMNS]
-    return db.query(*cols).filter(ActivityRecord.organisation_id == organisation_id)\
+    return db.query(*cols).filter(ActivityRecord.organisation_id == organisation_id, live())\
         .order_by(ActivityRecord.id).all()
 
 
@@ -110,7 +113,7 @@ def run_data(db: Session, run) -> tuple:
     fresh = Session(bind=db.connection())
     try:
         rows = fresh.query(ActivityRecord).filter(
-            ActivityRecord.organisation_id == run.organisation_id).order_by(
+            ActivityRecord.organisation_id == run.organisation_id, live()).order_by(
             ActivityRecord.id).all()
         period = (fresh.get(ReportingPeriod, run.reporting_period_id)
                   if run.reporting_period_id is not None else None)

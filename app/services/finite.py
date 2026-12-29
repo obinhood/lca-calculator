@@ -241,20 +241,17 @@ def remedies(db, found: List[dict], reporting_period_id=None) -> List[str]:
 
 def _remedy(db, kind: str, ident, period_id) -> str:
     if kind == "activity":
-        from ..models import ActivityRecord
         from .lifecycle import runs_freezing_activity
         froze = [str(b["run_id"]) for b in runs_freezing_activity(db, ident)]
         if not froze:
             return (f"activity {ident}: remove it with DELETE /activities/{ident}?reason="
                     f"correction, then upload the row again with a quantity its factor can "
                     f"multiply")
-        row = db.get(ActivityRecord, ident)
-        when = row.date if row is not None and row.date else "its date"
         return (f"activity {ident}: run(s) {', '.join(froze)} froze it, so DELETE "
                 f"/activities/{ident} keeps it (mode=hard is refused with 409, mode=auto "
-                f"redacts its text only) and no route changes its quantity: a run leaves it "
-                f"out only over a reporting period whose dates exclude {when} (POST "
-                f"/reporting_periods, then POST /calculate/run?reporting_period_id=<its id>)")
+                f"redacts its text only): void it with POST /activities/{ident}/void, whose "
+                f"JSON body says why as `reason`, then upload the row again with a quantity "
+                f"its factor can multiply and compute the run again")
     if kind == "financed position":
         of = f"reporting_period_id={period_id}&" if period_id is not None else ""
         return (f"financed position {ident}: no route corrects or removes a financed "

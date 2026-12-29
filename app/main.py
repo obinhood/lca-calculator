@@ -46,6 +46,7 @@ from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.dates import canonical_day, reporting_period_bounds
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
+from .services.activity_void import live as _live, refuse_voided as _refuse_voided
 from .services.carbon_register import RegisterRefused as _RegisterRefused
 from .services.register_numbers import NumberRefused as _NumberRefused
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
@@ -1445,7 +1446,9 @@ def upload_activities(file: UploadFile = File(...),
     in it is stored, and `error.context.refusals` names each such row and why.
 
     The same file uploaded twice is refused (409), also when the two are in flight at
-    once: one stores the file and the other is refused. Rows uploaded before windows were
+    once: one stores the file and the other is refused. A file whose every row has been
+    voided since (POST /activities/{activity_id}/void) counts nowhere, so it may be sent
+    again; one with any row still counted may not. Rows uploaded before windows were
     read were stored without theirs; declare one with POST /activities/coverage_window,
     which takes `activity_ids` to give each row its own.
 
@@ -1485,12 +1488,13 @@ def upload_activities(file: UploadFile = File(...),
     df, issues = check_records(df)
 
     # Idempotency: an identical file already ingested for this org would silently
-    # double-count every activity in it on a retry/double-click.
+    # double-count every activity in it on a retry/double-click. A voided row is counted
+    # by no run, so a file with only those left has nothing to double.
     upload_hash = hashlib.sha256(content).hexdigest()
 
     def _refuse_if_already_uploaded():
         if db.query(ActivityRecord).filter(
-                ActivityRecord.organisation_id == org.id,
+                ActivityRecord.organisation_id == org.id, _live(),
                 ActivityRecord.upload_hash == upload_hash).first():
             db.rollback()
             raise HTTPException(status_code=409,
@@ -1594,7 +1598,7 @@ def list_review_queue(request: Request, limit: Optional[int] = None,
     from .services.pagination import next_link_headers, page_block, page_of_query
     limit, offset = _page_args(limit, offset)
     page = page_of_query(db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == org.id,
+        ActivityRecord.organisation_id == org.id, _live(),
         ActivityRecord.mapping_status == "needs_review").order_by(ActivityRecord.id),
         limit, offset)
     out = []
@@ -1617,12 +1621,15 @@ def list_review_queue(request: Request, limit: Optional[int] = None,
 
 def _get_own_activity(db: Session, org: Organisation, activity_id: int,
                       to_decide: bool = False) -> ActivityRecord:
-    # to_decide: read under the lock the decision's write takes (mapping_pass.read_to_decide)
+    # to_decide: read under the lock the decision's write takes (mapping_pass.read_to_decide),
+    # and refused if voided: a binding on it would be journalled and priced by no run
     from .services.mapping_pass import read_to_decide
     a = (read_to_decide(db, org.id, [activity_id]).get(activity_id) if to_decide
          else db.get(ActivityRecord, activity_id))
     if a is None or a.organisation_id != org.id:
         raise HTTPException(status_code=404, detail="activity not found for this organisation")
+    if to_decide:
+        _refuse_voided(db, org.id, [activity_id])
     return a
 
 
@@ -1885,7 +1892,7 @@ def run_calculation(gwp_set: str = Query("AR6"),
     except ReportingPeriodError as exc:
         db.rollback()                   # the release goes with the refused run
         raise HTTPException(status_code=400, detail=str(exc))
-    except WithdrawnMeanwhile as exc:   # every attempt met a withdrawal: nothing written
+    except WithdrawnMeanwhile as exc:   # every attempt met one, or a void: nothing written
         db.rollback()
         _refuse(503, str(exc), **exc.context)
     except _finite.NonFiniteRun as exc:  # a figure is not finite: the run was rolled back
@@ -1975,7 +1982,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
             "activity": {"id": a.id, "date": a.date, "category": a.category,
                          "subcategory": a.subcategory, "description": a.description,
                          "quantity": a.quantity, "unit": a.unit, "geo": a.geo,
-                         "source_file": a.source_file},
+                         "source_file": a.source_file, "voided_at": a.voided_at},
         } for li, a in rows],
     }
     return JSONResponse(body, headers=next_link_headers(request, page))
@@ -2715,7 +2722,9 @@ def _named_activity_ids(db: Session, org_id: int,
       read as 10, and an id past the column's range is not a server error), or for a list
       that names nothing — never read as "no selector", which would widen the request;
     - 404 for ids that are not this organisation's activities. Another tenant's id and an
-      id that exists nowhere get the same answer, so nothing discloses which exists.
+      id that exists nowhere get the same answer, so nothing discloses which exists;
+    - 409 for a voided one (services/activity_void.py): no run reads a declaration on it.
+      A selection in bulk passes over voided rows, since it names none.
     """
     if activity_ids is None:
         return None
@@ -2737,6 +2746,7 @@ def _named_activity_ids(db: Session, org_id: int,
         _refuse(404, f"activity not found for this organisation: {missing[:50]} — "
                      f"nothing was updated", activity_ids=missing[:50],
                 not_found=len(missing))
+    _refuse_voided(db, org_id, ids)
     return ids
 
 
@@ -2789,7 +2799,7 @@ def set_activity_coverage_window(
     if ce < cs:
         raise HTTPException(status_code=400,
                             detail="coverage_end must not precede coverage_start")
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live())
     ids = _named_activity_ids(db, org.id, activity_ids)
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
@@ -2829,7 +2839,7 @@ def attribute_activities_to_entity(entity_id: int = Query(...),
                                          ReportingEntity.organisation_id == org.id).first()
     if e is None:
         raise HTTPException(status_code=404, detail="entity not found for this organisation")
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live())
     if category is not None:
         q = q.filter(ActivityRecord.category == category)
     if source_file is not None:
@@ -2906,7 +2916,7 @@ def declare_activity_scope(scope: str = Query(...),
             detail="supply activity_ids, category or source_file — declaring one scope "
                    "across an entire organisation would assert a scope for activities "
                    "nobody screened")
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live())
     ids = _named_activity_ids(db, org.id, activity_ids)
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
@@ -3143,7 +3153,7 @@ def bulk_assign_ghgp_category(category: str = Query(...), ghgp_category: int = Q
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id,
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live(),
                                         ActivityRecord.category == category)
     if subcategory is not None:
         q = q.filter(ActivityRecord.subcategory == subcategory)
@@ -3757,7 +3767,8 @@ def get_engagement_lineage(engagement_id: int, request: Request,
             "id": li.id, "scope": li.scope, "method": li.method, "co2e": li.co2e,
             "detail": _json.loads(li.details or "{}"),
             "activity": {"id": a.id, "date": a.date, "category": a.category,
-                         "quantity": a.quantity, "unit": a.unit, "source_file": a.source_file},
+                         "quantity": a.quantity, "unit": a.unit, "source_file": a.source_file,
+                         "voided_at": a.voided_at},
         } for li, a in page["rows"]],
     }
     return _reader_response(db, eng, role, body, headers=next_link_headers(request, page))
@@ -4054,7 +4065,7 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
             detail="supply activity_ids, category or source_file — declaring one "
                    "chain across an entire organisation would defeat the purpose")
 
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live())
     ids = _named_activity_ids(db, org.id, activity_ids)
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
@@ -4711,7 +4722,7 @@ def declare_series_key(series_key: str = Query(...),
             status_code=400,
             detail="supply activity_ids, category or source_file — declaring a series "
                    "across an entire organisation would defeat the purpose of the key")
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id)
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live())
     ids = _named_activity_ids(db, org.id, activity_ids)
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
@@ -6565,11 +6576,16 @@ def delete_activity(activity_id: int,
     than redacting, and the refusal NAMES the runs that block it. `mode=redact` always
     redacts.
 
+    This erases; it does not correct. A redacted row still counts, at the quantity it was
+    recorded with, in every later run, `reason=correction` included. To take a wrong row
+    out of later runs, void it (POST /activities/{activity_id}/void) and upload the right
+    one. A voided row can be erased here as any other.
+
     Why a frozen activity is redacted rather than deleted: a filed run's figures come
     from the frozen line items, but the SECR/ESOS energy total and the evidence pack's
     transaction detail INNER JOIN the live activities table, so deleting the row makes
     those lines silently vanish from a disclosure that was already filed. Redaction
-    clears only `description` and `source_file` — neither of which is in
+    clears only `description`, `source_file` and a void's reason — none of which is in
     activities_fingerprint() — so every filed run stays bit-identical. The full argument
     is in services/lifecycle.py.
     """
@@ -6587,6 +6603,29 @@ def delete_activity(activity_id: int,
         # caller unable to find out which filed disclosure they would have broken.
         raise HTTPException(status_code=409, detail=out)
     return out
+
+
+@app.post("/activities/{activity_id}/void", openapi_extra=_documented_body(RegisterVoidBody))
+def void_activity(activity_id: int, request: Request,
+                  principal: "Principal" = Depends(current_principal),
+                  db: Session = Depends(get_db), raw: bytes = Depends(_request_body)):
+    """Void an activity entered by mistake (a mistyped quantity, a wrong category, a row
+    that is not this organisation's). JSON body: a REQUIRED non-blank `reason`, kept with
+    who voided it and when.
+
+    The row stays stored and listed, voided, and the void is final; no run counts it from
+    then on. Each run that froze it keeps every figure and no longer matches the current
+    data, so it reads as stale until it is computed again: the response names those runs.
+    To correct the row, upload the right one: no quantity is edited in place. Same write
+    gate as every POST, checked before the body is read."""
+    from .services import activity_void
+    from .services.attribution import actor_fields
+    _reject_narrative_query_params(request, "reason")
+    body = _narrative_body(request, raw, RegisterVoidBody)
+    actor, actor_user_id = actor_fields(principal)
+    return activity_void.void_activity(
+        db, principal.org.id, activity_id, reason=body.reason if body is not None else None,
+        actor=actor, actor_user_id=actor_user_id)
 
 
 @app.delete("/hourly/loads")

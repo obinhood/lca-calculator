@@ -39,6 +39,7 @@ from ..models import (
     ActivityRecord, Scope3CategoryDeclaration, Organisation,
 )
 from . import demo_sample as sample
+from .activity_void import live
 from .demo_sample import DEMO_ISSUER, DEMO_REGION, DEMO_YEAR  # noqa: F401  (re-exported)
 
 log = logging.getLogger("app.demo_seed")
@@ -186,7 +187,7 @@ def seed_series_keys(db: Session, organisation_id: int) -> dict:
     updated = 0
     now = _utcnow_iso()
     for a in db.query(ActivityRecord).filter(
-            ActivityRecord.organisation_id == organisation_id,
+            ActivityRecord.organisation_id == organisation_id, live(),
             ActivityRecord.upload_hash == sample.SAMPLE_UPLOAD_HASH,
             ActivityRecord.series_key.is_(None)).all():
         key = sample.series_key_of(a)

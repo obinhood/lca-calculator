@@ -323,6 +323,15 @@ class ActivityRecord(Base):
     redacted_at = Column(String, nullable=True)        # ISO timestamp (UTC)
     redaction_reason = Column(String, nullable=True)   # erasure_request | retention | ...
 
+    # A void (POST /activities/{id}/void): entered by mistake. The row stays, and no run
+    # counts it from then on (services/activity_void.live). Not in the fingerprint either:
+    # a voided row leaves the set the fingerprint is taken over, which is what makes a run
+    # that froze it read as stale.
+    voided_at = Column(String, nullable=True)
+    void_reason = Column(Text, nullable=True)          # free text: a redaction clears it
+    voided_actor = Column(String, nullable=True)
+    voided_actor_user_id = Column(Integer, nullable=True)
+
     factor = relationship("EmissionFactor", back_populates="activities",
                           foreign_keys=[factor_id])
     suggested_factor = relationship("EmissionFactor", foreign_keys=[suggested_factor_id])

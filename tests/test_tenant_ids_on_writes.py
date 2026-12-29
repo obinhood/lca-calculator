@@ -157,6 +157,8 @@ ROUTES = {
         {"credit_id": t.credit}, {"reason": "The serial was typed from another holding."}),
     ("POST", "/removals/{removal_id}/void"): lambda t: (
         {"removal_id": t.removal}, {"reason": "Entered twice from the same meter export."}),
+    ("POST", "/activities/{activity_id}/void"): lambda t: (
+        {"activity_id": t.activity}, {"reason": "The quantity was typed ten times over."}),
     ("DELETE", "/activities/{activity_id}"): lambda t: ({"activity_id": t.activity}, None),
     ("DELETE", "/hourly/loads/{load_id}"): lambda t: ({"load_id": t.load}, None),
 }
@@ -428,6 +430,7 @@ def test_an_id_past_the_widest_key_is_the_same_404(env):
                      ("POST", "/removals", "reverses_record_id"),
                      ("POST", "/removals/{removal_id}/void", "removal_id"),
                      ("POST", "/credits/{credit_id}/void", "credit_id"),
+                     ("POST", "/activities/{activity_id}/void", "activity_id"),
                      ("POST", "/credits/{credit_id}/retire", "credit_id"),
                      ("POST", "/credits/{credit_id}/retire", "run_id"),
                      ("POST", "/targets", "base_run_id")):

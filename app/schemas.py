@@ -154,7 +154,7 @@ class CrosswalkRetirementBody(NarrativeBody):
 
 
 class RegisterVoidBody(NarrativeBody):
-    reason: Optional[str] = None             # why the credit or removal was a mistake; REQUIRED
+    reason: Optional[str] = None             # why the record was a mistake; REQUIRED
 
 
 class CrosswalkRegistrationBody(NarrativeBody):

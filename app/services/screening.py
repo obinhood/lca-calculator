@@ -58,6 +58,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import ActivityFinding, ActivityRecord, EmissionFactor
+from .activity_void import live as not_voided
 
 # The version of the screening STATEMENT a run freezes, and of the ledger it carries. scr-v2
 # (December 2026): duplicate groups cost every copy but one, one set of rows is accumulated
@@ -527,7 +528,7 @@ def summary(db: Session, organisation_id: int, *,
 
     inventory_kg = 0.0
     for a in db.query(ActivityRecord).filter(
-            ActivityRecord.organisation_id == organisation_id).all():
+            ActivityRecord.organisation_id == organisation_id, not_voided()).all():
         eff = _effect_kg(db, a)
         if eff is not None:
             inventory_kg += eff

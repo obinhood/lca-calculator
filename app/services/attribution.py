@@ -60,6 +60,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from . import attribution_crosswalk as _xw
+from .activity_void import live
 
 # attr-v3: activity declarations are judgements with a recorded decider, counted under
 # by_record (one per activity per declaration) instead of under `not_captured`.
@@ -188,17 +189,16 @@ def tally(rows: Iterable[tuple]) -> dict:
 # --- the rows: (actor, at, user_id), one per judgement ----------------------------------
 
 def _binding_rows(db: Session, organisation_id: int, activity_ids=None) -> list:
-    """One row per HUMAN-BOUND activity, naming the latest human event the journal holds
-    for it — or nobody, for a binding made before the journal existed."""
+    """One row per HUMAN-BOUND activity, of `activity_ids` or else of all not voided: the
+    latest human event the journal holds for it, or nobody for a binding older than it."""
     from ..models import ActivityRecord, MappingAuditEvent
     from .mapping_audit import HUMAN_ACTIONS
     q = db.query(ActivityRecord.id).filter(
         ActivityRecord.organisation_id == organisation_id,
         ActivityRecord.mapping_status.in_(HUMAN_BOUND_STATUSES))
-    if activity_ids is not None:
-        if not activity_ids:
-            return []
-        q = q.filter(ActivityRecord.id.in_(list(activity_ids)))
+    if activity_ids is not None and not activity_ids:
+        return []
+    q = q.filter(live() if activity_ids is None else ActivityRecord.id.in_(list(activity_ids)))
     bound = [a for (a,) in q.all()]
     if not bound:
         return []
@@ -242,7 +242,7 @@ def _live_rows(db: Session, organisation_id: int, record: str) -> list:
         return db.query(getattr(ActivityRecord, f"{d}_actor"),
                         getattr(ActivityRecord, f"{d}_declared_at"),
                         getattr(ActivityRecord, f"{d}_actor_user_id")).filter(
-            ActivityRecord.organisation_id == organisation_id, _declared_now(d)).all()
+            ActivityRecord.organisation_id == organisation_id, live(), _declared_now(d)).all()
     if record == "misstatement_disposition":
         # A disposition is recorded when a reason code is — the DB requires one for
         # 'corrected'/'accepted', and a superseded finding KEEPS its disposition.

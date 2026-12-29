@@ -127,9 +127,7 @@ def test_an_unclassified_category_in_a_mass_unit_is_neither_omitted_nor_complete
     b = [x for x in esos["blockers"] if "r410a_topup" in x]
     assert len(b) == 1, esos["blockers"]
     assert "cannot be determined" in b[0]
-    # It prints no remedy the API does not have, and what it says about the API is true:
-    # the activity this run froze can be redacted, not deleted, and stays in a recompute.
-    assert "can only be redacted, never deleted" in b[0]
+    # DELETE is no remedy: the activity this run froze is redacted and stays in a recompute.
     from app.models import ActivityRecord
     with api.Session() as db:
         aid = db.query(ActivityRecord.id).filter(
@@ -143,6 +141,15 @@ def test_an_unclassified_category_in_a_mass_unit_is_neither_omitted_nor_complete
     assert again["carriers_unclassified"] == ["r410a_topup"]
     assert again["report_ready"] is False
     assert not any(_PERIOD in x for x in again["blockers"]), again["blockers"]
+    # The remedy it prints is one the API takes, and it clears the blocker: void the
+    # activity, upload it again under a category this build classifies, compute a new run.
+    assert "void each such activity (POST /activities/{activity_id}/void" in b[0], b[0]
+    assert "no route" not in b[0], b[0]
+    org.ok(org.post(f"/activities/{aid}/void", {"reason": "refrigerant under a local name"}))
+    org.upload([("2025-05-20", "refrigerant", "", "chiller", 12, "kg", "GB")], name="fix.csv")
+    fixed = org.report("esos", run_id=org.run(pid))
+    assert (fixed["carriers_unclassified"], fixed["report_ready"]) == ([], True), fixed
+    assert fixed["total_energy_kwh"] == pytest.approx(_BASE_KWH)
     # The checklist reads the same verdict: the total is not the total it asks for.
     row = next(f for f in org.ok(org.get("/compliance/esos", run_id=run))["requirements"]
                if f["requirement"].startswith("Total energy consumption"))

@@ -173,17 +173,19 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
             f"assesses TOTAL energy consumption, so a total measured as incomplete cannot "
             f"be published as one; the energy of these lines has to be established "
             f"outside this platform.")
-    # No remedy through the API is printed because there is none: no route edits an
-    # activity's category, and DELETE only redacts an activity a run has frozen (every
-    # activity this report can see), so it stays in the next run as it was.
+    # No route edits an activity's category, and DELETE only redacts an activity a run has
+    # frozen (every activity this report can see). The way out is the correction of any
+    # wrong row: void it, and upload it again under a category this build reads.
     if unclassified:
         blockers.append(
             f"{', '.join(sorted(unclassified))} are recorded as a mass or volume under a "
             f"category this build does not classify, so whether they carry energy this "
             f"total leaves out cannot be determined, and ESOS assesses TOTAL energy "
-            f"consumption. This build reads that from an activity's category, which no "
-            f"route edits, and an activity a run has frozen can only be redacted, never "
-            f"deleted: this period's total has to be established outside this platform. "
+            f"consumption. This build reads that from an activity's category, which is not "
+            f"edited in place: void each such activity (POST "
+            f"/activities/{{activity_id}}/void, whose JSON body says why as `reason`), "
+            f"upload it again under a category this build classifies (POST "
+            f"/activities/upload_csv), and compute a new run. "
             f"An activity is classified when it is recorded under refrigerant, fugitive, "
             f"process, waste, water or spend (no energy) or under its own fuel's category.")
 

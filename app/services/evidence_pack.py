@@ -20,8 +20,8 @@ auth model is an organisation-scoped API key with no concept of a person, so
 the authenticated principal that made it, and the gap is MEASURED on the judgements
 the run rests on, frozen with the run, rather than asserted (see `_identity_gap` and
 services/attribution.py). Every gap that is measured reads what the run froze, so
-nothing done after the run moves content_hash; what has changed since is reported
-under `current_state`. Historically, the mapping override endpoint
+nothing done after the run moves content_hash but the freezing of its period (section
+2); what has changed since is reported under `current_state`. Historically, the mapping override endpoint
 overwrites `factor_id` without journalling the prior value, so there is no
 before/after override log; and no field on ActivityRecord carries a GL account or
 cost centre, so no reconciliation to a trial balance is possible. Each is named
@@ -83,6 +83,13 @@ from ..models import (
 # evp-v13: section 7's Scope 3 completeness refuses a Cat 15 declared included that froze
 # no financed position, and section 9's B8 counts a routed category only when it holds a
 # figure, so both alter the content_hash of an unchanged run. Old packs keep evp-v12.
+# No bump for `_as_computed`: a run that is not stale has the hash it had, and a stale one
+# has again the hash it was filed with. A pack drawn under evp-v13 WHILE its run was stale
+# stamped the staleness too, so its hash differs from this assembler's; its own section 7
+# says `stale: true`. The same goes for the Scope 3 screen edited, or a financed position
+# recorded, after the run: such a pack's own section 7 lists the blocker. The freeze of the
+# reporting period stays inside the hash (section 2): leaving it out would move the hash of
+# every run whose pack was drawn after its period was frozen.
 PACK_VERSION = "evp-v13"
 # evp-v14, for runs with NOTHING TO TAKE A SHARE OF only. Over no activity records, section
 # 7 states the coverage as null with the reason (it said 0.0, a measured share of nothing)
@@ -224,6 +231,8 @@ def _s4_transaction_detail(db: Session, run: CalculationRun, max_lines: int) -> 
                 "description": a.description,
                 "quantity_as_recorded": a.quantity, "unit": a.unit, "geo": a.geo,
                 "source_file": a.source_file, "upload_hash": a.upload_hash,
+                # The row is still this line's source; only a voided one says so.
+                **({"voided_at": a.voided_at} if a.voided_at is not None else {}),
             },
             "factor_lineage": {
                 "factor_id": d.get("factor_id"),
@@ -334,8 +343,13 @@ def _s6_mapping_decisions(db: Session, run: CalculationRun, max_lines: int) -> d
 
 def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload: dict) -> dict:
     """Coverage, every excluded activity with its reason, and the Scope 3 statement."""
+    from .ghgp import scope3_completeness
     cov = summary_payload.get("coverage") or {}
     exclusions = parse_list(run.notes)
+    scope3 = (summary_payload.get("scope3_ghgp") or {}).get("completeness")
+    if scope3:              # what changed since is LIVE, and in the header (_scope3_since)
+        scope3 = dict(scope3, blockers=scope3_completeness(
+            db, run, as_computed=True)["blockers"])
     return {
         "coverage_pct": cov.get("coverage_pct"),
         **coverage_reason(cov),
@@ -355,9 +369,18 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
         # is that count: it stops "the pack rendered" being mistaken for "every
         # line was legible".
         "line_detail_integrity": corrupt_details(db, run.id),
-        "scope3_completeness": (summary_payload.get("scope3_ghgp") or {}).get("completeness"),
+        "scope3_completeness": scope3,
         "activities_fingerprint": run.activities_fingerprint,
     }
+
+
+def _scope3_since(section7: dict, summary_payload: dict) -> list:
+    """The Scope 3 blockers that rest on something done AFTER the run: its screen edited, or
+    a financed position recorded. Section 7 states the run's own, which content_hash covers;
+    these moved it."""
+    now = ((summary_payload.get("scope3_ghgp") or {}).get("completeness") or {}).get("blockers")
+    was = (section7["scope3_completeness"] or {}).get("blockers") or []
+    return [b for b in now or [] if b not in was]
 
 
 _PEDIGREE_BAND = "monte_carlo"
@@ -1008,10 +1031,33 @@ def _content_hash(sections: dict, gaps: list, run_id: int) -> str:
     """The stamp an assuror can hold the RUN to.
 
     Covers only sections derived from frozen run state, so it is stable for the life of
-    the run: two calls years apart return the same value unless the run itself changed,
-    and a run cannot change. See _FROZEN_SECTIONS for why the other four are excluded.
+    the run: two calls years apart return the same value, but for the freeze of the run's
+    reporting period, which section 2 states and which happens once. See _FROZEN_SECTIONS
+    for why the other four are excluded.
     """
-    return _hash_over(sections, _FROZEN_SECTIONS, run_id, extra=gaps)
+    return _hash_over(_as_computed(sections), _FROZEN_SECTIONS, run_id, extra=gaps)
+
+
+def _as_computed(sections: dict) -> dict:
+    """The sections as content_hash reads them: whether the run still matches the CURRENT
+    data is not part of what it froze.
+
+    Sections 7 and 10 state it, so any row uploaded, voided or re-mapped after a run moved
+    the stamp of the run already filed, which the pack says nothing done after it does
+    (evp-v8). The pack SERVES what is true now, a stale run that is not ready; the stamp
+    reads the three answers as they were when the run was computed over the data it matched:
+    `stale` false, the reproducibility check passed, and `ready` from the checks. So a run
+    that is not stale is stamped as it always was, and a stale one as before it went stale.
+    """
+    if sections.get("7_completeness_controls", {}).get("stale") is not True:
+        return sections
+    ready = sections["10_readiness_and_standard"]
+    checks = [dict(c, **{"pass": True, "detail": "stale=False"})
+              if c["check"] == "reproducibility" else c for c in ready["checks"]]
+    return {**sections,
+            "7_completeness_controls": dict(sections["7_completeness_controls"], stale=False),
+            "10_readiness_and_standard": dict(ready, checks=checks,
+                                              ready=all(c["pass"] for c in checks))}
 
 
 def _current_state_hash(sections: dict, run_id: int,
@@ -1039,7 +1085,8 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
 
     `content_hash` covers the sections derived from frozen run state. It is stable for the
     life of the run: two calls years apart agree, because a run cannot change, so a
-    mismatch means the pack is not of that run.
+    mismatch means the pack is not of that run. One act after the run moves it, once: the
+    freezing of its reporting period, which section 2 states.
 
     `current_state_hash` covers the sections that deliberately describe the CURRENT
     catalogue — the factor register, transaction detail, live mapping status and the
@@ -1092,8 +1139,9 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # Shown, because an assuror needs to see what has changed since the run — and stamped
     # by current_state_hash, which is expected to move, never by content_hash.
     from ..models import ActivityRecord, MappingAuditEvent
+    from .activity_void import live, voided_since
     _bound = {a for (a,) in db.query(ActivityRecord.id).filter(
-        ActivityRecord.organisation_id == run.organisation_id,
+        ActivityRecord.organisation_id == run.organisation_id, live(),
         ActivityRecord.factor_id.isnot(None)).all()}
     _journalled = {a for (a,) in db.query(MappingAuditEvent.activity_id).filter(
         MappingAuditEvent.organisation_id == run.organisation_id).distinct().all()
@@ -1112,6 +1160,30 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                 "run (an assuror's findings, their resolution, the opinion) and any "
                 "judgement re-made since this run was computed.",
     }
+    # Activities this run covers that were voided since: said here, in the header below and
+    # in the stamp's note, and only of a run that has one.
+    voids = [{"activity_id": a.id, "voided_at": a.voided_at} for a in voided_since(db, run)]
+    void_note = None
+    if voids:
+        current_state["activities_voided_since"] = voids
+        n, named = len(voids), ", ".join(str(v["activity_id"]) for v in voids[:20])
+        named += f" and {n - 20} more" if n > 20 else ""
+        void_note = (
+            f"{'activity' if n == 1 else 'activities'} {named}, which this run covers, "
+            f"{'was' if n == 1 else 'were'} voided after it was computed: no later run "
+            f"counts {'it' if n == 1 else 'them'}, and this run's figures stay as they were "
+            f"computed (GET /activities says who voided each, when and why)")
+    scope3_since = _scope3_since(sections["7_completeness_controls"], summary_payload)
+    if scope3_since:
+        current_state["scope3_blockers_since"] = scope3_since
+    stale = sections["7_completeness_controls"]["stale"] is True
+    stale_note = None
+    if stale:
+        current_state["run_is_stale"] = True
+        stale_note = ("the activity data this run covers is no longer what it was computed "
+                      "from (a row was added, voided, erased, re-mapped or re-declared): its "
+                      "figures stay as they were computed, and sections 7 and 10 say it is "
+                      "stale")
 
     pack = {
         "pack": {
@@ -1125,25 +1197,33 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             "hash_note": "TWO stamps, because the pack contains two kinds of thing. "
                          "content_hash covers the sections derived from FROZEN run state "
                          f"({', '.join(_FROZEN_SECTIONS)}) plus the evidence-gap list: it "
-                         "is stable for the life of the run, and a mismatch means the "
-                         "pack is not of that run. Every gap in that list that is "
-                         "MEASURED reads what the run froze, so nothing done after the run "
-                         "moves it. current_state_hash covers the sections "
+                         "is stable for the life of the run but for one act, the freezing "
+                         "of its reporting period, which section 2 states; any other "
+                         "mismatch means the pack is not of that run. Every gap in that list "
+                         "that is MEASURED reads what the run froze. "
+                         "current_state_hash covers the sections "
                          f"describing the catalogue TODAY ({', '.join(_CURRENT_STATE_SECTIONS)}) "
-                         "and the current_state block (judgements, journal coverage and "
-                         "boundary drift as they stand now): "
+                         "and the current_state block (judgements, journal coverage, "
+                         "boundary drift and the Scope 3 statement as they stand now): "
                          "it is EXPECTED to move when a factor is edited, an activity "
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "
                          "underneath a filed figure. generated_at is excluded from both — "
-                         "a hash that moved on every render could verify nothing.",
+                         "a hash that moved on every render could verify nothing."
+                         + (" This run is stale: the data under it changed after it was "
+                            "computed, which is not a change to the run, so content_hash is "
+                            "taken as it was computed. To derive it from this body, read "
+                            "section 7's stale as false, and section 10's reproducibility "
+                            "check as passed with detail stale=False and its ready as "
+                            "whether every check then passes." if stale else ""),
             "hashed_sections": {"content_hash": list(_FROZEN_SECTIONS),
                                 "current_state_hash": list(_CURRENT_STATE_SECTIONS)},
             "section_order": list(_SECTION_ORDER),
             # The FIRST thing a reader sees, so a live change does not hide in
             # current_state. Plain statements, empty when nothing has changed; derived from
             # current_state (stamped by current_state_hash), never part of content_hash.
-            "changed_since_this_run": [d for d in (boundary_drift,) if d],
+            "changed_since_this_run": [d for d in (stale_note, boundary_drift, void_note,
+                                                   *scope3_since) if d],
         },
         "sections": sections,
         "evidence_gaps": gaps,

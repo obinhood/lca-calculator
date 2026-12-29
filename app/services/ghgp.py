@@ -744,10 +744,14 @@ def boundary_policy_drift(db: Session, run) -> dict:
 
 # --- The completeness gate ----------------------------------------------------
 
-def scope3_completeness(db: Session, run) -> dict:
-    """Blockers + warnings for one run, read ONLY from what the run froze.
+def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
+    """Blockers + warnings for one run, read from what the run froze, and from the live
+    screen and financed positions for whether either has changed since.
 
     This is what stops "3 of 15 categories" reading as "100% complete".
+
+    `as_computed` leaves out what changed since: the screen edited, and the positions
+    recorded after the run. It is the statement the evidence pack's content_hash covers.
     """
     from ..models import RunScope3Declaration, EmissionLineItem, Scope3CategoryDeclaration
     from . import sectors
@@ -1144,7 +1148,8 @@ def scope3_completeness(db: Session, run) -> dict:
         blockers.append("category 5 declared NOT APPLICABLE while waste lines exist")
 
     # B10 — the screen was edited after the run froze it (forgery-by-edit).
-    if run.reporting_period_id is not None and run.scope3_declaration_fingerprint:
+    if run.reporting_period_id is not None and run.scope3_declaration_fingerprint \
+            and not as_computed:
         live = db.query(Scope3CategoryDeclaration).filter(
             Scope3CategoryDeclaration.organisation_id == run.organisation_id,
             Scope3CategoryDeclaration.reporting_period_id == run.reporting_period_id).all()
@@ -1168,6 +1173,8 @@ def scope3_completeness(db: Session, run) -> dict:
                         "or remove the activity-derived Cat 15 lines")
     positions = db.query(FinancedPosition).filter(
         FinancedPosition.organisation_id == run.organisation_id).all()
+    if as_computed:             # no route edits or removes a position, so these are those held
+        positions = [p for p in positions if (p.created_at or "") <= run.created_at]
     if positions:
         # B9 (Cat 15) — can't be "not applicable" when the org holds financed positions.
         if decls.get(15) is not None and decls[15].status == "not_applicable":
@@ -1196,7 +1203,7 @@ def scope3_completeness(db: Session, run) -> dict:
             # current version and mismatches — conservative, never silently equal.
             _fp_version = (run.financed_fingerprint or "").split(":", 1)[0][3:] \
                 or FINANCED_FINGERPRINT_VERSION
-            if run.financed_fingerprint and \
+            if run.financed_fingerprint and not as_computed and \
                     _financed_fingerprint(included, _fp_version) != run.financed_fingerprint:
                 blockers.append("the financed positions feeding this run's Cat 15 changed since it "
                                 "was filed — the frozen figure no longer matches; recompute")

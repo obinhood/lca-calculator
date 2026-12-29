@@ -358,9 +358,12 @@ def test_an_id_stored_with_a_newline_after_it_stops_the_upgrade_twin_or_not(tmp_
     has a newline after it, materialised. No twin of it is held, so both keys would be
     built over it, and then nothing finds it as stored, since the import and a correction's
     precedingPfIds compare an id trimmed: a correction naming the id left it Active, its
-    factor still pricing lines, and the id imported again was stored beside it."""
+    factor still pricing lines, and the id imported again was stored beside it.
+
+    The app's models are head's, so it writes and reads at head: a later revision's column
+    (activities.voided_at) made a database left at this revision a 503 for the import."""
     db = tmp_path / "legacy.db"
-    _alembic(db, "upgrade", PREVIOUS)
+    _alembic(db, "upgrade", "head")
     doc = _doc()
     pf, legacy = doc["id"], doc["id"] + "\n"
     with _client_over(db) as c, monkeypatch.context() as m:
@@ -373,6 +376,7 @@ def test_an_id_stored_with_a_newline_after_it_stops_the_upgrade_twin_or_not(tmp_
         f = c.post(f"/pact/footprints/{r.json()['id']}/materialise", headers=hdr)
         assert f.status_code == 200 and f.json()["materialised"], f.text
     fp, factor = r.json()["id"], f.json()["factor_id"]
+    _alembic(db, "downgrade", PREVIOUS)
     run = _alembic_run(db, "upgrade", MIGRATION)
     assert run.returncode != 0, "the upgrade built both keys over an id nothing finds"
     assert f"organisation 1, footprint id {fp} ({legacy!r})" in run.stderr, run.stderr[-2000:]
@@ -388,6 +392,7 @@ def test_an_id_stored_with_a_newline_after_it_stops_the_upgrade_twin_or_not(tmp_
                                   separators=(",", ":")), fp))
         c.execute("UPDATE emission_factors SET version = ? WHERE id = ?", (pf, factor))
     _alembic(db, "upgrade", MIGRATION)
+    _alembic(db, "upgrade", "head")
     with _client_over(db) as c:             # one footprint, found as any other is
         again = c.post("/pact/footprints/import", headers=hdr,
                        params={"direction": "received"}, json=doc)
