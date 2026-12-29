@@ -394,8 +394,9 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             f"asserted — IFRS S2 29(a)(iv) requires Scope 1 and 2 to be disaggregated between "
             f"the consolidated accounting group and other investees",
             # An entity that does not exist states nothing: its activities are attributed.
-            lambda: again("unclassified", remedies.state_group(
-                db, run, [r.entity_id for r in unclassified]) or remedies.attribute(db, run)))
+            lambda: again("unclassified", remedies.steps(
+                remedies.state_group(db, run, [r.entity_id for r in unclassified]),
+                remedies.attribute(db, run))))
 
     # B6 — the reason for the approach. Fail-closed ONLY where the approach actually
     # determines the number (the org holds entities); a single-entity org whose

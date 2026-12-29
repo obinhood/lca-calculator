@@ -23,8 +23,11 @@ from sqlalchemy.orm import Session
 
 from .run_integrity import next_period, recompute_remedy
 
-# Ids a text names before it counts the rest.
-_NAMED = 20
+# Characters of ids one call carries. A server is asked to take a URI of 8,000 octets
+# (RFC 9110, 4.1), and a call has a path, a host and other parameters beside its ids.
+_IDS_LENGTH = 6000
+# Entities one text says how to correct, a call each, before it counts the rest.
+_CORRECTED = 20
 VOID = "POST /activities/{activity_id}/void, with a reason"
 SCREEN = "screen the activities (POST /activities/screen)"
 
@@ -88,10 +91,30 @@ class Recompute:
         return any(self._later[r.id][k].raises(key) for k in ("blockers", "warnings"))
 
 
+def _first(ids: Iterable) -> tuple:
+    """(those of `ids`, in their order, that one call carries; how many are left). Twenty were
+    named of any number, so a call sent as printed left the refusal standing for the rest."""
+    ids, room = [str(i) for i in ids], _IDS_LENGTH
+    for n, i in enumerate(ids):
+        room -= len(i) + 1
+        if room < 0:
+            return ids[:n], len(ids) - n
+    return ids, 0
+
+
+def _rest(left: int, joined: str = " ") -> str:
+    """A remedy reads the data as it is now, so what is left is named once the rest is done."""
+    return f"{joined}and {left} more, named here once these are done" if left else ""
+
+
 def named(ids: Iterable) -> str:
-    ids = sorted(set(ids))
-    more = f" and {len(ids) - _NAMED} more" if len(ids) > _NAMED else ""
-    return ", ".join(str(i) for i in ids[:_NAMED]) + more
+    shown, left = _first(sorted(set(ids)))
+    return ", ".join(shown) + _rest(left)
+
+
+def steps(*parts: Optional[str]) -> Optional[str]:
+    """The steps there is something left for, one after another."""
+    return "; ".join(p for p in parts if p) or None
 
 
 def period_of(db: Session, run) -> str:
@@ -128,8 +151,9 @@ def _entities(db: Session, run, ids: Iterable) -> list:
 def _correct(facts: list) -> Optional[str]:
     if not facts:
         return None
-    calls = "; ".join(f"POST /entities/{i}/correct with {fact}" for i, fact in facts[:_NAMED])
-    more = f"; and {len(facts) - _NAMED} more" if len(facts) > _NAMED else ""
+    calls = "; ".join(f"POST /entities/{i}/correct with {fact}"
+                      for i, fact in facts[:_CORRECTED])
+    more = _rest(max(len(facts) - _CORRECTED, 0), "; ")
     return f"state the missing fact, in JSON with a reason ({calls}{more})"
 
 
@@ -175,7 +199,7 @@ def attribute(db: Session, run) -> Optional[str]:
     if not ids:
         return None
     return (f"attribute activities {named(ids)} to an entity of this organisation (POST "
-            f"/activities/entity?entity_id=&activity_ids={','.join(map(str, ids[:_NAMED]))}), "
+            f"/activities/entity?entity_id=&activity_ids={','.join(_first(ids)[0])}), "
             f"or to the organisation itself (to_organisation=true in place of entity_id)")
 
 
@@ -228,23 +252,23 @@ def categorise(db: Session, by_source: dict) -> Optional[str]:
             clash.append(a.id)
         elif source in UNASSIGNED_SOURCES:
             free.append((a.category or "", a.id))
-    steps, calls = [], {}
-    for category, i in sorted(free)[:_NAMED]:
-        calls.setdefault(category, []).append(str(i))
+    free.sort()
+    shown, left = _first(i for _, i in free)
+    calls, give, declare = {}, None, None
+    for (category, _), i in zip(free, shown):
+        calls.setdefault(category, []).append(i)
     if calls:
-        more = f"; and {len(free) - _NAMED} more" if len(free) > _NAMED else ""
-        steps.append("give each activity the category it belongs to, in a call for each "
-                     "category (" + "; ".join(
-                         f"POST /activities/ghgp-categories?ghgp_category=&activity_ids="
-                         f"{','.join(ids)} for {category!r}" for category, ids in calls.items())
-                     + f"{more})")
+        give = ("give each activity the category it belongs to, in a call for each category ("
+                + "; ".join(f"POST /activities/ghgp-categories?ghgp_category=&activity_ids="
+                            f"{','.join(ids)} for {category!r}" for category, ids in calls.items())
+                + _rest(left, "; ") + ")")
     if clash:
-        steps.append(
+        declare = (
             f"for activities {named(clash)}, which carry a Scope 3 category in Scope 1 or 2, "
             f"declare the scope if they are Scope 3 (POST /activities/scope?scope=3"
-            f"&activity_ids={','.join(str(i) for i in sorted(clash)[:_NAMED])}), or void each "
+            f"&activity_ids={','.join(_first(clash)[0])}), or void each "
             f"({VOID}) and upload it without one (POST /activities/upload_csv)")
-    return "; ".join(steps) or None
+    return steps(give, declare)
 
 
 def redeclare_basis(db: Session, run, category: int, status: str, *,

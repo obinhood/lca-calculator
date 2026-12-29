@@ -13,11 +13,12 @@ import re
 
 import pytest
 
-from app.models import CalculationRun
+from app.models import ActivityRecord, CalculationRun
 from app.reports.sbti_v2 import _scope3_by_category
+from app.services import remedies
 from app.services.sbti_v2 import _unplaced_reason
-from tests.refusal_cases_util import (POWER, WASTE, WHY, compute, names_only_routes, org,
-                                       refusal)
+from tests.refusal_cases_util import (FACTS, POWER, WASTE, WHY, compute, edit,
+                                       names_only_routes, org, refusal)
 from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
@@ -34,11 +35,12 @@ def by_description(o):
 
 
 def sent(o, text, path, **filled):
-    """The call to `path` as `text` prints it, its blanks `filled` in."""
+    """How many rows the call to `path`, as `text` prints it, its blanks `filled` in, wrote."""
     query = re.search(re.escape(f"POST {path}?") + r"([^\s;)]*)", text)[1]
     params = dict(p.split("=") for p in query.split("&"))
     assert set(filled) == {k for k, v in params.items() if not v}, text
-    return o.ok(o.post(path, **{**params, **filled}))
+    r = o.ok(o.post(path, **{**params, **filled}))
+    return r["activities_updated" if path == "/activities/scope" else "updated"]
 
 
 def scope3_kg(o, run):
@@ -57,7 +59,7 @@ def test_a_category_goes_to_the_line_without_one_alone(live):  # noqa: F811
     text = refusal(o, run, NO_CATEGORY)
     assert "{'ambiguous_unassigned': 1}" in text
     names_only_routes(text)
-    assert sent(o, text, CATEGORIES, ghgp_category=5)["updated"] == 1
+    assert sent(o, text, CATEGORIES, ghgp_category=5) == 1
     assert by_description(o)["Skip"]["ghgp_category"] == 12
     again = compute(o, text)
     assert refusal(o, again, NO_CATEGORY) is None
@@ -70,7 +72,7 @@ def test_a_scope_2_line_of_the_same_activity_is_not_given_one(live):  # noqa: F8
     o.ok(o.post("/activities/scope", scope=3, activity_ids=leased))
     run = o.run(o.p)
     text = refusal(o, run, NO_CATEGORY)
-    assert sent(o, text, CATEGORIES, ghgp_category=8)["updated"] == 1
+    assert sent(o, text, CATEGORIES, ghgp_category=8) == 1
     now = by_description(o)
     assert (now["HQ"]["ghgp_category"], now["Leased"]["ghgp_category"]) == (None, 8)
     assert refusal(o, compute(o, text), NO_CATEGORY) is None
@@ -108,6 +110,87 @@ def test_the_sbti_refusal_over_the_same_lines_sends_its_reader_to_their_ids(live
     (named,) = [b for b in o.report("scope3_inventory", run_id=run)["blockers"]
                 if NO_CATEGORY in b]
     assert f"activity_ids={by_description(o)['Skip']['id']}" in named
+
+
+# --- every one of them -------------------------------------------------------------------
+
+STEPS = {  # what makes n lines refused -> (the words of the refusal, what the call sets)
+    "strays": ("does not exist", "/activities/entity", {"entity_id": None}),
+    "clashes": (NO_CATEGORY, "/activities/scope", {}),
+    "uncategorised": (NO_CATEGORY, CATEGORIES, {"ghgp_category": 5})}
+
+
+def refused_lines(live, kind, n):
+    row = WASTE if kind == "uncategorised" else POWER
+    o = org(live, *((*row[:3], f"Row {i}", 100 + i, *row[5:]) for i in range(n)))
+    site = o.ok(o.post("/entities", name="Site", accounting_category="subsidiary", **FACTS))
+    if kind == "strays":
+        edit(live, lambda db: db.query(ActivityRecord).filter_by(
+            organisation_id=o.id).update({"entity_id": 9999}))
+    if kind == "clashes":
+        o.ok(o.post(CATEGORIES, category="electricity", ghgp_category=3))
+    words, path, filled = STEPS[kind]
+    return o, o.run(o.p), words, path, ({"entity_id": site["id"]} if "entity_id" in filled
+                                        else filled)
+
+
+@pytest.mark.parametrize("kind", STEPS)
+def test_a_call_names_every_line_it_can_carry(live, kind):  # noqa: F811
+    """Twenty were named of these 25: the refusal came back for the other five."""
+    o, run, words, path, filled = refused_lines(live, kind, 25)
+    text = refusal(o, run, words)
+    assert sent(o, text, path, **filled) == 25
+    assert refusal(o, compute(o, text), words) is None
+
+
+@pytest.mark.parametrize("kind", STEPS)
+def test_past_what_a_url_can_carry_the_text_says_how_many_are_left(  # noqa: F811
+        live, monkeypatch, kind):
+    """The room is made small here; the test below holds the real one to a URL's length."""
+    monkeypatch.setattr(remedies, "_IDS_LENGTH", 40, raising=False)
+    o, run, words, path, filled = refused_lines(live, kind, 25)
+    left, texts = 25, []
+    while path in (text := refusal(o, run, words)):
+        assert len(texts) < 5, texts
+        texts.append(text)
+        done = sent(o, text, path, **filled)
+        left -= done
+        assert 0 < done and (f"{left} more, named here once these are done" in text) == (
+            left > 0), text
+    assert left == 0 and len(texts) > 1
+    assert refusal(o, compute(o, text), words) is None
+
+
+def test_the_ids_of_one_call_fit_a_url():
+    """RFC 9110 (4.1) asks a server for 8,000 octets: 1,000 ids of ten digits do not fit."""
+    ids = [str(i) for i in range(2 ** 31, 2 ** 31 + 1000)]
+    text = remedies.named(int(i) for i in reversed(ids))
+    shown, left = re.fullmatch(r"([\d, ]+) and (\d+) more, named here once these are done",
+                               text).groups()
+    shown = shown.split(", ")
+    assert shown == ids[:len(shown)] and int(left) == 1000 - len(shown)
+    assert 5500 < len(",".join(shown)) <= 6000
+    assert remedies.named([3, 1, 3]) == "1, 3"
+
+
+def test_the_accounting_group_refusal_names_both_ways_a_line_has_no_group(live):  # noqa: F811
+    """An entity that states no group, and an activity of an entity that does not exist: the
+    text named the first alone, and the refusal came back for the second."""
+    o = org(live, POWER, ("2025-04-15", "electricity", "", "Annex", 500, "kWh", "GB"))
+    unsaid = {k: v for k, v in FACTS.items() if k != "in_consolidated_accounting_group"}
+    jv = o.ok(o.post("/entities", name="JV", accounting_category="associate", **unsaid))["id"]
+    annex = by_description(o)["Annex"]["id"]
+    edit(live, lambda db: db.query(ActivityRecord).filter_by(id=annex).update(
+        {"entity_id": 9999}))
+    run, words = o.run(o.p), "no financial-statement"
+    text = refusal(o, run, words)
+    names_only_routes(text)
+    assert f"POST /entities/{jv}/correct with in_consolidated_accounting_group" in text
+    assert sent(o, text, "/activities/entity", entity_id=jv) == 1
+    assert "/activities/entity" not in refusal(o, run, words)           # what is left alone
+    o.ok(o.post(f"/entities/{jv}/correct", {
+        "reason": WHY, "in_consolidated_accounting_group": False}))
+    assert refusal(o, compute(o, text), words) is None
 
 
 # --- the route takes ids as the other declarations do -------------------------------------
