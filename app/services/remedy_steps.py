@@ -10,7 +10,7 @@ and is None once nothing does: the recomputation itself is then all that is left
 from typing import Optional
 from urllib.parse import quote
 
-from sqlalchemy import exists
+from sqlalchemy import exists, func, or_
 from sqlalchemy.orm import Session
 
 from .remedies import (_CORRECTED, BIND, BIND_ONE, VOID, VOID_REMOVAL, Recompute, _first, _rest,
@@ -21,7 +21,7 @@ UPLOAD = "POST /activities/upload_csv"
 _VOID_AND_UPLOAD = f"void each ({VOID}) and upload the right one ({UPLOAD})"
 
 
-# Rows a text prices: until it has this many to name, more than the ids one call carries; no
+# Rows a text reads: until it has this many to name, more than the ids one call carries; no
 # more than this once it has any; and in any case no more than this. A page of the app waits
 # for it: over 20,000 activities, a tenth of them left out, pricing all of them took GET
 # /results/summary from 2.2 to 3.7 s.
@@ -39,6 +39,32 @@ def _next_scope(db: Session, run, *where) -> tuple:
         if run.reporting_period_id is not None else None)
     return period, activities_in_scope(db, run.organisation_id, period, where=where, read=(
         A.id, A.factor_id, A.quantity, A.date, A.coverage_start, A.coverage_end))
+
+
+def _live(db: Session, ids) -> list:
+    """Those of the activities `ids`, 500 at most, that are not voided, as they are stored now."""
+    from ..models import ActivityRecord
+    from .activity_void import live
+    return db.query(ActivityRecord).filter(
+        ActivityRecord.id.in_(ids), live()).order_by(ActivityRecord.id).all()
+
+
+def _still(db: Session, ids, asked) -> tuple:
+    """([(activity, what `asked` says of it)] for those of the activities `ids` it says
+    anything of, how many of `ids` were not looked at)."""
+    ids, found, looked = list(ids), [], 0
+    while (looked < len(ids) and len(found) < _ENOUGH
+           and looked < (_LOOKED_AT if found else _AT_MOST)):
+        part = ids[looked:looked + 500]     # under SQLite's oldest variable limit
+        found += [(a, says) for a in _live(db, part) if (says := asked(a))]
+        looked += len(part)
+    return found, len(ids) - looked
+
+
+def _named(db: Session, ids, asked) -> Optional[str]:
+    """Those of the activities `ids` that `asked` is true of, as a text names them."""
+    found, unread = _still(db, sorted(set(ids)), asked)
+    return named((a.id for a, _ in found), unread) if found else None
 
 
 def _dates(period) -> tuple:
@@ -94,8 +120,11 @@ def _of_one_vintage(db: Session, run, period, refused: list) -> Optional[str]:
         return None
     (other,) = theirs
     each = {r.factor_id: r.id for r in _next_scope(db, run)[1]}
-    return None if any(_excluded(db, a, period, other) for a in (
-        *(a for a, _ in refused), *_live(db, each.values()))) else other
+
+    def left(a):
+        return _excluded(db, a, period, other)
+    return None if (any(left(a) for a, _ in refused)
+                    or _still(db, sorted(each.values()), left)[0]) else other
 
 
 def _refused(db: Session, run) -> tuple:
@@ -108,14 +137,8 @@ def _refused(db: Session, run) -> tuple:
     period, rows = _next_scope(db, run, ~exists().where(
         EmissionLineItem.run_id == run.id, EmissionLineItem.activity_id == ActivityRecord.id))
     rows.sort(key=lambda r: r.factor_id is not None)
-    found, looked = [], 0
-    while (looked < len(rows) and len(found) < _ENOUGH
-           and looked < (_LOOKED_AT if found else _AT_MOST)):
-        part = [r.id for r in rows[looked:looked + 500]]
-        found += [(a, exc) for a in _live(db, part)
-                  if (exc := _excluded(db, a, period, run.gwp_set)) is not None]
-        looked += len(part)
-    return period, found, len(rows) - looked
+    return (period, *_still(db, [r.id for r in rows],
+                            lambda a: _excluded(db, a, period, run.gwp_set)))
 
 
 def left_out(db: Session, run) -> Optional[str]:
@@ -135,9 +158,7 @@ def left_out(db: Session, run) -> Optional[str]:
     other = _of_one_vintage(db, run, period, refused)
     said += (f", or compute under the set they are all stated in, gwp_set={other} in place "
              f"of {run.gwp_set} below" if other else "")
-    rest = sum(len(ids) for _, ids in each[_CORRECTED:]) + more
-    # A row not looked at may have been put right since the run.
-    return said + _rest(f"up to {rest}" if more else rest, "; ")
+    return said + _rest(sum(len(ids) for _, ids in each[_CORRECTED:]), "; ", more)
 
 
 def no_data(db: Session, run) -> Optional[str]:
@@ -212,24 +233,28 @@ def removals_in_reach(db: Session, run) -> Optional[str]:
 
 # --- the market-based Scope 2 figure ------------------------------------------------------
 
-def _live(db: Session, ids) -> list:
-    """Those of the activities `ids` that are not voided, as they are stored now."""
-    from ..models import ActivityRecord
-    from .activity_void import live
-    ids, out = sorted(set(ids)), []
-    for i in range(0, len(ids), 500):       # under SQLite's oldest variable limit
-        out += db.query(ActivityRecord).filter(
-            ActivityRecord.id.in_(ids[i:i + 500]), live()).order_by(ActivityRecord.id)
-    return out
+def _holds(key: str, value: str = ""):
+    """The lines whose stored details have `key`, at `value` as JSON writes it. A run of
+    20,000 lines takes 0.4 s to parse, and one report can ask this for each of its texts."""
+    from ..models import EmissionLineItem
+    return func.coalesce(EmissionLineItem.details, "").contains(
+        f'"{key}": {value}', autoescape=True)
 
 
-def _market_lines(db: Session, run) -> list:
+def _lines(db: Session, run, method: str, *where) -> list:
+    """The activities whose `method` line in `run` is one of `where`."""
+    from ..models import EmissionLineItem
+    return [aid for (aid,) in db.query(EmissionLineItem.activity_id).filter(
+        EmissionLineItem.run_id == run.id, EmissionLineItem.method == method, *where)]
+
+
+def _market_lines(db: Session, run, *where) -> list:
     """[(activity id, what its market-based line froze)]"""
     from ..models import EmissionLineItem
     from .frozen import parse_detail
     return [(aid, parse_detail(d)) for aid, d in db.query(
         EmissionLineItem.activity_id, EmissionLineItem.details).filter(
-        EmissionLineItem.run_id == run.id, EmissionLineItem.method == "market")]
+        EmissionLineItem.run_id == run.id, EmissionLineItem.method == "market", *where)]
 
 
 def _market_in_full(db: Session, run, stated: str) -> str:
@@ -296,19 +321,20 @@ def market_or_day(db: Session, run, *, market: bool) -> Optional[str]:
     from .calc import _parse_iso_date, pricing_date
     from .residual_mix import market_key
     key = "residual_mix_market_key" if market else "residual_mix_year_key"
-    rows = _live(db, (aid for aid, d in _market_lines(db, run) if key in d and not d[key]))
+    ids = _lines(db, run, "market", _holds(key, "null"))
     if market:
-        ids = [a.id for a in rows if not market_key(a.geo)]
-        return f"for activities {named(ids)}, {_VOID_AND_UPLOAD}, with its geo" if ids else None
-    ids = [a.id for a in rows if _parse_iso_date(pricing_date(a, None)[0]) is None]
-    return _put_right("day", "", "", named(ids)) if ids else None
+        ids = _named(db, ids, lambda a: not market_key(a.geo))
+        return f"for activities {ids}, {_VOID_AND_UPLOAD}, with its geo" if ids else None
+    ids = _named(db, ids, lambda a: _parse_iso_date(pricing_date(a, None)[0]) is None)
+    return _put_right("day", "", "", ids) if ids else None
 
 
-def priced_per_line(db: Session, run) -> list:
-    """The electricity of a run its market-based figure could look up no rate per kWh for."""
+def priced_per_line(db: Session, run) -> Optional[str]:
+    """For electricity the market-based figure of `run` could look up no rate per kWh for."""
     from .energy_carrier import ELECTRICITY, carrier
-    return [aid for aid, d in _market_lines(db, run) if "residual_mix_version" not in d
-            and (d.get("scope2_carrier") or carrier(d.get("activity_category"))) == ELECTRICITY]
+    return in_kwh(db, [
+        aid for aid, d in _market_lines(db, run, ~_holds("residual_mix_version"))
+        if (d.get("scope2_carrier") or carrier(d.get("activity_category"))) == ELECTRICITY])
 
 
 def in_kwh(db: Session, ids) -> Optional[str]:
@@ -321,21 +347,19 @@ def in_kwh(db: Session, ids) -> Optional[str]:
             return True
         except UnitConversionError:
             return False
-    ids = [a.id for a in _live(db, ids) if not converts(a)]
-    return f"for activities {named(ids)}, {_VOID_AND_UPLOAD}, in kWh" if ids else None
+    ids = _named(db, ids, lambda a: not converts(a))
+    return f"for activities {ids}, {_VOID_AND_UPLOAD}, in kWh" if ids else None
 
 
 def name_the_carrier(db: Session, ids) -> Optional[str]:
     """Those of the Scope 2 activities `ids` whose carrier nothing identifies still."""
     from .calc import scope_of
     from .energy_carrier import carrier
-    left = [a.id for a in _live(db, ids)
-            if scope_of(a.scope, a.category)[0] == "2" and carrier(
-                a.category, *((a.factor.category, a.factor.subcategory) if a.factor else ()))
-            is None]
+    left = _named(db, ids, lambda a: scope_of(a.scope, a.category)[0] == "2" and carrier(
+        a.category, *((a.factor.category, a.factor.subcategory) if a.factor else ())) is None)
     if not left:
         return None
-    return (f"bind each of activities {named(left)} to a factor that names its carrier "
+    return (f"bind each of activities {left} to a factor that names its carrier "
             f"({BIND_ONE}): an electricity factor brings the instruments and the residual mix "
             f"to it, a heat, steam or cooling one states that they do not apply")
 
@@ -377,27 +401,24 @@ def exposure_rates(db: Session, run, currencies, declared: str) -> Optional[str]
 
 def declare_scope(db: Session, run) -> Optional[str]:
     """The activities whose scope the engine would guess again."""
-    from ..models import EmissionLineItem
     from .calc import scope_of
-    from .frozen import parse_detail
-    left = [a.id for a in _live(db, (aid for aid, d in db.query(
-        EmissionLineItem.activity_id, EmissionLineItem.details).filter(
-        EmissionLineItem.run_id == run.id, EmissionLineItem.method == "location")
-        if parse_detail(d).get("scope_source", "assumed_scope3") == "assumed_scope3"))
-        if scope_of(a.scope, a.category)[1] == "assumed_scope3"]
+    left = _named(db, _lines(db, run, "location", or_(
+        _holds("scope_source", '"assumed_scope3"'), ~_holds("scope_source"))),
+        lambda a: scope_of(a.scope, a.category)[1] == "assumed_scope3")
     if not left:
         return None
-    return (f"declare the scope, 1, 2 or 3, of activities {named(left)} "
+    return (f"declare the scope, 1, 2 or 3, of activities {left} "
             f"(POST /activities/scope?scope=&activity_ids=)")
 
 
 def bought(db: Session, ids) -> Optional[str]:
     """Those of the activities `ids`, named as electricity, still counted as Scope 1."""
     from .calc import scope_of
-    ids, left = _first(a.id for a in _live(db, ids)
-                       if scope_of(a.scope, a.category)[0] == "1")
+    found, unread = _still(db, sorted(set(ids)),
+                           lambda a: scope_of(a.scope, a.category)[0] == "1")
+    ids, left = _first(a.id for a, _ in found)
     return (f"if it was bought, declare it (POST /activities/scope?scope=2&activity_ids="
-            f"{','.join(ids)}{_rest(left)})") if ids else None
+            f"{','.join(ids)}{_rest(left, unread=unread)})") if ids else None
 
 
 def scope_again(db: Session, run, key: str = "assumed", *,

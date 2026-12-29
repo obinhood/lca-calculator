@@ -17,7 +17,7 @@ A step below names a call the API accepts, with the ids it needs, and returns No
 is nothing left to do but compute the run again.
 """
 from functools import cached_property
-from typing import Callable, Iterable, List, Optional, Union
+from typing import Callable, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -107,14 +107,16 @@ def _first(ids: Iterable) -> tuple:
     return ids, 0
 
 
-def _rest(left: Union[int, str], joined: str = " ") -> str:
-    """A remedy reads the data as it is now, so what is left is named once the rest is done."""
-    return f"{joined}and {left} more, named here once these are done" if left else ""
+def _rest(left: int, joined: str = " ", unread: int = 0) -> str:
+    """A remedy reads the data as it is now, so what is left is named once the rest is done.
+    `unread`: more it did not look at, some of which may need nothing."""
+    return (f"{joined}and {'up to ' if unread else ''}{left + unread} more, named here once "
+            f"these are done") if left + unread else ""
 
 
-def named(ids: Iterable) -> str:
+def named(ids: Iterable, unread: int = 0) -> str:
     shown, left = _first(sorted(set(ids)))
-    return ", ".join(shown) + _rest(left)
+    return ", ".join(shown) + _rest(left, unread=unread)
 
 
 def steps(*parts: Optional[str]) -> Optional[str]:

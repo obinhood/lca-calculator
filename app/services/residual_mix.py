@@ -154,9 +154,17 @@ def _residual_gate(db: Session, run) -> dict:
     blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
     again = remedies.Recompute(db, run, _residual_gate)
 
+    read = {}
+
     def recompute(key, step=None, *args, **kw):
-        """`step`: what is put right first, asked for only when the text is served."""
-        return lambda: again(key, step and step(db, run, *args, **kw), select="run_id")
+        """`step`: what is put right first, asked for only when the text is served, and once
+        for a gate that says the same of every market or every year."""
+        def text() -> str:
+            asked = (step, args, *kw.items())
+            if asked not in read:
+                read[asked] = step and step(db, run, *args, **kw)
+            return again(key, read[asked], select="run_id")
+        return text
     version = getattr(run, "scope2_residual_mix_version", None)
     rows = db.query(RunResidualMixStatement).filter(
         RunResidualMixStatement.run_id == run.id).order_by(
@@ -287,8 +295,7 @@ def _residual_gate(db: Session, run) -> dict:
                 key, f"Scope 2 ({where}): {r.unpriceable_lines} electricity line(s) could not "
                 f"be converted to kWh, so their market-based figure fell back to the location "
                 f"factor and no residual mix could be applied",
-                recompute(key, lambda db, run: remedy_steps.in_kwh(
-                    db, remedy_steps.priced_per_line(db, run))), filed=" — fix the unit")
+                recompute(key, remedy_steps.priced_per_line), filed=" — fix the unit")
 
         # --- warnings ---
         if (r.kwh_priced_at_grid > _EPS_KWH and (m, y) not in claimed_markets

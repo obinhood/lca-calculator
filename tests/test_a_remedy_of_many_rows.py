@@ -9,9 +9,10 @@ import re
 
 import pytest
 
-from app.models import ActivityRecord, EmissionFactor
+from app.models import ActivityRecord, CalculationRun, EmissionFactor, MappingAuditEvent
 from app.services import calc, remedy_steps
-from tests.recompute_cases_util import GRID
+from app.services.residual_mix import scope2_residual_mix_completeness
+from tests.recompute_cases_util import GRID, strings
 from tests.refusal_cases_util import POWER, compute, edit, numbered, org
 from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
@@ -109,6 +110,74 @@ def test_rows_put_right_since_are_priced_up_to_a_bound(live, priced, monkeypatch
     assert numbered(coverage_text(o, again, priced), "or activities") == [ids[-1]]
 
 
+@pytest.fixture
+def read(monkeypatch):
+    """The activities a remedy has read since it was last cleared."""
+    asked, real = [], remedy_steps._live
+
+    def live_ones(db, ids):
+        asked.extend(ids)
+        return real(db, ids)
+    monkeypatch.setattr(remedy_steps, "_live", live_ones)
+    return asked
+
+
+def test_the_scope_of_many_rows_is_declared_in_rounds(live, read):  # noqa: F811
+    """1,700 rows of 500 kWh in a category no rule knows, at the grid's rate. The text of the
+    scope split names 1,000 and has read no more; the 700 are next, once the 1,000 are passed
+    over; and the run after has all 860,000 kWh in Scope 2, where the first had 10,000."""
+    o = org(live, POWER, ("2025-04-15", "mystery", "", "Annex", 500, "kWh", "GB"))
+    with live.Session() as db:
+        grid = db.query(ActivityRecord.factor_id).filter_by(
+            organisation_id=o.id, category="electricity").scalar()
+    copies(live, o, "mystery", factor_id=grid)
+    edit(live, lambda db: db.query(ActivityRecord).filter_by(
+        organisation_id=o.id, category="mystery").update({"factor_id": grid}))
+    run = o.run(o.p)
+
+    def scope_text():
+        read.clear()
+        (said,) = {t for t in strings(o.ok(o.get("/results/summary", run_id=run)))
+                   if "unrecognised and defaulted to Scope 3" in t}
+        return said
+    for count, looked_at, rest in ((1000, 1000, True), (700, 1700, False)):
+        text = scope_text()
+        ids = numbered(text, "1, 2 or 3, of activities")
+        assert (len(ids), len(set(read))) == (count, looked_at)
+        assert (" and up to 700 more, named here once these are done" in text) == rest
+        for i in range(0, len(ids), 500):
+            o.ok(o.post("/activities/scope", scope=2,
+                        activity_ids=",".join(map(str, ids[i:i + 500]))))
+    again = compute(o, scope_text())
+    assert o.ok(o.get("/results/summary", run_id=again))["scope2"]["location_based"] == (
+        pytest.approx(860_000 * GRID["AR6"]))
+
+
+def test_what_closes_a_packs_gaps_is_named_in_rounds_too(live, read):  # noqa: F811
+    """1,700 rows bound to their factor with no decision journalled. The pack says to record
+    1,000 of them and counts the rest; those decided, it names the rest."""
+    o = org(live, POWER, ("2025-04-15", "mystery", "", "Annex", 500, "kWh", "GB"))
+    with live.Session() as db:
+        grid = db.query(ActivityRecord.factor_id).filter_by(
+            organisation_id=o.id, category="electricity").scalar()
+        db.query(MappingAuditEvent).delete()
+        db.commit()
+    copies(live, o, "mystery", factor_id=grid)
+    run = o.run(o.p)
+
+    def undecided():
+        (said,) = {r["remedy"] for r in o.ok(o.get("/assurance/evidence_pack", run_id=run))[
+            "current_state"]["remedies"] if "ecord the decision of each" in r["remedy"]}
+        return said, numbered(said, "the decision of each of activities")
+    text, ids = undecided()
+    assert len(ids) == 1000 and " and up to 700 more, named here once" in text
+    edit(live, lambda db: db.add_all(MappingAuditEvent(
+        organisation_id=o.id, activity_id=i, action="overridden", to_factor_id=grid,
+        at="2025-06-01T00:00:00Z") for i in ids))
+    text, rest = undecided()
+    assert len(rest) == 700 and not set(ids) & set(rest) and " more, named here" not in text
+
+
 def test_one_vintage_is_offered_where_no_row_is_of_the_other(live, priced):  # noqa: F811
     """1,700 rows stated under AR5 alone: a run under AR5 prices them all, and is offered. Not
     beside one stated under AR6, which that run would leave out in turn."""
@@ -135,3 +204,23 @@ def test_one_vintage_is_offered_where_no_row_is_of_the_other(live, priced):  # n
     stated_under("AR6", "electricity")
     text = coverage_text(o, o.run(o.p), priced)
     assert "or activities " in text and "in place of" not in text
+
+
+def test_a_gate_asks_a_step_of_every_year_once(live, monkeypatch):  # noqa: F811
+    """Electricity of no market in three years is refused in three texts, and what puts it
+    right is the same rows in each: read once, they are named in all three."""
+    o = org(live, *((f"{year}-04-15", "electricity", "", "HQ", 1000, "kWh", "GB")
+                    for year in (2023, 2024, 2025)))
+    edit(live, lambda db: db.query(ActivityRecord).filter_by(organisation_id=o.id).update(
+        {"geo": None}))
+    run, asked, real = o.run(None), [], remedy_steps.market_or_day
+
+    def market_or_day(*args, **kw):
+        asked.append(kw)
+        return real(*args, **kw)
+    monkeypatch.setattr(remedy_steps, "market_or_day", market_or_day)
+    with live.Session() as db:
+        gate = scope2_residual_mix_completeness(db, db.get(CalculationRun, run))
+    texts = [b for b in gate["blockers"] if "has no market" in b]
+    ids = sorted(a["id"] for a in o.ok(o.get("/activities"))["items"])
+    assert [numbered(t, "or activities") for t in texts] == [ids] * 3 and len(asked) == 1
