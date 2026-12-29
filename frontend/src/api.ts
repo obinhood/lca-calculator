@@ -141,6 +141,60 @@ export type RetireCrosswalkResult = {
   frozen_runs: string;
 };
 
+/** What POST /mappings/{id}/approve and /override answer. `warnings` says why a run will
+ *  refuse the line as it is now bound: [] when there is nothing to say. */
+export type MappingDecision = {
+  activity_id: number; factor_id: number; mapping_status: string; warnings: string[];
+};
+
+/** One row of GET /activities. A VOIDED row (`voided_at` set) stays listed, and no run
+ *  counts it. `null_reasons` says why a stored value is served as null. */
+export type Activity = {
+  id: number; date: string | null; category: string | null; subcategory: string | null;
+  description: string | null; quantity: number | null; unit: string | null;
+  geo: string | null; source_file: string | null;
+  voided_at: string | null; void_reason: string | null; voided_actor: string | null;
+  null_reasons?: Record<string, string>;
+};
+/** POST /activities/{id}/void. `runs_that_froze_it` keep their figures and are out of date
+ *  until computed again; a run that only counted the row as unmatched is not among them. */
+export type VoidActivityResult = {
+  voided: boolean; activity: Activity;
+  runs_that_froze_it: number[]; findings_superseded: number[]; note: string;
+};
+
+/** What a reporting entity states. null is "not stated", which is never "no". */
+export type EntityFacts = {
+  name: string; entity_ref: string | null; accounting_category: string;
+  equity_share_pct: number | null; equity_share_basis: string | null;
+  financial_control: boolean | null; joint_financial_control: boolean | null;
+  operational_control: boolean | null; control_rationale: string | null;
+  in_consolidated_accounting_group: boolean | null;
+  effective_from: string | null; effective_to: string | null;
+};
+/** `declared_actor` stated the ownership and control last, at `declared_at` (null while
+ *  they were never corrected: then `created_at`). A WITHDRAWN entity (`withdrawn_at` set)
+ *  stays listed, and a live one may have its name since, so its id tells them apart. */
+export type Entity = EntityFacts & {
+  id: number; created_at: string | null;
+  declared_actor: string | null; declared_at: string | null;
+  withdrawn_at?: string | null; withdrawn_actor?: string | null;
+  withdrawn_reason?: string | null;
+};
+/** Only the facts to change: a key present is set, present as null is cleared, absent is
+ *  left alone. A share typed as no number is sent as typed, for the server to refuse. */
+export type EntityFields = { [K in keyof EntityFacts]?: EntityFacts[K] | string | null };
+export type EntityCorrection = {
+  id: number; at: string; actor: string | null; reason: string;
+  changes: Record<string, { before: unknown; after: unknown }>;
+};
+/** GET /entities/{id}/history: corrections oldest first. */
+export type EntityHistory = {
+  entity: Entity; as_declared: Entity; corrections: EntityCorrection[];
+};
+/** POST /entities/{id}/correct and /withdraw. */
+export type EntityWriteResult = { entity: Entity; boundary_changed: boolean; note: string };
+
 /** A 401 says the credential a request carried is no longer accepted: unknown, rotated,
  *  revoked, expired, or its user suspended. ONE place decides what that means for the
  *  session. App registers it here; `request` and `exportReport` call it with the error
@@ -241,9 +295,10 @@ export const api = {
   reviewQueue: (s: Settings, limit = 100, offset = 0): Promise<ReviewPage> =>
     request<ReviewPage>(s, "GET", "/mappings/review", { params: { limit, offset } }),
   approve: (s: Settings, activityId: number) =>
-    request(s, "POST", `/mappings/${activityId}/approve`),
+    request<MappingDecision>(s, "POST", `/mappings/${activityId}/approve`),
   override: (s: Settings, activityId: number, factorId: number) =>
-    request(s, "POST", `/mappings/${activityId}/override`, { params: { factor_id: factorId } }),
+    request<MappingDecision>(s, "POST", `/mappings/${activityId}/override`,
+                             { params: { factor_id: factorId } }),
   // Returns { factors, page }. `q` searches category/subcategory/source/geography; the
   // dropdown used to receive the first 200 catalogue rows with no filter and no way to
   // reach the rest, so most of the catalogue could not be chosen at all.
@@ -271,6 +326,12 @@ export const api = {
   // How many activity records this organisation holds: one row's page, for its count.
   activityCount: (s: Settings): Promise<number> =>
     request<ItemsPage>(s, "GET", "/activities", { params: { limit: 1 } }).then((p) => p.total_matched),
+  // Newest first by id, voided rows included. The API has no filter on this list.
+  activities: (s: Settings, limit = 100, offset = 0) =>
+    request<ItemsPage<Activity>>(s, "GET", "/activities", { params: { limit, offset } }),
+  // Final. `reason` is required, and goes in the JSON body: the API refuses it in the URL.
+  voidActivity: (s: Settings, id: number, reason: string) =>
+    request<VoidActivityResult>(s, "POST", `/activities/${id}/void`, { json: { reason } }),
   seedDemo: (s: Settings) => request(s, "POST", "/demo/seed"),
   sectors: (s: Settings) => request(s, "GET", "/sectors"),
   // The sector card passes only what it means to write, and "" for a list answered
@@ -338,6 +399,22 @@ export const api = {
   retireOwnCrosswalk: (s: Settings, id: number, reason: string) =>
     request<RetireCrosswalkResult>(s, "POST", `/crosswalks/own/${id}/retire`,
                                    { json: { reason } }),
+  // The operations inside the organisational boundary, newest first, withdrawn ones too.
+  entities: (s: Settings, limit = 100, offset = 0) =>
+    request<ItemsPage<Entity>>(s, "GET", "/entities", { params: { limit, offset } }),
+  entityHistory: (s: Settings, id: number) =>
+    request<EntityHistory>(s, "GET", `/entities/${id}/history`),
+  // The facts go in the URL; the two reasons are narrative, and go in the JSON body.
+  declareEntity: (s: Settings, params: Record<string, string | undefined>,
+                  json: { equity_share_basis?: string; control_rationale?: string }) =>
+    request<{ id: number; name: string; note: string }>(s, "POST", "/entities", { params, json }),
+  // Everything goes in the body: a URL cannot say null, which clears a fact.
+  correctEntity: (s: Settings, id: number, fields: EntityFields, reason: string) =>
+    request<EntityWriteResult>(s, "POST", `/entities/${id}/correct`,
+                               { json: { ...fields, reason } }),
+  // Final. Refused (409) while something live names the entity; `error.context` lists it.
+  withdrawEntity: (s: Settings, id: number, reason: string) =>
+    request<EntityWriteResult>(s, "POST", `/entities/${id}/withdraw`, { json: { reason } }),
   // Who this credential is and whether it may write: a READ, callable by any credential.
   me: (s: Settings): Promise<Me> => request<Me>(s, "GET", "/me"),
   // Server-rendered CSV/PDF download. Returns a Blob (not JSON), so it bypasses `request`.

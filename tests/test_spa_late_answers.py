@@ -125,16 +125,20 @@ def test_a_save_that_answers_for_a_credential_left_behind_says_nothing():
 def test_review_takes_one_decision_at_a_time():
     review = flat(source("components/Review.tsx"))
     act = flat(definition(source("components/Review.tsx"), "act"))
-    assert act == ("const act = async (fn: () => Promise<any>) => { if (acting.current) return; "
-                   "acting.current = true; setActing(true); setError(null); try { await fn(); "
-                   "refresh(); onChanged(); } catch (e: any) { setError(e.message); } finally { "
-                   "acting.current = false; setActing(false); } };"), act
+    assert act == ("const act = async (activity: any, fn: () => Promise<MappingDecision>) => { "
+                   "if (acting.current) return; "
+                   "acting.current = true; setActing(true); setError(null); try { "
+                   "const { warnings } = await fn(); "
+                   "setWarned(warnings.length > 0 ? { activity, warnings } : null); "
+                   "if (warnings.length > 0) scrollUp(); refresh(); onChanged(); } "
+                   "catch (e: any) { setError(`Activity #${activity.activity_id}: ${e.message}`); } "
+                   "finally { acting.current = false; setActing(false); } };"), act
     assert "const [isActing, setActing] = useState(false);" in review
     assert "const acting = useRef(false);" in review
     # While one is out, no other can be started from the page.
     assert "<button className=\"primary\" disabled={isActing || !sf}" in review
     assert "<button disabled={isActing || !overrideSel[q.activity_id]}" in review
-    assert review.count("act(() =>") == 2
+    assert review.count("act(q, () =>") == 2
 
 
 # --- Activity data's sample data: it opens Footprint only if the user is still here ------
