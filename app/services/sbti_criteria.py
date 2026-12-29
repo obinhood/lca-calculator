@@ -31,7 +31,8 @@ Criteria V5.3.1, "NT", and SBTi Corporate Net-Zero Standard Criteria V1.3.1, "NZ
                          Scope 3 at all, long-term) is met only over a base-run Scope 3
                          screen the product's own gate (ghgp.scope3_completeness) passes.
                          The share is read only from a base run that still matches its
-                         period's data: over a STALE one it is undetermined.
+                         period's data and the boundary declared now: over a STALE one,
+                         or one whose boundary was edited since, it is undetermined.
 
 The criteria print no annual rate. The 4.2%/yr (1.5°C) and 2.5%/yr (well-below 2°C)
 linear floors, and the 90% depth for a long-term target (the NZ fn 26 worked example),
@@ -435,18 +436,26 @@ def screen_blockers(db: Session, run) -> tuple:
 
 
 def _base_run_currency(db: Session, run) -> Optional[str]:
-    """None while the base run still matches its period's activity data, else why its
-    Scope 3 share cannot stand for the base year. A late bill for the base period moved
-    the share from 21.37% to 74.93% and C4 stayed met on the frozen figure. Read through
-    the staleness rule every renderer uses (reports.summary.coverage)."""
+    """None while the base run still matches its period's activity data and the boundary
+    declared now, else why its Scope 3 share cannot stand for the base year. A late bill for
+    the base period moved the share from 21.37% to 74.93% and C4 stayed met on the frozen
+    figure; so did a venture's share corrected from 40% to 90% (29.29% to 44.28%). Read
+    through the staleness rule every renderer uses (reports.summary.coverage), and the one
+    boundary rule."""
     from ..reports.summary import coverage
+    from .boundary import boundary_edited_since_run
     cov = coverage(db, run)
-    if cov["staleness_assessable"] and not cov["stale"]:
+    whys = []
+    if not cov["staleness_assessable"]:
+        whys.append("predates the current activity fingerprint, so whether its period's data "
+                    "changed since it was computed cannot be checked")
+    elif cov["stale"]:
+        whys.append("is STALE: activity data of its period changed after it was computed")
+    if boundary_edited_since_run(db, run):
+        whys.append("froze an organisational boundary that has been edited since")
+    if not whys:
         return None
-    why = ("is STALE: activity data of its period changed after it was computed"
-           if cov["staleness_assessable"] else
-           "predates the current activity fingerprint, so whether its period's data "
-           "changed since it was computed cannot be checked")
+    why = " and ".join(whys)
     period = (f"reporting_period_id={run.reporting_period_id} and "
               if run.reporting_period_id else "")
     return (f"the base run #{run.id} {why}, so its Scope 3 share is not shown to be the "

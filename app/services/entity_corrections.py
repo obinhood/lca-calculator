@@ -11,10 +11,12 @@ meter (hourly_meter_corrections). What the entity would become is checked by `ch
 one rule a declaration is checked by too, so neither call can store what the other refuses.
 
 FILED RUNS DO NOT MOVE. A run froze every entity's facts and share (RunEntityBoundary) and
-reads those. When a fact that decides the boundary changes, the reports that state the
-boundary refuse disclosure over it until it is computed again, as on any edit of the boundary
-(boundary.boundary_edited_since_run). Not every report asks: neutrality, removals, SBTi and
-ETS MRV show such a run's figures as before, so the answer to a correction says so.
+reads those. When a fact that decides the boundary changes, every report that rests on the
+boundary refuses over it until it is computed again, as on any edit of the boundary
+(boundary.boundary_edited_since_run): the disclosures that state it, and the claims made over
+its total, neutrality, removals, SBTi and ETS MRV. ISO 14064-2 notes it and goes on, because
+its two runs are scenarios kept as they were, and a run's uncertainty and lineage describe the
+run itself. The answer to a correction says all of it.
 
 WHO AND WHEN. The entity names whoever stated its ownership and control last
 (`declared_actor`) and when (`declared_at`; null while neither was corrected: then it is
@@ -183,12 +185,15 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
         "correction_id": row.id, "changed": sorted(changes)}})
     return {"entity": view(e), "changes": changes, "correction_id": row.id,
             "boundary_changed": moved, "note": (
-        "Every run already computed keeps the facts, shares and figures it froze. The reports "
-        "that state the organisational boundary refuse disclosure over a run that froze "
-        "another one than is declared now; the others, neutrality, removals, SBTi and ETS MRV "
-        "among them, show its figures as before. So compute again each run you still report "
-        "from (POST /calculate/run), the base year included: a changed share or control is a "
-        "structural change (GHG Protocol Ch.5)." if moved else
+        "Every run already computed keeps the facts, shares and figures it froze. Every report "
+        "that rests on the organisational boundary, neutrality, removals, SBTi and ETS MRV "
+        "included, refuses disclosure over a run that froze another one than is declared now. "
+        "ISO 14064-2 goes on, and notes it, because its scenarios are kept as they were; a "
+        "run's own uncertainty and lineage describe it as it was computed. "
+        "So compute again each run you still report from (POST /calculate/run), the base year "
+        "included: a changed share or control is a structural change (GHG Protocol Ch.5). A "
+        "target keeps the base run it was set on, so set it on the new one (POST /targets)."
+        if moved else
         "No figure depends on what changed. A run already computed shows the text it froze; "
         "the next one shows this.")}
 
