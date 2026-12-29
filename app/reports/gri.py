@@ -37,7 +37,7 @@ from ..services.comparability import (
     PERIOD_TOLERANCE_PCT, period_comparable, period_payload, period_info,
     denominator_period_comparable, cross_run_gates,
 )
-from ..services.run_change import change_between, reporting_run_behind, same_run
+from ..services.run_change import change_between, reporting_run_behind, base_not_earlier
 from .secr import _energy_kwh
 from ..services.energy_carriers import COUNTED_CARRIERS
 
@@ -130,18 +130,20 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             # market-based total and once without. What only the first returns bears on
             # the market-based reduction alone — no residual mix moves the location-based
             # one — so it withholds that figure and does not refuse the disclosure.
-            _ask = dict(label_a="base", label_b="reporting", quantity="the 305-5 reduction",
+            _ask = dict(label_a="base", label_b="reporting", measures="abatement",
                         prefix="305-5: ", select_a="base_run_id")
-            _location = cross_run_gates(db, base, run, measures="abatement",
-                                        market_based=False, **_ask)
-            # Of a run given as its own base there is that one thing to say here: what else
-            # is wrong with it, the report says of the run it is over.
-            _refused = same_run(base, run, **_ask) or _location
+            _gates = dict(_ask, quantity="the 305-5 reduction")
+            # A base that is not earlier is refused for that alone, as the comparatives refuse
+            # it: another run is to take its place, whatever else is wrong with this one.
+            _not_earlier = base_not_earlier(db, base, run, **_ask,
+                                            published="base minus reporting")
+            _refused = _not_earlier or cross_run_gates(db, base, run, market_based=False,
+                                                       **_gates)
             blockers.extend(_refused)
             change = change_between(
-                db, base, run, _refused,
-                market_only=[r for r in cross_run_gates(db, base, run, measures="abatement",
-                                                        **_ask) if r not in _location],
+                db, base, run, _refused, out_of_order=bool(_not_earlier),
+                market_only=[] if _not_earlier else [
+                    r for r in cross_run_gates(db, base, run, **_gates) if r not in _refused],
                 behind=reporting_run_behind(db, run, label="reporting",
                                             quantity="the 305-5 reduction"))
 
@@ -167,7 +169,8 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                     else _t(base.total_co2e_market - run.total_co2e_market)),
                 **change.said_of_market(),
                 "note": "Exact difference between two immutable calculation runs; "
-                        "positive = reduction. Stated only where the two runs are each "
+                        "positive = reduction. Stated only where the base run's period ends "
+                        "before the reporting one begins, and the two runs are each "
                         "sound and current, and share a GWP set, a consolidation "
                         "approach and entity population, and a comparable period length. "
                         "Where one of these fails the difference is not a reduction, and "

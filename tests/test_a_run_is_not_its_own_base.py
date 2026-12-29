@@ -60,7 +60,7 @@ def test_the_remedy_it_prints_states_the_change(live, key, ask, change):  # noqa
     y, base, run = years(live)
     said = [b for b in ask(y.o, run, run)[0]["blockers"] if SAME in b]
     assert len(said) == 1, said
-    name = re.search(r"Pass the run of another period as (\w+), or leave it out", said[0])[1]
+    name = re.search(r"Pass the run of an earlier period as (\w+), or leave it out", said[0])[1]
     params = {"run_id": run, **(YEAR if key == "gri" else {})}
     body = y.o.report(key, **params, **{name: base})
     block = body["gri_305_5_reductions" if key == "gri" else "trend_vs_baseline"]

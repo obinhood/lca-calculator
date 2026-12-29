@@ -35,7 +35,7 @@ from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
                                       cross_run_gates,
                                       denominator_period_comparable)
-from ..services.run_change import change_between, reporting_run_behind, same_run
+from ..services.run_change import change_between, reporting_run_behind, base_not_earlier
 from .summary import summary
 from .secr import _energy_kwh
 
@@ -201,18 +201,23 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     trend_comparability = None
     if baseline_run_id is not None:
         base = _own_run(db, organisation_id, baseline_run_id)
+        _ask = dict(label_a="baseline", label_b="current", measures="a measured reduction",
+                    prefix="trend_vs_baseline: ", select_a="baseline_run_id")
+        not_earlier = base_not_earlier(
+            db, base, run, **_ask, published="current minus baseline") if base else []
         if base is None:
             blockers.append("baseline_run_id not found for this organisation")
         elif (base.total_co2e or 0.0) <= 0:
+            # No change is stated from it, and it is no baseline where it is not earlier.
+            blockers.extend(not_earlier)
             actions_gaps.append("baseline run has no emissions to compare against")
         else:
-            _ask = dict(label_a="baseline", label_b="current", quantity="the trend",
-                        prefix="trend_vs_baseline: ", select_a="baseline_run_id")
-            refused = same_run(base, run, **_ask) or cross_run_gates(
-                db, base, run, measures="a measured reduction", market_based=False, **_ask)
+            refused = not_earlier or cross_run_gates(
+                db, base, run, quantity="the trend", market_based=False, **_ask)
             blockers.extend(refused)
             change = change_between(
-                db, base, run, refused, behind=reporting_run_behind(
+                db, base, run, refused, out_of_order=bool(not_earlier),
+                behind=reporting_run_behind(
                     db, run, label="current", quantity="the trend"))
             trend_comparability = period_payload(
                 db, base, run, key_a="baseline", key_b="current",
@@ -232,8 +237,9 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                               else "increase" if delta > 0 else "flat"),
                 "baseline_gwp_set": base.gwp_set,
                 "current_gwp_set": run.gwp_set,
-                "comparability_note": "Stated only where the two runs are each sound "
-                                      "and current, and share a GWP set, an "
+                "comparability_note": "Stated only where the baseline run's period ends "
+                                      "before the current one begins, and the two runs "
+                                      "are each sound and current, and share a GWP set, an "
                                       "organisational boundary and a comparable period "
                                       "length; where one of these fails the change is "
                                       "null with the reason, and is no evidence. "

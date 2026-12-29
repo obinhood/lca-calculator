@@ -16,6 +16,7 @@ from typing import NamedTuple, Optional
 from sqlalchemy.orm import Session
 
 from .boundary import boundary_difference
+from .prior_period import not_earlier
 from .run_integrity import boundary_gate, currency_gate, run_staleness
 
 # How a figure that cannot be computed is reported: never a silent zero, which reads as
@@ -49,21 +50,20 @@ def said_of(figure: str, withheld: list) -> dict:
             f"{figure}_reason": "; ".join(withheld) or None}
 
 
-def same_run(run_a, run_b, *, label_a: str, label_b: str, quantity: str, select_a: str,
-             prefix: str = "") -> list:
-    """Why a run cannot be its own base, or [] for two runs.
+def base_not_earlier(db: Session, base, run, *, label_a: str, label_b: str, measures: str,
+                     published: str, select_a: str, prefix: str = "") -> list:
+    """Why `base` is no earlier run that `run` can be measured from, or [].
 
-    GRI 305-5 and EcoVadis took the reporting run as its own base and stated a change of 0.0,
-    ready to file: emissions said to be unchanged since a year nobody named. ISO 14064-2 and
-    the comparatives refused it, each in its own words. No part of `cross_run_gates`: SBTi
-    places the run a target was set on against that target, and in the base year the two are
-    one run and the comparison is right."""
-    if run_a.id != run_b.id:
-        return []
-    return [f"{prefix}the {label_a} run and the {label_b} run are the same run "
-            f"(#{run_b.id}) — a run less itself is zero whatever was emitted, so {quantity} "
-            f"would be a zero that nothing measured. Pass the run of another period as "
-            f"{select_a}, or leave it out."]
+    The comparatives' own question (`prior_period.not_earlier`). GRI 305-5 and EcoVadis did
+    not ask it. Ready to file, each stated a change of 0.0 from the reporting run itself and
+    from another run of its days, and with a later year as the base a rise as a reduction.
+    Not asked here: whether the base is the period IMMEDIATELY before, for a base year may lie
+    years back. No part of `cross_run_gates`: the two scenarios of ISO 14064-2 cover the same
+    days, and SBTi places the run a target was set on against that target."""
+    why = not_earlier(db, base, run, label_a=label_a, label_b=label_b, measures=measures,
+                      published=published)
+    return [f"{prefix}{why}. Pass the run of an earlier period as {select_a}, or leave it "
+            f"out."] if why else []
 
 
 def reporting_run_behind(db: Session, run, *, label: str, quantity: str,
@@ -81,16 +81,19 @@ def reporting_run_behind(db: Session, run, *, label: str, quantity: str,
     return [r for r in (stale, boundary_gate(db, run, label=label, quantity=quantity)) if r]
 
 
-def change_between(db: Session, run_a, run_b, refused: list, *, market_only: list = (),
-                   behind: list = ()) -> Change:
+def change_between(db: Session, run_a, run_b, refused: list, *, out_of_order: bool = False,
+                   market_only: list = (), behind: list = ()) -> Change:
     """What may be said of the change from `run_a` to `run_b`.
 
-    `refused`: every reason the two cannot be subtracted (`same_run`, and `cross_run_gates`
-    asked without the market-based total). `market_only`: those it returned besides when asked
-    with it. `behind`: `reporting_run_behind`, for a change published today."""
+    `refused`: every reason the two cannot be subtracted (`cross_run_gates`, asked without the
+    market-based total), or with `out_of_order` the one `base_not_earlier` gave in its place.
+    `market_only`: those it returned besides when asked with it. `behind`:
+    `reporting_run_behind`, for a change published today."""
     withheld = [*refused, *behind]
     if refused and run_a.id == run_b.id:
         code = "same_run"
+    elif refused and out_of_order:
+        code = "not_a_prior_period"      # the comparatives' code for it
     elif refused:
         # The one refusal that is a fact of the two years and no fault of either run: no
         # computation clears it (the comparatives' own code for it).
