@@ -35,6 +35,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from .biogenic import run_pool as biogenic_pool
+from .dates import date_note
 from .frozen import corrupt_details, parse_detail, parse_list
 from .method_shares import share_reason
 from .run_coverage import coverage_reason
@@ -276,6 +277,7 @@ def _s4_transaction_detail(db: Session, run: CalculationRun, max_lines: int) -> 
                 "source_file": a.source_file, "upload_hash": a.upload_hash,
                 # The row is still this line's source; only a voided one says so.
                 **({"voided_at": a.voided_at} if a.voided_at is not None else {}),
+                **date_note(a.date, d),
             },
             "factor_lineage": {
                 "factor_id": d.get("factor_id"),

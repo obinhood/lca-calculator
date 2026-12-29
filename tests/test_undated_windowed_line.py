@@ -1,0 +1,89 @@
+"""An activity whose own date cannot be read, priced by its consumption window, says so.
+
+Such a row is right to count: its window says when the power was used. But its date is the
+field a reader checks the bill by, and only the answer to the upload ever said it was not
+read. Measured on 59c95f48: 100 kWh dated "31/13/2025" for June 2025 is stored with the date
+"", counted in FY2025 at 100 x 0.17 = 17.00 kg, and the run, its lineage and its evidence
+pack showed `"date": ""` beside a figure and no word about it.
+
+The note is derived where the line is read, from the date stored and the basis the run froze
+(`pricing_date`), so a run already filed shows it too: nothing frozen is written, and the
+pack prints it in section 4, which describes the records as they stand and is outside
+content_hash.
+"""
+import pytest
+
+from app import main as main_mod
+from app.models import ActivityRecord
+from app.services import dates
+from tests.test_window_decides_pricing_date import _tenant, env  # noqa: F401  (fixture)
+
+UNREAD = "31/13/2025,electricity,,June power,100,kWh,GB,2025-06-01,2025-06-30\n"
+READ = "2025-08-05,electricity,,July power,100,kWh,GB,2025-07-01,2025-07-31\n"
+NOTE = ("the activity's own date is missing or cannot be read: it is counted and priced by "
+        "its consumption window, at 2025-06-01")
+
+
+def _pack(c, hdr, run_id):
+    r = c.get("/assurance/evidence_pack", headers=hdr, params={"run_id": run_id})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+@pytest.mark.parametrize("period", [("2025-01-01", "2025-12-31"), None])
+def test_the_lineage_the_summary_and_the_pack_say_the_date_was_not_read(env, period):
+    """Two rows of 100 kWh at 0.17: 34.00 kg, as before. Only the first row's lines, one for
+    each Scope 2 method, carry the note."""
+    hdr, s, lines = _tenant(env, UNREAD + READ, period=period)
+    assert s["total_co2e"] == pytest.approx(34.0)
+    first = min(li["activity"]["id"] for li in lines)
+    said = [(li["activity"]["id"] - first, li["method"], li["activity"].get("date_note"))
+            for li in lines]
+    assert sorted(said, key=str) == sorted([
+        (0, "location", NOTE), (0, "market", NOTE), (1, "location", None),
+        (1, "market", None)], key=str)
+    assert "date_note" not in lines[-1]["activity"]
+    summary = env.get("/results/summary", headers=hdr,
+                      params={"run_id": s["run"]["id"]}).json()
+    assert summary["coverage"]["warning"] == (
+        "1 activity has a missing or unreadable date and is counted and priced by its "
+        f"consumption window: {first}.")
+    records = [li["source_record"] for li in
+               _pack(env, hdr, s["run"]["id"])["sections"]["4_transaction_detail"]["lines"]]
+    assert sorted(r.get("date_note") or "" for r in records) == ["", "", NOTE, NOTE]
+
+
+def test_the_assuror_reads_it_in_the_engagements_lineage(env):
+    hdr, s, _ = _tenant(env, UNREAD + READ)
+    r = env.post("/assurance/engagements", headers=hdr, params={
+        "run_id": s["run"]["id"], "standard": "ISAE_3410", "level": "limited"})
+    assert r.status_code == 200, r.text
+    lines = env.get(f"/assurance/engagements/{r.json()['id']}/lineage",
+                    headers=hdr).json()["line_items"]
+    assert sorted(li["activity"].get("date_note") or "" for li in lines) == ["", "", NOTE, NOTE]
+
+
+def test_the_note_moves_no_figure_and_no_content_hash(env, monkeypatch):
+    """The same run read with the note and without it: one content_hash."""
+    hdr, s, _ = _tenant(env, UNREAD)
+    run = s["run"]["id"]
+    noted = _pack(env, hdr, run)
+    monkeypatch.setattr(dates, "unread_date_note", lambda *a: None)
+    bare = _pack(env, hdr, run)
+    assert "date_note" in str(noted) and "date_note" not in str(bare)
+    assert noted["pack"]["content_hash"] == bare["pack"]["content_hash"]
+    assert noted["pack"]["pack_version"] == bare["pack"]["pack_version"] == "evp-v13"
+
+
+def test_a_stored_date_that_is_not_a_date_is_noted_and_a_priced_by_date_line_is_not(env):
+    """A row stored before dates were normalised holds its text. A row with neither a date
+    nor a window is priced with no date at all in a run with no period: not this note."""
+    hdr, s, lines = _tenant(env, READ + ",electricity,,bare,100,kWh,GB,,\n", period=None)
+    assert [li["activity"].get("date_note") for li in lines] == [None] * 4
+    db = next(main_mod.app.dependency_overrides[main_mod.get_db]())
+    db.query(ActivityRecord).filter(ActivityRecord.description == "July power").update(
+        {"date": "summer"})
+    db.commit()
+    again = env.get(f"/runs/{s['run']['id']}/lineage", headers=hdr).json()["line_items"]
+    assert [li["activity"].get("date_note") for li in again] == [
+        NOTE.replace("2025-06-01", "2025-07-01")] * 2 + [None] * 2

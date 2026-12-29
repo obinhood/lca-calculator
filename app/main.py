@@ -1957,6 +1957,8 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
     import json as _json
     from .models import CalculationRun, EmissionLineItem
     from .services.biogenic import run_pool as biogenic_pool
+    from .services.dates import date_note
+    from .services.frozen import parse_detail
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                           CalculationRun.organisation_id == org.id).first()
     if run is None:
@@ -1984,7 +1986,8 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
             "activity": {"id": a.id, "date": a.date, "category": a.category,
                          "subcategory": a.subcategory, "description": a.description,
                          "quantity": a.quantity, "unit": a.unit, "geo": a.geo,
-                         "source_file": a.source_file, "voided_at": a.voided_at},
+                         "source_file": a.source_file, "voided_at": a.voided_at,
+                         **date_note(a.date, parse_detail(li.details))},
         } for li, a in rows],
     }
     return JSONResponse(body, headers=next_link_headers(request, page))
@@ -3826,6 +3829,8 @@ def get_engagement_lineage(engagement_id: int, request: Request,
     """
     import json as _json
     from .models import EmissionLineItem, CalculationRun
+    from .services.dates import date_note
+    from .services.frozen import parse_detail
     from .services.pagination import next_link_headers, page_block, page_of_query
     eng, role = _engagement_for_reader(db, engagement_id, x_api_key, x_assurance_token)
     run = db.get(CalculationRun, eng.run_id)
@@ -3843,7 +3848,8 @@ def get_engagement_lineage(engagement_id: int, request: Request,
             "detail": _json.loads(li.details or "{}"),
             "activity": {"id": a.id, "date": a.date, "category": a.category,
                          "quantity": a.quantity, "unit": a.unit, "source_file": a.source_file,
-                         "voided_at": a.voided_at},
+                         "voided_at": a.voided_at,
+                         **date_note(a.date, parse_detail(li.details))},
         } for li, a in page["rows"]],
     }
     return _reader_response(db, eng, role, body, headers=next_link_headers(request, page))

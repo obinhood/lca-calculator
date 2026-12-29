@@ -10,6 +10,7 @@ from ..models import (
 from ..services.activity_void import live
 from ..services.biogenic import run_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
+from ..services.dates import unread_date_note
 from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
 from ..services.run_coverage import coverage_share
@@ -712,10 +713,15 @@ def coverage(db: Session, run: CalculationRun):
     # reproduces from the current catalog. Detect it rather than silently diverge.
     factor_drift = []
     frozen, frozen_prov = {}, {}
-    for (details,) in db.query(EmissionLineItem.details)\
+    undated = []
+    for details, aid, day in db.query(EmissionLineItem.details, ActivityRecord.id,
+                                      ActivityRecord.date)\
+            .outerjoin(ActivityRecord, ActivityRecord.id == EmissionLineItem.activity_id)\
             .filter(EmissionLineItem.run_id == run.id,
                     EmissionLineItem.method == "location").all():
         d = parse_detail(details)
+        if aid is not None and unread_date_note(day, d):
+            undated.append(aid)
         fid, fval = d.get("factor_id"), d.get("factor_value")
         if fid is not None and fval is not None:
             frozen[fid] = fval
@@ -772,6 +778,12 @@ def coverage(db: Session, run: CalculationRun):
         warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "
                         f"assessed. {recompute_remedy(db, run, select='run_id')}.")
     warnings.extend(factor_drift)
+    if undated:
+        n, named = len(undated), ", ".join(str(i) for i in sorted(undated)[:20])
+        warnings.append(f"{n} {'activity has' if n == 1 else 'activities have'} a missing or "
+                        f"unreadable date and {'is' if n == 1 else 'are'} counted and priced by "
+                        f"{'its' if n == 1 else 'their'} consumption window: {named}"
+                        f"{f' and {n - 20} more' if n > 20 else ''}.")
 
     return {
         "activities_total": n_total,
