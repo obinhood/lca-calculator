@@ -36,7 +36,8 @@ export function NotMoved({ error }: { error: any }) {
 }
 
 /** What a move did. The API says how many it moved and not which runs counted them. */
-export const movedText = (updated: number, to: Target) =>
-  `Moved ${updated.toLocaleString()} ${updated === 1 ? "activity" : "activities"} to ${to.name}. ` +
+export const movedText = (updated: number, to: Target) => updated === 0
+  ? `Nothing was left to move to ${to.name}.`
+  : `Moved ${updated.toLocaleString()} ${updated === 1 ? "activity" : "activities"} to ${to.name}. ` +
   "A footprint already calculated stays as it is, and any that counted them is out of date: " +
   "calculate again each one you still report from.";

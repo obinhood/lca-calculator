@@ -353,6 +353,17 @@ def test_blanks_alone_are_no_filter():
     assert "Matching rows" in out["some"], out
 
 
+def test_a_move_that_found_no_row_puts_no_footprint_out_of_date():
+    out = drive(ENTITY + """
+      await press("Open Harbour JV, entity #7"); await reads();
+      await type("Reason for withdrawing", "declared twice"); await withdraw();
+      await wrote("/entities/7/withdraw", held, 409); await reads();
+      await type("activities to", "8"); await press("Move them");
+      await wrote("/activities/entity", { updated: 0, note: "" });
+      return focus();""")
+    assert out == "Nothing was left to move to Plant.", out
+
+
 def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():
     page = flat(source("components/Activities.tsx"))
     chain = re.search(r"\) : view === null \? \(.*?Loading….*?\) : view\.total_matched === 0 && "
