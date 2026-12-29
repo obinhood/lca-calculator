@@ -21,10 +21,11 @@ UPLOAD = "POST /activities/upload_csv"
 _VOID_AND_UPLOAD = f"void each ({VOID}) and upload the right one ({UPLOAD})"
 
 
-# Rows a text prices, once it has some to name: more than the ids one call carries, and in
-# any case no more than this. A page of the app waits for it: over 20,000 activities, a tenth
-# of them left out, pricing all of them took GET /results/summary from 2.2 to 3.7 s.
-_ENOUGH, _LOOKED_AT = 1000, 5000
+# Rows a text prices: until it has this many to name, more than the ids one call carries; no
+# more than this once it has any; and in any case no more than this. A page of the app waits
+# for it: over 20,000 activities, a tenth of them left out, pricing all of them took GET
+# /results/summary from 2.2 to 3.7 s.
+_ENOUGH, _LOOKED_AT, _AT_MOST = 1000, 5000, 20_000
 
 
 def _next_scope(db: Session, run, *where) -> tuple:
@@ -100,13 +101,16 @@ def _of_one_vintage(db: Session, run, period, refused: list) -> Optional[str]:
 def _refused(db: Session, run) -> tuple:
     """(the period, [(activity, why the run's next computation leaves it out)], how many more
     were not looked at). Of the activities it priced no line for: those it left out, and those
-    recorded since. One it priced, put wrong since, is named by the run that leaves it out."""
+    recorded since. One it priced, put wrong since, is named by the run that leaves it out, as
+    is one past `_AT_MOST` that were all put right: those with no factor, the likeliest to be
+    left out, are looked at first."""
     from ..models import ActivityRecord, EmissionLineItem
     period, rows = _next_scope(db, run, ~exists().where(
         EmissionLineItem.run_id == run.id, EmissionLineItem.activity_id == ActivityRecord.id))
+    rows.sort(key=lambda r: r.factor_id is not None)
     found, looked = [], 0
-    while looked < len(rows) and not (
-            len(found) >= _ENOUGH or found and looked >= _LOOKED_AT):
+    while (looked < len(rows) and len(found) < _ENOUGH
+           and looked < (_LOOKED_AT if found else _AT_MOST)):
         part = [r.id for r in rows[looked:looked + 500]]
         found += [(a, exc) for a in _live(db, part)
                   if (exc := _excluded(db, a, period, run.gwp_set)) is not None]

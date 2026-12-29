@@ -10,7 +10,7 @@ import re
 import pytest
 
 from app.models import ActivityRecord, EmissionFactor
-from app.services import calc
+from app.services import calc, remedy_steps
 from tests.recompute_cases_util import GRID
 from tests.refusal_cases_util import POWER, compute, edit, numbered, org
 from tests.report_gates_util import seeded  # noqa: F401
@@ -81,6 +81,32 @@ def test_a_text_prices_what_it_names_and_counts_the_rest(live, priced):  # noqa:
     # Computed again, the first run has nothing to put right, and no row of it is priced.
     assert coverage_text(o, run, priced).startswith(f"Run #{again} is a sound, current")
     assert priced == []
+
+
+def test_rows_put_right_since_are_priced_up_to_a_bound(live, priced, monkeypatch):  # noqa: F811
+    """1,700 rows bound since the run, the last of them to a factor per kg. The text prices the
+    500 it may, finds nothing left to put right, and says to compute the run again; that run
+    has 1,699 x 500 kWh and names the last. With no factor, the last is looked at first."""
+    monkeypatch.setattr(remedy_steps, "_AT_MOST", 500)
+    o = org(live, POWER, ("2025-04-15", "mystery", "", "Annex", 500, "kWh", "GB"))
+    copies(live, o, "mystery")
+    run = o.run(o.p)
+    with live.Session() as db:
+        ids = [i for (i,) in db.query(ActivityRecord.id).filter_by(
+            organisation_id=o.id, category="mystery").order_by(ActivityRecord.id)]
+        grid = db.query(ActivityRecord.factor_id).filter_by(
+            organisation_id=o.id, category="electricity").scalar()
+        per_kg = db.query(EmissionFactor.id).filter_by(unit="kg").first()[0]
+    bind(live, ids[:-1], grid)
+    assert numbered(coverage_text(o, run, priced), "or activities") == [ids[-1]]
+
+    bind(live, ids[-1:], per_kg)
+    text = coverage_text(o, run, priced)
+    assert text.startswith("Recompute the run (POST ") and len(priced) == 500
+    again = compute(o, text)
+    assert o.ok(o.get("/results/summary", run_id=again))["total_co2e"] == pytest.approx(
+        (10_000 + 1699 * 500) * GRID["AR6"])
+    assert numbered(coverage_text(o, again, priced), "or activities") == [ids[-1]]
 
 
 def test_one_vintage_is_offered_where_no_row_is_of_the_other(live, priced):  # noqa: F811
