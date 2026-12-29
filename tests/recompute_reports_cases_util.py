@@ -7,7 +7,7 @@ report could not count makes 19,000, of which the certificate covers 4,000: 21.0
 import json
 
 from app.models import ActivityRecord, EmissionLineItem
-from tests.recompute_cases_util import Case, void_and_upload
+from tests.recompute_cases_util import Case, bind_the_grid, empty, over, upload, void_and_upload
 from tests.recompute_scope2_cases_util import (bind_to_the_grid, bound_to, carrier_unsaid,
                                                 certificate, declare_scope_2, in_tonnes, nothing,
                                                 printed)
@@ -71,6 +71,7 @@ def declare_it_bought(o, text):
     assert o.ok(o.post("/activities/scope", **asked))["activities_updated"] == 1
 
 
+ANNEX = ("2025-04-15", "mystery", "", "Annex", 500, "kWh", "GB")
 ENERGY = {
     "a run that says no carrier": Case(
         by_another_name(2), "esrs_e1", "the electricity total leaves out lines that",
@@ -91,4 +92,12 @@ ENERGY = {
     "energy over a guessed scope": Case(
         only_a_guess, "esrs_e1", "cannot be measured from this run", declare_scope_2,
         {"esrs_e1:e1_5_energy_consumption.total_mwh": lambda g: 9}),
+}
+COVERAGE = {
+    "half of it covered": Case(
+        over(POWER, ANNEX), "cdp", "coverage is 50.0%", bind_the_grid,
+        {"cdp:coverage.coverage_pct": lambda g: 100, "total_co2e": lambda g: 10500 * g}),
+    "none of it": Case(
+        empty, "sb253", "it shows are an absence of data", upload(POWER),
+        {"total_co2e": lambda g: 10000 * g}),
 }

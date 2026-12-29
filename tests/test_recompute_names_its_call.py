@@ -23,7 +23,8 @@ from tests.refusal_cases_util import calls, compute, names_only_routes
 from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
-CASES = {**INTEGRITY, **REMOVALS, **scope2.SCOPE_2, **scope2.SCOPES, **reports.ENERGY}
+CASES = {**INTEGRITY, **REMOVALS, **scope2.SCOPE_2, **scope2.SCOPES, **reports.ENERGY,
+         **reports.COVERAGE}
 
 
 def refused(live, case, gwp_set="AR6", scoped=True):  # noqa: F811

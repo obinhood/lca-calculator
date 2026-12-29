@@ -14,7 +14,7 @@ from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
 from ..services.remedies import GateTexts, served
 from ..services.remedy_steps import scope_again
-from ..services.run_coverage import coverage_share
+from ..services.run_coverage import coverage_remedy, coverage_share
 from ..services.run_integrity import recompute_remedy, run_staleness
 
 
@@ -807,6 +807,7 @@ def coverage(db: Session, run: CalculationRun):
         "activities_unmapped_now": n_unmapped_now,
         "stale": stale,
         **coverage_share(n_calc, n_total),
+        **coverage_remedy(db, run),
         "coverage_basis": "activity_count",
         # Naming the LIMIT of this number is the point: it is coverage of the rows the
         # user uploaded, NOT coverage of the value chain. A firm uploading only
