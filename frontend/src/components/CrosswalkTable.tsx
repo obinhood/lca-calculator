@@ -2,13 +2,14 @@ import { useEffect, useState } from "react";
 import { api, OwnCrosswalk, OwnCrosswalkView, RetireCrosswalkResult, Settings } from "../api";
 import CrosswalkAddRows from "./CrosswalkAddRows";
 import CrosswalkRetire, { RetireOutcome } from "./CrosswalkRetire";
+import Day from "./Day";
 import RefusalNotice from "./RefusalNotice";
 
 const PAGE = 100;
 
 /** A stored timestamp (UTC ISO-8601) to the minute; the full value is the title. */
 export function When({ iso }: { iso: string | null }) {
-  return iso ? <span title={iso}>{iso.slice(0, 16).replace("T", " ")} UTC</span> : <>—</>;
+  return iso ? <span title={iso}><Day iso={iso.slice(0, 10)} /> {iso.slice(11, 16)} UTC</span> : <>—</>;
 }
 
 /** The actor exactly as the API records it: `user:<email>`, `token:<id>` or `org_key`. */

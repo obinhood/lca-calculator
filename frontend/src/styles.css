@@ -89,6 +89,7 @@ button.link { border: none; background: none; color: var(--brand); padding: 0; f
 
 /* ---------- Typography helpers ---------- */
 .muted { color: var(--muted); font-size: 12.5px; }
+.day { white-space: nowrap; }
 .lead { color: var(--muted); font-size: 14px; max-width: 70ch; }
 .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
 code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 5px;

@@ -7,6 +7,7 @@ import ActivityFilters from "./ActivityFilters";
 import ActivityMove from "./ActivityMove";
 import ActivityVoid, { VoidOutcome } from "./ActivityVoid";
 import { Actor, When } from "./CrosswalkTable";
+import Day from "./Day";
 import { movedText } from "./EntityMove";
 import Pager from "./Pager";
 import { Entities, entityText, Target, useEntities } from "./TargetSelect";
@@ -202,14 +203,16 @@ export default function Activities({ settings, version, access, meError, onReche
 function What({ a }: { a: Activity }) {
   return (
     <>
-      #{a.id} {a.date || "no date"}{" "}
+      #{a.id} {a.date ? <Day iso={a.date} /> : "no date"}{" "}
       {a.voided_at && <span className="badge bad">Voided</span>}<br />
       <b>{a.category || "no category"}</b>{a.subcategory ? `/${a.subcategory}` : ""}
       {a.geo ? ` (${a.geo})` : ""}
       <div className="muted">{a.description}</div>
       {(a.coverage_start || a.coverage_end) && (
-        <div className="muted">Covers {a.coverage_start || "no first day stated"} to{" "}
-          {a.coverage_end || "no last day stated"}</div>
+        <div className="muted">
+          Covers {a.coverage_start ? <Day iso={a.coverage_start} /> : "no first day stated"} to{" "}
+          {a.coverage_end ? <Day iso={a.coverage_end} /> : "no last day stated"}
+        </div>
       )}
       <div className="muted">{matchText(a.mapping_status)}</div>
       {a.voided_at && (

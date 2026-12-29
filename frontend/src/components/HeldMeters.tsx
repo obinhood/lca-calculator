@@ -1,5 +1,6 @@
 import { Fragment, useState } from "react";
 import { Entity, HeldMeter, StillAttributed } from "../api";
+import Day from "./Day";
 import FinalForm from "./FinalForm";
 import RefusalNotice from "./RefusalNotice";
 import TargetSelect, { Entities, Target } from "./TargetSelect";
@@ -28,8 +29,8 @@ export default function HeldMeters({ entities, entity, held, busy, sending, open
                 <tr>
                   <td>#{m.id} <b>{m.metering_point}</b>
                     {m.label && <div className="muted">{m.label}</div>}</td>
-                  <td>{m.active_from ? `from ${m.active_from}` : "no first day stated"}
-                    {m.active_to && ` to ${m.active_to}`}</td>
+                  <td>{m.active_from ? <>from <Day iso={m.active_from} /></>
+                    : "no first day stated"}{m.active_to && <> to <Day iso={m.active_to} /></>}</td>
                   <td>
                     <div className="row">
                       {([[move, "Move"], [withdraw, "Withdraw"]]).map(([form, verb]) => (

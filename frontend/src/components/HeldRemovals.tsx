@@ -1,5 +1,6 @@
 import { Fragment } from "react";
 import { Entity, HeldRemoval, StillAttributed } from "../api";
+import Day from "./Day";
 import FinalForm from "./FinalForm";
 import { Entities, entityText } from "./TargetSelect";
 
@@ -37,7 +38,8 @@ export default function HeldRemovals({ entities, entity, held, busy, sending, op
                     #{r.id} <b>{r.record_kind}</b>
                     {r.reverses_record_id !== null && ` of #${r.reverses_record_id}`}
                     <div className="muted">
-                      {r.removal_category}, {r.method}, {r.as_of_date || "no date"}
+                      {r.removal_category}, {r.method},{" "}
+                      {r.as_of_date ? <Day iso={r.as_of_date} /> : "no date"}
                       {r.entity_id !== entity.id && ` · belongs to ${r.entity_id === null
                         ? "the organisation itself" : entityText(entities, r.entity_id)}`}
                     </div>

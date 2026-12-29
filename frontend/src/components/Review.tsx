@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Access, api, MappingDecision, Page, readOnly, Settings } from "../api";
 import { activityLine } from "../activityText";
+import Day from "./Day";
 import { ReadOnlyNote } from "./RefusalNotice";
 import { useScrollUp } from "./useScrollUp";
 
@@ -121,7 +122,7 @@ export default function Review({ settings, version, onChanged, access }:
               return (
                 <tr key={q.activity_id}>
                   <td className="wraps">
-                    #{q.activity_id} {q.date}<br />
+                    #{q.activity_id} {q.date ? <Day iso={q.date} /> : "no date"}<br />
                     <b>{q.category}</b>{q.subcategory ? `/${q.subcategory}` : ""} ({q.geo})
                     <div className="muted">{q.description}</div>
                   </td>

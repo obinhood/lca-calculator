@@ -13,7 +13,8 @@ import re
 
 from app.models import EmissionFactor
 from tests.spa_source_util import SRC, flat, source
-from tests.test_spa_unknown_is_not_no import _call, env  # noqa: F401  (env is a fixture)
+from tests.test_spa_unknown_is_not_no import (  # noqa: F401  (env is a fixture)
+    _call, _node, _render, env)
 
 
 def test_the_warnings_are_shown_with_the_activity_and_can_be_dismissed():
@@ -83,3 +84,25 @@ def test_a_long_factor_name_does_not_push_the_decision_out_of_its_card():
     assert cell.index('<input className="factor-search"') < cell.index("<select ") < \
         cell.index("Override </button> </div> </td>}"), cell
     assert review.count("<select ") == 1
+
+
+def test_a_date_stays_in_one_piece():
+    """At 1024 px a date broke as "2025-04-" / "15": a browser breaks a line at a hyphen."""
+    css = " ".join((SRC / "styles.css").read_text().split())
+    assert ".day { white-space: nowrap; }" in css
+    day, = _render("components/Day", [{"iso": "2025-04-15"}])
+    assert day == '<span class="day">2025-04-15</span>', day
+    # A time breaks from its day where it must, and the day does not.
+    when, = _node("spa_render.mjs", {
+        "component": "components/CrosswalkTable", "export": "When",
+        "renders": [{"iso": "2025-04-15T10:22:31.5+00:00"}]}, ["esbuild", "react", "react-dom"])
+    assert '<span class="day">2025-04-15</span> 10:22 UTC</span>' in when.replace("<!-- -->", ""), when
+    # No date in these tables is written any other way.
+    for page, dates in (("Review", ["q.date"]), ("HeldRemovals", ["r.as_of_date"]),
+                        ("Activities", ["a.date", "a.coverage_start", "a.coverage_end"]),
+                        ("HeldMeters", ["m.active_from", "m.active_to"])):
+        said = flat(source(f"components/{page}.tsx"))
+        for d in dates:
+            assert f"<Day iso={{{d}}} />" in said, (page, d)
+            assert f"{{{d}}}" not in said.replace(f"iso={{{d}}}", ""), (page, d)
+            assert f"{{{d} ||" not in said and f"${{{d}}}" not in said, (page, d)
