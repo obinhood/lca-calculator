@@ -20,7 +20,8 @@ from .models import (
 )
 from .schemas import (
     CbamGoodBody, ConcludeBody, ConsolidationBody, DeliverabilityLinkBody, UserBody,
-    DisposeFindingBody, EngagementBody, EntityBody, FindingBody, HourlyMeterBody,
+    DisposeFindingBody, EngagementBody, EntityBody, EntityCorrectionBody, FindingBody,
+    HourlyMeterBody,
     CrosswalkRetirementBody, HourlyMeterCorrectionBody, HourlyMeterWithdrawalBody,
     CrosswalkRegistrationBody, CertificateWithdrawalBody,
     Iso140642Body,
@@ -2662,46 +2663,67 @@ def create_entity(request: Request, name: str = Query(...),
     The control facts are ASSERTED judgements, independent of ownership %: the same 20%
     associate is consolidated at 100% or 0% purely on whether operational control is
     asserted. NULL means "not asserted" (which blocks disclosure), never "no". Being
-    judgements, they record the principal that asserted them (`declared_actor`).
+    judgements, they record the principal that asserted them (`declared_actor`). To change
+    one, correct the entity (POST /entities/{id}/correct): its name is taken (409).
     """
-    from .models import ReportingEntity
+    from .services import entity_corrections as entities
     from .services.attribution import actor_fields
-    from .services.boundary import ACCOUNTING_CATEGORIES
-    from .services.calc import _utcnow_iso
-    org = principal.org
     _reject_narrative_query_params(request, "equity_share_basis", "control_rationale")
-    equity_share_basis = body.equity_share_basis if body else None
-    control_rationale = body.control_rationale if body else None
-    _refuse_too_long("name", name)
-    if accounting_category not in ACCOUNTING_CATEGORIES:
-        raise HTTPException(status_code=400,
-                            detail=f"accounting_category must be one of {list(ACCOUNTING_CATEGORIES)}")
-    if equity_share_pct is not None and (
-            not math.isfinite(equity_share_pct) or not 0 <= equity_share_pct <= 100):
-        raise HTTPException(status_code=400, detail="equity_share_pct must be finite in [0, 100]")
-    if financial_control and joint_financial_control:
-        raise HTTPException(status_code=400,
-                            detail="an entity cannot have both sole and joint financial control")
-    for nm, v in (("effective_from", effective_from), ("effective_to", effective_to)):
-        if v is not None and _parse_iso_date(v) is None:
-            raise HTTPException(status_code=400, detail=f"{nm} must be an ISO date")
-    if db.query(ReportingEntity).filter(ReportingEntity.organisation_id == org.id,
-                                        ReportingEntity.name == name).first():
-        raise HTTPException(status_code=409, detail=f"entity {name!r} already exists")
-    e = ReportingEntity(organisation_id=org.id, name=name, entity_ref=entity_ref,
-                        accounting_category=accounting_category,
-                        equity_share_pct=equity_share_pct, equity_share_basis=equity_share_basis,
-                        financial_control=financial_control,
-                        joint_financial_control=joint_financial_control,
-                        operational_control=operational_control,
-                        control_rationale=control_rationale,
-                        in_consolidated_accounting_group=in_consolidated_accounting_group,
-                        effective_from=effective_from, effective_to=effective_to,
-                        created_at=_utcnow_iso())
-    e.declared_actor, e.declared_actor_user_id = actor_fields(principal)
-    db.add(e); db.commit(); db.refresh(e)
+    actor, actor_user_id = actor_fields(principal)
+    e = entities.declare(db, principal.org.id, {
+        "name": name, "entity_ref": entity_ref, "accounting_category": accounting_category,
+        "equity_share_pct": equity_share_pct,
+        "equity_share_basis": body.equity_share_basis if body else None,
+        "financial_control": financial_control,
+        "joint_financial_control": joint_financial_control,
+        "operational_control": operational_control,
+        "control_rationale": body.control_rationale if body else None,
+        "in_consolidated_accounting_group": in_consolidated_accounting_group,
+        "effective_from": effective_from, "effective_to": effective_to,
+    }, actor=actor, actor_user_id=actor_user_id)
     return {"id": e.id, "name": e.name, "accounting_category": e.accounting_category,
             "note": "Attribute activities to it via POST /activities/entity, then recompute."}
+
+
+@app.post("/entities/{entity_id}/correct")
+def correct_entity(entity_id: DbInt, request: Request,
+                   body: Optional[EntityCorrectionBody] = None,
+                   principal: "Principal" = Depends(current_principal),
+                   db: Session = Depends(get_db)):
+    """Correct what a reporting entity states: its ownership share, a control judgement, its
+    category, days, name, reference, or the reasons given for them.
+
+    JSON body: any of those fields, and a REQUIRED non-blank `reason`. A field present is
+    set; present as null it is cleared, which means "not asserted" and blocks disclosure
+    where the boundary needs it (`name` and `accounting_category` cannot be cleared); absent
+    it is untouched. The result is checked as a new entity is.
+
+    A run already computed keeps the facts, shares and figures it froze. When what changed
+    decides the boundary (`boundary_changed`), its reports refuse disclosure until it is
+    computed again. Each correction is kept with who made it, why, and every changed value
+    before and after (GET /entities/{id}/history). 404 for an entity that is not this
+    organisation's, 409 for a name another of its entities has, 400 if nothing would change.
+    """
+    from .services import entity_corrections as entities
+    from .services.attribution import actor_fields
+    _reject_narrative_query_params(request, "reason", "equity_share_basis", "control_rationale")
+    _meter_body_only(request, entities.CORRECTABLE)
+    actor, actor_user_id = actor_fields(principal)
+    fields = ({k: getattr(body, k) for k in body.model_fields_set if k != "reason"}
+              if body is not None else {})
+    return entities.correct(db, principal.org.id, entity_id, fields=fields,
+                            reason=body.reason if body is not None else None,
+                            actor=actor, actor_user_id=actor_user_id)
+
+
+@app.get("/entities/{entity_id}/history")
+def entity_history(entity_id: DbInt, org: Organisation = Depends(current_org),
+                   db: Session = Depends(get_db)):
+    """One reporting entity as it stands (`entity`), as it was first declared
+    (`as_declared`), and every correction between, oldest first: who made it, when, why, and
+    each changed value before and after."""
+    from .services import entity_corrections as entities
+    return entities.history(db, org.id, entity_id)
 
 
 # --- Explicit activity ids: ALL OR NOTHING -------------------------------------------

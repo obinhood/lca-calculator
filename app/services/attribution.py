@@ -56,7 +56,7 @@ A ROW OF THE ORGANISATION'S OWN CHART-OF-ACCOUNTS CROSSWALK is one judgement (at
 import json
 from typing import Iterable, Optional, Tuple
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from . import attribution_crosswalk as _xw
@@ -265,7 +265,9 @@ def _live_rows(db: Session, organisation_id: int, record: str) -> list:
             Organisation.id == organisation_id,
             Organisation.consolidation_approach_reason.isnot(None)).all()
     if record == "boundary_entity":
-        return db.query(ReportingEntity.declared_actor, ReportingEntity.created_at,
+        # A correction restates the entity's facts, so its author and time are theirs.
+        return db.query(ReportingEntity.declared_actor,
+                        func.coalesce(ReportingEntity.declared_at, ReportingEntity.created_at),
                         ReportingEntity.declared_actor_user_id).filter(
             ReportingEntity.organisation_id == organisation_id).all()
     def _findings(*cols):
@@ -324,8 +326,8 @@ def _run_rows(db: Session, run, record: str, declarations: Optional[dict] = None
             RunEntityBoundary.entity_id.isnot(None)).all()
         created = {e.id: e.created_at for e in db.query(ReportingEntity).filter(
             ReportingEntity.id.in_([r.entity_id for r in rows]))} if rows else {}
-        return [(r.declared_actor, created.get(r.entity_id), r.declared_actor_user_id)
-                for r in rows]
+        return [(r.declared_actor, r.declared_at or created.get(r.entity_id),
+                 r.declared_actor_user_id) for r in rows]
     raise ValueError(f"{record!r} is not a judgement a run rests on")
 
 

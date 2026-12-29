@@ -1290,6 +1290,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 # WHO asserted these facts, frozen with them (services/attribution.py).
                 declared_actor=(e.declared_actor if e else None),
                 declared_actor_user_id=(e.declared_actor_user_id if e else None),
+                declared_at=((e.declared_at or e.created_at) if e else None),
             ))
         # Activities pointing at an entity that does not exist for this org get their
         # own frozen row too — otherwise the run would carry emissions attributed to a

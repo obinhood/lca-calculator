@@ -116,6 +116,32 @@ def test_a_financed_line_that_overflows_refuses_the_run_naming_its_position(fenv
         (12.5, None)]
 
 
+def test_a_stored_removal_that_overflows_is_named_with_the_void_that_takes_it_out(fenv_both):
+    """1e306 tCO2e x 1,000 kg is past the largest double. POST /removals refuses it now, and
+    a row stored before it did said "no route the API offers corrects or removes it", which
+    POST /removals/{id}/void does."""
+    from app.models import RemovalRecord
+    e = fenv_both
+    pid, f = period(e), factor(e, value=2.5)
+    activity(e, f, 5.0)
+    r = e.c.post("/removals", headers=e.hdr, params={
+        "removal_category": "technological", "method": "dac", "scope": "1",
+        "quantity_tco2e": 5, "quantification_method": "metered", "reporting_period_id": pid,
+        "as_of_date": "2025-06-01"})
+    assert r.status_code == 200, r.text
+    rid = r.json()["id"]
+    with e.Session() as db:
+        db.query(RemovalRecord).filter_by(id=rid).update({"quantity_tco2e": 1e306})
+        db.commit()
+    refused = _run(e, pid)
+    assert refused.status_code == 422, refused.text
+    said = detail(refused)
+    assert f"POST /removals/{rid}/void" in said and "no route" not in said, said
+    v = e.c.post(f"/removals/{rid}/void", headers=e.hdr, json={"reason": "A slipped exponent."})
+    assert v.status_code == 200, v.text
+    assert _run(e, pid).status_code == 200
+
+
 def test_a_stored_scope3_screen_holding_nan_refuses_the_run_naming_its_category(fenv_both):
     """A declaration stored before the write refused NaN: the run freezes its criteria,
     and a frozen NaN is not a figure the run may commit."""

@@ -1,5 +1,7 @@
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictInt
-from typing import Optional, List, Any
+from pydantic import (
+    BaseModel, ConfigDict, Field, SecretStr, StrictBool, StrictFloat, StrictInt,
+)
+from typing import Optional, List, Any, Union
 
 class UploadResponse(BaseModel):
     records_ingested: int
@@ -89,6 +91,27 @@ class ConsolidationBody(NarrativeBody):
 class EntityBody(NarrativeBody):
     equity_share_basis: Optional[str] = None
     control_rationale: Optional[str] = None
+
+
+class EntityCorrectionBody(NarrativeBody):
+    """A correction of one reporting entity (POST /entities/{id}/correct).
+
+    Which keys are PRESENT is the request, as in HourlyMeterCorrectionBody: null clears a
+    fact back to "not asserted", which a query string cannot say. The facts are strict: a
+    JSON `true` is no percentage, and "no" is no judgement about control."""
+    reason: Optional[str] = None             # why the entity was wrong; REQUIRED
+    name: Optional[str] = None
+    entity_ref: Optional[str] = None
+    accounting_category: Optional[str] = None
+    equity_share_pct: Optional[Union[StrictInt, StrictFloat]] = None
+    equity_share_basis: Optional[str] = None
+    financial_control: Optional[StrictBool] = None
+    joint_financial_control: Optional[StrictBool] = None
+    operational_control: Optional[StrictBool] = None
+    control_rationale: Optional[str] = None
+    in_consolidated_accounting_group: Optional[StrictBool] = None
+    effective_from: Optional[str] = None
+    effective_to: Optional[str] = None
 
 
 class Scope3DeclarationBody(NarrativeBody):

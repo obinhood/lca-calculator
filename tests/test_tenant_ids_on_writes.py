@@ -159,6 +159,8 @@ ROUTES = {
         {"removal_id": t.removal}, {"reason": "Entered twice from the same meter export."}),
     ("POST", "/activities/{activity_id}/void"): lambda t: (
         {"activity_id": t.activity}, {"reason": "The quantity was typed ten times over."}),
+    ("POST", "/entities/{entity_id}/correct"): lambda t: (
+        {"entity_id": t.entity}, {"reason": "The register shows 30%.", "equity_share_pct": 30}),
     ("DELETE", "/activities/{activity_id}"): lambda t: ({"activity_id": t.activity}, None),
     ("DELETE", "/hourly/loads/{load_id}"): lambda t: ({"load_id": t.load}, None),
 }

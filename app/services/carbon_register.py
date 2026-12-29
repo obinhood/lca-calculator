@@ -57,10 +57,11 @@ def _view(row, names) -> dict:
     return {n: getattr(row, n) for n in names}
 
 
-def valid_reason(reason: Optional[str], what: str) -> str:
+def valid_reason(reason: Optional[str], what: str, blank: Optional[str] = None) -> str:
+    """The reason to store, or 400: `blank` is what to say when none was given."""
     why = (reason or "").strip()
     if not why:
-        raise RegisterRefused(400, (
+        raise RegisterRefused(400, blank or (
             f"reason is required, in the JSON body: say why the {what} was entered in "
             f"error. A void is kept on the record with who made it and when, and the "
             f"record stays listed"))
