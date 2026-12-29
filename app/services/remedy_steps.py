@@ -140,14 +140,15 @@ def _removals_next(db: Session, run) -> tuple:
     return own, next_ if there is not None else [], there
 
 
-def removals_again(db: Session, run) -> Optional[str]:
+def removals_again(db: Session, run, dated: str = "") -> Optional[str]:
     """A removal is recorded in one period. A frozen period's are in no run of the period
-    opened in its place until they are recorded there."""
+    opened in its place until they are recorded there. THE sentence that says so: `dated` is
+    what a caller asks of their days."""
     own, there, _ = _removals_next(db, run)
     if there or not own:
         return None
     return (f"record its removals {named(r.id for r in own)} again in the new "
-            f"period (POST /removals with {period_of(db, run)})")
+            f"period (POST /removals with {period_of(db, run)}{dated})")
 
 
 def removals_in_reach(db: Session, run) -> Optional[str]:
@@ -164,15 +165,15 @@ def removals_in_reach(db: Session, run) -> Optional[str]:
     end = stored_day((there or db.get(ReportingPeriod, run.reporting_period_id)).end_date)
     if counted_by_as_of(next_, end)[0]:
         return None
-    dated = f"(POST /removals with {period_of(db, run)} and an as_of_date up to {end})"
+    dated = f" and an as_of_date up to {end}"
     if not next_:
-        return f"record its removals {named(r.id for r in own)} again in the new period {dated}"
+        return removals_again(db, run, dated)
     ids, order = void_order(db, run.organisation_id, [r.id for r in next_],
                             others_are="not of this period")
     shown, left = _first(ids)
     return (f"void removals {', '.join(shown)}{_rest(left)} ({VOID_REMOVAL}{order or ''}) and "
-            f"record each again with the day it was made {dated}, or in the reporting period "
-            f"that day is in")
+            f"record each again with the day it was made (POST /removals with "
+            f"{period_of(db, run)}{dated}), or in the reporting period that day is in")
 
 
 # --- the market-based Scope 2 figure ------------------------------------------------------
