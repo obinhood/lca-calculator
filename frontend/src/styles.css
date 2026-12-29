@@ -65,6 +65,7 @@ a { color: var(--brand); }
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
   padding: 18px; box-shadow: var(--shadow); margin-bottom: 16px; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.row > select, .row > .field { max-width: 100%; }
 .divider { height: 1px; background: var(--border); margin: 16px 0; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
 

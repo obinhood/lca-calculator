@@ -88,7 +88,7 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
               <Retirement t={xw} />
             </div>
           )}
-          <table>
+          <div className="scrolls"><table>
             <tbody>
               <tr><td style={{ width: 170 }}><b>Source</b></td><td>{xw.source}</td></tr>
               <tr><td><b>Licence</b></td><td>{xw.licence || "—"}</td></tr>
@@ -97,7 +97,7 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
               <tr><td><b>Registered at</b></td><td><When iso={xw.created_at} /></td></tr>
               <tr><td><b>Rows</b></td><td>{view.total_matched.toLocaleString()}</td></tr>
             </tbody>
-          </table>
+          </table></div>
           <p className="muted" style={{ marginTop: 10 }}>
             Visible to your organisation only. This version and its rows cannot be edited
             or deleted; to change a mapping, register a new version.
@@ -123,7 +123,7 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
                   Next
                 </button>
               </div>
-              <table>
+              <div className="scrolls"><table>
                 <thead>
                   <tr><th>From code</th><th>To code</th><th>Partial</th><th>Note</th>
                       <th>Added by</th><th>Added at</th></tr>
@@ -141,7 +141,7 @@ export default function CrosswalkTable({ settings, id, canWrite, flash, onBack, 
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </table></div>
             </>
           )}
         </div>

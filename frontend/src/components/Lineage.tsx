@@ -68,7 +68,7 @@ export default function Lineage({ settings, runId, version }:
               offset {data.page.next_offset} via the API.
             </p>
           )}
-          <table>
+          <div className="scrolls"><table>
             <thead>
               <tr><th>Line</th><th>Activity</th><th>Scope</th><th>Method</th><th>kgCO₂e</th><th>Calc</th><th></th></tr>
             </thead>
@@ -119,7 +119,7 @@ export default function Lineage({ settings, runId, version }:
                 </tbody>
               </table>
             </>
-          )}
+          )}</div>
         </>
       )}
     </div>

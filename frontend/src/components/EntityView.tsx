@@ -166,7 +166,7 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
 function Facts({ view: { entity: e, as_declared: first, corrections } }: { view: EntityHistory }) {
   const both = corrections.length > 0;
   return (
-    <table style={{ marginTop: 10 }}>
+    <div className="scrolls" style={{ marginTop: 10 }}><table>
       <thead>
         <tr><th>Fact</th><th>{both ? "Now" : "As declared"}</th>
           {both && <th>As first declared</th>}</tr>
@@ -190,7 +190,7 @@ function Facts({ view: { entity: e, as_declared: first, corrections } }: { view:
             <span className="muted"><When iso={first.declared_at ?? first.created_at} /></span></td>}
         </tr>
       </tbody>
-    </table>
+    </table></div>
   );
 }
 
@@ -202,7 +202,7 @@ function Correction({ c, n }: { c: EntityCorrection; n: number }) {
   return (
     <div style={{ marginTop: 12 }}>
       <b>{n}.</b> <When iso={c.at} /> by <Actor actor={c.actor} />: {c.reason}
-      <table style={{ marginTop: 4 }}>
+      <div className="scrolls" style={{ marginTop: 4 }}><table>
         <thead><tr><th>Fact</th><th>Before</th><th>After</th></tr></thead>
         <tbody>
           {Object.entries(c.changes).filter(([k]) => !WHO.includes(k)).map(([k, v]) => (
@@ -213,7 +213,7 @@ function Correction({ c, n }: { c: EntityCorrection; n: number }) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </table></div>
     </div>
   );
 }

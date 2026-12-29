@@ -72,9 +72,9 @@ function FigureCard({ f }: { f: Figure }) {
         </div>
       ) : (
         <>
-          <table style={{ width: "100%", marginTop: 8 }}>
+          <div className="scrolls" style={{ marginTop: 8 }}><table>
             <tbody>{f.terms.map((t, i) => <Row key={i} t={t} />)}</tbody>
-          </table>
+          </table></div>
           {!isInput && !isAlt && (
             <div style={{ marginTop: 6, fontVariantNumeric: "tabular-nums" }}>
               <b>= {f.expression}</b>

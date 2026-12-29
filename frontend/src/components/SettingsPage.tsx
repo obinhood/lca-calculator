@@ -36,7 +36,7 @@ export default function SettingsPage({ settings, onChange, onSaved, access, meEr
 
       <div className="card">
         <h2>Your workspace</h2>
-        <table style={{ marginTop: 10 }}>
+        <div className="scrolls" style={{ marginTop: 10 }}><table>
           <tbody>
             <tr>
               <td style={{ width: 200 }}><b>API key</b></td>
@@ -62,7 +62,7 @@ export default function SettingsPage({ settings, onChange, onSaved, access, meEr
               </td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
         <div className="row" style={{ marginTop: 14 }}>
           <button onClick={() => onChange({ ...settings, apiKey: "" })}>Sign out</button>
         </div>

@@ -94,7 +94,7 @@ export default function Entities({ settings, version, access, meError, onRecheck
         ) : (
           <>
             <Pager view={view} what="Entities" size={PAGE} asked={offset} onOffset={setOffset} />
-            <table>
+            <div className="scrolls"><table>
               <thead>
                 <tr><th>Entity</th>{SHOWN.map((k) => <th key={k}>{factLabel(k)}</th>)}<th></th></tr>
               </thead>
@@ -116,7 +116,7 @@ export default function Entities({ settings, version, access, meError, onRecheck
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           </>
         )}
       </div>

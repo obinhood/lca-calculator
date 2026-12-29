@@ -326,7 +326,7 @@ function Runner({ fw, settings, runId, back }:
           <p className="lead" style={{ marginTop: 0 }}>{check.verdict}</p>
 
           {(check.thresholds || []).length > 0 && (
-            <table style={{ marginBottom: 14 }}>
+            <div className="scrolls" style={{ marginBottom: 14 }}><table>
               <thead><tr><th>Metric</th><th>Achieved</th><th>Required</th><th>Gap</th></tr></thead>
               <tbody>
                 {check.thresholds.map((t: any, i: number) => (
@@ -344,10 +344,10 @@ function Runner({ fw, settings, runId, back }:
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           )}
 
-          <table>
+          <div className="scrolls"><table>
             <thead><tr><th>Reference</th><th>Requirement</th><th>Status</th></tr></thead>
             <tbody>
               {(check.requirements || []).map((r: any, i: number) => (
@@ -363,7 +363,7 @@ function Runner({ fw, settings, runId, back }:
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
           <p className="muted" style={{ marginTop: 12 }}>{check.scope_note}</p>
         </div>
       )}
@@ -434,7 +434,7 @@ function Comparative({ block }: { block: any }) {
       {withheld && <div className="callout"><p style={{ margin: 0 }}>{block.reason}</p></div>}
 
       {computed && (
-        <table>
+        <div className="scrolls"><table>
           <thead>
             <tr>
               <th>Figure</th>
@@ -463,7 +463,7 @@ function Comparative({ block }: { block: any }) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
 
       {/* Both windows, published whether or not the delta was. A reader of a refused

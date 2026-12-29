@@ -303,7 +303,7 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
 
           <div className="panel">
             <h2>By scope <span className="muted">(location basis)</span></h2>
-            <table>
+            <div className="scrolls"><table>
               <thead><tr><th>Scope</th><th>kgCO₂e</th><th></th></tr></thead>
               <tbody>
                 {(summary.by_scope || []).map((r: any) => (
@@ -316,7 +316,7 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
             {s2 && (
               <p className="muted">
                 Scope 2 dual: location {fmt(s2.location_based)} / market {fmt(s2.market_based)} kg ·
@@ -352,13 +352,13 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
             {(summary.exclusions || []).length > 0 && (
               <details>
                 <summary className="warn">{summary.exclusions.length} excluded activities (click)</summary>
-                <table>
+                <div className="scrolls"><table>
                   <tbody>
                     {summary.exclusions.map((x: any, i: number) => (
                       <tr key={i}><td>#{x.activity_id}</td><td className="bad">{x.error}</td></tr>
                     ))}
                   </tbody>
-                </table>
+                </table></div>
               </details>
             )}
           </div>

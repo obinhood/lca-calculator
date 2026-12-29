@@ -131,7 +131,7 @@ export default function Crosswalks({ settings, version, access, meError, onReche
           </div>
         )}
         {tables && tables.length > 0 && (
-          <table>
+          <div className="scrolls"><table>
             <thead>
               <tr><th>Scheme pair</th><th>Version</th><th>Source</th>
                   <th>Registered by</th><th>Registered at</th><th></th></tr>
@@ -161,7 +161,7 @@ export default function Crosswalks({ settings, version, access, meError, onReche
                 </Fragment>
               ))}
             </tbody>
-          </table>
+          </table></div>
         )}
       </div>
 
