@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import Derivations from "./Derivations";
-import Warnings from "./Warnings";
+import Warnings, { blockersOf } from "./Warnings";
 import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
-import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests } from "../frameworks";
+import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests, verdictOf } from "../frameworks";
 import type { Page } from "../App";
 
 // Two views: a BROWSABLE CATALOGUE of every framework (searchable, grouped by category), and
@@ -149,11 +149,8 @@ function Runner({ fw, settings, runId, back }:
     finally { setLoading(false); }
   };
 
-  const readyKey = report
-    ? (["disclosure_ready", "filing_ready", "ok"] as const).find((k) => typeof report[k] === "boolean")
-    : undefined;
-  const ready = readyKey ? report[readyKey] : undefined;
-  const blockers: string[] = report?.blockers || [];
+  const { ready, badge } = verdictOf(fw.key, report);
+  const blockers = blockersOf(report);
   const emissions = report && (report.emissions_tco2e || report.e1_6_gross_ghg_emissions_tco2e ||
     report.ghg_emissions_tco2e || null);
   const methodology = report?.methodology_statement || report?.methodology || null;
@@ -252,11 +249,7 @@ function Runner({ fw, settings, runId, back }:
           <div className="card-head">
             <h3>Result</h3>
             <div className="spacer" />
-            {ready !== undefined && (
-              <span className={"badge " + (ready ? "ok" : "warn")}>
-                {ready ? "✓ Disclosure-ready" : "Not ready yet"}
-              </span>
-            )}
+            {badge && <span className={"badge " + (ready ? "ok" : "warn")}>{badge}</span>}
             {fw.exportable !== false && (
               <>
                 <button onClick={() => downloadServer("pdf")} disabled={exporting !== null}>
@@ -280,7 +273,7 @@ function Runner({ fw, settings, runId, back }:
               </ul>
             </div>
           )}
-          <Warnings of={report} ready={ready}
+          <Warnings of={report} ready={ready} blockers={ready === true ? blockers : []}
                     shown={[...(ready === true ? [] : blockers), report.derivations?.warning]} />
 
           {emissions && (

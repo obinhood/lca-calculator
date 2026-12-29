@@ -8,8 +8,10 @@ coverage's warning and none of the Scope 2, consolidation or Scope 3 ones of the
 The pages are driven (tests/spa_drive.mjs) over payloads shaped as the API answers them.
 """
 import json
+import re
 
-from app.services.filed_document import reasons
+from app.reports.compliance import READINESS_KEYS
+from app.services.filed_document import OWN_VERDICTS, reasons
 from tests.spa_source_util import SRC
 from tests.test_spa_said import drive
 
@@ -71,6 +73,31 @@ def test_a_ready_report_with_a_warning_is_ready_and_shows_it():
         ["callout warn", "Something to check", [LACKS]]]}
 
 
+def test_the_page_reads_a_verdict_under_every_name_the_server_gives_it():
+    """The page knew two of the seven names, so CDP, ESOS, EPD and EcoVadis had no badge, ready
+    or not. The names and the two reports with a verdict of another kind are the server's."""
+    source = (SRC / "frameworks.ts").read_text()
+    listed = source.split("const VERDICTS = [", 1)[1].split("]", 1)[0]
+    assert tuple(re.findall(r'"(\w+)"', listed)) == READINESS_KEYS
+    named = [*[("GRI 305", "gri", k) for k in READINESS_KEYS],
+             ("Assurance readiness", "assurance_readiness", OWN_VERDICTS["assurance_readiness"][0]),
+             ("EU CSDDD", "csddd", OWN_VERDICTS["csddd"][0])]
+    assert len(OWN_VERDICTS) == 2
+    out = drive(REPORT + f"""
+      const badges = [];
+      for (const [name, key, verdict] of {json.dumps(named)}) for (const ready of [true, false])
+        badges.push((await report(name, key, {{ [verdict]: ready, blockers: [] }})).badge);
+      // A part of a report that is ready is not the report.
+      badges.push((await report("TCFD", "tcfd", {{ metrics_and_targets_b_quantitative_ready: true,
+        ready: true, blockers: [] }})).badge);
+      return badges;""")
+    assert out == [
+        *[[READY], [NOT_READY]] * len(READINESS_KEYS),
+        [["badge ok", "✓ Ready for assurance"]], [["badge warn", "Not ready for assurance"]],
+        [["badge ok", "✓ Article 22 carbon inputs ready"]],
+        [["badge warn", "Article 22 carbon inputs not ready"]], []]
+
+
 def test_a_blocked_report_shows_its_blockers_and_apart_from_them_its_warnings():
     out = drive(REPORT + f"""
       return await report("GRI 305", "gri", {{ disclosure_ready: false, blockers: [{BLOCKED!r}],
@@ -80,6 +107,27 @@ def test_a_blocked_report_shows_its_blockers_and_apart_from_them_its_warnings():
     assert out == {"badge": [NOT_READY], "notices": [
         ["callout bad", MISSING, [BLOCKED]],
         ["callout warn", "Something to check", [BOTH, UNPRICED]]]}
+
+
+def test_the_reasons_of_a_report_that_holds_them_further_down_are_shown():
+    """CSDDD and TCFD list no blockers of their own, only those of the inventory and the target
+    they are made of. Beside a verdict that is ready they are to check, as its PDF has them."""
+    out = drive(REPORT + f"""
+      const csddd = (ready, blockers) => ({{ article_22_carbon_inputs: {{
+          ghg_inventory: {{ ready, blockers }},
+          science_based_targets: {{ trajectory: {{ blockers, warnings: [{UNPRICED!r}] }} }} }},
+        climate_transition_plan_carbon_inputs_ready: ready }});
+      return [
+        await report("EU CSDDD", "csddd", csddd(false, [{BLOCKED!r}])),
+        await report("EU CSDDD", "csddd", csddd(true, [{BLOCKED!r}])),
+        await report("TCFD", "tcfd", {{ pillars: [{{ blockers: [{BLOCKED!r}] }}] }}),
+      ];""")
+    not_ready = ["badge warn", "Article 22 carbon inputs not ready"]
+    assert out[0] == {"badge": [not_ready], "notices": [
+        ["callout bad", MISSING, [BLOCKED]], ["callout warn", "Something to check", [UNPRICED]]]}
+    assert out[1] == {"badge": [["badge ok", "✓ Article 22 carbon inputs ready"]], "notices": [
+        ["callout warn", "Ready, with something to check", [BLOCKED, UNPRICED]]]}
+    assert out[2] == {"badge": [], "notices": [["callout bad", MISSING, [BLOCKED]]]}
 
 
 def test_a_report_that_warns_of_nothing_shows_nothing():
