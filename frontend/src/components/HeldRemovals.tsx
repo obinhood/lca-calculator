@@ -1,10 +1,9 @@
 import { Fragment } from "react";
+import { ids } from "../activityText";
 import { Entity, HeldRemoval, StillAttributed } from "../api";
 import Day from "./Day";
 import FinalForm from "./FinalForm";
 import { Entities, entityText } from "./TargetSelect";
-
-const ids = (list: number[]) => list.map((i) => `#${i}`).join(", ");
 
 // The removal records in the way of withdrawing an entity, in the order they can be voided
 // (POST /removals/{id}/void). One that a live record reverses is not offered: that one goes

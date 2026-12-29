@@ -1,6 +1,6 @@
 import { Activity, VoidActivityResult } from "../api";
 import type { Page } from "../App";
-import { activityLine } from "../activityText";
+import { activityLine, ids } from "../activityText";
 import FinalForm from "./FinalForm";
 import Said from "./Said";
 
@@ -26,8 +26,6 @@ export default function ActivityVoid({ activity, busy, sending, error, onVoid, o
     </FinalForm>
   );
 }
-
-const ids = (list: number[]) => list.map((i) => `#${i}`).join(", ");
 
 /** What a void did: which runs are out of date now, and what is left to do. Kept until the
  *  next void or until it is dismissed. */

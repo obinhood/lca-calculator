@@ -454,7 +454,8 @@ export const api = {
   moveActivities: (s: Settings, from: number, to: number | null) =>
     request<MoveResult>(s, "POST", "/activities/entity",
                         { params: { from_entity_id: from, ...towards(to) } }),
-  // These and no other, wherever each is now. All or nothing: one voided refuses them all.
+  // These and no other, wherever each is by then: a row somebody else moved meanwhile goes
+  // where the last person asked. All or nothing: one voided refuses them all.
   moveTheseActivities: (s: Settings, ids: number[], to: number | null) =>
     request<MoveResult>(s, "POST", "/activities/entity",
                         { params: { activity_ids: ids.join(","), ...towards(to) } }),

@@ -1,4 +1,5 @@
 import { ReactNode, useEffect, useRef, useState } from "react";
+import { ids } from "../activityText";
 import { Entity } from "../api";
 import RefusalNotice from "./RefusalNotice";
 
@@ -74,12 +75,12 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
             : "No answer from the server, so it is not known whether this was withdrawn. " +
               "Reload the entity to see."}>
           {held.map(([k, count, label]) => {
-            const ids: number[] = error.context[k];
-            const all: number = error.context[count] ?? ids.length;
+            const first: number[] = error.context[k];
+            const all: number = error.context[count] ?? first.length;
             return (
               <div key={k} style={{ marginTop: 6 }}>
-                {label}: {ids.map((i) => `#${i}`).join(", ")}
-                {all > ids.length && ` and ${(all - ids.length).toLocaleString()} more`}
+                {label}: {ids(first)}
+                {all > first.length && ` and ${(all - first.length).toLocaleString()} more`}
               </div>
             );
           })}
