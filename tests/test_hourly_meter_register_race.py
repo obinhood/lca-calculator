@@ -202,16 +202,18 @@ def test_an_import_whose_only_point_was_registered_meanwhile_did_not_create_the_
 
 # --- the savepoint, on the app's own SQLite engine ---------------------------------------------
 
-def _app_engine_api(tmp_path):
+def _app_engine_api(tmp_path, engine=None):
     """The API on a SQLite FILE behind the engine the app builds (database._make_engine,
-    the sqlite branch's arguments) and SessionLocal's settings: not the tests' StaticPool."""
+    the sqlite branch's arguments) and SessionLocal's settings: not the tests' StaticPool.
+    Or on `engine`, over a database that is already migrated."""
     from fastapi.testclient import TestClient
     from sqlalchemy.orm import sessionmaker
 
     from app.database import Base, _make_engine
-    engine = _make_engine(f"sqlite:///{tmp_path / 'app.db'}",
-                          connect_args={"check_same_thread": False})
-    Base.metadata.create_all(engine)
+    if engine is None:
+        engine = _make_engine(f"sqlite:///{tmp_path / 'app.db'}",
+                              connect_args={"check_same_thread": False})
+        Base.metadata.create_all(engine)
     Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
     def override():

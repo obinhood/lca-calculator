@@ -9,7 +9,7 @@ from .activity_void import live
 from ..models import (
     ActivityRecord, EmissionFactor, CalculationRun, EmissionLineItem, ReportingPeriod,
     MarketInstrument, Scope3CategoryDeclaration, RunScope3Declaration,
-    Organisation, ReportingEntity, RunEntityBoundary, RunResidualMixStatement,
+    Organisation, RunEntityBoundary, RunResidualMixStatement,
 )
 from .ghgp import (
     GHGP_STANDARD_VERSION, CATEGORY_MAP_VERSION, CATEGORIES, taxonomy,
@@ -17,7 +17,7 @@ from .ghgp import (
     BOUNDARY_POLICY_VERSION, TEMPORAL_BASIS_VERSION,
 )
 from .boundary import (
-    BOUNDARY_VERSION, entity_weight, group_class, consolidation_fingerprint,
+    BOUNDARY_VERSION, entity_weight, group_class, consolidation_fingerprint, live_entities,
 )
 from .residual_mix import (
     RESIDUAL_MIX_VERSION, MARKET_UNKNOWN, YEAR_UNKNOWN, market_key,
@@ -758,9 +758,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
     org = db.get(Organisation, organisation_id)
     approach = ((org.consolidation_approach if org else None) or "operational_control").strip()
     cons_reason = org.consolidation_approach_reason if org else None
-    entities = db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == organisation_id)\
-        .order_by(ReportingEntity.id).all()
+    entities = live_entities(db, organisation_id).all()
     ent_by_id = {e.id: e for e in entities}       # loaded ONCE — no N+1 in the loop
     total_non_consolidated = 0.0
     per_entity = {}   # entity_key -> {"gross","consolidated","n","weight","basis","resolved"}
