@@ -241,13 +241,16 @@ def remedies(db, found: List[dict], reporting_period_id=None) -> List[str]:
 
 def _remedy(db, kind: str, ident, period_id) -> str:
     if kind == "activity":
+        from .erasure_record import held_by, may_have_left_out
         from .lifecycle import runs_freezing_activity
-        froze = [str(b["run_id"]) for b in runs_freezing_activity(db, ident)]
-        if not froze:
+        froze, may_have = held_by(runs_freezing_activity(db, ident))
+        if not froze and not may_have:
             return (f"activity {ident}: remove it with DELETE /activities/{ident}?reason="
                     f"correction, then upload the row again with a quantity its factor can "
                     f"multiply")
-        return (f"activity {ident}: run(s) {', '.join(froze)} froze it, so DELETE "
+        why = f"run(s) {', '.join(map(str, froze))} froze it, so" if froze else \
+            f"{may_have_left_out(may_have, 'it')}, and"
+        return (f"activity {ident}: {why} DELETE "
                 f"/activities/{ident} keeps it (mode=hard is refused with 409, mode=auto "
                 f"redacts its text only): void it with POST /activities/{ident}/void, whose "
                 f"JSON body says why as `reason`, then upload the row again with a quantity "

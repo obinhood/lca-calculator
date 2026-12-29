@@ -53,6 +53,9 @@ situation                         action                      why
 no run froze this activity        HARD DELETE                 nothing depends on it
 >= 1 run froze it                 REDACT the free text        erases the personal data;
                                                               provably cannot move a figure
+a run may have left it out, and   as if that run froze it,    a row is deleted only where
+its record of what it left out    and the answer says which   no run is known to need it
+cannot be read (exclusion_index)  and why                     AND none may
 caller demanded a hard delete     REFUSE, 409, naming every   a refusal must say WHY; never
 of a frozen activity              blocking run                silently downgrade to redact
 ================================  ==========================  ==============================
@@ -121,7 +124,7 @@ from sqlalchemy.orm import Session
 from ..models import (
     ActivityRecord, Base, CalculationRun, EmissionLineItem, Organisation,
 )
-from .frozen import parse_list
+from .frozen import run_exclusions
 
 # A local logger with no format of its own. If app/observability.py is present on the
 # branch, swapping this one line to `observability.get_logger(__name__)` is the whole
@@ -232,8 +235,33 @@ def tombstone(at: str, reason: str, activity_id: int) -> str:
 
 # --- THE shared rule --------------------------------------------------------------------
 
-def exclusion_index(db: Session, organisation_id: int) -> Dict[int, List[dict]]:
-    """{activity_id: [runs that froze it as an EXCLUSION]} for one organisation.
+def _could_have_covered(db: Session, run, activities) -> List[ActivityRecord]:
+    """Those of `activities`, all of the run's organisation, that `run` could have covered
+    when it was computed: not voided before it, and in its period by calc.covered_by, which
+    keeps a row whose date cannot be read.
+
+    A window decides that in place of the date, and one may be declared after the run. The
+    stamp of the last declaration tells: declared before the run, it is the window the run
+    read; declared since, or at a moment nobody recorded, what the run read is not known and
+    the row counts. A moment that cannot be read is not before the run."""
+    from .activity_void import _period
+    from .calc import covered_by, parse_instant
+    computed = parse_instant(run.created_at)
+
+    def before_it(moment) -> bool:
+        at = parse_instant(moment)
+        return computed is not None and at is not None and at < computed
+
+    rows = [a for a in activities if not before_it(a.voided_at)]
+    covered = {a.id for a in covered_by(rows, _period(db, run))}
+    return [a for a in rows if a.id in covered or (
+        (a.coverage_start or a.coverage_end) and not before_it(a.coverage_window_declared_at))]
+
+
+def exclusion_index(db: Session, organisation_id: int,
+                    activities: Optional[List[ActivityRecord]] = None
+                    ) -> Dict[int, List[dict]]:
+    """{activity_id: [runs that froze it as an EXCLUSION, or may have]} for one organisation.
 
     A run freezes an activity in one of two ways, and only one of them leaves a line
     item. ``compute_co2e`` writes a per-activity exclusion register to ``run.notes`` —
@@ -247,24 +275,37 @@ def exclusion_index(db: Session, organisation_id: int) -> Dict[int, List[dict]]:
     Built as an index rather than queried per activity because a retention sweep asks
     this of every row, and ``notes`` is a JSON blob — portable JSON querying across
     SQLite and PostgreSQL is not worth buying for this.
+
+    A register that cannot be read, or holds an entry naming no activity, was taken for one
+    that names nothing, and the row it names was hard-deleted. Which rows it names is not
+    known, so every row that run could have covered is held by it, with `frozen_as` null and
+    the reason in `frozen_as_note`. `activities` are the rows asked about, the organisation's
+    own; without them all of its rows are read, and only where there is such a run.
     """
+    from .erasure_record import FROZEN_AS_UNKNOWN
     index: Dict[int, List[dict]] = {}
-    rows = db.query(CalculationRun.id, CalculationRun.created_at, CalculationRun.status,
+    runs = db.query(CalculationRun.id, CalculationRun.created_at, CalculationRun.status,
                     CalculationRun.reporting_period_id, CalculationRun.notes).filter(
         CalculationRun.organisation_id == organisation_id).all()
-    for run_id, created_at, status, period_id, notes in rows:
-        for entry in parse_list(notes):
-            if not isinstance(entry, dict):
-                continue
-            aid = entry.get("activity_id")
-            if not isinstance(aid, int):
-                continue
-            index.setdefault(aid, []).append({
-                "run_id": run_id, "created_at": created_at, "status": status,
-                "reporting_period_id": period_id, "frozen_lines": 0,
-                "frozen_as": "exclusion",
-                "exclusion_reason": entry.get("error"),
-            })
+    for run in runs:
+        held = {"run_id": run.id, "created_at": run.created_at, "status": run.status,
+                "reporting_period_id": run.reporting_period_id, "frozen_lines": 0}
+        left_out = run_exclusions(run.notes)["exclusions"]
+        named = [e for e in left_out or []
+                 if isinstance(e, dict) and isinstance(e.get("activity_id"), int)]
+        for entry in named:
+            index.setdefault(entry["activity_id"], []).append({
+                **held, "frozen_as": "exclusion", "exclusion_reason": entry.get("error")})
+        if left_out is not None and len(named) == len(left_out):
+            continue
+        if activities is None:
+            activities = db.query(ActivityRecord).filter(
+                ActivityRecord.organisation_id == organisation_id).all()
+        known = {entry["activity_id"] for entry in named}
+        for a in _could_have_covered(db, run, activities):
+            if a.id not in known:
+                index.setdefault(a.id, []).append({
+                    **held, "frozen_as": None, "frozen_as_note": FROZEN_AS_UNKNOWN})
     return index
 
 
@@ -281,7 +322,8 @@ def runs_freezing_activity(db: Session, activity_id: int,
     deletion path that forgets it fails the suite rather than quietly breaking a filed
     disclosure. Same doctrine as models.factor_visible_to().
 
-    A run freezes an activity TWO ways, and both count:
+    A run freezes an activity TWO ways, and both count, as does a run that may have frozen
+    it the second way and cannot say (`frozen_as` null, erasure_record.held_by):
 
       * as a LINE — any EmissionLineItem references it, whatever the method or scope.
         The SECR energy join and the evidence pack's transaction detail read location
@@ -308,7 +350,7 @@ def runs_freezing_activity(db: Session, activity_id: int,
 
     if exclusions is None:
         activity = db.get(ActivityRecord, activity_id)
-        exclusions = (exclusion_index(db, activity.organisation_id)
+        exclusions = (exclusion_index(db, activity.organisation_id, [activity])
                       if activity is not None else {})
     seen = {r["run_id"] for r in out}
     for entry in exclusions.get(activity_id, []):
@@ -419,7 +461,7 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
     """Erase one activity under the policy in this module's docstring.
 
     mode:
-      auto    - hard delete if no run froze it, else redact. The sane default.
+      auto    - hard delete if no run froze it or may have, else redact. The sane default.
       hard    - hard delete, or REFUSE with the blocking runs named.
       redact  - always redact, even when nothing froze it (erase the text, keep the row).
 
@@ -442,6 +484,7 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
         return {"action": "not_found", "activity_id": activity_id}
 
     blockers = runs_freezing_activity(db, activity_id)
+    from .erasure_record import hard_delete_refused, kept_row_note
 
     if mode == "redact":
         out = redact_activity(db, activity, reason, now)
@@ -457,21 +500,14 @@ def erase_activity(db: Session, organisation_id: int, activity_id: int, *,
         return {
             "action": "blocked", "activity_id": activity_id,
             "blocking_runs": blockers,
-            "reason": (
-                "{} calculation run(s) froze this activity. Hard-deleting it would "
-                "drop its lines from the SECR/ESOS energy total and the evidence pack's "
-                "transaction detail of those filed runs, and would change the activity "
-                "fingerprint every one of them reports freshness against. Use "
-                "mode=redact to erase the personal data while keeping the run "
-                "reproducible.".format(len(blockers))),
+            "reason": hard_delete_refused(blockers),
             "remedy": "mode=redact",
         }
     else:
-        from .erasure_record import kept_row_note
         out = redact_activity(db, activity, reason, now)
         out["blocking_runs"] = blockers
         out["note"] = kept_row_note(   # only the erasure that happened
-            out, len(blockers), voided=activity.voided_at is not None)
+            out, blockers, voided=activity.voided_at is not None)
 
     # Declared once, at the one exit every success takes, rather than per outcome: a hard
     # delete and a row found already redacted each returned 200 without it.
@@ -609,16 +645,17 @@ def retention_candidates(db: Session, organisation_id: int, retention_days: int,
     silence is visible.
     """
     from .calc import _parse_iso_date
-    from .erasure_record import text_since_redaction
+    from .erasure_record import held_by, text_since_redaction, unreadable_exclusions
     cutoff = _cutoff(retention_days, as_of)
     rows = db.query(ActivityRecord).filter(
         ActivityRecord.organisation_id == organisation_id).all()
 
     # Built once for the whole sweep rather than per row: the exclusion register lives in
     # each run's JSON `notes`, so asking per activity would re-read every run per row.
-    exclusions = exclusion_index(db, organisation_id)
+    exclusions = exclusion_index(db, organisation_id, rows)
 
     deletable, redactable, already, undated = [], [], [], []
+    unsure: Dict[int, List[int]] = {}       # redactable only because a run cannot say
     for a in rows:
         if a.date is None or _parse_iso_date(a.date) is None:
             undated.append(a.id)
@@ -628,8 +665,11 @@ def retention_candidates(db: Session, organisation_id: int, retention_days: int,
         if a.redacted_at is not None and not text_since_redaction(a):
             already.append(a.id)
             continue
-        if runs_freezing_activity(db, a.id, exclusions=exclusions):
+        froze, may_have = held_by(runs_freezing_activity(db, a.id, exclusions=exclusions))
+        if froze or may_have:
             redactable.append(a.id)
+            if not froze:
+                unsure[a.id] = may_have
         else:
             deletable.append(a.id)
 
@@ -650,6 +690,7 @@ def retention_candidates(db: Session, organisation_id: int, retention_days: int,
         "note": ("Rows with no usable date are skipped, never deleted: nothing shows them "
                  "to be outside the window. Rows a filed run froze are redacted, not "
                  "deleted, so those runs stay reproducible."),
+        **unreadable_exclusions(unsure),
     }
 
 
@@ -690,7 +731,7 @@ def retention_apply(db: Session, organisation_id: int, retention_days: int,
     log.info("retention applied", extra={"fields": {
         "organisation_id": organisation_id, "retention_days": retention_days,
         "as_of": as_of, "deleted": len(deleted), "redacted": len(redacted)}})
-    return {
+    out = {
         "retention_days": retention_days, "as_of": as_of,
         "cutoff_date": plan["cutoff_date"],
         "hard_deleted": sorted(deleted), "redacted": sorted(redacted),
@@ -699,6 +740,9 @@ def retention_apply(db: Session, organisation_id: int, retention_days: int,
                    "undated_skipped": len(plan["undated_skipped"])},
         "scope": erasure_scope(),
     }
+    if "unreadable_exclusions" in plan:
+        out["unreadable_exclusions"] = plan["unreadable_exclusions"]
+    return out
 
 
 # --- tenant deletion --------------------------------------------------------------------

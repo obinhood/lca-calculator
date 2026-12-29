@@ -6673,6 +6673,10 @@ def delete_activity(activity_id: int,
     than redacting, and the refusal NAMES the runs that block it. `mode=redact` always
     redacts.
 
+    A run whose record of the activities it left out cannot be read may have left this one
+    out. Where it could have covered the row it blocks the delete as a run that froze it
+    does: it is in `blocking_runs` with `frozen_as` null and the reason in `frozen_as_note`.
+
     This erases; it does not correct. A redacted row still counts, at the quantity it was
     recorded with, in every later run, `reason=correction` included. To take a wrong row
     out of later runs, void it (POST /activities/{activity_id}/void) and upload the right
@@ -6870,7 +6874,9 @@ def apply_retention(confirm: bool = Query(False),
     """Apply this organisation's retention period. Requires confirm=true.
 
     Hard-deletes only activities no run froze; redacts the rest. Recomputes the candidate
-    set rather than trusting a preview the client may have taken minutes ago.
+    set rather than trusting a preview the client may have taken minutes ago. A row redacted
+    only because a run cannot say whether it left it out is named under
+    `unreadable_exclusions`, here and in the preview.
     """
     if org.retention_days is None:
         raise HTTPException(
