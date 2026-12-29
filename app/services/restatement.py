@@ -10,12 +10,35 @@ its serial is not registered twice (409 both). A restatement is the same claim f
 days, as a recomputation within one period is, so it counts the credits retired for the year
 it restates (`restated_periods`, asked by `neutrality.claim_credits`). The other way round it
 does not: what is retired for the restatement leaves the filed year's claim as it was filed.
+
+REMOVALS ARE CARRIED, by a call (POST /removals/carry) and never on their own. The restated
+year's statement was ready with none of the filed year's removals in it, until each was typed
+in again; and since some may have been, a rule that counted the filed year's removals too would
+count those twice. `carry_removals` copies the live records of a frozen period into an open one
+over exactly the same dates, all or none, each stating what the record states. A copy is the
+same removal in another year's books: one sold as a credit is refused as sold in both, and no
+second sale. What the period holds already is left as it is and listed (`_compare`), one voided
+there included, so the call sent again changes nothing.
 """
+import logging
+from typing import Optional
+
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models import CalculationRun, ReportingPeriod
+from ..models import CalculationRun, RemovalRecord, ReportingPeriod
+from .calc import _parse_iso_date
+from .carbon_register import RegisterRefused
+from .credit_identity import (REMOVAL_IDENTITY_FIELDS, REMOVAL_PROSE_FIELDS, removal_hash_of,
+                              removal_submission_hash)
 from .run_integrity import _periods_of_its_dates
+
+log = logging.getLogger("app.removals")
+
+_STATED = REMOVAL_IDENTITY_FIELDS + REMOVAL_PROSE_FIELDS
+# How often a carry is begun again after a removal it was about to copy was typed in.
+_TRIES = 5
 
 
 def restated_periods(db: Session, run) -> list:
@@ -54,3 +77,153 @@ def credits_from_restated_periods(db: Session, run, credits: list) -> list:
              "credit_ids": [c.id for c in cs],
              "quantity_tco2e": round(sum(c.quantity_tco2e for c in cs), 6)}
             for p, cs in sorted(theirs.items())]
+
+
+# --- removals -------------------------------------------------------------------------------
+
+def _removals(db: Session, period):
+    return db.query(RemovalRecord).filter(
+        RemovalRecord.organisation_id == period.organisation_id,
+        RemovalRecord.reporting_period_id == period.id).order_by(RemovalRecord.id)
+
+
+def _compare(db: Session, source, target) -> tuple:
+    """(missing, there, gone) for the live removals of `source`, oldest first: the records
+    `target` does not hold; {id: its record} for those it does; {id: its voided record} for
+    those voided there, and for a reversal of one, which has nothing there to re-emit.
+
+    One is there when a record of `target` has the submission it would have there
+    (credit_identity), each record standing for one, so two alike are two. A reversal names the
+    removal it re-emits: one typed in again may name the filed year's record or the new
+    period's, and either is that reversal. A voided record is one somebody took out of the
+    period, saying why, and is not put back. `target` None: a period not opened yet."""
+    records = _removals(db, source).filter(RemovalRecord.voided_at.is_(None)).all()
+    held, missing, there, gone = {}, [], {}, {}
+    for r in _removals(db, target).all() if target is not None else ():
+        held.setdefault(removal_hash_of(r), []).append(r)
+    if not held:
+        return records, there, gone
+    for r in records:
+        fields = {n: getattr(r, n) for n in REMOVAL_IDENTITY_FIELDS}
+        reversed_there = there.get(r.reverses_record_id) or gone.get(r.reverses_record_id)
+        alike = [x for link in {r.reverses_record_id,
+                                getattr(reversed_there, "id", r.reverses_record_id)}
+                 for x in held.get(removal_submission_hash(r.organisation_id, {
+                     **fields, "reverses_record_id": link,
+                     "reporting_period_id": getattr(target, "id", None)}), ())]
+        found = min(alike, key=lambda x: (x.voided_at is not None, x.id), default=None)
+        if found is not None:
+            held[removal_hash_of(found)].remove(found)
+            (there if found.voided_at is None else gone)[r.id] = found
+        elif r.reverses_record_id in gone:
+            gone[r.id] = gone[r.reverses_record_id]
+        else:
+            missing.append(r)
+    return missing, there, gone
+
+
+def _call(source_id: int, target_id: Optional[int]) -> str:
+    return (f"POST /removals/carry?from_reporting_period_id={source_id}&reporting_period_id="
+            + (" the new period's id" if target_id is None else str(target_id)))
+
+
+def _refuse_unless_restated(db: Session, source, target) -> None:
+    """RegisterRefused (409) unless `target` is where `source`, a filed year, is restated."""
+    if not source.frozen:
+        raise RegisterRefused(409, (
+            f"reporting period {source.id} is not frozen, so nothing was carried: it takes a "
+            f"new run itself, with the removals it holds (POST /calculate/run with "
+            f"reporting_period_id={source.id})"))
+    same = _periods_of_its_dates(db, source)
+    if target.id not in [p.id for p in same]:
+        undated = None in {_parse_iso_date(d or "") for p in (source, target)
+                           for d in (p.start_date, p.end_date)}
+        raise RegisterRefused(409, (
+            f"reporting period {target.id} ({target.start_date} to {target.end_date}) "
+            + ("cannot be told to be" if undated else "is not")
+            + f" over the same dates as period {source.id} ({source.start_date} to "
+              f"{source.end_date}), so nothing was carried: only a restatement of the same days "
+              f"holds the same removals. One of other days is recorded by its own call (POST "
+              f"/removals)"))
+    if target.frozen:
+        there = next((p for p in reversed(same) if not p.frozen), None)
+        raise RegisterRefused(409, (
+            f"reporting period {target.id} is frozen and takes no new run, so a removal carried "
+            f"into it would be in none: nothing was carried. "
+            + ("Open another over the same dates (POST /reporting_periods) and carry them there"
+               if there is None else
+               f"Period {there.id}, over the same dates, is open: carry them there")
+            + f" ({_call(source.id, there and there.id)})"))
+
+
+def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *, actor: str,
+                   actor_user_id: Optional[int], now: str) -> dict:
+    """Copy into the open period `target_id` the live removals of the frozen period
+    `source_id`, both the organisation's own, that it does not hold. All or none.
+
+    It looks, then writes, so it holds the organisation's lock, and the target period's row
+    against a freeze: a run could never count what is copied into a period frozen meanwhile.
+    That lock is FOR NO KEY UPDATE, which the insert of a row referencing the period does not
+    wait for: held FOR UPDATE, it deadlocked with a removal typed in at the same moment, which
+    had its submission hash and wanted the period. POST /removals takes neither lock: what it
+    records meets the unique hash here, and the carry begins again and finds it there. No
+    entity is asked for: none is withdrawn while a live removal is attributed to it."""
+    from ..database import lock_organisation
+    for _ in range(_TRIES):
+        lock_organisation(db, org_id)
+        source, target = (db.query(ReportingPeriod).filter(ReportingPeriod.id == i)
+                          .populate_existing().with_for_update(key_share=True).one()
+                          for i in (source_id, target_id))
+        _refuse_unless_restated(db, source, target)
+        missing, there, gone = _compare(db, source, target)
+        own = {r.id for r in there.values()}
+        live = _removals(db, target).filter(RemovalRecord.voided_at.is_(None)).all()
+        others = [r.id for r in live if r.id not in own]
+        taken, copies = {removal_hash_of(r) for r in live}, []
+        now_there = {i: r.id for i, r in there.items()}
+        try:
+            for r in missing:
+                c = RemovalRecord(organisation_id=org_id, created_at=now,
+                                  **{n: getattr(r, n) for n in _STATED})
+                c.reporting_period_id = target.id
+                c.reverses_record_id = now_there.get(r.reverses_record_id, r.reverses_record_id)
+                # The later of two alike has no hash, as the migration that keyed them left it
+                # (6a0c3e1d9b42): both count, and the gate warns of them, as in the filed year.
+                h = removal_hash_of(c)
+                c.submission_hash = None if h in taken else h
+                taken.add(h)
+                db.add(c)
+                db.flush()
+                now_there[r.id] = c.id
+                copies.append({"id": c.id, "filed_id": r.id, "record_kind": c.record_kind,
+                               "quantity_tco2e": c.quantity_tco2e,
+                               "reverses_record_id": c.reverses_record_id})
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+    else:
+        raise RegisterRefused(409, (
+            f"removals were being recorded in reporting period {target_id} at the same moment, "
+            f"so nothing was carried: send the call again"))
+    log.info("removals carried", extra={"fields": {
+        "organisation_id": org_id, "from_reporting_period_id": source_id,
+        "reporting_period_id": target_id, "removals": len(copies), "actor": actor,
+        "actor_user_id": actor_user_id}})
+
+    note = ["Compute the period to freeze them into its inventory (POST /calculate/run with "
+            f"reporting_period_id={target_id})."] if copies else ["Nothing was left to carry."]
+    if gone:
+        note.append("What was voided in the period is not put back, nor a reversal of it: if a "
+                    "removal is real after all, record it again (POST /removals).")
+    if others:
+        note.append(
+            f"Removals {', '.join(map(str, others))} of the period are none of period "
+            f"{source_id}'s, field for field, and count beside them: void one that is the same "
+            f"removal (" + ", ".join(f"POST /removals/{i}/void" for i in others)
+            + ", with a reason).")
+    return {"from_reporting_period_id": source_id, "reporting_period_id": target_id,
+            "carried": copies,
+            "already_there": [{"filed_id": i, "id": r.id} for i, r in there.items()],
+            "voided_there": [{"filed_id": i, "voided_id": r.id} for i, r in gone.items()],
+            "others_there": others, "note": " ".join(note)}

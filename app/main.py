@@ -2597,6 +2597,29 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
             "note": "Recompute the run to freeze it into the inventory."}
 
 
+@app.post("/removals/carry")
+def carry_removals(from_reporting_period_id: int = Query(...),
+                   reporting_period_id: int = Query(...),
+                   principal: "Principal" = Depends(current_principal),
+                   db: Session = Depends(get_db)):
+    """Copy a filed year's removals into the open period that restates it: a frozen period
+    takes no new run, and a removal belongs to one period.
+
+    The live removals of `from_reporting_period_id`, frozen, are copied into
+    `reporting_period_id`, open and over exactly the same dates (409 otherwise), all or none.
+    Each copy states what the record states; the copy of a reversal reverses the copy of its
+    removal. A removal the period holds already, typed in again or voided there, is left as it
+    is and listed, so the call sent again changes nothing. Compute the period afterwards."""
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    from .services.restatement import carry_removals as carry
+    _own_records(db, principal.org.id, (ReportingPeriod, from_reporting_period_id),
+                 (ReportingPeriod, reporting_period_id))
+    actor, actor_user_id = actor_fields(principal)
+    return carry(db, principal.org.id, from_reporting_period_id, reporting_period_id,
+                 actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
+
+
 @app.get("/reports/removals")
 def get_removals_report(run_id: Optional[DbInt] = None,
                         org: Organisation = Depends(current_org), db: Session = Depends(get_db)):

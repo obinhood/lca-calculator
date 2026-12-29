@@ -86,6 +86,8 @@ ROUTES = {
     ("POST", "/removals"): lambda t: (
         {**REMOVAL, "record_kind": "reversal", "reporting_period_id": t.period,
          "entity_id": t.entity, "reverses_record_id": t.removal}, None),
+    ("POST", "/removals/carry"): lambda t: (
+        {"from_reporting_period_id": t.filed_period, "reporting_period_id": t.period}, None),
     ("POST", "/activities/coverage_window"): lambda t: (
         {"activity_ids": str(t.activity), "coverage_start": "2025-01-01",
          "coverage_end": "2025-01-31"}, None),
@@ -277,6 +279,10 @@ def _seed(c, Session, name):
     post("/activities/entity", params={"entity_id": t.holder, "category": "electricity"})
     t.period = post("/reporting_periods", params={"label": "FY2025", "start_date": "2025-01-01",
                                                   "end_date": "2025-12-31"})["id"]
+    t.filed_period = post("/reporting_periods", params={       # a filed year t.period restates
+        "label": "FY2025 as filed", "start_date": "2025-01-01", "end_date": "2025-12-31"})["id"]
+    post("/removals", params={**REMOVAL, "reporting_period_id": t.filed_period})
+    post(f"/reporting_periods/{t.filed_period}/freeze")
     t.run = post("/calculate/run", params={"reporting_period_id": t.period})["run"]["id"]
     t.line_item = c.get(f"/runs/{t.run}/lineage",
                         headers=t.hdr).json()["line_items"][0]["id"]
