@@ -208,7 +208,7 @@ def _residual_gate(db: Session, run) -> dict:
                         f"the grid average and the market-based figure is UNDERSTATED")
             blockers.refuse(key, lacks("market" if no_market else "parseable date"),
                             recompute(key, remedy_steps.market_or_day, market=no_market),
-                            was=lacks("market (set activities.geo)") if no_market else "")
+                            was=lacks("market (set activities.geo)") if no_market else None)
         if (r.kwh_priced_at_grid > _EPS_KWH and m != MARKET_UNKNOWN
                 and y != YEAR_UNKNOWN and (m, y) in claimed_markets):
             # RM-B2 — the org claims attributes in this market for part of its load while

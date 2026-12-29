@@ -41,14 +41,14 @@ class GateTexts(list):
 
     def __init__(self):
         super().__init__()
-        self._fixes = {}                    # position -> (key, what is served first, remedy)
+        self._fixes = {}            # position -> (key, what is served first, remedy or None)
 
-    def refuse(self, key: str, says: str, remedy: Callable[[], str], *, filed: str = "",
-               was: str = ""):
-        """Add `says`, which `remedy()` clears. `filed` is what the text ended with when runs
-        were filed under it (`was`: the whole of it): hashed, and served no longer."""
+    def refuse(self, key: str, says: str, remedy: Optional[Callable[[], str]] = None, *,
+               was: Optional[str] = None, filed: str = ""):
+        """Add `says`, which `remedy()` clears. Runs were filed under `was` (None: `says`) and
+        what it ended with, `filed`: hashed, and served no longer."""
         self._fixes[len(self)] = (key, says, remedy)
-        self.append(was or says + filed)
+        self.append((says if was is None else was) + filed)
 
     def take(self, other: "GateTexts") -> None:
         for i, text in enumerate(other):
@@ -61,12 +61,13 @@ class GateTexts(list):
 
     def served(self) -> List[str]:
         """The texts a reader is given: each with the call that clears it."""
-        return [f"{self._fixes[i][1]}. {self._fixes[i][2]()}" if i in self._fixes else text
-                for i, text in enumerate(self)]
+        now = [self._fixes.get(i, (None, text, None)) for i, text in enumerate(self)]
+        return [f"{says}. {remedy()}" if remedy else says for _, says, remedy in now]
 
     def remedies(self) -> List[dict]:
         """Each text that has a call, as filed, beside it."""
-        return [{"says": self[i], "remedy": fix()} for i, (_, _, fix) in self._fixes.items()]
+        return [{"says": self[i], "remedy": fix()}
+                for i, (_, _, fix) in self._fixes.items() if fix]
 
 
 def served(gate: dict) -> dict:
