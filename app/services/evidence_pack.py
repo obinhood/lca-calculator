@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session
 from .biogenic import run_pool as biogenic_pool
 from .frozen import corrupt_details, parse_detail, parse_list
 from .method_shares import share_reason
-from .run_coverage import coverage_reason
+from .run_coverage import coverage_reason, was_rounded_up
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
     Organisation, ReportingPeriod, RunEntityBoundary,
@@ -124,14 +124,20 @@ OUT_OF_PERIOD_PACK_VERSION = "evp-v17"
 # they counted of it falls on its days, only: section 9 refused every such run and asked for the
 # period to be split, which no split answers. Section 3 now prints how much does not
 # (off_days_count, null for an entity it is not asked of). A run frozen before it was asked keeps
-# the texts it was filed with. The next change to every pack is evp-v19.
+# the texts it was filed with.
 PART_OF_PERIOD_PACK_VERSION = "evp-v18"
+# evp-v19, for runs that left out so few of their activity records (1 in 20,000 or fewer) that
+# section 7 stated a coverage of 100.0, only. It states the share to as many decimals as it takes
+# to be less. The next change to every pack is evp-v20.
+COVERAGE_SHORT_PACK_VERSION = "evp-v19"
 
 
 def _pack_version(sections: dict) -> str:
     """The stamp these sections are filed under, the latest whose condition holds, read from
     the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
     that is not finite, which evp-v13 did too."""
+    if was_rounded_up(sections.get("7_completeness_controls", {}).get("coverage_pct")):
+        return COVERAGE_SHORT_PACK_VERSION
     entities = sections.get("3_organisational_boundary", {}).get("entities", ())
     if any("off_days_count" in e for e in entities):
         return PART_OF_PERIOD_PACK_VERSION

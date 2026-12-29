@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from app.models import MarketInstrument
+from app.models import CalculationRun, MarketInstrument
 from app.reports.summary import summary
 from app.services import finite
 from app.services.calc import compute_co2e
@@ -19,10 +19,11 @@ from app.services.evidence_pack import build_evidence_pack
 from app.services.ghgp import scope3_completeness
 from app.services.hourly_bounds import intensity_refusal
 from app.services.residual_mix import scope2_residual_mix_completeness
+from app.services.run_coverage import coverage_blocker, coverage_share
 from app.services.run_electricity import ElectricityRead
 from app.services.sbti import assess_ambition
 from app.services.sbti_v2 import scope2_target_conformance
-from tests.report_gates_util import IMMATERIAL, seeded  # noqa: F401  (fixture)
+from tests.report_gates_util import IMMATERIAL, api, seeded  # noqa: F401  (fixtures)
 from tests.screening_env import (  # noqa: F401  (fixtures)
     client, migrated, org, run as run_of, screen, statement, upload)
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
@@ -210,3 +211,46 @@ def test_a_percentage_beside_one_it_is_not():
     assert finite.percent(89.6, 0, beside=90) == "89.6%"
     assert finite.percent(89.6, 0) == finite.percent(89.6, 0, beside=None) == "90%"
     assert finite.percent(0.003, 2, beside=2.5) == "under 0.01%"
+
+
+# --- the share of the activity records a run counted ----------------------------------------
+
+@pytest.mark.parametrize("counted, of, pct", [
+    (19_999, 20_000, 99.995), (99_999, 100_000, 99.999), (999_999, 1_000_000, 99.9999),
+    (19_998, 20_000, 99.99), (2, 3, 66.67), (1, 2, 50.0), (0, 2, 0.0),
+    (20_000, 20_000, 100.0), (1, 1, 100.0)])
+def test_a_run_that_left_a_row_out_does_not_cover_all_of_them(counted, of, pct):
+    """19,999 of 20,000 was published as 100.0%, and the gate judged what was published."""
+    cov = coverage_share(counted, of)
+    assert cov == {"coverage_pct": pct}
+    blocked = coverage_blocker(cov)
+    assert (blocked is None) is (counted == of)
+    assert blocked is None or blocked.startswith(f"coverage is {pct}% (count-based)")
+
+
+def test_no_report_checklist_or_pack_says_all_of_the_rows_are_in(api):  # noqa: F811
+    """The run of two rows, one priced, with the counts of a run of 20,000 that left one out."""
+    org = api.org("Big")
+    org.consolidate()
+    org.upload([("2025-02-15", "electricity", "", "b", 1000, "kWh", "GB"),
+                ("2025-02-16", "unobtainium", "", "c", 5, "kg", "GB")])
+    run = org.run(org.period())
+
+    def pack():
+        return org.ok(org.get("/assurance/evidence_pack", run_id=run))
+
+    before = pack()["pack"]
+    with api.Session() as db:
+        r = db.get(CalculationRun, run)
+        r.total_activities, r.mapped = 20_000, 19_999
+        db.commit()
+    gri = org.report("gri", run_id=run)
+    assert "99.995%" in gri["methodology"], gri["methodology"]
+    assert any(b.startswith("coverage is 99.995%") for b in gri["blockers"]), gri["blockers"]
+    [share] = [t for t in org.ok(org.get("/compliance/gri", run_id=run))["thresholds"]
+               if t["metric"] == "Activity-data coverage"]
+    assert (share["actual"], share["status"]) == (99.995, "short")
+    after = pack()
+    assert after["sections"]["7_completeness_controls"]["coverage_pct"] == 99.995
+    # Only a pack that said 100.0 changes, so only it is stamped again.
+    assert (before["pack_version"], after["pack"]["pack_version"]) == ("evp-v13", "evp-v19")
