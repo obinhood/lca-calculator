@@ -72,8 +72,8 @@ def valid_reason(reason: Optional[str], what: str, blank: Optional[str] = None) 
     return why
 
 
-def _stamp(model, values: dict, reason: str, actor: str, actor_user_id: Optional[int],
-           now: str) -> dict:
+def void_stamp(model, values: dict, reason: str, actor: str, actor_user_id: Optional[int],
+               now: str) -> dict:
     return {getattr(model, k): v for k, v in {
         "voided_at": now, "void_reason": reason, "voided_actor": actor,
         "voided_actor_user_id": actor_user_id, **values}.items()}
@@ -201,7 +201,7 @@ def void_credit(db: Session, org_id: int, credit_id: int, *, reason: Optional[st
     why = valid_reason(reason, "credit")
     if c.voided_at is None and db.query(CarbonCredit).filter(
             CarbonCredit.id == c.id, CarbonCredit.voided_at.is_(None)).update(
-            _stamp(CarbonCredit, {
+            void_stamp(CarbonCredit, {
                 "voided_applied_to_run_id": CarbonCredit.applied_to_run_id,
                 "applied_to_run_id": None}, why, actor, actor_user_id, now),
             synchronize_session=False) == 1:
@@ -227,7 +227,7 @@ def add_removal(db: Session, org_id: int, fields: dict, now: str,
     it is attributed to is withdrawn: a run would count it whole, at no entity's share.
 
     `stands_for` is the filed record it stands for in the period that restates it
-    (removal_years.say_standing, which refuses one it cannot stand for): both or neither is
+    (removal_answers.say_standing, which refuses one it cannot stand for): both or neither is
     written, under the organisation's lock."""
     if fields.get("entity_id") is not None:
         from .entity_corrections import attributable      # which imports this module
@@ -257,7 +257,7 @@ def add_removal(db: Session, org_id: int, fields: dict, now: str,
 
 def _add_standing(db: Session, r: RemovalRecord, stands_for: int) -> None:
     from ..database import lock_organisation
-    from .removal_years import say_standing               # which imports this module
+    from .removal_answers import say_standing             # which imports this module
     from .restatement import restated_periods
     period = r.reporting_period_id and db.get(ReportingPeriod, r.reporting_period_id)
     if period is None:
@@ -268,7 +268,19 @@ def _add_standing(db: Session, r: RemovalRecord, stands_for: int) -> None:
     db.add(r)
     db.flush()
     say_standing(db, [db.get(ReportingPeriod, i) for i in restated_periods(db, period.id)],
-                 period, [(stands_for, r.id)])
+                 period, [(stands_for, r.id)], made=r)
+
+
+def taken_for(db: Session, r: RemovalRecord) -> str:
+    """The sentence that says which filed removal `r`, recorded in the period that restates that
+    one's, was taken for by its fields alone; "" for none."""
+    from .removal_years import told_by_their_fields       # which imports this module
+    was = told_by_their_fields(db, r).get(r.id)
+    return "" if was is None else (
+        f" It states what record {was.id} of reporting period {was.reporting_period_id} does, so "
+        f"it is taken for that removal, which is not carried then. If it is another, void it "
+        f"(POST /removals/{r.id}/void) and record it with what tells the two apart (its "
+        f"as_of_date, entity_id or storage_medium).")
 
 
 def _removal_held(db, org_id: int, h: str) -> RegisterRefused:
@@ -288,33 +300,68 @@ def _removal_held(db, org_id: int, h: str) -> RegisterRefused:
         f"one removal of the two quantities combined"), removal_id=rid)
 
 
+def _reversals(db: Session, r: RemovalRecord) -> tuple:
+    """The live reversals of `r`: (those of its own period, those of others)."""
+    live = db.query(RemovalRecord).filter(
+        RemovalRecord.reverses_record_id == r.id, RemovalRecord.voided_at.is_(None)).order_by(
+        RemovalRecord.id).all()
+    own = [x for x in live if x.reporting_period_id == r.reporting_period_id]
+    return own, [x for x in live if x not in own]
+
+
+def void_calls(db: Session, r: RemovalRecord) -> str:
+    """The calls that void `r` and are taken in this order: another period's reversals of it
+    first, and those of its own with it."""
+    own, others = _reversals(db, r)
+    return ", then ".join([*(f"POST /removals/{x.id}/void" for x in others),
+                           f"POST /removals/{r.id}/void" + "?with_reversals=true" * bool(own)])
+
+
+def _still_reversed(r: RemovalRecord, own: list, others: list) -> RegisterRefused:
+    """The refusal to void a removal and leave what re-emits it. A reversal of its own period
+    goes with it, in one call: voided by itself it says that this was never lost. One of
+    another period is that year's loss, and stays one of whichever record takes its place."""
+    said = [f"removal record {r.id} is reversed by live record(s) "
+            f"{', '.join(str(x.id) for x in [*own, *others])}: a reversal re-emits the removal "
+            f"it names, so nothing was changed"]
+    for x in others:
+        said.append(
+            f"Record {x.id} is of "
+            + (f"reporting period {x.reporting_period_id}" if x.reporting_period_id else
+               "no reporting period")
+            + f": void it first (POST /removals/{x.id}/void) and, if that loss is real, record "
+              f"it again as of the record that takes the place of this one (POST /removals with "
+              f"every field it had, but reverses_record_id=<that record's id>)")
+    if own:
+        said.append(f"{'Then void' if others else 'Void'} the removal with its reversals (POST "
+                    f"/removals/{r.id}/void?with_reversals=true). One that was never lost is "
+                    f"voided by itself before that (POST /removals/{own[0].id}/void)")
+    return RegisterRefused(409, ". ".join(said), reversed_by=[x.id for x in [*own, *others]])
+
+
 def void_removal(db: Session, org_id: int, removal_id: int, *, reason: Optional[str],
-                 actor: str, actor_user_id: Optional[int], now: str) -> dict:
+                 actor: str, actor_user_id: Optional[int], now: str,
+                 with_reversals: bool = False) -> dict:
     r = own_row(db, org_id, RemovalRecord, removal_id)
     if r is None:
         raise RegisterRefused(404, "removal record not found for this organisation")
     why = valid_reason(reason, "removal")
-    reversals = [i for (i,) in db.query(RemovalRecord.id).filter(
-        RemovalRecord.reverses_record_id == r.id, RemovalRecord.voided_at.is_(None))
-        .order_by(RemovalRecord.id)]
-    if r.voided_at is None and reversals:
-        raise RegisterRefused(409, (
-            f"removal record {r.id} is reversed by live record(s) "
-            f"{', '.join(map(str, reversals))}: a reversal re-emits the removal it names, "
-            f"so void those first ("
-            + ", ".join(f"POST /removals/{i}/void" for i in reversals)
-            + "); nothing was changed"), reversed_by=reversals)
+    along, others = _reversals(db, r)
+    if r.voided_at is None and (others or (along and not with_reversals)):
+        raise _still_reversed(r, along, others)
+    from .removal_years import told_by_their_fields       # which imports this module
+    ids, taken = [r.id, *(x.id for x in along)], told_by_their_fields(db, r, *along)
     if r.voided_at is None and db.query(RemovalRecord).filter(
-            RemovalRecord.id == r.id, RemovalRecord.voided_at.is_(None)).update(
-            _stamp(RemovalRecord, {}, why, actor, actor_user_id, now),
-            synchronize_session=False) == 1:
+            RemovalRecord.id.in_(ids), RemovalRecord.voided_at.is_(None)).update(
+            void_stamp(RemovalRecord, {}, why, actor, actor_user_id, now),
+            synchronize_session=False) == len(ids):
         db.commit()
         db.refresh(r)
         froze = sorted({run_id for (run_id,) in db.query(RunRemovalLine.run_id).filter(
-            RunRemovalLine.removal_record_id == r.id)})
+            RunRemovalLine.removal_record_id.in_(ids))})
         still, said = _still_counted(db, r)
-        said += _stood_for(db, r)
-        return {"voided": True, "removal": _view(r, REMOVAL_VIEW),
+        said += _stood_for(db, r, along, taken)
+        return {"voided": True, "removal": _view(r, REMOVAL_VIEW), "voided_with_it": ids[1:],
                 "runs_that_froze_it": froze, "still_counted": still,
                 "note": ("The record stays listed, voided, and no run counts it from now "
                          "on. Each run that froze it no longer matches the ledger, so its "
@@ -325,38 +372,51 @@ def void_removal(db: Session, org_id: int, removal_id: int, *, reason: Optional[
     raise _final("removal record", r)
 
 
-def _stood_for(db: Session, r: RemovalRecord) -> str:
-    """The sentences that say which filed removal the open period of `r` is asked for no more,
-    and what to send where another record of it is that one: a copy is voided for either."""
+def _stood_for(db: Session, r: RemovalRecord, along: list, taken: dict) -> str:
+    """The sentences that say what became of `along`, the reversals voided with `r`; which filed
+    removal its open period is asked for no more, and what to send where another record is that
+    one: a copy is voided for either; or which it was only `taken` for, and is asked for."""
     from .removal_years import stood_for                  # which imports this module
-    was = stood_for(db, r)
+    was, now, lost = stood_for(db, r, along, taken)
+    said = "".join(
+        f" Reversal record {x.id} was voided with it and re-emits nothing now: if another record "
+        f"takes the place of this one and lost the same, record it again as of that (POST "
+        f"/removals with every field it had, but reverses_record_id=<that record's id>"
+        + (f"&stands_for_record_id={of.id}" if of else "") + ")." for x, of in lost)
+    if only := taken.get(r.id):
+        said += (f" It was taken for record {only.id} of reporting period "
+                 f"{only.reporting_period_id} by its fields alone, so this says nothing of that "
+                 f"one, which this period is asked for. If that is the one there was none of, "
+                 f"carry it over (POST /removals/carry?from_reporting_period_id="
+                 f"{only.reporting_period_id}&reporting_period_id={r.reporting_period_id}) and "
+                 f"void the copy.")
     if was is None:
-        return ""
-    said = (f" It stood for record {was.id} of reporting period {was.reporting_period_id}, which "
-            f"is frozen: this period is asked for ")
-    if r.record_kind == "reversal":
-        return said + "it no more."
+        return said
+    said += (f" It stood for record {was.id} of reporting period {was.reporting_period_id}, which "
+             f"is frozen: ")
+    if now is not None:
+        said += f"record {now.id}, which states the same as that, is taken for it now"
+    elif r.record_kind == "reversal":
+        return said + "this period is asked for it no more."
+    else:
+        said += "this period is asked for neither that nor a reversal of it any more"
     return said + (
-        f"neither that nor a reversal of it any more. If another record, of this period or of "
+        f". If another record, of this period or of "
         f"one filed since, is that removal put right, say so (POST /removals/carry?"
         f"from_reporting_period_id={was.reporting_period_id}&reporting_period_id="
-        f"{r.reporting_period_id}&stands_for={was.id}:<its id>).")
+        f"{r.reporting_period_id}&stands_for={was.id}:<its id>): what was lost of it is then "
+        f"carried again too.")
 
 
 def _still_counted(db: Session, r: RemovalRecord) -> tuple:
     """The records that go on counting the removal `r` was of, in the periods that restate its
-    own, and the sentences that say so: each with the calls that void it, those of the live
-    reversals of it first, without which its own is refused."""
+    own, and the sentences that say so: each with the calls that void it (`void_calls`)."""
     from .removal_years import still_counted              # which imports this module
     still, said = [], ""
     for c in still_counted(db, r):
-        first = [i for (i,) in db.query(RemovalRecord.id).filter(
-            RemovalRecord.reverses_record_id == c.id, RemovalRecord.voided_at.is_(None))
-            .order_by(RemovalRecord.id)]
         still.append({"reporting_period_id": c.reporting_period_id, "id": c.id,
-                      "reversed_by": first})
+                      "reversed_by": sorted(x.id for of in _reversals(db, c) for x in of)})
         said += (f" Reporting period {c.reporting_period_id} restates this one and still "
                  f"counts it, as record {c.id}: if it is no removal there either, void that "
-                 f"record too (" + ", then ".join(
-                     f"POST /removals/{i}/void" for i in [*first, c.id]) + ").")
+                 f"record too ({void_calls(db, c)}).")
     return still, said

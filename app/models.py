@@ -1257,6 +1257,9 @@ class RemovalRecord(Base):
     # right (services/removal_years.py). No part of what the record states: not of its
     # submission identity, of a run's fingerprint or of a pack.
     stands_for_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
+    # True of the copy POST /removals/carry made of that record; NULL of one typed in, which may
+    # be as large and another removal.
+    carried = Column(Boolean, nullable=True)
     removal_category = Column(String, nullable=False)      # technological | land_based
     method = Column(String, nullable=False)                # dac | beccs | biochar | afforestation | ...
     scope = Column(String, nullable=False)                 # 1 (own ops) | 3 (value chain)

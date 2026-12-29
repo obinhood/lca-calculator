@@ -162,9 +162,9 @@ def one_voided_with_its_reversal(live):  # noqa: F811
 
 
 def one_voided_and_one_never_there(live):  # noqa: F811
-    """10 t, typed in again and voided, and 5 t the second year was filed without."""
+    """10 t, recorded again and voided, and 5 t the second year was filed without."""
     o = filed_with(live, 10, 5)
-    voided(o, removal(o, o.second, 10, **plot(0)))
+    voided(o, removal(o, o.second, 10, stands_for_record_id=o.records[0], **plot(0)))
     o.runs.append(filed(o, o.second))
     return o, (5000,)
 

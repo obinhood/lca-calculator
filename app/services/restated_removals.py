@@ -16,7 +16,8 @@ the call sent again changes nothing.
 
 WHAT WAS PUT RIGHT is told by the caller: a filed 5 t recorded as 4 t in the new period equals
 it in no comparison of fields. `stands_for=5:7` says that record 7 is record 5 put right; the
-5 t is left out, its reversal re-emits the 4 t, and no report asks again.
+5 t is left out, its reversal re-emits the 4 t, and no report asks again. An answer that was
+wrong is taken back by the right one, sent with `instead` (services/removal_answers.py).
 
 `carry_steps` is what a reader who is sent to the new period is told, while there is anything
 to carry, and `not_carried_warning` what stands beside each removals figure that is printed of
@@ -31,16 +32,19 @@ from sqlalchemy.orm import Session
 
 from ..models import RemovalRecord, ReportingPeriod, RunRemovalLine
 from .calc import _parse_iso_date
-from .carbon_register import RegisterRefused
+from .carbon_register import RegisterRefused, void_stamp
 from .credit_identity import REMOVAL_IDENTITY_FIELDS, REMOVAL_PROSE_FIELDS, removal_hash_of
 from .dates import stored_day
-from .removal_years import Years, pairs_of, say_standing
+from .removal_answers import pairs_of, say_standing
+from .removal_years import Years
 from .restatement import filed_periods, restated_periods
 from .run_integrity import _periods_of_its_dates, recompute_call, recompute_remedy
 
 log = logging.getLogger("app.removals")
 
 _STATED = REMOVAL_IDENTITY_FIELDS + REMOVAL_PROSE_FIELDS
+_MOVED = ("copied as a reversal of another removal's record, which an answer said was the same "
+          "removal, and which was taken back")
 # How often a carry is begun again after a removal it was about to copy was typed in.
 _TRIES = 5
 # How many records a text names one by one.
@@ -114,8 +118,9 @@ def _or_the_other_way(years: Years, source, asked: list, later: list) -> str:
     of = ", ".join(f"{r.id} of record {was.id}" for r, was in copies[:_NAMED])
     more = f" and {len(copies) - _NAMED} more" if len(copies) > _NAMED else ""
     return (f"; if instead one of its records puts right what one of these is only a copy of, "
-            f"record {of}{more}, void that copy first, a reversal of it before it, by POST "
-            f"/removals/{{id}}/void, and send &stands_for=<the copied record's id>:<its id>")
+            f"record {of}{more}, void that copy first, with its reversals, by POST "
+            f"/removals/{{id}}/void?with_reversals=true, and send &stands_for=<the copied "
+            f"record's id>:<its id>")
 
 
 def _steps(years: Years, lacking: list, asked: bool = False) -> list:
@@ -242,11 +247,12 @@ def _refuse_unless_restated(db: Session, source, target) -> None:
 
 
 def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *,
-                   stands_for: list, actor: str, actor_user_id: Optional[int],
-                   now: str) -> dict:
+                   stands_for: list, instead: bool = False, actor: str,
+                   actor_user_id: Optional[int], now: str) -> dict:
     """Copy into the open period `target_id` what it lacks of the removals of the frozen period
     `source_id`, both the organisation's own, once it is written which records stand for
-    which (`stands_for`, "<filed id>:<id>" each). All or none.
+    which (`stands_for`, "<filed id>:<id>" each; `instead` of what was said before). All or
+    none.
 
     It looks, then writes, so it holds the organisation's lock, and the target period's row
     against a freeze: a run could never count what is copied into a period frozen meanwhile.
@@ -257,6 +263,10 @@ def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *,
     entity is asked for: none is withdrawn while a live removal is attributed to it."""
     from ..database import lock_organisation
     pairs = pairs_of(stands_for)
+    if instead and not pairs:
+        raise RegisterRefused(400, "instead takes back what was said of the records that "
+                                   "stands_for names, and none was sent. Nothing was changed")
+    voided = void_stamp(RemovalRecord, {}, _MOVED, actor, actor_user_id, now)
     for _ in range(_TRIES):
         lock_organisation(db, org_id)
         source, target = (db.query(ReportingPeriod).filter(ReportingPeriod.id == i)
@@ -264,9 +274,11 @@ def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *,
                           for i in (source_id, target_id))
         _refuse_unless_restated(db, source, target)
         try:
-            years, answered = _years(db, source, target), []
+            years, told = _years(db, source, target), ([], [], [])
             if pairs:
-                answered = say_standing(db, years.filed, target, pairs)
+                told = say_standing(db, years.filed, target, pairs,
+                                    instead={k.key: v for k, v in voided.items()}
+                                    if instead else None)
                 years = _years(db, source, target)
             copies = _copy(db, years, source, now)
             db.commit()
@@ -277,11 +289,26 @@ def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *,
         raise RegisterRefused(409, (
             f"removals were being recorded in reporting period {target_id} at the same moment, "
             f"so nothing was carried: send the call again"))
+    answered = [{"filed_id": was, "id": here} for was, here in pairs]
     log.info("removals carried", extra={"fields": {
         "organisation_id": org_id, "from_reporting_period_id": source_id,
         "reporting_period_id": target_id, "removals": len(copies), "stands_for": answered,
+        "instead": instead,
         "actor": actor, "actor_user_id": actor_user_id}})
-    return _answer(years, source, target, copies, answered, _over_reversed(db, copies))
+    over = _over_reversed(db, _years(db, source, target), copies) if copies else []
+    out = _answer(years, source, target, copies, answered, told, over)
+    # Not frozen, it is no year that this one restates, and no text here speaks of it. Filed
+    # with the 4 t that puts 5 t right, it left the copy of the 5 t in this one, unsaid.
+    also = [p.id for p in _periods_of_its_dates(db, source)
+            if not p.frozen and p.id != target.id]
+    if copies and also:
+        out["note"] += (
+            f" Period {' and period '.join(map(str, also))}, over the same dates, "
+            f"{'is' if len(also) == 1 else 'are'} open too. If one is frozen before this one, "
+            f"what it puts right or voids stays here as it was copied: void that copy, with its "
+            f"reversals (POST /removals/{{id}}/void?with_reversals=true), and carry over the "
+            f"removals of that period.")
+    return out
 
 
 def _copy(db: Session, years: Years, source, now: str) -> list:
@@ -289,13 +316,13 @@ def _copy(db: Session, years: Years, source, now: str) -> list:
     target, copies, new = years.target, [], {}
     taken = {removal_hash_of(r) for r in years.of(target)}
     for r in dict((p.id, records) for p, records in years.lacking()).get(source.id, ()):
-        c = RemovalRecord(organisation_id=r.organisation_id, created_at=now,
+        c = RemovalRecord(organisation_id=r.organisation_id, created_at=now, carried=True,
                           stands_for_record_id=r.id, **{n: getattr(r, n) for n in _STATED})
         c.reporting_period_id = target.id
         # What the new period holds of the removal reversed: copied now, put right or typed in.
-        there = new.get(years.first.get(r.reverses_record_id)) or years.there(
-            r.reverses_record_id)
-        c.reverses_record_id = there.id if there is not None else r.reverses_record_id
+        named = years.own_word(r).reverses_record_id
+        there = new.get(years.first.get(named)) or years.there(named)
+        c.reverses_record_id = there.id if there is not None else named
         # The later of two alike has no hash, as the migration that keyed them left it
         # (6a0c3e1d9b42): both count, and the gate warns of them, as in the filed year.
         h = removal_hash_of(c)
@@ -310,24 +337,31 @@ def _copy(db: Session, years: Years, source, now: str) -> list:
     return copies
 
 
-def _over_reversed(db: Session, copies: list) -> list:
+def _over_reversed(db: Session, years: Years, copies: list) -> list:
     """[(a removal, the t its live reversals re-emit)] of those that `copies` left with more
-    lost than was removed: 4.5 t of a filed 5 t that is 4 t since."""
-    out = []
-    for i in dict.fromkeys(c["reverses_record_id"] for c in copies if c["reverses_record_id"]):
-        r = db.get(RemovalRecord, i)
-        lost = math.fsum(q for (q,) in db.query(RemovalRecord.quantity_tco2e).filter(
-            RemovalRecord.reverses_record_id == i, RemovalRecord.voided_at.is_(None)))
-        if lost > r.quantity_tco2e and not math.isclose(lost, r.quantity_tco2e):
-            out.append((r, lost))
-    return out
+    lost than was removed: 4.5 t of a filed 5 t that is 4 t since. As the target's own books
+    have it: the filed years' reversals are the same losses, and 2 t of an older year's removal
+    came to 6 t over three filings."""
+    lost = {}
+    for r in years.of(years.target):
+        if r.record_kind == "reversal":
+            lost.setdefault(years.first.get(r.reverses_record_id, r.reverses_record_id),
+                            []).append(r.quantity_tco2e)
+    out = {}
+    for i in (c["reverses_record_id"] for c in copies if c["reverses_record_id"]):
+        r = years.there(i) or db.get(RemovalRecord, i)
+        t = math.fsum(lost[years.first.get(i, i)])
+        if t > r.quantity_tco2e and not math.isclose(t, r.quantity_tco2e):
+            out[r.id] = (r, t)
+    return list(out.values())
 
 
-def _answer(years: Years, source, target, copies: list, answered: list, over: list) -> dict:
+def _answer(years: Years, source, target, copies: list, answered: list, told: tuple,
+            over: list) -> dict:
     """What the call did, `years` as they stood before the copies: what of `source` the period
-    holds, what was voided there, what a later filed year judged, and what of the copies is
-    `over` (`_over_reversed`)."""
-    there, voided, later = [], [], []
+    holds, what was voided there, what a later filed year judged, what the answers `told`
+    besides (`say_standing`), and what of the copies is `over` (`_over_reversed`)."""
+    (joined, back, moved), there, voided, later = told, [], [], []
     for r in years.of(source):
         state, record = years.where(r)
         if record.reporting_period_id == target.id:
@@ -343,9 +377,15 @@ def _answer(years: Years, source, target, copies: list, answered: list, over: li
 
     note = [f"Compute the period to freeze them into its inventory (POST /calculate/run with "
             f"reporting_period_id={target.id})." if copies else "Nothing was left to carry."]
+    if back:
+        note.append(f"Taken back: what {_listed(back)} stood for. Each is a removal of its own "
+                    f"until it is said which it is.")
+    if moved:
+        note.append(f"Voided, as copied of another removal's record: {_listed(moved)}. What that "
+                    f"was lost of is asked for again where it is lacking.")
     if voided:
-        note.append("What was voided in the period is not put back, nor a reversal of it: if a "
-                    "removal is real after all, record it again (POST /removals).")
+        note.append("What was voided in the period is not put back, nor a reversal of it: if "
+                    "one is real after all, record it again (POST /removals).")
     for p in dict.fromkeys(x["reporting_period_id"] for x in later):
         of = [x for x in later if x["reporting_period_id"] == p]
         for gone in (False, True):
@@ -358,9 +398,24 @@ def _answer(years: Years, source, target, copies: list, answered: list, over: li
     if beside:
         note.append(
             f"Removals {', '.join(map(str, beside))} of the period count beside the copies. "
-            f"Where one is a removal copied now, put right, void the copy, a reversal of it "
-            f"first (POST /removals/{{id}}/void, by its id in this answer), and send this again "
-            f"with &stands_for=<the copy's filed_id>:<the other's id>.")
+            f"Where one is a removal copied now, put right, void the copy with its reversals "
+            f"(POST /removals/{{id}}/void?with_reversals=true, by its id in this answer), and "
+            f"send this again with &stands_for=<the copy's filed_id>:<the other's id>.")
+    if alike := [x for x in there if x["id"] in years.guessed]:
+        more = f" and {len(alike) - _NAMED} more" if len(alike) > _NAMED else ""
+        note.append(
+            "By their fields alone, "
+            + ", ".join(f"record {x['id']} is taken for record {x['filed_id']}"
+                        for x in alike[:_NAMED]) + more
+            + ". Where one is another removal, void it (POST /removals/{id}/void) and record it "
+              "with what tells the two apart (its as_of_date, entity_id or storage_medium), and "
+              "send this again.")
+    note += ["Record " + str(here.id) + " is " + " and ".join(
+        f"record {a.id} of period {a.reporting_period_id}" for a in others)
+        + f" as well, so {'that' if len(others) == 1 else 'those'} and record {b.id} of period "
+          f"{b.reporting_period_id} are one removal from now on. If record {here.id} is only the "
+          f"last of these, send this again with &instead=true, which takes back what was said of "
+          f"it before." for others, b, here in joined]
     note += [f"Record {r.id} removed {r.quantity_tco2e} t and is reversed by {lost:g} t: more "
              f"than was removed cannot be re-emitted, so put right which of them is wrong."
              for r, lost in over]

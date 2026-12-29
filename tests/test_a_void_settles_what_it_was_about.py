@@ -34,8 +34,19 @@ from tests.test_the_year_that_every_text_leads_to import (copies, figures, filed
 
 
 def told_to_void(text):
-    """The records whose void the text names, in its order."""
-    return [int(i) for i in re.findall(r"POST /removals/(\d+)/void", text)]
+    """[(the record, whether with its reversals)] of the voids that the text names, in order."""
+    return [(int(i), bool(along)) for i, along in re.findall(
+        r"POST /removals/(\d+)/void(\?with_reversals=true)?", text)]
+
+
+def void(o, i, along=True):
+    """The answer to a void, `along` with its reversals."""
+    return o.ok(o.post(f"/removals/{i}/void", VOID, with_reversals=along))
+
+
+def told(o, text):
+    for i, along in told_to_void(text):
+        void(o, i, along)
 
 
 def third_of(o):
@@ -64,7 +75,7 @@ def test_a_reversal_the_last_filed_year_counted_is_wanted_in_the_next(live, lost
     assert stated(o, run) == figures(18316, 4000, 1000) and warned(o, run) is None
 
 
-@pytest.mark.parametrize("by", ["its copy", "itself typed in again"])
+@pytest.mark.parametrize("by", ["its copy", "itself, recorded as it"])
 def test_one_whose_removal_was_voided_later_is_not(live, by):  # noqa: F811
     """The 5 t is none, the second year says; the 1 t of it the first year lost has nothing
     left to re-emit."""
@@ -75,7 +86,7 @@ def test_one_whose_removal_was_voided_later_is_not(live, by):  # noqa: F811
         there = copies(o, o.second)
         voided(o, there[lost], there[five])
     else:
-        voided(o, removal(o, o.second, 5, **plot(0)))
+        voided(o, removal(o, o.second, 5, stands_for_record_id=five, **plot(0)))
         there = copies(o, o.second)
         assert set(there) == {two}
     third = third_of(o)
@@ -99,21 +110,23 @@ def test_a_copy_beside_what_puts_it_right_is_replaced_with_its_reversal(live, to
     there = {c["filed_id"]: c["id"] for c in out["carried"]}
     if told_by == "the refusal":
         r = answered(o, o.second, (five, four))
-        assert r.status_code == 409 and told_to_void(message(r)) == [there[lost], there[five]]
+        assert r.status_code == 409 and told_to_void(message(r)) == [(there[five], True)]
         assert message(r).endswith("and send this again. Nothing was changed"), r.text
     else:
-        assert ("void the copy, a reversal of it first (POST /removals/{id}/void, by its id in "
-                "this answer), and send this again with &stands_for=<the copy's filed_id>:<the "
-                "other's id>") in out["note"], out["note"]
-    voided(o, there[lost])
-    said = o.ok(o.post(f"/removals/{there[five]}/void", VOID))["note"]
+        assert ("void the copy with its reversals (POST /removals/{id}/void?with_reversals=true, "
+                "by its id in this answer), and send this again with &stands_for=<the copy's "
+                "filed_id>:<the other's id>") in out["note"], out["note"]
+    gone = void(o, there[five])
+    said = gone["note"]
+    assert gone["voided_with_it"] == [there[lost]] and "Reversal record" not in said, said
     if told_by == "the void":
         names_only_routes(said)
         assert (f"It stood for record {five} of reporting period {o.p}, which is frozen: this "
                 f"period is asked for neither that nor a reversal of it any more. If another "
                 f"record, of this period or of one filed since, is that removal put right, say "
                 f"so (POST /removals/carry?from_reporting_period_id={o.p}&reporting_period_id="
-                f"{o.second}&stands_for={five}:<its id>)") in said, said
+                f"{o.second}&stands_for={five}:<its id>): what was lost of it is then carried "
+                f"again too.") in said, said
     again = o.ok(answered(o, o.second, (five, four)))
     (copy,) = again["carried"]
     assert (copy["filed_id"], copy["reverses_record_id"]) == (lost, four)
@@ -126,7 +139,8 @@ def test_a_copy_beside_what_puts_it_right_is_replaced_with_its_reversal(live, to
 
 
 def test_a_reversal_voided_for_itself_stays_voided(live):  # noqa: F811
-    """The 1 t was never lost, whichever record the removal is."""
+    """The 1 t was never lost, whichever record the removal is: the 5 t is found to be 4 t
+    after, and what was voided by itself does not come back with it."""
     o = filed_with(live, 5, lost=1)
     five, lost = o.records
     o.screen(o.second)
@@ -136,13 +150,11 @@ def test_a_reversal_voided_for_itself_stays_voided(live):  # noqa: F811
             f"period is asked for it no more.") in said, said
     out = o.ok(carry(o, o.second))
     assert (out["carried"], [v["filed_id"] for v in out["voided_there"]]) == ([], [lost])
-    # Voided once more after the removal was replaced: the copy names the 4 t now.
-    voided(o, there[five])
-    four = removal(o, o.second, 4, stands_for_record_id=five, **plot(0))
-    (copy,) = o.ok(carry(o, o.second))["carried"]
-    assert copy["reverses_record_id"] == four
-    voided(o, copy["id"])
-    assert o.ok(carry(o, o.second))["carried"] == []
+    said = void(o, there[five])["note"]
+    four = removal(o, o.second, 4, **plot(0))
+    out = o.ok(answered(o, o.second, (five, four)))
+    assert (out["carried"], [v["filed_id"] for v in out["voided_there"]]) == ([], [lost])
+    assert "if one is real after all, record it again (POST /removals)" in out["note"]
     run = o.run(o.second)
     assert stated(o, run) == figures(18316, 4000) and warned(o, run) is None
 
@@ -204,7 +216,7 @@ def test_a_record_of_a_year_filed_since_can_be_said_to_be_the_one(live):  # noqa
     four = removal(o, o.second, 4, **plot(0))
     third = third_of(o)
     there = copies(o, third)
-    voided(o, there[lost], there[five])
+    void(o, there[five])
     o.ok(answered(o, third, (five, four)))
     copies(o, third, o.second)
     run = o.run(third)
@@ -237,16 +249,16 @@ def test_the_older_year_carried_first_the_later_record_can_still_be_right(live, 
     assert (f"with &stands_for={four}:{there[five]} if record {there[five]} of period {third} is "
             f"record {four} put right; if instead record {four} is record {five} of period "
             f"{o.p} put right, of which record {there[five]} is a copy, void that copy first by "
-            f"POST /removals/{there[lost]}/void, then POST /removals/{there[five]}/void, and "
-            f"send &stands_for={five}:{four}") in text, text
+            f"POST /removals/{there[five]}/void?with_reversals=true, and send &stands_for={five}:"
+            f"{four}") in text, text
     if carried == "both":
         copies(o, third, o.second)
     r = answered(o, third, (five, four), source=o.second)      # before the copy is voided
     assert r.status_code == 409, r.text
     assert (f"record {there[five]} of reporting period {third} is a copy of record {five}, and "
             f"counts there") in message(r), r.text
-    assert told_to_void(message(r)) == [there[lost], there[five]]
-    voided(o, *told_to_void(message(r)))
+    assert told_to_void(message(r)) == [(there[five], True)]
+    told(o, message(r))
     o.ok(answered(o, third, (five, four), source=o.second))
     copies(o, third)                                           # the 1 t, of the first year
     run = o.run(third)

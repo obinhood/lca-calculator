@@ -72,12 +72,13 @@ def test_a_restated_year_without_them_names_the_call_that_carries_them(live):  #
 
 
 def test_it_names_what_is_missing_and_no_more(live):  # noqa: F811
-    """The 5 t typed in again and the 2 t voided there: the reversal alone is missing."""
+    """The 5 t typed in again and the 2 t, said to be the filed one, voided there: the reversal
+    alone is missing."""
     o = filed_year(live)
     second = o.period("FY25 restated")
     o.screen(second)
     removal(o, second, 5)
-    void = removal(o, second, 2, method="biochar")
+    void = removal(o, second, 2, method="biochar", stands_for_record_id=o.records[1])
     o.ok(o.post(f"/removals/{void}/void", VOID))
     run = o.run(second)
     text = warned(o, run)
