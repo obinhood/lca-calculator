@@ -94,6 +94,8 @@ ROUTES = {
          "category": "electricity"}, None),
     ("POST", "/activities/scope"): lambda t: ({"activity_ids": str(t.activity),
                                                "scope": "2"}, None),
+    ("POST", "/activities/ghgp-categories"): lambda t: ({"activity_ids": str(t.activity),
+                                                         "ghgp_category": 6}, None),
     ("POST", "/scope3/declarations"): lambda t: (
         {"reporting_period_id": t.period, "category": 1, "status": "included"},
         {"method_description": "Spend-based, from the FY2025 purchase ledger."}),
