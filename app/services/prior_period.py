@@ -32,20 +32,68 @@ def _window(period: ReportingPeriod) -> tuple:
     return tuple(_parse_iso_date(d or "") for d in (period.start_date, period.end_date))
 
 
-def shared_days(db: Session, earlier: CalculationRun, run: CalculationRun, *, label_a: str,
-                label_b: str) -> Optional[str]:
-    """That the periods of the two runs have days in common, and which, in words; None where
-    they have none, or where the days of either are not known."""
-    p_a, p_b = run_period(db, earlier), run_period(db, run)
+def _in_both(p_a: ReportingPeriod, p_b: ReportingPeriod) -> Optional[tuple]:
+    """(first, last, how many) of the days the two periods have in common; None where they
+    have none, or where the days of either are not known."""
     if p_a is None or p_b is None or None in (days := (*_window(p_a), *_window(p_b))):
         return None
     first, last = max(days[0], days[2]), min(days[1], days[3])
-    n = (last - first).days + 1
-    if n < 1:
+    return (first, last, (last - first).days + 1) if first <= last else None
+
+
+def shared_days(db: Session, earlier: CalculationRun, run: CalculationRun, *, label_a: str,
+                label_b: str) -> Optional[str]:
+    """That the periods of the two runs have days in common, and which, in words, or None."""
+    p_a, p_b = run_period(db, earlier), run_period(db, run)
+    if (both := _in_both(p_a, p_b)) is None:
         return None
+    first, last, n = both
     which, them = (f"{first}", "it") if n == 1 else (f"the {n} days {first}..{last}", "them")
     return (f"{_named(label_a, p_a)} and {_named(label_b, p_b)} both hold {which}: what was "
             f"emitted on {them} is counted in both totals")
+
+
+def runs_of_other_periods(db: Session, organisation_id: int, run: CalculationRun) -> list:
+    """Every finished run of a period that is not `run`'s, newest first."""
+    if run is None or not run.reporting_period_id:
+        # Nothing can be "prior" to a run that covers no stated window. The absence of
+        # candidates here is a consequence of the current run being unscoped, which is
+        # itself gated; it is not a claim that the organisation has no history.
+        return []
+    return db.query(CalculationRun).filter(
+        CalculationRun.organisation_id == organisation_id,
+        CalculationRun.id != run.id,
+        CalculationRun.status.in_(FINISHED_STATUSES),
+        CalculationRun.reporting_period_id.isnot(None),
+        CalculationRun.reporting_period_id != run.reporting_period_id,
+    ).order_by(CalculationRun.id.desc()).all()
+
+
+def latest_of_each(runs: list) -> list:
+    """The latest run of each period, of runs that come newest first."""
+    latest = {}
+    for r in runs:
+        latest.setdefault(r.reporting_period_id, r)
+    return list(latest.values())
+
+
+def nearest_sharing_days(db: Session, organisation_id: int, run: CalculationRun) -> list:
+    """The latest run of each period that would be the one before `run`'s but for the days it
+    shares with it. The nearest to that first: of comparable length, then the fewest days.
+
+    More of its days lie before than in both. One entered a day early, or a quarter that is for
+    the most part of this year, is no year before, and a filer whose first year this is has none
+    on file for it."""
+    of, found = run_period(db, run), []
+    for r in latest_of_each(runs_of_other_periods(db, organisation_id, run)):
+        both = _in_both(p := run_period(db, r), of)
+        if both is None:
+            continue
+        (start, end), (b_start, b_end) = _window(p), _window(of)
+        if end < b_end and (b_start - start).days > both[2]:
+            alike = comparable_lengths((end - start).days + 1, (b_end - b_start).days + 1)
+            found.append((not alike, both[2], -r.id, r))
+    return [f[-1] for f in sorted(found, key=lambda f: f[:3])]
 
 
 def the_period_before(supplied, start, end) -> tuple:

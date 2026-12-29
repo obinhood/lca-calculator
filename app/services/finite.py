@@ -181,6 +181,13 @@ def shown(value, unit: str, spec: str = "") -> str:
     return "not a finite number"
 
 
+def percent(value: float, places: int = 1) -> str:
+    """A percentage in a sentence, "33.3%", or "under 0.1%" where it is more than none and
+    would be printed as none: a fall of 0.04% was evidence of "a reduction of 0.0%"."""
+    said = f"{value:.{places}f}"
+    return f"{said if float(said) or not value else f'under {10 ** -places:.{places}f}'}%"
+
+
 def kg(value) -> str:
     """A figure for plain text, in kgCO2e, or that it is not stated: None, inf or nan."""
     if isinstance(value, (int, float)) and math.isfinite(value):

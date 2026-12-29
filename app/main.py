@@ -6142,8 +6142,8 @@ def get_esrs_e1_report(run_id: Optional[DbInt] = None,
     excluded.
 
     comparative_run_id names the run holding the PRIOR period's figures (ESRS 1 ¶78).
-    The payload's `e1_6_comparative` block is present either way and says which of the
-    three reasons applies when a comparative cannot be computed.
+    The payload's `e1_6_comparative` block is present either way and names the reason
+    when a comparative cannot be computed.
     """
     return JSONResponse(with_guidance(_report(
         "esrs_e1", db, org, run_id=run_id, net_revenue_millions=net_revenue_millions,

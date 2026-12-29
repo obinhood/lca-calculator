@@ -48,6 +48,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from .finite import percent
 from .ghgp import scope3_completeness
 from .report_inputs import ReportInputError
 from .sbti import (
@@ -195,7 +196,7 @@ def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
             return _c(cid, name, clause, True, f"{rate:.2%}/yr clears the strictest "
                       f"floor, {hi:.1%}/yr", minimum_annual_rate=hi, **extra)
         if not clears_rate_floor(rate, lo):
-            return _c(cid, name, clause, False, f"{rate:.2%}/yr is under every floor "
+            return _c(cid, name, clause, False, f"{percent(100 * rate, 2)}/yr is under every floor "
                       f"that could apply; the loosest is {lo:.1%}/yr",
                       minimum_annual_rate=lo, **extra)
         return _c(cid, name, clause, None, f"{rate:.2%}/yr is between the Scope 3 floor "
@@ -214,18 +215,17 @@ def _near_term_ambition(rate: Optional[float], scopes: Optional[set]) -> dict:
                    "Scope 1 and 2 floor binds")
     ok = clears_rate_floor(rate, floor)
     return _c(cid, name, clause, ok,
-              f"{rate:.2%}/yr linear is {'at or above' if ok else 'below'} the "
+              f"{percent(100 * rate, 2)}/yr linear is {'at or above' if ok else 'below'} the "
               f"{floor:.1%}/yr floor ({'; '.join(why)})", minimum_annual_rate=floor,
               **extra)
 
 
 def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Optional[dict]:
     """The floor of the ambition the target DECLARES; None when it declares none, and
-    undetermined for a label the platform holds no floor for. A target is held to what
-    it claims, but the claim is not an
-    SBTi clause: a Scope 3 target labelled 1.5C at 3%/yr meets C18's well-below 2°C
-    minimum and falls short of its own label. Folded into `ambition`, that shortfall was
-    reported under C18, the one clause the target meets."""
+    undetermined for a label the platform holds no floor for. A target is held to what it
+    claims, but the claim is not an SBTi clause: a Scope 3 target labelled 1.5C at 3%/yr meets
+    C18's well-below 2°C minimum and falls short of its own label. Folded into `ambition`, that
+    shortfall was reported under C18, the one clause the target meets."""
     if not ambition:
         return None
     floor = SBTI_MIN_ANNUAL_RATE.get(ambition)
@@ -246,7 +246,7 @@ def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Option
                   "so there is no annual rate to judge", **extra)
     ok = clears_rate_floor(rate, floor)
     return _c(cid, name, clause, ok,
-              f"{rate:.2%}/yr linear is {'at or above' if ok else 'below'} the "
+              f"{percent(100 * rate, 2)}/yr linear is {'at or above' if ok else 'below'} the "
               f"{floor:.1%}/yr floor of the {ambition} ambition the target declares. "
               f"The SBTi minimum for each scope is the ambition criterion's", **extra)
 
@@ -254,10 +254,10 @@ def _declared_ambition(rate: Optional[float], ambition: Optional[str]) -> Option
 def _long_term_ambition(pct: float) -> dict:
     ok = pct + _TOL >= NET_ZERO_MIN_REDUCTION
     return _c("ambition", "Long-term reduction depth", f"{NZ} C14, C19, C22 (fn 26)", ok,
-              f"a {pct:.0%} absolute reduction is {'at or above' if ok else 'below'} "
-              f"{NET_ZERO_MIN_REDUCTION:.0%}. The criteria require a residual consistent "
-              f"with 1.5°C pathways (C14); 90% is the depth in the fn 26 worked example "
-              f"and this platform's approximation of it",
+              f"an absolute reduction of {percent(100 * pct, 0)} is "
+              f"{'at or above' if ok else 'below'} {NET_ZERO_MIN_REDUCTION:.0%}. The criteria "
+              f"require a residual consistent with 1.5°C pathways (C14); 90% is the depth in "
+              f"the fn 26 worked example and this platform's approximation of it",
               minimum_reduction_pct=NET_ZERO_MIN_REDUCTION)
 
 

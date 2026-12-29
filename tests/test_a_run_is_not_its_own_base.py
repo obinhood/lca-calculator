@@ -16,6 +16,7 @@ import re
 
 import pytest
 
+from app.services.sbti import assess_ambition
 from tests.claims_util import api, claims_template  # noqa: F401  (fixtures)
 from tests.refusal_cases_util import compute
 from tests.report_gates_util import seeded  # noqa: F401  (fixture)
@@ -205,6 +206,48 @@ def test_a_trend_of_nothing_is_no_reduction(live):  # noqa: F811
     y.o.upload([("2024-03-15", "gas", "", "own", 1, "kWh", "GB")], "one.csv")
     r, t, change = ecovadis(y.o, y.run(2024), run)
     assert change == (-0.000183, -0.01, "reduction")
+
+
+@pytest.mark.parametrize("less, fall", [(1, "under 0.1%"), (7, "under 0.1%"), (8, "0.1%")])
+def test_a_reduction_is_never_stated_as_none(live, less, fall):  # noqa: F811
+    """1 of 15,000 kWh is 0.0067%, 7 are 0.0467% and 8 are 0.0533%. "Measured reduction of
+    0.0%" was the evidence for the first two."""
+    y = Years(live, plant_in=(2024,))
+    y.o.upload([("2025-03-15", "gas", "", "own", 5000 - less, "kWh", "GB")], "most.csv")
+    base, run = y.run(2024), y.run(2025)
+    r, _, change = ecovadis(y.o, base, run)
+    assert change[2] == "reduction"
+    assert [e for e in r["pillars"]["actions"]["evidence"] if "eduction" in e] == [
+        f"Measured reduction of {fall} vs baseline run #{base}"]
+
+
+@pytest.mark.parametrize("kind, cut, eco, sbti", [
+    ("near_term", 0.0003, "under 0.1%", "under 0.01%/yr linear is below the 4.2%/yr"),
+    ("near_term", 0.0004, "under 0.1%", "0.01%/yr linear is below the 4.2%/yr"),
+    ("near_term", 0.0, "0.0%", "0.00%/yr linear is below the 4.2%/yr"),
+    ("near_term", 0.42, "42.0%", "5.25%/yr linear is at or above the 4.2%/yr"),
+    ("long_term", 0.004, "0.4%", "an absolute reduction of under 1% is below 90%"),
+    ("long_term", 0.0, "0.0%", "an absolute reduction of 0% is below 90%"),
+    ("long_term", 0.95, "95.0%", "an absolute reduction of 95% is at or above 90%")])
+def test_nor_is_one_a_target_sets(live, kind, cut, eco, sbti):  # noqa: F811
+    """Over the eight years to 2032, 0.03% is 0.00375% a year and 0.04% is 0.005%. A target of
+    none is still one of none."""
+    y = Years(live, plant_in=(2024,))
+    run = y.run(2024)
+    target = y.o.ok(y.o.post("/targets", name="T", target_type=kind, base_run_id=run,
+                             base_year=2024, target_year=2032, target_reduction_pct=cut,
+                             ambition="1.5C"))["id"]
+    [said] = y.o.report("ecovadis", run_id=run)["pillars"]["policies"]["evidence"]
+    assert f"target 'T': {eco} reduction on scopes" in said
+    criteria = y.o.report("sbti", target_id=target)["ambition_assessment"]["criteria"]
+    about = [c["reason"] for c in criteria if c["id"] in ("ambition", "declared_ambition")]
+    assert about and all(sbti in reason for reason in about), about
+
+
+def test_nor_is_the_rate_of_a_target_whose_scopes_are_not_stated():
+    [said] = [c["reason"] for c in assess_ambition(0.0003, 2024, 2032, None)["criteria"]
+              if c["id"] == "ambition"]
+    assert said.startswith("under 0.01%/yr is under every floor"), said
 
 
 # --- a filed run, whose period is frozen ----------------------------------------------------

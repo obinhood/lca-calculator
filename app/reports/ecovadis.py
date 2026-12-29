@@ -29,7 +29,7 @@ from ..models import CalculationRun, EmissionsTarget, MarketInstrument, Assuranc
 from ..services.boundary import boundary_completeness, boundary_comparable
 from ..services.run_coverage import coverage_blocker, coverage_reason
 from ..services.calc import scope_declaration_completeness
-from ..services.finite import ratio as _ratio, shown as _shown
+from ..services.finite import percent, ratio as _ratio, shown as _shown
 from ..services.residual_mix import residual_mix_comparable
 from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
@@ -265,7 +265,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
                     f"trend_vs_baseline gives the reason")
             elif delta_t < 0:
                 actions_evidence.append(
-                    f"Measured reduction of {abs(pct):.1f}% vs baseline run #{base.id}")
+                    f"Measured reduction of {percent(abs(pct))} vs baseline run #{base.id}")
             else:
                 actions_gaps.append(
                     f"emissions are {pct:.1f}% vs baseline run #{base.id} (no reduction "
@@ -283,7 +283,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # VALIDATED", it stated a third-party validation as fact and dropped the gap below.
     for t in targets:
         policies_evidence.append(
-            f"{t.target_type} target '{t.name}': {round(t.target_reduction_pct * 100, 1)}% "
+            f"{t.target_type} target '{t.name}': {percent(100 * t.target_reduction_pct)} "
             f"reduction on scopes {t.scope_coverage} by {t.target_year} vs {t.base_year}"
             + (f" (ambition {t.ambition})" if t.ambition else "")
             + (" — SBTi validation SELF-ATTESTED (no validation evidence is recorded on "

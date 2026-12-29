@@ -13,6 +13,8 @@ stated as a rise.
 By hand, gas at 0.18316 kg/kWh: 15,000 kWh in 2024 = 2.7474 t, 10,000 kWh in 2025 and in 2026
 = 1.8316 t each, a fall of 0.9158 t.
 """
+import csv
+import io
 import re
 from datetime import date
 
@@ -111,11 +113,8 @@ def test_a_base_that_is_not_earlier_is_refused_for_what_is_wrong_with_it(
 
 # --- a base that is earlier, and shares days ------------------------------------------------
 
-def test_a_year_that_begins_on_the_day_the_last_one_ended_states_its_change(live):  # noqa: F811
-    """31 March to 31 March, both filed. 12,000 kWh, 14,000 kWh, and 100 kWh burnt on the 31
-    March that is in both: 12,100 = 2.216236 t and 14,100 = 2.582556 t, a rise of 0.36632 t, of
-    2,000 / 12,100 = 16.53%. In the year before without that day are 12,000 kWh = 2.19792 t,
-    and the change to it is 0.384636 t."""
+def fiscal(live):  # noqa: F811
+    """A filer of 31 March to 31 March, and the runs of two years, both filed."""
     o = live.org("Fiscal")
     o.consolidate("operational_control", EQUITY)
     o.upload([("2023-06-15", "gas", "", "a", 12000, "kWh", "GB"),
@@ -127,7 +126,15 @@ def test_a_year_that_begins_on_the_day_the_last_one_ended_states_its_change(live
         o.screen(p)
         runs.append(o.run(p))
         o.ok(o.post(f"/reporting_periods/{p}/freeze"))
-    base, run = runs
+    return o, runs
+
+
+def test_a_year_that_begins_on_the_day_the_last_one_ended_states_its_change(live):  # noqa: F811
+    """31 March to 31 March, both filed. 12,000 kWh, 14,000 kWh, and 100 kWh burnt on the 31
+    March that is in both: 12,100 = 2.216236 t and 14,100 = 2.582556 t, a rise of 0.36632 t, of
+    2,000 / 12,100 = 16.53%. In the year before without that day are 12,000 kWh = 2.19792 t,
+    and the change to it is 0.384636 t."""
+    o, (base, run) = fiscal(live)
     for ask, change, ready in ((gri, (-0.36632, -0.36632), "disclosure_ready"),
                                (ecovadis, (0.36632, 16.53, "increase"), "assessment_ready")):
         body, block, stated = ask(o, base, run)
@@ -192,6 +199,108 @@ def test_the_days_in_both_years_are_named(live, days, shared, opened):  # noqa: 
     for report in ("secr", "esrs_e1"):
         _, c, _ = comparative(y.o, before, run, report)
         assert c["figures"]["total_location_based_tco2e"]["change"] == pytest.approx(-0.860852)
+
+
+# --- and nobody names a comparative ---------------------------------------------------------
+
+NONE_ON_FILE = ("no comparative_run_id was supplied and no inventory of the period immediately "
+                "preceding this one is on file — there is no prior period to compare against. A "
+                "first reporting period legitimately has no comparative; {} is satisfied by "
+                "stating that, not by a zero.")
+
+
+def unnamed(o, run, report):
+    """What SECR or ESRS E1 says of the year before when none is named."""
+    r = o.report(report, run_id=run, **ASK[report])
+    c = found(r, "comparative_run")
+    assert (c["status"], c["comparative_run"], c["figures"]) == ("cannot_determine", None, None)
+    return r, c
+
+
+ASK = {"secr": YEAR, "esrs_e1": dict(net_revenue_millions=1, revenue_period_days=365)}
+
+
+@pytest.mark.parametrize("report", ["secr", "esrs_e1"])
+def test_the_year_before_that_shares_a_day_is_not_said_to_be_missing(live, report):  # noqa: F811
+    """The filer of 31 March to 31 March, in the second year. "No prior period on file", both
+    reports said, "there is no prior period to compare against"; the first year was there. It is
+    named, with the day, and the report is as ready as it was. The way out gives the change that
+    the refusal of a named one does: 14,100 kWh against 12,000 is a rise of 0.384636 t."""
+    o, (_, run) = fiscal(live)
+    r, c = unnamed(o, run, report)
+    assert c["reason_code"] == "prior_period_shares_days"
+    assert (r["disclosure_ready"], r["blockers"], c["blockers"]) == (True, [], [])
+    assert "the earlier period 'FY2023' (2023-03-31..2024-03-31) and the reporting period " \
+           "'FY2024' (2024-03-31..2025-03-31) both hold 2024-03-31:" in c["reason"]
+    assert BOTH in c["reason"] and "not taken" in c["reason"]
+    assert "no prior period" not in c["reason"] and "first reporting period" not in c["reason"]
+    assert r["warnings"] == [f"{c['clause']}: {c['reason']}"]
+
+    asked = dict(run_id=run, **ASK[report])
+    rows = list(csv.reader(io.StringIO(_export(o, report, "csv", **asked).text)))
+    assert ["warnings[0]", "warnings[0]", r["warnings"][0]] in rows
+    assert _pdf_text(_export(o, report, "pdf", **asked)).count(
+        "".join(r["warnings"][0].lower().split())) == 1
+
+    before = follow(o, c["reason"])
+    r, c = unnamed(o, run, report)                      # there is one to name, and it is asked for
+    assert (c["reason_code"], r["warnings"]) == ("no_prior_run_requested", [])
+    assert f"(#{before})" in r["blockers"][0]
+    r = o.report(report, comparative_run_id=before, **asked)
+    c = found(r, "comparative_run")
+    assert (r["blockers"], r["warnings"], c["reason_code"]) == ([], [], None)
+    assert c["figures"]["total_location_based_tco2e"]["change"] == pytest.approx(0.384636)
+
+
+@pytest.mark.parametrize("report", ["secr", "esrs_e1"])
+@pytest.mark.parametrize("other", [
+    None, ("2025-12-31", "2026-12-30"), ("2026-01-01", "2026-12-31"),   # nothing, or later
+    ("2025-01-01", "2025-03-31"), ("2024-01-01", "2025-12-31"),         # a part, or the whole
+    ("2025-01-01", "2025-12-31"), ("2024-12-31", "2025-12-30"),         # this year, or a day off
+    ("2024-12-01", "2025-02-28"),                                       # more in it than before
+    ("2024-01-01", "2025-01-01", "01/01/2024", "01/01/2025")])          # days that are not read
+def test_a_filer_with_no_year_before_on_file_reads_as_before(live, report, other):  # noqa: F811
+    y = Years(live, plant_in=(2024,))
+    if other:
+        over(y, *other[:2], other[2:] or None)
+    r, c = unnamed(y.o, y.run(2025), report)
+    assert (c["reason_code"], c["blockers"]) == ("no_prior_period_on_file", [])
+    assert c["reason"] == NONE_ON_FILE.format(c["clause"])
+    assert not r.get("warnings") and r["disclosure_ready"] is True
+
+
+def test_a_year_before_that_holds_no_data_is_none_on_file(live):  # noqa: F811
+    """As one that shares no day and was computed over nothing is not. With its data uploaded
+    since, it is a year whose run is behind, and is said to be there."""
+    o = live.org("Empty")
+    o.consolidate("operational_control", EQUITY)
+    p, q = o.period("FY2023", "2023-03-31", "2024-03-31"), o.period(
+        "FY2024", "2024-03-31", "2025-03-31")
+    o.run(p)
+    o.upload([("2024-06-15", "gas", "", "c", 14000, "kWh", "GB")])
+    o.screen(q)
+    run = o.run(q)
+
+    def codes():
+        return {unnamed(o, run, report)[1]["reason_code"] for report in ("secr", "esrs_e1")}
+    assert codes() == {"no_prior_period_on_file"}
+    o.upload([("2023-06-15", "gas", "", "a", 12000, "kWh", "GB")], "late.csv")
+    assert codes() == {"prior_period_shares_days"}
+
+
+def test_the_one_nearest_to_the_year_before_is_named(live):  # noqa: F811
+    """Three share days with 2025: a quarter, one day; a year, 31; a year, 90. A year is looked
+    for, and the one of 31 days is nearest to it."""
+    y = Years(live, plant_in=(2024,))
+    y.o.upload([("2024-11-15", "gas", "", "own", 100, "kWh", "GB")], "autumn.csv")
+    for days in (("2024-02-01", "2025-01-31"), ("2024-10-01", "2025-01-01"),
+                 ("2024-04-01", "2025-03-31")):
+        over(y, *days)
+    for report in ("secr", "esrs_e1"):
+        r, c = unnamed(y.o, y.run(2025), report)
+        assert "both hold the 31 days 2025-01-01..2025-01-31:" in c["reason"], c["reason"]
+        assert "start_date=2024-01-01 and end_date=2024-12-31" in c["reason"]
+        assert len(r["warnings"]) == 1
 
 
 @pytest.mark.parametrize("supplied, start, end, opened", [
