@@ -9,7 +9,9 @@ from ..models import (
 )
 from ..services.biogenic import run_pool as biogenic_pool
 from ..services.frozen import parse_detail, parse_list
-from ..services.run_integrity import run_staleness
+from ..services.method_shares import method_shares
+from ..services.run_coverage import coverage_share
+from ..services.run_integrity import recompute_remedy, run_staleness
 
 
 class RunNotFound(LookupError):
@@ -381,10 +383,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "method_split": {
             "co2e_by_method": method_split,
-            "primary_data_share_pct": round(100.0 * primary_kg / total_methods, 2)
-                                      if total_methods else 0.0,
-            "spend_based_share_pct": round(100.0 * method_split.get("spend_based", 0.0)
-                                           / total_methods, 2) if total_methods else 0.0,
+            **method_shares(primary_kg, method_split.get("spend_based", 0.0), total_methods),
         },
         # GHG Protocol Ch.3 organisational boundary, from the run's FROZEN snapshot.
         "consolidation": _consolidation(db, run),
@@ -657,7 +656,8 @@ def coverage(db: Session, run: CalculationRun):
     Because the counters were fixed at compute time, this can never
     self-contradict later re-mapping (the failure mode a live-derived metric had).
     Staleness — new activities added to the org since the run — is surfaced
-    explicitly instead. ``coverage_pct`` is COUNT-based, not emissions-weighted
+    explicitly instead. ``coverage_pct`` is COUNT-based, null with its reason for a run
+    over no activity records (services/run_coverage), not emissions-weighted
     (that lands in Phase 2b); the largest unmapped activities are surfaced so a
     few big gaps can't hide behind a high count-based percentage (Gap 4).
     """
@@ -743,10 +743,11 @@ def coverage(db: Session, run: CalculationRun):
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
                         f"(now {n_activities_now} activities vs {n_total} at run time, "
-                        f"or an activity was re-mapped/edited) — re-run /calculate/run.")
+                        f"or an activity was re-mapped/edited). "
+                        f"{recompute_remedy(db, run, select='run_id')}.")
     if not staleness_assessable:
-        warnings.append("Run predates the current fingerprint scheme — staleness cannot be "
-                        "assessed; recompute to enable reproducibility checking.")
+        warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "
+                        f"assessed. {recompute_remedy(db, run, select='run_id')}.")
     warnings.extend(factor_drift)
 
     return {
@@ -761,7 +762,7 @@ def coverage(db: Session, run: CalculationRun):
         "gwp_mismatch": run.gwp_mismatch,
         "activities_unmapped_now": n_unmapped_now,
         "stale": stale,
-        "coverage_pct": round(100.0 * n_calc / n_total, 2) if n_total else 0.0,
+        **coverage_share(n_calc, n_total),
         "coverage_basis": "activity_count",
         # Naming the LIMIT of this number is the point: it is coverage of the rows the
         # user uploaded, NOT coverage of the value chain. A firm uploading only

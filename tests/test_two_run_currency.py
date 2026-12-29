@@ -168,6 +168,18 @@ _BLOCKERS = {
     "secr": lambda o, cur, base: _secr(o, cur, base)["blockers"],
     "ecovadis": lambda o, cur, base: o.get("/reports/ecovadis", run_id=cur,
                                            baseline_run_id=base)["blockers"],
+    # Reports over one run. The first four wrote their own "recompute first", ETS and ESOS
+    # "run is STALE — recompute"; TCFD and CSDDD repeat what IFRS S2 refuses.
+    **{key: (lambda o, cur, base, _path=path, _extra=extra: o.get(
+        f"/reports/{_path}", run_id=cur, **_extra)["blockers"])
+       for key, path, extra in [
+           ("cdp", "cdp", {}), ("issb_s2", "issb_s2", {}), ("sb253", "sb253", {}),
+           ("scope3_inventory", "scope3_inventory", {}),
+           ("ets_mrv", "ets_mrv", {"scheme": "UK ETS"}), ("esos", "esos", {})]},
+    "tcfd": lambda o, cur, base: o.get("/reports/tcfd", run_id=cur)[
+        "metrics_and_targets_b_quantitative_blockers"],
+    "csddd": lambda o, cur, base: o.get("/reports/csddd", run_id=cur)[
+        "article_22_carbon_inputs"]["ghg_inventory"]["blockers"],
 }
 
 
@@ -192,6 +204,28 @@ def test_a_stale_reporting_run_is_refused_once_with_a_call_that_clears_it(api, r
     named = [b for b in _BLOCKERS[report](o, cur, base) if "STALE" in b]
     assert len(named) == 1 and f"pass run_id={fresh}" in named[0], named
     assert not [b for b in _BLOCKERS[report](o, fresh, base) if "STALE" in b]
+
+
+def test_the_summary_of_a_stale_run_names_the_call_that_replaces_it(api):
+    """Every report, the dashboard and the text report print `coverage.warning`. It ended
+    "re-run /calculate/run": made as printed, that call computes an UNSCOPED run over both
+    years, which is no recomputation of FY26 and leaves the warning where it was."""
+    o = api.org("StaleSummary")
+    fy25, fy26 = o.period(*FY25), o.period(*FY26)
+    o.upload(_year(2025), "fy25.csv")
+    o.upload(_year(2026), "fy26.csv")
+    cur = o.run(fy26)
+    o.upload([("2026-09-01", "gas", "", 10_000, "kWh", "GB")], "late26.csv")
+
+    def said(run):
+        return o.get("/results/summary", run_id=run)["coverage"]["warning"]
+    assert "now 3 activities vs 2 at run time" in said(cur)
+    assert "then pass the new run as run_id" in said(cur), said(cur)
+    fresh = _follow(o, said(cur), period=fy26)
+    assert f"pass run_id={fresh}" in said(cur), said(cur)
+    assert said(fresh) is None
+    text = o.c.get("/reports/summary.txt", headers=o.h, params={"run_id": cur}).text
+    assert f"pass run_id={fresh}" in text, text
 
 
 @pytest.mark.parametrize("late_bill", [True, False], ids=["stale_base", "control"])

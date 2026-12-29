@@ -1,21 +1,49 @@
-"""The coverage clause of a framework report's gate: one rule, worded for what it found.
+"""The coverage of a run's activity records: one rule, worded for what it found.
 
 `coverage_pct` is the share of the run's activity records that were priced. Every
 renderer refused a run below 100% with "resolve unmapped/errored activities or document
-exclusions", re-deriving the rule seven times. A run over NO activity record reports
-0 of 0 as 0.0% (reports/summary.coverage), and the same sentence told an organisation
-that holds only financed positions to resolve activities it does not have.
+exclusions", re-deriving the rule seven times. A run over NO activity record published
+0 of 0 as 0.0%, and the same sentence told an organisation that holds only financed
+positions to resolve activities it does not have.
 
-0 of 0 is not a low coverage; it is no activity data at all. Every Scope 1 and 2 figure
-these reports show (the Scope 3 statement's materiality terms included) is then the
-absence of data, not a measured zero, so the run is still refused, for that reason.
+0 of 0 is not a low coverage; it is no activity data at all, so there is no share to
+state: `coverage_pct` is null, and `coverage_pct_reason` says why (`coverage_share`). Every
+Scope 1 and 2 figure these reports show (the Scope 3 statement's materiality terms
+included) is then the absence of data, not a measured zero, so the run is still refused,
+for that reason (`coverage_blocker`). A null read as a pass would be worse than the 0.0.
 """
 from typing import Optional
 
-NO_ACTIVITY_RECORDS = (
+COVERAGE_NOT_MEASURED = (
     "the run holds no activity records (0 of 0), so activity-data coverage cannot be "
-    "measured and the Scope 1 and 2 figures it shows are an absence of data, not a "
-    "measured zero — upload the period's activity data and recompute the run")
+    "measured")
+NO_ACTIVITY_RECORDS = (
+    COVERAGE_NOT_MEASURED + " and the Scope 1 and 2 figures it shows are an absence of "
+    "data, not a measured zero — upload the period's activity data and recompute the run")
+
+
+def coverage_share(calculated: int, total: int) -> dict:
+    """`coverage_pct` as it is published. The reason is a key of a null share only, so the
+    payload of every run that holds an activity record is what it always was."""
+    if not total:
+        return {"coverage_pct": None, "coverage_pct_reason": COVERAGE_NOT_MEASURED}
+    return {"coverage_pct": round(100.0 * calculated / total, 2)}
+
+
+def coverage_reason(cov: dict) -> dict:
+    """The reason of a null share, for a payload that copies the share alone."""
+    return {k: cov[k] for k in ("coverage_pct_reason",) if k in cov}
+
+
+def coverage_shown(cov: dict, measured: str = "{pct}%") -> str:
+    """The share in a sentence: `measured` filled in, or that there is none to state.
+
+    `cov` is reports/summary.coverage's payload. A sentence that formatted the share
+    itself would print "None%".
+    """
+    if cov["coverage_pct"] is None:
+        return "not measured (0 of 0 activity records)"
+    return measured.format(pct=cov["coverage_pct"], basis=cov.get("coverage_basis"))
 
 
 def coverage_blocker(cov: dict) -> Optional[str]:
@@ -23,7 +51,7 @@ def coverage_blocker(cov: dict) -> Optional[str]:
 
     `cov` is reports/summary.coverage's payload.
     """
-    if cov.get("activities_total") == 0:
+    if cov["coverage_pct"] is None:
         return NO_ACTIVITY_RECORDS
     if cov["coverage_pct"] < 100.0:
         return (f"coverage is {cov['coverage_pct']}% (count-based) — resolve "

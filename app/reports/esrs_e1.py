@@ -35,7 +35,8 @@ from .scope3 import disclosed_totals_incl_financed
 from .secr import _energy_kwh
 from ..services.ghgp import scope3_completeness
 from ..services.boundary import boundary_completeness
-from ..services.run_coverage import coverage_blocker
+from ..services.method_shares import primary_share_shown
+from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
@@ -382,11 +383,11 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         f"Scope 2 dual-reported (location- and market-based, volume-matched "
         f"instruments). Biogenic CO2 reported separately, never netted. Immutable "
         f"calculation run #{run.id} of {run.created_at}. Coverage "
-        f"{cov['coverage_pct']}% ({cov['coverage_basis']}); emissions-weighted "
+        f"{coverage_shown(cov, '{pct}% ({basis})')}; emissions-weighted "
         f"data-quality score "
         f"{dq.get('emissions_weighted_score') if dq.get('has_data') else 'n/a'} "
         f"(1 best..5 worst); primary-data share "
-        f"{s['method_split']['primary_data_share_pct']}%."
+        f"{primary_share_shown(s['method_split'])}."
     ) + methodology_sentence(dq)
 
     _biogenic = biogenic_pool(db, run)   # None + reason if not determined
