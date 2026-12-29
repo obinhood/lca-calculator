@@ -38,7 +38,7 @@ def warned(o, run):
             s2, tcfd, o.report("csddd", run_id=run)["article_22_carbon_inputs"][
                 "ghg_inventory"]["ghg_emissions_tco2e"],
             o.ok(o.get("/results/summary", run_id=run))]
-    assert [x.get("removals_not_carried") for x in said] == [text] * 5
+    assert [x.get("removals_not_carried_warning") for x in said] == [text] * 5
     assert len(found) == (text is not None)
     return text
 

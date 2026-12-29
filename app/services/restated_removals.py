@@ -149,10 +149,11 @@ def not_carried_warning(db: Session, run) -> Optional[str]:
 
 
 def not_carried_entry(db: Session, run) -> dict:
-    """The warning as the entry of a report that prints a removals figure: a key only where
-    there is something to say."""
+    """The warning as an entry of the object that prints a removals figure: a key only where
+    there is something to say. Its last word is what puts it in the Warnings of a PDF
+    (reports/export.py) and in those of the app's report page."""
     text = not_carried_warning(db, run)
-    return {"removals_not_carried": text} if text else {}
+    return {"removals_not_carried_warning": text} if text else {}
 
 
 # --- the call ------------------------------------------------------------------------------------
