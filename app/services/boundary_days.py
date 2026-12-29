@@ -220,15 +220,22 @@ def on_part(db: Session, run, rows: Iterable) -> List[str]:
             for r in held if r.line_count or r.entity_id in removals]
 
 
-def readiness_check(db: Session, run) -> tuple:
-    """`refusal` as a check of the readiness list: (name, passed, criterion, detail). The
-    detail is what the run froze, since the evidence pack stamps it; a run that was not asked
-    is failed for that, which its stamp leaves out (evidence_pack._as_computed)."""
+_ON_THEIR_DAYS = ("GHG Protocol Ch. 3 — nothing is counted of an entity in a period it was no "
+                  "part of")
+
+
+def readiness_check(db: Session, run, *, as_computed: bool = False) -> tuple:
+    """`refusal` as a check of the readiness list: (name, passed, criterion, detail).
+    `as_computed`: the detail in the words the evidence pack stamps, over what the run froze,
+    which name no call; a run that was not asked is failed for that, which its stamp leaves out
+    (evidence_pack._as_computed)."""
     found = unplaced(db, run)
+    if found and not as_computed:
+        return (DAYS_CHECK, False, _ON_THEIR_DAYS, refusal(db, run))
     asked = [text for key, text, _, rows in found
              if key != "part" or rows[0].off_days_count is not None]
     return (DAYS_CHECK, not found,
-            "GHG Protocol Ch. 3 — nothing is counted of an entity in a period it was no part of",
+            _ON_THEIR_DAYS,
             (f"{'; '.join(asked)}: correct their days (POST /entities/{{entity_id}}/correct) "
              f"or void what was counted (POST /activities/{{activity_id}}/void, POST "
              f"/removals/{{removal_id}}/void), and compute the run again"

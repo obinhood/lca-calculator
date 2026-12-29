@@ -446,7 +446,7 @@ def _base_run_currency(db: Session, run) -> Optional[str]:
     from .boundary import boundary_edited_since_run
     from .boundary_days import unplaced
     from .remedies import place_in_time
-    from .run_integrity import recompute_call
+    from .run_integrity import TARGET, recompute_remedy
     cov = coverage(db, run)
     whys = []
     if not cov["staleness_assessable"]:
@@ -467,12 +467,11 @@ def _base_run_currency(db: Session, run) -> Optional[str]:
                        "only some days of its period, on others too"))
     if not whys:
         return None
-    first = place_in_time(db, run, [r.entity_id for *_, rows in apart for r in rows])
-    why, again = " and ".join(whys), ((f"{first}; then " if first else "")
-                                      + recompute_call(db, run, what="base period"))
-    return (f"the base run #{run.id} {why}, so its Scope 3 share is not shown to be the "
-            f"base year's. {again[0].upper()}{again[1:]} and set the target on the new run "
-            f"(POST /targets with base_run_id)")
+    again = recompute_remedy(
+        db, run, select=TARGET, clears=lambda r: not unplaced(db, r),
+        first=lambda: place_in_time(db, run, [r.entity_id for *_, rows in apart for r in rows]))
+    return (f"the base run #{run.id} {' and '.join(whys)}, so its Scope 3 share is not shown to "
+            f"be the base year's. {again}")
 
 
 def scope3_evidence(db: Session, organisation_id: int, target, base_run) -> dict:

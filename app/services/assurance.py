@@ -362,7 +362,7 @@ def readiness_assessment(db: Session, run: CalculationRun, *,
         edited or ("edited=False" if run.consolidation_fingerprint else
                    "cannot be determined: the run froze no boundary fingerprint. "
                    + recompute_remedy(db, run, select="run_id")))
-    chk(*readiness_check(db, run))
+    chk(*readiness_check(db, run, as_computed=as_computed))
     chk("data_quality_quantified", bool(dq.get("has_data")),
         "quantified data-quality (ecoinvent pedigree) supporting the estimate",
         f"score={dq.get('emissions_weighted_score')}")

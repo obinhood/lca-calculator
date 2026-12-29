@@ -40,8 +40,10 @@ from sqlalchemy.orm import Session
 from ..models import CarbonCredit, CalculationRun
 from .calc import _parse_iso_date
 from .comparability import period_info, period_scope_gate
+from .remedies import one_cat15
 from .restatement import credits_from_restated_periods, restated_periods
-from .run_integrity import boundary_gate, run_integrity_gate, zero_quantity_gate
+from .run_integrity import (boundary_gate, recompute_remedy, run_integrity_gate,
+                            zero_quantity_gate)
 
 FRAMEWORK = "ISO 14068-1 carbon neutrality"
 
@@ -196,11 +198,15 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     financed_kg = _financed_component(db, run.id)
     financed_double = run.financed_co2e is not None and financed_kg is None
     if financed_double:
+        from .sbti import _cat15_activities
         blockers.append(
             "Scope 3 Category 15 is declared through BOTH activity lines and a PCAF "
             "portfolio — adding them double counts the same investee and leaving either "
             "out omits one declaration, so the gross the neutrality claim compensates "
-            "cannot be determined. Remove one declaration and recompute the run")
+            "cannot be determined. " + recompute_remedy(
+                db, run, select="run_id",
+                first=lambda: one_cat15(db, run, _cat15_activities(db, run.id)),
+                clears=lambda r: _financed_component(db, r.id) is not None))
     gross_determinable = not blockers
 
     run_total_kg = (run.total_co2e if basis == "location" else run.total_co2e_market) or 0.0
