@@ -200,8 +200,10 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
 
 
 def history(db: Session, organisation_id: int, entity_id: int) -> dict:
-    """The entity as it stands, as it was first declared, every correction between, and its
-    withdrawal (None while it is in the boundary)."""
+    """The entity as it stands, as it was first declared, every correction between, its
+    withdrawal (None while it is in the boundary), and what live is attributed to it, which
+    a withdrawal is refused over (entity_withdrawal.still_attributed)."""
+    from .entity_withdrawal import still_attributed
     e = own_row(db, organisation_id, ReportingEntity, entity_id)
     if e is None:
         raise RegisterRefused(404, "entity not found for this organisation")
@@ -217,4 +219,5 @@ def history(db: Session, organisation_id: int, entity_id: int) -> dict:
     return {"entity": view(e), "as_declared": first, "corrections": corrections,
             "withdrawal": None if e.withdrawn_at is None else {
                 "at": e.withdrawn_at, "actor": e.withdrawn_actor,
-                "actor_user_id": e.withdrawn_actor_user_id, "reason": e.withdrawn_reason}}
+                "actor_user_id": e.withdrawn_actor_user_id, "reason": e.withdrawn_reason},
+            "still_attributed": still_attributed(db, organisation_id, e.id)}
