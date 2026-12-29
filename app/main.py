@@ -1958,7 +1958,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
     from .models import CalculationRun, EmissionLineItem
     from .services.biogenic import run_pool as biogenic_pool
     from .services.dates import date_note
-    from .services.frozen import parse_detail
+    from .services.frozen import line_detail, parse_detail
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                           CalculationRun.organisation_id == org.id).first()
     if run is None:
@@ -1982,7 +1982,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
         "page": page_block(page, limit, offset),
         "line_items": [{
             "id": li.id, "scope": li.scope, "method": li.method, "co2e": li.co2e,
-            "detail": _json.loads(li.details or "{}"),
+            **line_detail(li.details),
             "activity": {"id": a.id, "date": a.date, "category": a.category,
                          "subcategory": a.subcategory, "description": a.description,
                          "quantity": a.quantity, "unit": a.unit, "geo": a.geo,
@@ -3831,10 +3831,9 @@ def get_engagement_lineage(engagement_id: int, request: Request,
     The assuror reads who made each declaration a line rests on (`detail.declared_by`)
     as a role, through `_reader_response`, like every other actor it is shown.
     """
-    import json as _json
     from .models import EmissionLineItem, CalculationRun
     from .services.dates import date_note
-    from .services.frozen import parse_detail
+    from .services.frozen import line_detail, parse_detail
     from .services.pagination import next_link_headers, page_block, page_of_query
     eng, role = _engagement_for_reader(db, engagement_id, x_api_key, x_assurance_token)
     run = db.get(CalculationRun, eng.run_id)
@@ -3849,7 +3848,7 @@ def get_engagement_lineage(engagement_id: int, request: Request,
         "page": page_block(page, limit, offset),
         "line_items": [{
             "id": li.id, "scope": li.scope, "method": li.method, "co2e": li.co2e,
-            "detail": _json.loads(li.details or "{}"),
+            **line_detail(li.details),
             "activity": {"id": a.id, "date": a.date, "category": a.category,
                          "quantity": a.quantity, "unit": a.unit, "source_file": a.source_file,
                          "voided_at": a.voided_at,

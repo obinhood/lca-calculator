@@ -6,7 +6,9 @@ These parse defensively — and `corrupt_details` is the counterpart that keeps 
 softness honest.
 """
 import pytest
+from fastapi.testclient import TestClient
 
+from app import main as main_mod
 from app.models import (
     ActivityRecord, EmissionFactor, EmissionLineItem, Organisation,
 )
@@ -14,6 +16,7 @@ from app.services.calc import compute_co2e
 from app.services.frozen import (
     corrupt_details, parse_detail, parse_list, parse_optional,
 )
+from tests.test_window_decides_pricing_date import _tenant, env  # noqa: F401  (fixture)
 
 
 @pytest.mark.parametrize("raw", [
@@ -75,3 +78,37 @@ def test_corrupt_details_counts_and_names_the_bad_lines(db):
     assert out["line_ids"] == [lines[0].id]
     assert out["lines_total"] == len(lines)
     assert "factor lineage" in out["note"]
+
+
+ONE_LINE = "2025-07-15,electricity,,July power,100,kWh,GB,,\n"
+
+
+@pytest.mark.parametrize("stored", ["{broken", "", "[]", "null", None])
+def test_one_line_whose_details_cannot_be_read_leaves_the_lineage_readable(env, stored):
+    """Both lineages, the run's and the engagement's an assuror drills into, answered 500 for
+    every line of a run when the details of one were not JSON. 100 kWh at 0.17 on two rows is
+    17.00 kg a line, and the broken line keeps its own, which is stored apart. Where nothing is
+    stored there is nothing to call unreadable."""
+    hdr, s, lines = _tenant(env, ONE_LINE + ONE_LINE.replace("15", "16"))
+    broken = lines[0]["id"]
+    db = next(main_mod.app.dependency_overrides[main_mod.get_db]())
+    db.query(EmissionLineItem).filter(EmissionLineItem.id == broken).update({"details": stored})
+    db.commit()
+    eng = env.post("/assurance/engagements", headers=hdr, params={
+        "run_id": s["run"]["id"], "standard": "ISAE_3410", "level": "limited"}).json()["id"]
+    token = env.post(f"/assurance/engagements/{eng}/grant_access", headers=hdr).json()
+    engaged = f"/assurance/engagements/{eng}/lineage"
+    for path, headers in ((f"/runs/{s['run']['id']}/lineage", hdr), (engaged, hdr),
+                          (engaged, {"X-Assurance-Token": token["assurance_token"]})):
+        r = TestClient(main_mod.app, raise_server_exceptions=False).get(path, headers=headers)
+        assert r.status_code == 200, (path, r.text)
+        got = {li["id"]: li for li in r.json()["line_items"]}
+        assert len(got) == len(lines) == 4
+        assert got[broken]["detail"] == {}
+        assert got[broken]["co2e"] == pytest.approx(17.0)
+        assert ("detail_note" in got[broken]) == bool(stored)
+        if stored:
+            assert got[broken]["detail_note"].startswith(
+                "no calculation detail can be read from what is stored for this line")
+        for li in lines[1:]:
+            assert got[li["id"]]["detail"] == li["detail"] and "detail_note" not in got[li["id"]]

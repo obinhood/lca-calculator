@@ -63,6 +63,24 @@ def parse_optional(raw) -> Optional[dict]:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _unreadable(raw) -> bool:
+    """Something is stored, and `parse_detail` can use none of it."""
+    return bool(raw) and not parse_detail(raw)
+
+
+def line_detail(raw) -> dict:
+    """The `detail` key of a line in a run's lineage, and `detail_note` beside it when the
+    details stored for the line cannot be read. Both lineage routes parsed them bare, and one
+    such line answered 500 for the whole run, to the assuror too."""
+    out = {"detail": parse_detail(raw)}
+    if _unreadable(raw):
+        out["detail_note"] = (
+            "no calculation detail can be read from what is stored for this line, so its "
+            "factor, unit conversion and allocations are not shown. Its co2e is stored apart "
+            "from them and is unaffected")
+    return out
+
+
 def corrupt_details(db: Session, run_id: int) -> dict:
     """How many of a run's frozen line details cannot be parsed.
 
@@ -73,7 +91,7 @@ def corrupt_details(db: Session, run_id: int) -> dict:
     from ..models import EmissionLineItem
     rows = db.query(EmissionLineItem.id, EmissionLineItem.details).filter(
         EmissionLineItem.run_id == run_id).all()
-    bad = [lid for lid, raw in rows if raw and not parse_detail(raw)]
+    bad = [lid for lid, raw in rows if _unreadable(raw)]
     return {
         "lines_total": len(rows),
         "lines_unreadable": len(bad),
