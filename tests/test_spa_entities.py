@@ -237,11 +237,11 @@ def test_a_list_not_read_is_never_an_empty_one():
     assert "Declare an entity" in writer
     assert "Declare an entity" not in reader and "This credential is read-only." in reader
     assert "Declare an entity" not in unknown and "once the server has said" in unknown
-    for component, ask in (("Entities", "api.entities("), ("EntityView", "api.entityHistory(")):
-        effect, = [flat(e) for e in calls(source(f"components/{component}.tsx"), "useEffect")
-                   if ask in e]
-        assert calls(effect, ".catch")[0] == ("((e) => { if (live) { setView(null); "
-                                              "setLoadError(e.message); } })"), effect
+    # The entity's own read is pressed through in test_spa_entity_in_the_way.py.
+    effect, = [flat(e) for e in calls(source("components/Entities.tsx"), "useEffect")
+               if "api.entities(" in e]
+    assert calls(effect, ".catch")[0] == ("((e) => { if (live) { setView(null); "
+                                          "setLoadError(e.message); } })"), effect
 
 
 def test_one_action_at_a_time_and_none_outlives_its_credential():
@@ -251,5 +251,6 @@ def test_one_action_at_a_time_and_none_outlives_its_credential():
     assert "= useOneAtATime(onReadOnly);" in view and "alone={alone}" in view
     act = flat(definition(view, "act"))
     assert ("=> alone(action, async () => { setFailed(null); setDone({ action, r: await send() }); "
+            'setCleared(null); if (action === "withdraw") setInTheWay(false); '
             "setView(null); again();") in act, act
     assert "(error) => { setFailed({ action, error });" in act, act

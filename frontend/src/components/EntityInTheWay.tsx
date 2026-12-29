@@ -9,46 +9,32 @@ import { Entities, useEntities } from "./TargetSelect";
 import type { Alone } from "./useOneAtATime";
 
 // What stands in the way of withdrawing an entity, and the calls that take it out of the way,
-// one at a time. It is asked for again after each (GET /entities/{id}/history), because the
-// withdrawal itself is no question: once nothing is left it withdraws, for good.
-//
-// The page mounts this once a withdrawal was refused; `refusals` counts them.
-export default function EntityInTheWay({ settings, entity, refusals, busy, sending, alone,
-                                         onCleared, go }:
-    { settings: Settings; entity: Entity; refusals: number; busy: boolean;
-      sending: string | null; alone: Alone; onCleared: () => void; go: (p: Page) => void }) {
-  // null: not read, or the read failed. Never "nothing is in the way".
-  const [held, setHeld] = useState<StillAttributed | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
-  // Which form is open, what the last action did, and why the last one was refused.
+// one at a time. The page asks for it again after each, with the entity itself, because the
+// withdrawal is no question: once nothing is left it withdraws, for good. What the last call
+// did (`done`) is the page's too: it is still to be said if the entity turns out withdrawn.
+export default function EntityInTheWay({ settings, entity, held, loadError, done, busy, sending,
+                                         alone, onCleared, onAsk, go }:
+    { settings: Settings; entity: Entity; held: StillAttributed | null; loadError: string | null;
+      done: { text: string } | null; busy: boolean; sending: string | null; alone: Alone;
+      onCleared: (done: string) => void; onAsk: () => void; go: (p: Page) => void }) {
+  // Which form is open, and why the last call was refused.
   const [open, setOpen] = useState<string | null>(null);
-  const [done, setDone] = useState<{ text: string } | null>(null);
   const [error, setError] = useState<any>(null);
   const entities = useEntities(settings);
   const heading = useRef<HTMLHeadingElement>(null);
 
-  // Asked afresh, by a button here or by a withdrawal refused once more, no form is open and
-  // no old refusal is up: put back with the new list, either would take the focus.
-  useEffect(() => {
-    let live = true;
-    setHeld(null); setLoadError(null); show(null);
-    api.entityHistory(settings, entity.id)
-      .then((v) => { if (live) setHeld(v.still_attributed); })
-      .catch((e) => { if (live) { setHeld(null); setLoadError(e.message); } });
-    return () => { live = false; };
-  }, [settings.apiKey, settings.baseUrl, entity.id, refusals, reload]);
+  // Asked afresh, or with the withdrawal tried once more, no form is open and no old refusal
+  // is up: it would stand beside the newer one, and take the focus from it.
+  const asking = held === null, withdrawing = sending === "withdraw";
+  useEffect(() => { setOpen(null); setError(null); }, [asking, withdrawing]);
 
   const show = (form: string | null) => { setOpen(form); setError(null); };
-  const askAgain = () => setReload((n) => n + 1);
   const clear = (what: string, send: () => Promise<string>) => alone(what, async () => {
     setError(null);
-    setDone({ text: await send() });
-    onCleared();
-    askAgain();
+    onCleared(await send());
   }, setError);
   // Asked for by a button that goes with what is on screen: the focus stays with the answer.
-  const reAsk = () => { askAgain(); pointAt(heading.current); };
+  const reAsk = () => { onAsk(); pointAt(heading.current); };
 
   return (
     <div style={{ marginTop: 16 }}>

@@ -14,10 +14,11 @@ import re
 
 import pytest
 
-from tests.spa_source_util import calls, definition, flat, source
+from tests.spa_source_util import flat, source
 from tests.test_entity_withdrawal import REMOVAL
 from tests.test_spa_activities import HEAD, S, reader_of, sent_by_the_page, text
 from tests.test_spa_entities import STORED
+from tests.test_spa_said import ENTITY, drive
 from tests.test_spa_unknown_is_not_no import _call, _node, _render, env  # noqa: F401
 
 
@@ -220,26 +221,104 @@ def test_what_is_not_listed_or_not_stated_is_said(held):
     assert "belongs to the organisation itself" in none, none
 
 
-def test_it_asks_again_after_each_and_a_read_that_failed_is_not_nothing():
+def test_nothing_is_in_the_way_only_once_none_of_the_three_is(held):
+    """Each of them alone refuses the withdrawal, and the move is of activities only."""
+    still = held.still()
+    none = {"activities": 0, "removals": 0, "meters": 0, "removal_records": [], "meter_records": []}
+    assert "Nothing that counts belongs to it any more." in text(shown(none))
+    for kind, listed, offer in (("removals", "removal_records", "Removal records: 1"),
+                                ("meters", "meter_records", "Hourly meters: 2")):
+        alone = text(shown({**none, kind: still[kind], listed: still[listed]}))
+        assert offer in alone and "Nothing that counts" not in alone, alone
+        assert "activities to" not in alone and "tick the ones to move" not in alone, alone
+    acts = text(shown({**none, "activities": 1}))
+    assert "Move this activity to" in acts and "Nothing that counts" not in acts, acts
+
+
+# The way out as the page shows it, and a history in which it was cleared.
+WAY = ENTITY + """
+  const at = {}, NONE = { ...HELD, activities: 0, removals: 0, removal_records: [] };
+  const way = () => text().match(/In the way of withdrawing Harbour JV(.*)$/)?.[1] ?? null;
+  await press("Open Harbour JV, entity #7"); await reads(NONE);
+  await type("Reason for withdrawing", "declared twice");
+  await withdraw(); await wrote("/entities/7/withdraw", held, 409);
+"""
+
+
+def test_the_page_and_the_way_out_go_by_one_read_of_the_entity():
+    """Each kept its own: after "Reload the entity" the way out still said "Nothing that counts
+    belongs to it any more. You can withdraw it above" under an answer of 2 activities."""
+    out = drive(WAY + """
+      at.asked = waiting("/entities/7/history").length; at.asking = way(); await reads();
+      at.held = way();
+      await type("activities to", "8"); await press("Move them");
+      await wrote("/activities/entity", { updated: 2, note: "" }); at.moved = way();
+      await reads(NONE); at.clear = way();
+      await withdraw(); await fail("/entities/7/withdraw", "POST");
+      await press("Reload the entity"); at.reloading = way(); await reads(HELD); at.reloaded = way();
+      at.reason = field("Reason for withdrawing").value;
+      await press("Void removal record #11"); await type("Reason (required)", "typo");
+      await press("Void this record…"); await press("Yes, void #11");
+      await wrote("/removals/11/void", { removal: { id: 11 }, runs_that_froze_it: [] });
+      await fail("/entities/7/history"); at.unread = way(); at.page = text();
+      await press("Ask again"); await reads(NONE); at.again = way();
+      return at;""")
+    assert out["asked"] == 1 and out["asking"] == "Asking what is still in the way…", out
+    assert "Move all 2 activities to" in out["held"], out
+    # What was done stays said, and nothing is said of what is left until it is answered.
+    assert out["moved"].startswith("Moved 2 activities to Plant."), out
+    for asked in ("moved", "reloading"):
+        assert out[asked].endswith("Asking what is still in the way…"), (asked, out)
+    assert out["clear"].endswith("belongs to it any more. You can withdraw it above."), out
+    assert "Move all 2 activities to" in out["reloaded"] and "Nothing" not in out["reloaded"], out
+    assert out["reason"] == "declared twice", out
+    # A read that failed is not "nothing", for the page either, which keeps what it had.
+    assert out["unread"].startswith("Voided removal record #11."), out
+    assert "Could not read what is still in the way: Failed to fetch" in out["unread"], out
+    assert "Nothing" not in out["unread"] and "Removal records:" not in out["unread"], out
+    assert "Could not load this entity again: Failed to fetch. What is below was" in out["page"], out
+    assert "Nothing that counts belongs to it any more." in out["again"], out
+
+
+def test_an_entity_found_withdrawn_is_not_offered_to_be_withdrawn():
+    out = drive(WAY + """
+      await reads();
+      await type("activities to", "8"); await press("Move them");
+      await wrote("/activities/entity", { updated: 2, note: "" });
+      await read("/entities/7/history", history({ still_attributed: NONE, entity: { ...jv,
+        withdrawn_at: "2026-12-29T10:00:00+00:00", withdrawn_actor: "user:b", withdrawn_reason: "dup" } }));
+      return { way: way(), page: text(), offered: offered("Withdraw this entity…"), focus: focus() };""")
+    assert (out["way"], out["offered"]) == (None, None), out
+    assert "You can withdraw it above" not in out["page"], out
+    # What the reader just did is still said, with why it leads nowhere now.
+    assert out["focus"].startswith("Harbour JV has been withdrawn since."), out
+    assert "Moved 2 activities to Plant." in out["focus"], out
+    assert "Withdrawn 2026-12-29 10:00 UTC by user:b: dup" in out["page"], out
+
+
+def test_a_refused_step_is_not_left_beside_a_newer_withdrawal():
+    out = drive(WAY + """
+      await reads();
+      await type("activities to", "8"); await press("Move them");
+      await wrote("/activities/entity", { detail: "entity 8 was withdrawn" }, 409); at.step = way();
+      await withdraw(); at.sent = way();
+      await wrote("/entities/7/withdraw", { detail: "name the reason" }, 409); at.refused = way();
+      return at;""")
+    assert "Not moved. entity 8 was withdrawn" in out["step"], out
+    for then in ("sent", "refused"):
+        assert "Not moved." not in out[then] and "Move all 2 activities to" in out[then], out
+
+
+def test_the_way_out_is_first_asked_for_and_only_with_the_withdrawal():
+    props = {"settings": {**S, "apiKey": "k"}, "entity": STORED, "busy": False, "sending": None,
+             "alone": "<fn>", "onCleared": "<fn>", "onAsk": "<fn>", "go": "<fn>", "done": None}
+    asking, failed = map(text, _render("components/EntityInTheWay", [
+        {**props, "held": None, "loadError": None}, {**props, "held": None, "loadError": "down"}]))
+    assert "Asking what is still in the way…" in asking and "Nothing" not in asking, asking
+    assert "Could not read what is still in the way: down" in failed and "Asking" not in failed, failed
     way = source("components/EntityInTheWay.tsx")
-    first = text(_render("components/EntityInTheWay", [{
-        "settings": {**S, "apiKey": "k"}, "entity": STORED, "refusals": 1, "busy": False,
-        "sending": None, "alone": "<fn>", "onCleared": "<fn>", "go": "<fn>"}])[0])
-    assert "Asking what is still in the way…" in first and "Nothing" not in first, first
-    effect, = [flat(e) for e in calls(way, "useEffect") if "api.entityHistory(" in e]
-    # From nothing: an open form or an old refusal, put back with the new list, would take
-    # the focus from the withdrawal that was just refused again.
-    assert ("setHeld(null); setLoadError(null); show(null); api.entityHistory(settings, "
-            "entity.id)") in effect, effect
-    assert calls(effect, ".catch")[0] == ("((e) => { if (live) { setHeld(null); "
-                                          "setLoadError(e.message); } })"), effect
-    clear = flat(definition(way, "clear"))
-    assert ("alone(what, async () => { setError(null); setDone({ text: await send() }); "
-            "onCleared(); askAgain(); }, setError);") in clear, clear
-    assert "api.withdrawEntity" not in way
+    assert "api.withdrawEntity" not in way and "api.entityHistory" not in way
     view = flat(source("components/EntityView.tsx"))
     # Offered with the withdrawal, so never to a credential that may not write.
-    assert "{refusals > 0 && ( <EntityInTheWay " in view, view
+    assert view.count("api.entityHistory(") == 1 and "{inTheWay && ( <EntityInTheWay " in view, view
     assert view.index("{canWrite && !e.withdrawn_at && (") < view.index("<EntityInTheWay ")
-    assert ('if (action === "withdraw" && heldBy(error).length > 0) setRefusals((n) => n + 1);'
-            ) in view, view

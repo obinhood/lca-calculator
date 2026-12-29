@@ -28,39 +28,48 @@ type Action = "correct" | "withdraw";
 export default function EntityView({ settings, id, canWrite, onBack, onReadOnly, go }:
     { settings: Settings; id: number; canWrite: boolean; onBack: () => void;
       onReadOnly: (why: string) => void; go: (p: Page) => void }) {
+  // The last answer read, for the whole page: what the entity states, whether it is withdrawn
+  // and what still belongs to it are true together or not at all. While it is `asking` again,
+  // or could not (`loadError`), this is what was so before, and nothing is said to be clear.
   const [view, setView] = useState<EntityHistory | null>(null);
+  const [asking, setAsking] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [done, setDone] = useState<{ action: Action; r: EntityWriteResult } | null>(null);
   const [failed, setFailed] = useState<{ action: Action; error: any } | null>(null);
-  // How many withdrawals were refused over what still belongs to the entity.
-  const [refusals, setRefusals] = useState(0);
+  // A withdrawal was refused over what still belongs to the entity: the way out of that is
+  // offered from then on. `cleared`: what the last step of it did.
+  const [inTheWay, setInTheWay] = useState(false);
+  const [cleared, setCleared] = useState<{ text: string } | null>(null);
   const { sending, alone } = useOneAtATime(onReadOnly);
   const heading = useRef<HTMLHeadingElement>(null);
 
   // A write reads the entity again while this is mounted: only the newest answer may set it.
   useEffect(() => {
     let live = true;
-    setLoadError(null);
+    setAsking(true); setLoadError(null);
     api.entityHistory(settings, id)
-      .then((v) => { if (live) setView(v); })
-      .catch((e) => { if (live) { setView(null); setLoadError(e.message); } });
+      .then((v) => { if (live) { setView(v); setAsking(false); } })
+      .catch((e) => { if (live) { setLoadError(e.message); setAsking(false); } });
     return () => { live = false; };
   }, [settings.apiKey, settings.baseUrl, id, reload]);
 
-  const again = () => { setFailed(null); setReload((n) => n + 1); };
+  const ask = () => setReload((n) => n + 1);
+  const again = () => { setFailed(null); ask(); };
   // Asked for by a button that goes with the refusal it is on.
   const reRead = () => { again(); pointAt(heading.current); };
 
   const act = (action: Action, send: () => Promise<EntityWriteResult>) => alone(action, async () => {
     setFailed(null);
     setDone({ action, r: await send() });
+    setCleared(null);                                     // older than what was just done
+    if (action === "withdraw") setInTheWay(false);
     // What was on screen is no longer what is stored: nothing may be corrected from it.
     setView(null);
     again();
   }, (error) => {
     setFailed({ action, error });
-    if (action === "withdraw" && heldBy(error).length > 0) setRefusals((n) => n + 1);
+    if (action === "withdraw" && heldBy(error).length > 0) { setInTheWay(true); ask(); }
   });
 
   const e = view?.entity;
@@ -87,19 +96,30 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
         </Said>
       )}
 
-      {loadError ? (
+      {!view || !e ? (loadError ? (
         <div className="card">
           <p className="bad" style={{ margin: 0 }}>Could not load this entity: {loadError}{" "}
             <button onClick={again}>Try again</button></p>
         </div>
-      ) : !view || !e ? <p className="muted">Loading…</p> : (
+      ) : <p className="muted">Loading…</p>) : (
         <>
+          {inTheWay && e.withdrawn_at && (
+            <Said of={e.withdrawn_at} className="callout warn" style={{ marginBottom: 16 }}>
+              <b>{e.name} has been withdrawn since.</b> Nothing is left to withdraw here.
+              {cleared && <div style={{ marginTop: 6 }}>{cleared.text}</div>}
+            </Said>
+          )}
           <div className="card">
             <div className="card-head">
               <h2 ref={heading} tabIndex={-1}>{e.name}</h2>
               <span className="muted">entity #{e.id}</span>
               {e.withdrawn_at && <span className="badge bad">Withdrawn</span>}
             </div>
+            {loadError && (
+              <p className="bad">Could not load this entity again: {loadError}. What is below was
+                read before, and may have changed.{" "}
+                <button onClick={reRead} disabled={sending !== null}>Try again</button></p>
+            )}
             <Withdrawal e={e} />
             <Facts view={view} />
           </div>
@@ -126,10 +146,12 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
                               onReload={reRead}
                               onWithdraw={(reason) => act("withdraw",
                                 () => api.withdrawEntity(settings, id, reason))}>
-                {refusals > 0 && (
-                  <EntityInTheWay settings={settings} entity={e} refusals={refusals}
-                                  busy={sending !== null} sending={sending} alone={alone}
-                                  onCleared={() => setFailed(null)} go={go} />
+                {inTheWay && (
+                  <EntityInTheWay settings={settings} entity={e} done={cleared}
+                                  held={asking || loadError ? null : view.still_attributed}
+                                  loadError={loadError} busy={sending !== null} sending={sending}
+                                  alone={alone} onAsk={again} go={go}
+                                  onCleared={(text) => { setCleared({ text }); again(); }} />
                 )}
               </EntityWithdraw>
             </>
