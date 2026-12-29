@@ -12,8 +12,17 @@ from ..services.biogenic import run_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
+from ..services.remedies import GateTexts, served
+from ..services.remedy_steps import scope_again
 from ..services.run_coverage import coverage_share
 from ..services.run_integrity import recompute_remedy, run_staleness
+
+
+_NO_BOUNDARY = "This run predates the GHGP organisational-boundary dimension"
+_NOT_A_CLAIM = ("It is deliberately NOT rendered as a clean 'operational_control, 100%' claim "
+                "it never made.")
+#: The note as runs were filed with it, which section 9 of the evidence pack hashes.
+NO_BOUNDARY_FILED = f"{_NO_BOUNDARY} — recompute. {_NOT_A_CLAIM}"
 
 
 class RunNotFound(LookupError):
@@ -77,6 +86,20 @@ def _declared_volume_block(db: Session, run) -> dict:
         "statement": g.get("statement"),
         "blockers": g.get("blockers", []), "warnings": g.get("warnings", []),
     }
+
+
+def assumed_scope(db: Session, run, assumed: bool) -> dict:
+    """The note on a scope split that rests on categories the engine did not recognise, as a
+    gate: section 9 of the evidence pack hashes it as filed, the summary prints its call."""
+    note = GateTexts()
+    if assumed:
+        note.refuse("assumed", "These categories were unrecognised and defaulted to Scope 3 — "
+                    "verify none are purchased energy (Scope 2) or direct/fugitive (Scope 1) "
+                    "before relying on the scope split", lambda: scope_again(db, run),
+                    filed=". Resolve by mapping the category to a scope rule and recomputing: "
+                          "the guess is re-derived on every run and is never written back onto "
+                          "the activity, so a correction always takes effect.")
+    return {"blockers": GateTexts(), "warnings": note}
 
 
 def _cat15_double_declared(db, run) -> bool:
@@ -321,12 +344,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "scope_assumptions": ({
             "assumed_scope3_by_category": scope_assumed,
-            "note": "These categories were unrecognised and defaulted to Scope 3 — "
-                    "verify none are purchased energy (Scope 2) or direct/fugitive "
-                    "(Scope 1) before relying on the scope split. Resolve by mapping the "
-                    "category to a scope rule and recomputing: the guess is re-derived on "
-                    "every run and is never written back onto the activity, so a "
-                    "correction always takes effect.",
+            "note": served(assumed_scope(db, run, True))["warnings"][0],
         } if scope_assumed else None),
         "total_co2e": run.total_co2e,                     # location-based (headline, activity-derived)
         "total_co2e_market": run.total_co2e_market,       # dual reporting counterpart
@@ -441,9 +459,9 @@ def _consolidation(db: Session, run: CalculationRun) -> dict:
     from ..services.boundary_days import outside
     if not run.boundary_version:
         return {"assessable": False,
-                "note": "This run predates the GHGP organisational-boundary dimension — "
-                        "recompute. It is deliberately NOT rendered as a clean "
-                        "'operational_control, 100%' claim it never made."}
+                "note": f"{_NO_BOUNDARY}. {_NOT_A_CLAIM} "
+                        + recompute_remedy(db, run, select="run_id",
+                                           clears=lambda r: r.boundary_version)}
     rows = db.query(RunEntityBoundary).filter(
         RunEntityBoundary.run_id == run.id).order_by(RunEntityBoundary.id).all()
     g = boundary_completeness(db, run)
@@ -521,7 +539,10 @@ def _inventory_coverage(db: Session, run: CalculationRun) -> dict:
     g = scope3_completeness(db, run, as_computed=True)      # the counts: no text is read
     if not g.get("assessable"):
         return {"basis": "ghgp_scope3_15_categories", "assessable": False,
-                "note": "Legacy run — recompute to assess value-chain completeness."}
+                "note": "The run predates the GHG Protocol category dimension, so its "
+                        "value-chain completeness was not assessed. "
+                        + recompute_remedy(db, run, select="run_id",
+                                           clears=lambda r: r.ghgp_standard_version)}
     st = g["by_status"]
     return {
         "basis": "ghgp_scope3_15_categories",

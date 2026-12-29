@@ -15,13 +15,14 @@ import re
 import pytest
 
 from app.models import EmissionFactor
-from tests.recompute_cases_util import (GRID, INTEGRITY, REMOVALS, figure,
+from tests import recompute_scope2_cases_util as scope2
+from tests.recompute_cases_util import (COPIED, GRID, INTEGRITY, REMOVALS, figure,
                                          names_every_computation, open_again, said)
 from tests.refusal_cases_util import calls, compute, names_only_routes
 from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
-CASES = {**INTEGRITY, **REMOVALS}
+CASES = {**INTEGRITY, **REMOVALS, **scope2.SCOPE_2, **scope2.SCOPES}
 
 
 def refused(live, case, gwp_set="AR6", scoped=True):  # noqa: F811
@@ -66,7 +67,7 @@ def test_the_text_followed_to_the_letter_clears_the_refusal(live, case, frozen):
     assert f"Run #{again} is a sound, current" in said(o, run, c.report, c.words)
 
 
-@pytest.mark.parametrize("case", INTEGRITY)
+@pytest.mark.parametrize("case", {**INTEGRITY, **scope2.SCOPE_2, **scope2.SCOPES})
 def test_a_run_of_no_period_is_computed_again_as_one(live, case):  # noqa: F811
     c = CASES[case]
     if case == "no day":
@@ -80,6 +81,18 @@ def test_a_run_of_no_period_is_computed_again_as_one(live, case):  # noqa: F811
     again = compute(o, text)
     assert said(o, again, c.report, c.words) is None
     holds(o, again, c)
+
+
+def test_a_removal_stored_twice_is_voided_once(live):  # noqa: F811
+    """5 t recorded once and counted twice is 10 t: 5 t in the run computed after the void."""
+    o, run = refused(live, COPIED)
+    assert figure(o, run, "removals_co2e_separate") == pytest.approx(10000)
+    text = said(o, run, COPIED.report, COPIED.words)
+    names_only_routes(text)
+    COPIED.act(o, text)
+    again = compute(o, text)
+    assert said(o, again, COPIED.report, COPIED.words) is None
+    holds(o, again, COPIED)
 
 
 def test_a_catalogue_of_one_other_vintage_is_computed_under_it(live):  # noqa: F811

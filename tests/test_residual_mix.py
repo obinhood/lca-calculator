@@ -158,7 +158,8 @@ def test_market_unknown_blocks_because_it_is_org_fixable(db):
     _elec(db, org.id, geo=None)
     run = compute_co2e(db, org.id)
     b = " ".join(scope2_residual_mix_completeness(db, run)["blockers"])
-    assert "no market (set activities.geo)" in b
+    assert "electricity has no market — " in b
+    assert "void each (POST /activities/{activity_id}/void" in b and "with its geo" in b, b
 
 
 def test_a_residual_below_the_grid_average_blocks(db):

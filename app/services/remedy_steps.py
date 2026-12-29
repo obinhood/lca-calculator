@@ -8,11 +8,13 @@ and is None once nothing does: the recomputation itself is then all that is left
 (`run_integrity.recompute_remedy`, whose `first` these are).
 """
 from typing import Optional
+from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
-from .remedies import (_CORRECTED, BIND, BIND_ONE, VOID, VOID_REMOVAL, _first, _rest, named,
-                       period_of, steps)
+from .remedies import (_CORRECTED, BIND, BIND_ONE, VOID, VOID_REMOVAL, Recompute, _first, _rest,
+                       named, period_of, steps)
+from .run_integrity import next_period
 
 UPLOAD = "POST /activities/upload_csv"
 _VOID_AND_UPLOAD = f"void each ({VOID}) and upload the right one ({UPLOAD})"
@@ -23,7 +25,6 @@ def _next_scope(db: Session, run) -> tuple:
     Over a frozen period with no other open yet, the dates are the frozen one's."""
     from ..models import ReportingPeriod
     from .calc import activities_in_scope
-    from .run_integrity import next_period
     period = next_period(db, run) or (
         db.get(ReportingPeriod, run.reporting_period_id)
         if run.reporting_period_id is not None else None)
@@ -128,7 +129,6 @@ def _removals_next(db: Session, run) -> tuple:
     """(the live removals of the run's own period, those of the period its next computation
     goes to, that period): the same ones while its own is open."""
     from ..models import RemovalRecord
-    from .run_integrity import next_period
     there = next_period(db, run)
     q = db.query(RemovalRecord).filter(
         RemovalRecord.organisation_id == run.organisation_id,
@@ -173,3 +173,156 @@ def removals_in_reach(db: Session, run) -> Optional[str]:
     return (f"void removals {', '.join(shown)}{_rest(left)} ({VOID_REMOVAL}{order or ''}) and "
             f"record each again with the day it was made {dated}, or in the reporting period "
             f"that day is in")
+
+
+# --- the market-based Scope 2 figure ------------------------------------------------------
+
+def _live(db: Session, ids) -> list:
+    """Those of the activities `ids` that are not voided, as they are stored now."""
+    from ..models import ActivityRecord
+    from .activity_void import live
+    ids, out = sorted(set(ids)), []
+    for i in range(0, len(ids), 500):       # under SQLite's oldest variable limit
+        out += db.query(ActivityRecord).filter(
+            ActivityRecord.id.in_(ids[i:i + 500]), live()).order_by(ActivityRecord.id)
+    return out
+
+
+def _market_lines(db: Session, run) -> list:
+    """[(activity id, what its market-based line froze)]"""
+    from ..models import EmissionLineItem
+    from .frozen import parse_detail
+    return [(aid, parse_detail(d)) for aid, d in db.query(
+        EmissionLineItem.activity_id, EmissionLineItem.details).filter(
+        EmissionLineItem.run_id == run.id, EmissionLineItem.method == "market")]
+
+
+def _market_in_full(db: Session, run, stated: str) -> str:
+    """The market a statement of `run` is of: its key is shortened where the index cannot
+    hold it."""
+    from .residual_mix import statement_market
+    return next((k for k in (d.get("residual_mix_market_key") for _, d in
+                             _market_lines(db, run)) if k and statement_market(k) == stated),
+                stated)
+
+
+def own_rate(db: Session, run, stated: str, year: int) -> Optional[str]:
+    """The organisation's own rate for all the load of a market in `year`, unless it is stated."""
+    from ..models import MarketInstrument, ReportingPeriod
+    from .calc import _InstrumentPool, _parse_iso_date
+    market = _market_in_full(db, run, stated)
+    period = (db.get(ReportingPeriod, run.reporting_period_id)
+              if run.reporting_period_id is not None else None)
+    first, last = f"{year}-01-01", f"{year}-12-31"
+    if period is not None:
+        days = _parse_iso_date(period.start_date), _parse_iso_date(period.end_date)
+        first = max(first, days[0].isoformat()) if days[0] else first
+        last = min(last, days[1].isoformat()) if days[1] else last
+    pool = _InstrumentPool([], run.gwp_set)
+    if any(pool._applies(i, first, market) and pool._applies(i, last, market)
+           for i in db.query(MarketInstrument).filter(
+               MarketInstrument.organisation_id == run.organisation_id,
+               MarketInstrument.instrument_type == "residual_mix",
+               MarketInstrument.coverage_kwh.is_(None))):
+        return None
+    return (f"state your supplier's own rate (POST /market_instruments?instrument_type="
+            f"residual_mix&market={quote(market, safe='')}&gwp_set={run.gwp_set}"
+            f"&kg_co2e_per_kwh=)")
+
+
+def published_rate(run, market: str, year: int, *, publisher: str = "",
+                   gas_basis: Optional[str] = None) -> str:
+    return (f"have the operator load the published rate (POST /reference/residual_mix_rates"
+            f"?market={quote(market, safe='')}&year={year}&gwp_set={run.gwp_set}"
+            + (f"&gas_basis={gas_basis}" if gas_basis else "")
+            + f"&kg_co2e_per_kwh=&publisher={quote(publisher)})")
+
+
+def residual_rate(db: Session, run, market: str, year: int) -> Optional[str]:
+    """A rate for the load of `market` in `year` no instrument covers, unless there is one
+    now: published, or the organisation's own for the whole of it. An attested
+    `not_published` leaves the load at the grid average, and is refused beside a claim, so
+    it is no way out: only the supplier's rate is then."""
+    from .residual_mix import resolve_reference_rate
+    found = resolve_reference_rate(db, _market_in_full(db, run, market), year, run.gwp_set)
+    own = own_rate(db, run, market, year)
+    if found["rate"] is not None or own is None:
+        return None
+    if found["status"] == "not_published" or _market_in_full(db, run, market) != market:
+        return own                          # none is published for it
+    return f"{published_rate(run, market, year)}, or {own}"
+
+
+def market_or_day(db: Session, run, *, market: bool) -> Optional[str]:
+    """For electricity no rate can be looked up for: the lines whose activity states no market
+    still (`market`), or no day that can be read."""
+    from .calc import _parse_iso_date, pricing_date
+    from .residual_mix import market_key
+    key = "residual_mix_market_key" if market else "residual_mix_year_key"
+    rows = _live(db, (aid for aid, d in _market_lines(db, run) if key in d and not d[key]))
+    if market:
+        ids = [a.id for a in rows if not market_key(a.geo)]
+        return f"for activities {named(ids)}, {_VOID_AND_UPLOAD}, with its geo" if ids else None
+    ids = [a.id for a in rows if _parse_iso_date(pricing_date(a, None)[0]) is None]
+    return _put_right("day", "", "", named(ids)) if ids else None
+
+
+def priced_per_line(db: Session, run) -> list:
+    """The electricity of a run its market-based figure could look up no rate per kWh for."""
+    from .energy_carrier import ELECTRICITY, carrier
+    return [aid for aid, d in _market_lines(db, run) if "residual_mix_version" not in d
+            and (d.get("scope2_carrier") or carrier(d.get("activity_category"))) == ELECTRICITY]
+
+
+def in_kwh(db: Session, ids) -> Optional[str]:
+    """Those of the activities `ids` recorded in a unit that converts to no kWh, still."""
+    from .units import UnitConversionError, convert
+
+    def converts(a) -> bool:
+        try:
+            convert(1.0, a.unit, "kWh")
+            return True
+        except UnitConversionError:
+            return False
+    ids = [a.id for a in _live(db, ids) if not converts(a)]
+    return f"for activities {named(ids)}, {_VOID_AND_UPLOAD}, in kWh" if ids else None
+
+
+def name_the_carrier(db: Session, ids) -> Optional[str]:
+    """Those of the Scope 2 activities `ids` whose carrier nothing identifies still."""
+    from .calc import scope_of
+    from .energy_carrier import carrier
+    left = [a.id for a in _live(db, ids)
+            if scope_of(a.scope, a.category)[0] == "2" and carrier(
+                a.category, *((a.factor.category, a.factor.subcategory) if a.factor else ()))
+            is None]
+    if not left:
+        return None
+    return (f"bind each of activities {named(left)} to a factor that names its carrier "
+            f"({BIND_ONE}): an electricity factor brings the instruments and the residual mix "
+            f"to it, a heat, steam or cooling one states that they do not apply")
+
+
+# --- the split between scopes -------------------------------------------------------------
+
+def declare_scope(db: Session, run) -> Optional[str]:
+    """The activities whose scope the engine would guess again."""
+    from ..models import EmissionLineItem
+    from .calc import scope_of
+    from .frozen import parse_detail
+    left = [a.id for a in _live(db, (aid for aid, d in db.query(
+        EmissionLineItem.activity_id, EmissionLineItem.details).filter(
+        EmissionLineItem.run_id == run.id, EmissionLineItem.method == "location")
+        if parse_detail(d).get("scope_source", "assumed_scope3") == "assumed_scope3"))
+        if scope_of(a.scope, a.category)[1] == "assumed_scope3"]
+    if not left:
+        return None
+    return (f"declare the scope, 1, 2 or 3, of activities {named(left)} "
+            f"(POST /activities/scope?scope=&activity_ids=)")
+
+
+def scope_again(db: Session, run, key: str = "assumed", *,
+                select: Optional[str] = "run_id") -> str:
+    """What clears `calc.scope_gate`'s refusal `key`."""
+    from .calc import scope_gate
+    return Recompute(db, run, scope_gate)(key, declare_scope(db, run), select=select)

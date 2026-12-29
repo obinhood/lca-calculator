@@ -43,11 +43,12 @@ class GateTexts(list):
         super().__init__()
         self._fixes = {}                    # position -> (key, what is served first, remedy)
 
-    def refuse(self, key: str, says: str, remedy: Callable[[], str], *, filed: str = ""):
+    def refuse(self, key: str, says: str, remedy: Callable[[], str], *, filed: str = "",
+               was: str = ""):
         """Add `says`, which `remedy()` clears. `filed` is what the text ended with when runs
-        were filed under it: hashed, and served no longer."""
+        were filed under it (`was`: the whole of it): hashed, and served no longer."""
         self._fixes[len(self)] = (key, says, remedy)
-        self.append(says + filed)
+        self.append(was or says + filed)
 
     def take(self, other: "GateTexts") -> None:
         for i, text in enumerate(other):

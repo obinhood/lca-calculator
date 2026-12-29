@@ -4,7 +4,7 @@ import hashlib
 from datetime import date as date_cls, datetime, timezone
 from typing import Optional, List, Tuple
 from sqlalchemy.orm import Session
-from . import boundary_days, sectors
+from . import boundary_days, remedies, remedy_steps, sectors
 from .activity_void import live
 from ..models import (
     ActivityRecord, EmissionFactor, CalculationRun, EmissionLineItem, ReportingPeriod,
@@ -1657,17 +1657,25 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 SCOPE_GATE_VERSION = "scope-gate-v1"
 
 
-def scope_declaration_completeness(db: Session, run) -> dict:
-    """Blockers for a disclosure whose scope split rests on an ASSUMED scope.
+def scope_declaration_completeness(db: Session, run, *, select: Optional[str] = "run_id"
+                                   ) -> dict:
+    """Blockers for a disclosure whose scope split rests on an ASSUMED scope, each with the
+    call that clears it. `select` is the request parameter the run was chosen through.
 
     Read ONLY from what the run froze (``EmissionLineItem.details["scope_source"]``
     and ``["activity_category"]``) — never from the live ActivityRecord, whose
     category a preparer can edit after filing.
 
     The discharge is cheap and, unlike before, actually available: declare the
-    scope with ``POST /activities/scope``, or add the category to SCOPE_RULES,
-    then recompute. Either way the assumption disappears and the gate clears.
+    scope with ``POST /activities/scope``, then compute the run again.
     """
+    return remedies.served(scope_gate(db, run, select=select))
+
+
+def scope_gate(db: Session, run, *, select: Optional[str] = "run_id") -> dict:
+    """`scope_declaration_completeness`, its texts beside their calls."""
+    def again(key):
+        return lambda: remedy_steps.scope_again(db, run, key, select=select)
     assumed: dict = {}
     unassessable = 0
     for (details,) in db.query(EmissionLineItem.details).filter(
@@ -1689,28 +1697,26 @@ def scope_declaration_completeness(db: Session, run) -> dict:
         _key = _cat if _cat is not None else "?"
         assumed[_key] = assumed.get(_key, 0) + 1
 
-    blockers = []
+    blockers = remedies.GateTexts()
     if unassessable:
-        blockers.append(
-            f"{unassessable} line(s) predate the scope_source freeze — whether their "
+        blockers.refuse(
+            "unrecorded", f"{unassessable} line(s) predate the scope_source freeze — whether their "
             f"scope was DECLARED by the preparer or ASSUMED by the engine is not "
             f"assessable from this run, and a mandatory Scope 1 / Scope 2 figure "
-            f"cannot be certified over it; recompute to record it")
+            f"cannot be certified over it", again("unrecorded"))
     if assumed:
-        blockers.append(
-            f"scope was ASSUMED (not declared) for {sum(assumed.values())} activity "
+        blockers.refuse(
+            "assumed", f"scope was ASSUMED (not declared) for {sum(assumed.values())} activity "
             f"line(s) in categories {dict(sorted(assumed.items()))} — each is an "
             f"UNRECOGNISED category defaulted to Scope 3, so it is assumed OUT of the "
             f"mandatory Scope 1 + 2 figure and out of any intensity ratio built on it. "
             f"Purchased steam (Scope 2) and a refrigerant leak (Scope 1) are assumed "
             f"out the same way, and a zero Scope 1 / Scope 2 derived this way is a "
-            f"GUESS, not a declaration that no such activity occurred. Resolve by "
-            f"declaring the scope (POST /activities/scope) or by mapping the category "
-            f"to a scope rule, then recompute")
+            f"GUESS, not a declaration that no such activity occurred", again("assumed"))
     return {
         "assessable": not unassessable,
         "blockers": blockers,
-        "warnings": [],
+        "warnings": remedies.GateTexts(),
         "assumed_scope3_by_category": assumed,
         "lines_unassessable": unassessable,
         "version": SCOPE_GATE_VERSION,

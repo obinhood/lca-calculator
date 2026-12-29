@@ -39,11 +39,13 @@ def strings(body):
 
 
 def said(o, run, report, words, **params):
-    """The one text of the report that holds `words`, or None."""
+    """The one text of the report that holds `words`, or None. A note that quotes it whole is
+    the same text."""
     params = {"run_id": run, **params}
     body = (o.ok(o.get("/results/summary", **params)) if report == "summary"
             else o.report(report, **params))
     found = {t for t in strings(body) if words in t}
+    found = {t for t in found if not any(other != t and other in t for other in found)}
     assert len(found) <= 1, found
     return found.pop() if found else None
 
@@ -69,8 +71,10 @@ def open_again(o, text, included=()):
 
 
 def figure(o, run, path):
-    """The figure at `path`, "scope2.market_based", in the run's summary."""
-    at = o.ok(o.get("/results/summary", run_id=run))
+    """The figure at `path`, "scope2.market_based", in the run's summary, or in the report a
+    path "secr:energy_use_kwh.total_kwh" names."""
+    report, _, path = path.rpartition(":")
+    at = o.report(report, run_id=run) if report else o.ok(o.get("/results/summary", run_id=run))
     for key in path.split("."):
         at = at[key]
     return at
