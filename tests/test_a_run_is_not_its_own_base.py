@@ -81,6 +81,34 @@ def test_a_run_behind_its_data_is_refused_as_its_own_base_first(live):  # noqa: 
         assert len([b for b in body["blockers"] if STALE in b]) == 1, body["blockers"]
 
 
+@pytest.mark.parametrize("fault", ["", "PARTIAL", "cannot carry the project reduction", STALE])
+def test_a_project_against_itself_is_refused_for_that_alone(live, fault):  # noqa: F811
+    """A fault of the one run was printed twice, as the baseline's and as the project's, and
+    neither would be left once another run took the baseline's place."""
+    y, base, run = years(live)
+    if fault == "PARTIAL":
+        y.o.upload([("2025-03-15", "mystery", "", "odd", 10, "kWh", "GB")], "odd.csv")
+    elif fault.startswith("cannot"):
+        y.late_bill()
+        y.correct(effective_to="2024-12-31")
+    run = y.run(2025) if fault else run
+    if fault == STALE:
+        y.late_bill()
+    r, q, change = asked = iso(y.o, run, run)
+    withheld(asked, "same_run", SAME)
+    assert r["blockers"] == [q["reason"]] == [q["market_based_reason"]]
+    names = re.search(r"Pass the run of the scenario without the project as (\w+), and the run "
+                      r"of the one with it as (\w+)$", q["reason"])
+    assert names, q["reason"]
+    r = y.o.ok(y.o.post("/reports/iso_14064_2", JUSTIFIED, leakage_tco2e=0,
+                        **dict(zip(names.groups(), (base, y.run(2025) if fault else run)))))
+    if not fault:
+        assert r["blockers"] == []
+        assert r["quantification_tco2e"]["net_reduction_location_based"] == FALL
+    elif fault != STALE:
+        assert len([b for b in r["blockers"] if fault in b]) == 1, r["blockers"]
+
+
 def test_the_exports_and_the_checklist_take_no_zero_from_it(live):  # noqa: F811
     y, _, run = years(live)
     for key, params, what, names in (
@@ -130,12 +158,15 @@ def test_a_net_that_is_not_known_is_not_said_to_be_no_reduction(
 
 
 @pytest.mark.parametrize("leakage, net, reduction", [
-    (0, FALL, True), (0.5, 0.4158, True), (1, -0.0842, False), (FALL, 0, False)])
+    (0, FALL, True), (0.5, 0.4158, True), (1, -0.0842, False), (FALL, 0, False),
+    # Published to six places. 0.0000001 t less than the fall left a net of 0.0 called a
+    # reduction, and the least that is published is one.
+    (0.9157999, 0, False), (0.915799, 0.000001, True)])
 def test_a_net_that_is_known_is_answered(live, leakage, net, reduction):  # noqa: F811
     y, base, run = years(live)
     _, q, pdf = project(y.o, base, run, leakage_tco2e=leakage)
     for k in BASES:
-        assert q[f"net_reduction_{k}_based"] == pytest.approx(net, abs=1e-6)
+        assert q[f"net_reduction_{k}_based"] == pytest.approx(net, abs=1e-9)
         assert q[f"is_reduction_{k}_based"] is reduction
         assert (q.get(f"net_{k}_based_status"), q.get(f"net_{k}_based_reason")) == (
             "computed", None)
@@ -158,6 +189,22 @@ def test_each_basis_gives_its_own_reason(api, leakage):  # noqa: F811
         assert q["is_reduction_location_based"] is None
         assert MARKET_REASON not in q["net_location_based_reason"]
         assert "not quantified" in q["net_market_based_reason"]
+
+
+def test_a_trend_of_nothing_is_no_reduction(live):  # noqa: F811
+    """0.001 kWh less is 0.0000002 t. EcoVadis published a change of 0.0 as a "reduction", and
+    "Measured reduction of 0.0%" as evidence. 1 kWh less is 0.000183 t, and is one."""
+    y = Years(live, plant_in=(2024,))
+    y.o.upload([("2025-03-15", "gas", "", "own", 4999.999, "kWh", "GB")], "most.csv")
+    base, run = y.run(2024), y.run(2025)
+    r, t, change = ecovadis(y.o, base, run)
+    assert change == (0.0, 0.0, "flat") and "-0.0" not in str(change)
+    actions = r["pillars"]["actions"]
+    assert not [e for e in actions["evidence"] if "Measured reduction" in e]
+    assert [g for g in actions["gaps"] if g.startswith("emissions are 0.0% vs baseline run")]
+    y.o.upload([("2024-03-15", "gas", "", "own", 1, "kWh", "GB")], "one.csv")
+    r, t, change = ecovadis(y.o, y.run(2024), run)
+    assert change == (-0.000183, -0.01, "reduction")
 
 
 # --- a filed run, whose period is frozen ----------------------------------------------------
