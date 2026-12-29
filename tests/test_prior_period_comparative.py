@@ -788,3 +788,33 @@ def test_secr_shows_the_reason_where_the_working_would_be(db, two_years):
     # claim every figure reconciles while one has no working at all.
     assert r["derivations"]["all_reconcile"] is False
     assert blocked[0]["figure"] in r["derivations"]["calculations_refused"]
+
+
+def test_a_prior_run_of_a_boundary_since_edited_is_not_offered(two_years, db):
+    """The list offered it as "sound, current" and the builder refused it when supplied."""
+    org, p24, p25, r24, r25 = two_years
+
+    def offered(run):
+        return [c["run_id"] for c in prior_period_candidates(db, org.id, run)]
+    assert offered(r25)[0] == r24.id
+    jv = ReportingEntity(organisation_id=org.id, name="JV", equity_share_pct=100.0,
+                         accounting_category="subsidiary", operational_control=True,
+                         financial_control=True, in_consolidated_accounting_group=True,
+                         created_at="2025-06-01T00:00:00Z")
+    db.add(jv); db.commit()
+    r25 = compute_co2e(db, org.id, reporting_period_id=p25.id)
+    assert offered(r25) == []
+    said = secr_report(db, org.id, r25.id)["prior_year_comparative"]
+    [b] = said["blockers"]                                       # nor is it "none on file"
+    assert "'FY24'" in b and f"#{r24.id}" in b and "EDITED" in b and "/calculate/run" in b
+    fresh = compute_co2e(db, org.id, reporting_period_id=p24.id)
+    assert offered(r25) == [fresh.id]
+    # Nor one that counted an entity on no day of its period, whatever boundary it is of.
+    last = db.query(ActivityRecord).filter(ActivityRecord.date == "2024-12-15").one()
+    last.entity_id, jv.effective_from = jv.id, "2025-01-01"
+    db.commit()
+    compute_co2e(db, org.id, reporting_period_id=p24.id)
+    r25 = compute_co2e(db, org.id, reporting_period_id=p25.id)
+    assert offered(r25) == []
+    [b] = secr_report(db, org.id, r25.id)["prior_year_comparative"]["blockers"]
+    assert "on no day of the reporting period" in b and "/correct" in b

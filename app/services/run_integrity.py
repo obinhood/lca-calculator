@@ -300,6 +300,19 @@ def sound_and_current(db: Session, run, *, memo: Optional[dict] = None) -> bool:
     return st["assessable"] and not st["stale"]
 
 
+def of_this_boundary(db: Session, run, *, memo: dict) -> bool:
+    """Whether a sound run froze the boundary declared now, for a caller asking it of many
+    runs. `memo` as for `run_staleness`: many of one period differ in nothing this reads."""
+    from .boundary import boundary_matches, live_boundary_fingerprint
+    if "boundary" not in memo:
+        memo["boundary"] = live_boundary_fingerprint(db, run.organisation_id)
+    key = ("boundary", run.consolidation_fingerprint, run.activities_fingerprint,
+           run.removals_fingerprint, run.reporting_period_id)
+    if key not in memo:
+        memo[key] = boundary_matches(db, run, live=memo["boundary"]) is not False
+    return memo[key]
+
+
 # --- The base year, recomputed --------------------------------------------------------
 
 def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] = None,
@@ -328,22 +341,9 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
                      CalculationRun.gwp_set == (gwp_set or base_run.gwp_set),
                      CalculationRun.id > base_run.id)
              .order_by(CalculationRun.id.desc()).all())
-    if not later:
-        return None
-    from .boundary import boundary_matches, live_boundary_fingerprint
     memo = {} if memo is None else memo
-    if "boundary" not in memo:
-        memo["boundary"] = live_boundary_fingerprint(db, base_run.organisation_id)
-
-    def matches(r):
-        # What the answer reads of a sound run: many of one period differ in none of it.
-        key = ("boundary", r.consolidation_fingerprint, r.activities_fingerprint,
-               r.removals_fingerprint, r.reporting_period_id)
-        if key not in memo:
-            memo[key] = boundary_matches(db, r, live=memo["boundary"])
-        return memo[key]
     for r in later:
-        if sound_and_current(db, r, memo=memo) and matches(r) is not False:
+        if sound_and_current(db, r, memo=memo) and of_this_boundary(db, r, memo=memo):
             return r if clears is None or clears(r) else None
     return None
 

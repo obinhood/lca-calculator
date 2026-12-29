@@ -56,9 +56,9 @@ from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
 from ..services.prior_period import intervening_period_problem
-from ..services.run_integrity import (FINISHED_STATUSES, completeness_gate,
-                                      empty_run_gate, run_integrity_gate,
-                                      sound_and_current)
+from ..services.run_integrity import (FINISHED_STATUSES, boundary_gate, completeness_gate,
+                                      empty_run_gate, of_this_boundary,
+                                      run_integrity_gate, sound_and_current)
 
 # How a comparative reports a figure it cannot compute. Mirrors the engine's convention
 # that a missing input yields a cannot-determine and never a silent zero.
@@ -107,11 +107,13 @@ def prior_period_candidates(db: Session, organisation_id: int,
 
     And SOUND means the builder's own standard — complete, non-empty and current
     against its data (`services.run_integrity`, the question `cross_run_gates` asks of
-    each run). A stale or empty run was offered here and then refused by the builder.
+    each run) — and of the boundary declared now. A stale or empty run, and one of a
+    boundary since edited, was offered here and then refused by the builder.
     """
     memo = {}
     return [_run_descriptor(db, r) for r in _prior_period_runs(db, organisation_id, run)
-            if sound_and_current(db, r, memo=memo)]
+            if sound_and_current(db, r, memo=memo) and of_this_boundary(db, r, memo=memo)
+            and not boundary_days.counted_outside(db, r, boundary_days.frozen_entities(db, r))]
 
 
 def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -> list:
@@ -155,6 +157,8 @@ def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRu
         reasons = run_integrity_gate(db, r, label="comparative", quantity=quantity,
                                      select="comparative_run_id")
         empty = empty_run_gate(r, label="comparative", quantity=quantity)
+        edited = boundary_gate(db, r, label="comparative", quantity=quantity)
+        reasons += [edited] if edited else []
         if [x for x in reasons if x != empty]:
             out.append(((period_info(db, r) or {}).get("label"), r, reasons))
     return out
