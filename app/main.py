@@ -1901,7 +1901,9 @@ def run_calculation(gwp_set: str = Query("AR6"),
         _refuse(503, str(exc), **exc.context)
     except _finite.NonFiniteRun as exc:  # a figure is not finite: the run was rolled back
         db.rollback()
-        fixes = _finite.remedies(db, exc.found, reporting_period_id, gwp_set)
+        fixes = _finite.remedies(db, exc.found, reporting_period_id, gwp_set,
+                                 include_financed=include_financed, financed_as_of=financed_as_of,
+                                 financed_include_scope3=financed_include_scope3)
         _refuse(422, exc.explained(fixes), not_finite=exc.found[:100],
                 not_finite_count=len(exc.found), remedies=fixes)
     return JSONResponse(summary(db, organisation_id=org.id, run_id=run.id))

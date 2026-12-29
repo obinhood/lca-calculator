@@ -18,26 +18,18 @@ from .attribution import (ACTIVITY_RECORDS, NAMED_PERSON, _run_activity_ids,
                           _run_declaration_rows, actor_kind, run_statement)
 from .attribution_crosswalk import (_answered_by_own_table, _line_chains,
                                     _unresolved_chart_hops, on_lines)
-from .remedies import BIND_ONE, named, steps
+from .declared_again import BIND_ONE, DECLARED, declare, is_declared
+from .remedies import named, steps
 from .remedy_steps import _named, _still
 from .run_integrity import recompute_remedy
 
 SECTION = "evidence_gaps"
 _CLOSED = ("Already closed.", "Not applicable.")
-_CHAIN = "POST /activities/crosswalk_chain?activity_ids=, the hops as a JSON body"
+_CHAIN = declare("crosswalk_chain")
 _REGISTER = ("POST /crosswalks/own?from_scheme=CHART_OF_ACCOUNTS&to_scheme=&table_version=, "
              "source in a JSON body")
 _ROWS = "POST /crosswalks/own/{crosswalk_id}/mappings"
-_DECLARE = {
-    "scope": ("scope", "POST /activities/scope?scope=&activity_ids="),
-    "ghgp_category": ("Scope 3 category",
-                      "POST /activities/ghgp-categories?ghgp_category=&activity_ids="),
-    "entity": ("entity", "POST /activities/entity?entity_id=&activity_ids="),
-    "coverage_window": ("consumption window", "POST /activities/coverage_window"
-                                              "?coverage_start=&coverage_end=&activity_ids="),
-    "crosswalk_chain": ("classification chain", _CHAIN),
-}
-assert set(_DECLARE) == set(ACTIVITY_RECORDS.values()) - {"series_key"}
+assert set(DECLARED) == set(ACTIVITY_RECORDS.values())
 
 
 def statement_and_gaps(db: Session, run, gaps_for) -> tuple:
@@ -84,7 +76,7 @@ def _journal_each(db: Session, run) -> Optional[str]:
     from ..models import MappingAuditEvent
     journalled = {a for (a,) in db.query(MappingAuditEvent.activity_id).filter(
         MappingAuditEvent.organisation_id == run.organisation_id).distinct()}
-    left = _named(db, _run_activity_ids(db, run) - journalled, lambda a: a.factor_id is not None)
+    left = _named(db, run, _run_activity_ids(db, run) - journalled, lambda a: a.factor_id is not None)
     return (f"record the decision of each of activities {left}, naming the factor it "
             f"is bound to ({BIND_ONE})") if left else None
 
@@ -95,7 +87,7 @@ def _put_a_person_to_it(db: Session, run) -> Optional[str]:
     for decl, rows in _run_declaration_rows(db, run).items():
         nobody = sorted(aid for aid, (actor, _at, _user) in rows.items()
                         if actor_kind(actor) != NAMED_PERSON)
-        left, more = _still(db, nobody, lambda a: _declared(a, decl) and actor_kind(
+        left, more = _still(db, run, nobody, lambda a: is_declared(a, decl) and actor_kind(
             getattr(a, f"{decl}_actor")) != NAMED_PERSON)
         if left:
             again[decl] = [a.id for a, _ in left], more
@@ -105,8 +97,8 @@ def _put_a_person_to_it(db: Session, run) -> Optional[str]:
     if unread:
         ids, more = again.get("crosswalk_chain", ((), 0))
         again["crosswalk_chain"] = [*ids, *chains[_UNREAD]], more + unseen
-    declared = steps(*(f"declare again the {_DECLARE[d][0]} of activities {named(*ids)} "
-                       f"({_DECLARE[d][1]})" for d, ids in again.items()))
+    declared = steps(*(f"declare again the {DECLARED[d][0]} of activities {named(*ids)} "
+                       f"({declare(d)})" for d, ids in again.items()))
     rows = steps(
         impersonal and f"for the chains of activities {impersonal}, register a new "
                        f"version of the table ({_REGISTER}) and add to it every row they need "
@@ -117,12 +109,6 @@ def _put_a_person_to_it(db: Session, run) -> Optional[str]:
                     f"naming a code and version that table maps ({_CHAIN})")
     said = steps(declared, rows)
     return f"under a person's own credential, {said}" if said else None
-
-
-def _declared(activity, declaration: str) -> bool:
-    column = {"entity": "entity_id", "coverage_window": "coverage_start"}.get(
-        declaration, declaration)
-    return getattr(activity, column) is not None
 
 
 _MISSING, _IMPERSONAL, _UNREAD = "missing", "impersonal", "unread"
@@ -145,7 +131,7 @@ def _chains_as_they_are(db: Session, run) -> tuple:
         return _IMPERSONAL if any(
             actor_kind(r.get("actor")) != NAMED_PERSON for h in verdict["hops"]
             if _answered_by_own_table(h) for r in h.get("answering_rows") or ()) else None
-    found, unseen = _still(db, sorted({aid for aid, _ in _line_chains(db, run)}), wrong)
+    found, unseen = _still(db, run, sorted({aid for aid, _ in _line_chains(db, run)}), wrong)
     how = {}
     for a, what in found:
         how.setdefault(what, []).append(a.id)

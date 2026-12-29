@@ -5,37 +5,60 @@ The refusals of a pair said "recompute both", or "restate the base run on one ap
 first". A new run is computed under what is declared and on file NOW, so the one to compute
 again is the one that is not, whichever of the two it is: a base run that already states the
 boundary declared today, computed again, still differs from a current run that does not.
+
+ONE GWP SET. Both are compared under the set of the second of them, the run the report is of.
+Each was told to compute, and to load its rate, under its own: followed, the next refusal of
+the same report was that the two are of different sets.
 """
-from typing import Optional
+from functools import cache
+from typing import Callable, Optional
 
 from sqlalchemy.orm import Session
 
-from .remedies import steps
-from .remedy_steps import market_or_day, own_rate, published_rate
+from .remedies import _CORRECTED, _rest, steps
+from .run_calls import set_of
 from .run_integrity import recompute_remedy
+from .scope2_steps import Rates, market_or_day, own_rate, published_rate, stated_again
 
 
-def _each(db: Session, runs, first: Optional[dict] = None) -> str:
-    """`runs`: (its label, the run, the request parameter it was chosen through); `first`: run
-    id -> what must be put right before that run is computed again."""
-    first = first or {}
-    return ". ".join(
-        f"For the {label} run #{run.id}: " + recompute_remedy(
+def _each(db: Session, runs, gwp_set: str, clears: Callable, first: Callable) -> str:
+    """`runs`: (its label, the run, the request parameter it was chosen through); `first(run)`:
+    what must be put right before that run is computed again; `clears(r)`: whether `r`, a later
+    run of the same days, is one the pair is not refused over."""
+    said = []
+    for label, run, select in runs:
+        step = first(run)
+        said.append(f"For the {label} run #{run.id}: " + recompute_remedy(
             # While a step is left, no run on file has the fact it states.
-            db, run, select=select, first=first.get(run.id),
-            clears=lambda r, run=run: not first.get(run.id))
-        for label, run, select in runs)
+            db, run, select=select, first=step, gwp_set=gwp_set,
+            clears=lambda r, step=step: not step and clears(r)))
+    return ". ".join(said)
 
 
 def one_boundary(db: Session, *runs) -> str:
     """For two runs of different organisational boundaries: each that is not of the one
     declared now."""
     from .boundary import boundary_matches
-    behind = [r for r in runs if boundary_matches(db, r[1]) is not True]
-    return _each(db, behind or runs)
+    gwp_set = set_of(runs[-1][1])
+
+    def of_it(run) -> bool:
+        return boundary_matches(db, run) is True
+    return _each(db, [r for r in runs if not of_it(r[1])] or runs, gwp_set, of_it,
+                 lambda run: stated_again(db, run, gwp_set, _priced_at_a_rate(db, run)))
 
 
 # --- two ways of pricing the load no instrument covers ------------------------------------
+
+def _statements(db: Session, run) -> list:
+    from ..models import RunResidualMixStatement as Statement
+    from .residual_mix import uncovered_methods
+    return [s for s in db.query(Statement).filter(Statement.run_id == run.id).order_by(
+        Statement.market_key, Statement.year_key) if uncovered_methods(s)]
+
+
+def _priced_at_a_rate(db: Session, run) -> list:
+    return [(s.market_key, s.year_key) for s in _statements(db, run) if s.kwh_priced_at_residual]
+
 
 def _one_method(statements: list, found: dict) -> dict:
     """{market: the method both runs are to price it by}, for a market they priced by several.
@@ -57,36 +80,60 @@ def _one_method(statements: list, found: dict) -> dict:
 def one_price(db: Session, *runs) -> str:
     """For two runs that priced their uncovered Scope 2 load by different methods: each that a
     computation now would price otherwise, or would once its year has the rate the other has."""
-    from ..models import RunResidualMixStatement as Statement
-    from .residual_mix import (MARKET_UNKNOWN, OWN_RATE, RESIDUAL_MIX_VERSION, YEAR_UNKNOWN,
-                               resolve_reference_rate, uncovered_methods)
-    held = {run.id: [s for s in db.query(Statement).filter(Statement.run_id == run.id).order_by(
-        Statement.market_key, Statement.year_key) if uncovered_methods(s)] for _, run, _ in runs}
-    found = {s.id: resolve_reference_rate(db, s.market_key, s.year_key, run.gwp_set)
-             for _, run, _ in runs for s in held[run.id]}
+    gwp_set = set_of(runs[-1][1])
+    rates = {run.id: Rates(db, run, gwp_set) for _, run, _ in runs}
+    held = {run.id: _statements(db, run) for _, run, _ in runs}
+    found = {s.id: rates[run].published(s.market_key, s.year_key)
+             for run, of in held.items() for s in of}
     wanted = _one_method([s for of in held.values() for s in of], found)
-    behind, first = [], {}
-    for of in runs:
-        run, todo = of[1], []
-        old = run.scope2_residual_mix_version != RESIDUAL_MIX_VERSION
-        for s in held[run.id]:
-            now, method = found[s.id], wanted.get(s.market_key)
-            if s.market_key == MARKET_UNKNOWN:
-                old = True
-                todo.append(market_or_day(db, run, market=True))
-            elif s.status == "reference_rate" and now["rate"] != s.rate_kg_co2e_per_kwh:
-                old = True                  # corrected in the reference table since
-            if method is None or uncovered_methods(s) == {method}:
-                continue
+
+    def behind(run) -> tuple:
+        return _priced_otherwise(run, rates.get(run.id) or Rates(db, run, gwp_set),
+                                 held.get(run.id) or _statements(db, run), wanted)
+    todo = {run.id: behind(run) for _, run, _ in runs}
+
+    def first(run) -> Optional[str]:
+        need = list(dict.fromkeys(filter(None, (step() for step in todo[run.id][1]))))
+        said = steps(stated_again(db, run, gwp_set, ()), *need[:_CORRECTED])
+        return said and said + _rest(max(len(need) - _CORRECTED, 0), "; ")
+    return _each(db, [r for r in runs if todo[r[1].id][0]] or runs, gwp_set,
+                 lambda r: not behind(r)[0], first)
+
+
+def _priced_otherwise(run, rates: Rates, statements: list, wanted: dict) -> tuple:
+    """(whether a computation now would price `run` otherwise than it did, the steps it needs
+    first: each to be asked for, and None where it is done). The one test of a run of the pair
+    and of a later one offered in its place: offered for being later, one priced at the grid
+    average repeated the refusal."""
+    from .residual_mix import (MARKET_UNKNOWN, OWN_RATE, RESIDUAL_MIX_VERSION, YEAR_UNKNOWN,
+                               uncovered_methods)
+
+    @cache
+    def unplaced(market: bool) -> Optional[str]:
+        return market_or_day(rates, market=market)
+    another = set_of(run) != rates.gwp_set
+    old, todo = another or run.scope2_residual_mix_version != RESIDUAL_MIX_VERSION, []
+    for s in statements:
+        now, theirs = rates.published(s.market_key, s.year_key), uncovered_methods(s)
+        method = wanted.get(s.market_key)
+        if s.market_key == MARKET_UNKNOWN:
             old = True
-            if s.year_key == YEAR_UNKNOWN:
-                todo.append(market_or_day(db, run, market=False))
-            elif method == OWN_RATE:
-                todo.append(own_rate(db, run, s.market_key, s.year_key))
-            elif (now["publisher"], now["gas_basis"]) != method[2:]:
-                todo.append(published_rate(run, s.market_key, s.year_key,
-                                           publisher=method[2] or "", gas_basis=method[3]))
-        if old:
-            behind.append(of)
-            first[run.id] = steps(*dict.fromkeys(todo))
-    return _each(db, behind or runs, first)
+            todo.append(lambda: unplaced(True))
+        elif s.status == "reference_rate" and now["rate"] != s.rate_kg_co2e_per_kwh:
+            old = True                      # corrected in the reference table since
+        if method is None and another and s.kwh_priced_at_residual:
+            # Its own rate, under the other set, is among the instruments to state again.
+            method = next(m for m in theirs if m[0] == OWN_RATE[0])
+            if method == OWN_RATE:
+                continue
+        elif method is None or theirs == {method} and not another:
+            continue
+        old = True
+        if s.year_key == YEAR_UNKNOWN:
+            todo.append(lambda: unplaced(False))
+        elif method == OWN_RATE:
+            todo.append(lambda s=s: own_rate(rates, s.market_key, s.year_key))
+        elif (now["publisher"], now["gas_basis"]) != method[2:]:
+            todo.append(lambda s=s, m=method: published_rate(
+                rates, s.market_key, s.year_key, publisher=m[2], gas_basis=m[3]))
+    return old, todo

@@ -844,7 +844,7 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             "uncategorised",
             f"Scope 3 lines carry no GHGP category ({unassigned_sources}) — they ARE included in "
             f"total_co2e but cannot be attributed to a category",
-            lambda: again("uncategorised", remedies.categorise(db, unassigned)),
+            lambda: again("uncategorised", remedies.categorise(db, run, unassigned)),
             filed="; set activities.ghgp_category")
 
     if not sectors.is_valid(sector) or sector == "other":
@@ -1208,7 +1208,7 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             "cat15_twice",
             "Cat 15 has BOTH activity-derived lines and PCAF financed lines — "
             "the platform will not sum them",
-            lambda: again("cat15_twice", remedies.one_cat15(db, cat15_activities)),
+            lambda: again("cat15_twice", remedies.one_cat15(db, run, cat15_activities)),
             filed="; move investments to FinancedPosition "
                   "or remove the activity-derived Cat 15 lines")
     positions = db.query(FinancedPosition).filter(
@@ -1221,8 +1221,8 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             blockers.append("category 15 (investments) declared NOT APPLICABLE while the org "
                             "holds financed positions — financed emissions necessarily occur")
         def evaluate():         # a run evaluates the positions held unless told not to
-            first, also = remedies.positions_in_reach(positions, remedies.period_end(db, run))
-            return again("not_financed", first, also=also)
+            return again("not_financed", remedies.positions_in_reach(
+                positions, remedies.period_end(db, run)))
         # B14a — positions exist but financed emissions are not in the run's figure.
         if run.financed_co2e is None:
             if run.financed_as_of:

@@ -32,6 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import ActivityFinding, ActivityRecord, CalculationRun, ReportingPeriod
+from .declared_again import declared_again
 
 VIEW = ("id", "date", "category", "subcategory", "description", "quantity", "unit", "geo",
         "source_file", "voided_at", "void_reason", "voided_actor", "voided_actor_user_id")
@@ -99,6 +100,7 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
     settled = _settle_findings(db, organisation_id, activity_id)
     db.commit()
     froze, may_have = map(sorted, held_by(runs_freezing_activity(db, activity_id)))
+    again = declared_again([a])
     unsure = {"runs_that_may_have_left_it_out": may_have} if may_have else {}
     return {"voided": True, "activity": _view(a, VIEW),
             "runs_that_froze_it": froze, **unsure,
@@ -110,6 +112,7 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
                      "records no activity and is not listed here. To correct the row, upload "
                      "the right one (POST /activities/upload_csv), in a file of its own: the "
                      "other rows of the file this one came in still count."
+                     + (f" Then {again}." if again else "")
                      + (f" Not listed as having frozen it: {may_have_left_out(may_have)}. "
                         f"One that did reads as stale too." if may_have else ""))}
 

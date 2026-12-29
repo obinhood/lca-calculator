@@ -16,22 +16,21 @@ refusal is on file, and which facts are still missing.
 A step below names a call the API accepts, with the ids it needs, and returns None once there
 is nothing left to do but compute the run again.
 """
-from functools import cached_property
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional, Union
 
 from sqlalchemy.orm import Session
 
-from .run_integrity import next_period, recompute_remedy
+from .declared_again import BIND_ONE, UPLOAD, VOID, declared_again, void_and_upload
+from .run_calls import next_dates, next_period
+from .run_integrity import recompute_remedy
 
 # Characters of ids one call carries. A server is asked to take a URI of 8,000 octets
 # (RFC 9110, 4.1), and a call has a path, a host and other parameters beside its ids.
 _IDS_LENGTH = 6000
 # Entities one text says how to correct, a call each, before it counts the rest.
 _CORRECTED = 20
-VOID = "POST /activities/{activity_id}/void, with a reason"
 VOID_REMOVAL = "POST /removals/{removal_id}/void, with a reason"
 SCREEN = "screen the activities (POST /activities/screen)"
-BIND_ONE = "POST /mappings/{activity_id}/override?factor_id="
 BIND = ("approve a row's suggested factor (POST /mappings/{activity_id}/approve) or bind one "
         f"({BIND_ONE})")
 
@@ -42,22 +41,25 @@ class GateTexts(list):
     def __init__(self):
         super().__init__()
         self._fixes = {}            # position -> (key, what is served first, remedy or None)
+        self._keys = set()          # asked for each text of a run of 3,000 markets
 
     def refuse(self, key: str, says: str, remedy: Optional[Callable[[], str]] = None, *,
                was: Optional[str] = None, filed: str = ""):
         """Add `says`, which `remedy()` clears. Runs were filed under `was` (None: `says`) and
         what it ended with, `filed`: hashed, and served no longer."""
         self._fixes[len(self)] = (key, says, remedy)
+        self._keys.add(key)
         self.append((says if was is None else was) + filed)
 
     def take(self, other: "GateTexts") -> None:
+        self._keys |= other._keys
         for i, text in enumerate(other):
             if i in other._fixes:
                 self._fixes[len(self)] = other._fixes[i]
             self.append(text)
 
     def raises(self, key: str) -> bool:
-        return any(k == key for k, _, _ in self._fixes.values())
+        return key in self._keys
 
     def served(self) -> List[str]:
         """The texts a reader is given: each with the call that clears it."""
@@ -87,7 +89,7 @@ class Recompute:
         self.db, self.run, self.gate = db, run, gate
         self._memo, self._later = {}, {}
 
-    def __call__(self, key: str, first: Optional[str] = None, **kw) -> str:
+    def __call__(self, key: str, first: Union[str, Callable, None] = None, **kw) -> str:
         return recompute_remedy(self.db, self.run, first=first, memo=self._memo,
                                 clears=lambda r: not self._raised(r, key), **kw)
 
@@ -228,11 +230,11 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
               if run.reporting_period_id is not None else None)
     acts = db.query(ActivityRecord).filter(
         ActivityRecord.entity_id.in_(list(theirs)), live()).order_by(ActivityRecord.id).all()
-    counted = {i for (i,) in db.query(EmissionLineItem.activity_id).filter(
+    froze = {i for (i,) in db.query(EmissionLineItem.activity_id).filter(
         EmissionLineItem.run_id == run.id)}
     # One with no factor, or no day that can be read, is in no run: another refusal names it.
-    counted |= {a.id for a in covered_by(acts, period) if a.factor_id and all(consumed(a))}
-    emitted = [a for a in acts if a.id in counted and off(a, consumed(a))]
+    emitted = [a for a in covered_by(acts, period) if off(a, consumed(a))
+               and (a.id in froze or a.factor_id and all(consumed(a)))]
     records = db.query(RemovalRecord).filter(
         RemovalRecord.entity_id.in_(list(theirs)),
         RemovalRecord.voided_at.is_(None)).order_by(RemovalRecord.id).all()
@@ -260,9 +262,12 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
              f"consumption's (POST /activities/coverage_window?activity_ids=&coverage_start="
              f"&coverage_end=), " if part and emitted else "")
     # What is recorded is the organisation's own, whole, and of no period, unless it is said.
+    declared = declared_again([r for r in emitted if r.entity_id in part],
+                              skip=("entity", "coverage_window"))
     again = "; ".join(
-        [f"POST /activities/upload_csv, then POST /activities/entity with {_whose(emitted, part)}"
-         f" and activity_ids= the new ones"] * bool(_whose(emitted, part))
+        [f"{UPLOAD}, then POST /activities/entity with {_whose(emitted, part)}"
+         f" and activity_ids= the new ones" + (f", then {declared}" if declared else "")
+         ] * bool(_whose(emitted, part))
         + [f"POST /removals with as_of_date and {_whose(removed, part)}"
            + (f" and {period_of(db, run)}" if period else "")] * bool(_whose(removed, part)))
     again = again and f", and record again the part that is, with its own days ({again})"
@@ -277,13 +282,16 @@ def attribute(db: Session, run) -> Optional[str]:
     own were attributed."""
     from ..models import ActivityRecord, EmissionLineItem, ReportingEntity
     from .activity_void import live
+    from .calc import covered_by
     own = db.query(ReportingEntity.id).filter(
         ReportingEntity.organisation_id == run.organisation_id)
     lines = db.query(EmissionLineItem.activity_id).filter(EmissionLineItem.run_id == run.id)
-    ids = sorted(i for (i,) in db.query(ActivityRecord.id).filter(
+    ids = sorted(a.id for a in covered_by(db.query(
+        ActivityRecord.id, ActivityRecord.date, ActivityRecord.coverage_start,
+        ActivityRecord.coverage_end).filter(
         ActivityRecord.organisation_id == run.organisation_id, live(),
-        ActivityRecord.id.in_(lines),
-        ActivityRecord.entity_id.isnot(None), ActivityRecord.entity_id.notin_(own)))
+        ActivityRecord.id.in_(lines), ActivityRecord.entity_id.isnot(None),
+        ActivityRecord.entity_id.notin_(own)).all(), next_dates(db, run)))
     if not ids:
         return None
     return (f"attribute activities {named(ids)} to an entity of this organisation (POST "
@@ -305,16 +313,22 @@ def state_approach(db: Session, run) -> Optional[str]:
 
 # --- the Scope 3 statement --------------------------------------------------------------
 
-def _counted(db: Session, ids: Iterable) -> list:
-    """Those of the activities `ids` still counted, not voided, as they are stored now."""
+def _counted(db: Session, ids: Iterable, run=None, *, whole: bool = False) -> list:
+    """Those of the activities `ids` still counted, not voided, as they are stored now, and by
+    the next computation of `run`, if one is given: a row given the days of another year stands
+    in the way of none of this one, and was named to be voided all the same. `whole`: with
+    every column, for what is declared on them."""
     from ..models import ActivityRecord
     from .activity_void import live
+    from .calc import covered_by
     ids, out = sorted({i for i in ids if i is not None}), []
+    read = (ActivityRecord,) if whole else [getattr(ActivityRecord, c) for c in (
+        "id", "scope", "category", "ghgp_category", "quantity", "unit", "factor_id", "date",
+        "coverage_start", "coverage_end")]
     for i in range(0, len(ids), 500):       # under SQLite's oldest variable limit
-        out += db.query(*(getattr(ActivityRecord, c) for c in (
-            "id", "scope", "category", "ghgp_category", "quantity", "unit", "factor_id"))).filter(
+        out += db.query(*read).filter(
             ActivityRecord.id.in_(ids[i:i + 500]), live()).order_by(ActivityRecord.id)
-    return out
+    return out if run is None else covered_by(out, next_dates(db, run))
 
 
 def _ghgp_now(a) -> tuple:
@@ -325,7 +339,7 @@ def _ghgp_now(a) -> tuple:
                                 a.ghgp_category)[:2]
 
 
-def categorise(db: Session, by_source: dict) -> Optional[str]:
+def categorise(db: Session, run, by_source: dict) -> Optional[str]:
     """`by_source`: source -> [(activity id, activity category)] of the lines a run could
     attribute to none of the fifteen categories.
 
@@ -334,7 +348,7 @@ def categorise(db: Session, by_source: dict) -> Optional[str]:
     on a Scope 2 line, which no call takes off again."""
     from .ghgp import UNASSIGNED_SOURCES
     free, clash = [], []
-    for a in _counted(db, (i for rows in by_source.values() for i, _ in rows)):
+    for a in _counted(db, (i for rows in by_source.values() for i, _ in rows), run):
         source = _ghgp_now(a)[1]
         if source == "conflict_non_scope3":
             clash.append(a.id)
@@ -351,11 +365,13 @@ def categorise(db: Session, by_source: dict) -> Optional[str]:
                             f"{','.join(ids)} for {category!r}" for category, ids in calls.items())
                 + _rest(left, "; ") + ")")
     if clash:
+        shown = _first(clash)[0]
+        right = void_and_upload(_counted(db, map(int, shown), whole=True),
+                                how=", without that category", skip=("ghgp_category",))
         declare = (
             f"for activities {named(clash)}, which carry a Scope 3 category in Scope 1 or 2, "
             f"declare the scope if they are Scope 3 (POST /activities/scope?scope=3"
-            f"&activity_ids={','.join(_first(clash)[0])}), or void each "
-            f"({VOID}) and upload it without one (POST /activities/upload_csv)")
+            f"&activity_ids={','.join(shown)}), or {right}")
     return steps(give, declare)
 
 
@@ -393,10 +409,10 @@ def state_sector(db: Session, run) -> Optional[str]:
     return "state the sector (POST /organisations/profile?sector=, one of GET /sectors)"
 
 
-def one_cat15(db: Session, activity_ids: Iterable) -> Optional[str]:
+def one_cat15(db: Session, run, activity_ids: Iterable) -> Optional[str]:
     """Cat 15 from activities AND positions: a position has no route that removes it, so the
     activities go, those still in Cat 15."""
-    ids = [a.id for a in _counted(db, activity_ids) if _ghgp_now(a)[0] == 15]
+    ids = [a.id for a in _counted(db, activity_ids, run) if _ghgp_now(a)[0] == 15]
     if not ids:
         return None
     return (f"record any holding that has no position (POST /finance/positions) and void the "
@@ -412,92 +428,16 @@ def period_end(db: Session, run) -> Optional[str]:
     return stored_day(p.end_date) if p is not None else None
 
 
-def positions_in_reach(positions: list, cutoff: Optional[str]) -> tuple:
-    """(first step, extra run parameters) that leave a run with a position to evaluate: the
-    run's cutoff is its period's end unless the call names one, and leaves out an undated
-    position and one dated later."""
+def positions_in_reach(positions: list, cutoff: Optional[str]) -> Optional[str]:
+    """What leaves a run with a position to evaluate: its cut-off is its period's end, and
+    leaves out an undated position and one dated later. A later cut-off is no way out: it puts
+    what was held after the year in the year. A 2024 base run was told to take
+    financed_as_of=2025-06-30, and the target it is the base of read as on track."""
     from .calc import _parse_iso_date, financed_included_positions
     if financed_included_positions(positions, cutoff):
-        return None, ()
-    days = sorted(d for d in (_parse_iso_date(p.as_of_date) for p in positions) if d)
-    if not days:
+        return None
+    if not any(_parse_iso_date(p.as_of_date) for p in positions):
         return ("record the positions again with their as_of_date (POST /finance/positions): "
-                "none has one"), ()
-    return None, (f"financed_as_of={days[0].isoformat()} or later",)
-
-
-# --- the screening register -------------------------------------------------------------
-
-class Register:
-    """The screening register as it stands now, read once for the remedies of one gate, about
-    one run.
-
-    A finding stands until the next screen, so it is no sign that something is left to do: a
-    row is bound to a factor and its finding still says it cannot be priced. What the next run
-    is refused for is the ledger, read as that run's freeze reads it (screening.summary)."""
-
-    def __init__(self, db: Session, run):
-        self.db, self.run = db, run
-
-    @cached_property
-    def _data(self) -> tuple:
-        """(the latest pass, the fingerprint of the activities as they are stored now)."""
-        from . import screening_pass
-        org = self.run.organisation_id
-        return screening_pass.latest(self.db, org), screening_pass.fingerprint(self.db, org)[2]
-
-    @cached_property
-    def current(self) -> bool:
-        last, now = self._data
-        return last is not None and last.activities_fingerprint == now
-
-    @cached_property
-    def ledger(self) -> dict:
-        from .screening import summary
-        last, now = self._data
-        s = summary(self.db, self.run.organisation_id, data_digest=now, judged_against=last)
-        return {**s["misstatement_ledger"], "open_blocking": s["open_blocking"]}
-
-    def screen(self) -> Optional[str]:
-        """The latest pass must have read the data the next run is computed from."""
-        return None if self.current else SCREEN
-
-    def _rows(self, wanted: Callable) -> tuple:
-        """(activities, finding ids) of the live findings `wanted` accepts. One marked
-        corrected counts while the data is what the screen found it in, and not after."""
-        import json
-        from ..models import ActivityFinding
-        acts, found = set(), []
-        for f in self.db.query(ActivityFinding).filter(
-                ActivityFinding.organisation_id == self.run.organisation_id,
-                ActivityFinding.status != "superseded"):
-            if wanted(f) and (f.status != "corrected" or self.current):
-                found.append(f.id)
-                acts.update(json.loads(f.related_activity_ids or "[]") or [f.activity_id])
-        return _counted(self.db, acts), found
-
-    def fix_rows(self, refused: Callable, wanted: Callable, *, dispose: bool = False,
-                 unpriced: bool = False) -> Optional[str]:
-        """Take the wrong rows out and screen what is left, while the ledger is still one a
-        run is `refused` for. `dispose`: accepting the finding clears the refusal too;
-        `unpriced`: so does a factor, for the rows that cannot be priced now."""
-        if not refused(self.ledger):
-            return self.screen()
-        rows, found = self._rows(wanted)
-        if unpriced:
-            from .screening import _effect_kg
-            rows = [a for a in rows if _effect_kg(self.db, a) is None]
-        if not rows:
-            return SCREEN
-        ways = []
-        if unpriced:
-            ways.append(BIND)
-        ways.append(f"void {'a row that cannot be priced' if unpriced else 'each wrong row'} "
-                    f"({VOID}) and upload the right one, unless it is there already (POST "
-                    f"/activities/upload_csv)")
-        if dispose:
-            ways.append(f"accept what was found (POST /activities/findings/{{finding_id}}"
-                        f"/dispose?status=accepted&reason_code=, with JSON note, for findings "
-                        f"{named(found)})")
-        return (f"for activities {named(a.id for a in rows)} (GET /activities/findings says "
-                f"what was found), {', or '.join(ways)}; {SCREEN}")
+                "none has one")
+    return (f"record each position held at {cutoff}, as it stood then (POST /finance/positions "
+            f"with as_of_date={cutoff}): none on file is of that day or an earlier one")

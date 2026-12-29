@@ -94,7 +94,7 @@ def test_a_run_of_no_period_is_computed_again_as_one(live, case):  # noqa: F811
     text = said(o, run, c.report, c.words)
     names_only_routes(text)
     names_every_computation(text)
-    assert "POST /calculate/run with gwp_set=AR6)" in text
+    assert "POST /calculate/run with gwp_set=AR6, and with a reporting_period_id where" in text
     c.act(o, text)
     again = compute(o, text)
     assert said(o, again, c.report, c.words) is None

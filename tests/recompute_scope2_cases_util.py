@@ -132,10 +132,18 @@ def load_the_rate(o, text):
     mix(o, **{**asked, "kg_co2e_per_kwh": MIX, "publisher": "AIB"})
 
 
+def own_rates(text):
+    """The parameters of each call for a rate of the supplier's own the text prints, one for
+    each time the organisation states none of."""
+    return [dict(parse_qsl(q, keep_blank_values=True))
+            for q in re.findall(r"POST /market_instruments\?([\w=&.%-]*)", text)]
+
+
 def state_our_own(o, text):
-    asked = printed(text, "POST /market_instruments")
-    assert [k for k, v in asked.items() if not v] == ["kg_co2e_per_kwh"], asked
-    o.ok(o.post("/market_instruments", **{**asked, "kg_co2e_per_kwh": MIX}))
+    assert own_rates(text), text
+    for asked in own_rates(text):
+        assert [k for k, v in asked.items() if not v] == ["kg_co2e_per_kwh"], asked
+        o.ok(o.post("/market_instruments", **{**asked, "kg_co2e_per_kwh": MIX}))
 
 
 def only_our_own(o, text):

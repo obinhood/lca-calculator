@@ -13,7 +13,8 @@ from ..services.boundary import boundary_completeness
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import period_scope_gate
 from ..services.ets_operator import direct_emissions
-from ..services.run_integrity import boundary_gate, stale_run_blocker
+from ..services.remedy_steps import another_category
+from ..services.run_integrity import boundary_gate, recompute_remedy, stale_run_blocker
 from .summary import summary
 from .secr import _energy_kwh
 from ..services.energy_carriers import COUNTED_CARRIERS
@@ -197,11 +198,12 @@ def esos_report(db: Session, organisation_id: int, run_id: Optional[int] = None)
             f"category this build does not classify, so whether they carry energy this "
             f"total leaves out cannot be determined, and ESOS assesses TOTAL energy "
             f"consumption. This build reads that from an activity's category, which is not "
-            f"edited in place: void each such activity (POST "
-            f"/activities/{{activity_id}}/void, whose JSON body says why as `reason`), "
-            f"upload it again under a category this build classifies (POST "
-            f"/activities/upload_csv), and compute a new run. "
-            f"An activity is classified when it is recorded under refrigerant, fugitive, "
+            f"edited in place. "
+            + recompute_remedy(
+                db, run, select="run_id",
+                first=lambda: another_category(db, run, unclassified),
+                clears=lambda r: not _energy_kwh(db, r).get("carriers_unclassified"))
+            + f". An activity is classified when it is recorded under refrigerant, fugitive, "
             f"process, waste, water or spend (no energy) or under its own fuel's category.")
 
     return {

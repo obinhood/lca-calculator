@@ -218,9 +218,9 @@ def neutrality_assessment(db: Session, organisation_id: int, run: CalculationRun
     # uncovered load makes neutrality easier to reach, so the omission cut the wrong way.
     residual_blockers = []
     if basis == "market":
-        from .residual_mix import scope2_residual_mix_completeness
+        from .residual_mix import residual_mix_blockers
         from .instruments import over_declaration_gate
-        residual_blockers = scope2_residual_mix_completeness(db, run).get("blockers", [])
+        residual_blockers = residual_mix_blockers(db, run)
         # Over-declaration cuts the same way as the omission above: declaring more
         # certificate volume than was consumed lowers the market figure, and a lower
         # market figure makes a neutrality claim EASIER to reach. A claim resting on a

@@ -215,6 +215,15 @@ def one_portfolio(dated):
     return setup
 
 
+def held_at_the_base_years_end(o, text):
+    """What was held on 30 June 2025 is no part of 2024: taken as of that day, as the text had
+    it, the 2024 run counted it, and the target read as on track."""
+    assert "financed_as_of" not in text, text
+    day = re.search(r"POST /finance/positions with as_of_date=([\d-]+)\)", text)[1]
+    assert day == "2024-12-31"
+    o.ok(o.post("/finance/positions", as_of_date=day, **{**POSITION, "outstanding_amount": 80}))
+
+
 def left_one_out(api):
     """2024 with 500 kWh of a category nothing prices, beside its 8,000."""
     o = two_years(api, ("2024-04-15", "mystery", "", "Annex", 500, "kWh", "GB"))
@@ -271,6 +280,9 @@ PAIRS = {
     "a mix of another gas basis": Pair(
         priced_by(last={"gas_basis": "co2"}, this={}), esrs, "market-based totals",
         ("base",), AT_ONE_MIX, publish),
+    "a mix that states its gas basis": Pair(
+        priced_by(this={"gas_basis": "co2e"}), esrs, "market-based totals", ("base",), AT_ONE_MIX,
+        publish),
     "our own rate for one year": Pair(
         our_own_for_last, esrs, "market-based totals", ("current",), AT_ONE_MIX, only_our_own),
     "none published for one year": Pair(
@@ -292,7 +304,7 @@ PAIRS = {
         {ALLOWED: (8 * G + HELD) * 0.93, ACTUAL: 10 * G + HELD}),
     "a target, a portfolio dated since": Pair(
         one_portfolio("2025-06-30"), target("1+2+3"), "report the whole portfolio", ("base",),
-        {ALLOWED: (8 * G + HELD) * 0.93, ACTUAL: 10 * G + HELD}),
+        {ALLOWED: (8 * G + 0.8 * HELD) * 0.93, ACTUAL: 10 * G + HELD}, held_at_the_base_years_end),
     "significance over another approach": Pair(
         restated, significance, "the consolidation approach changed", ("base",),
         {"recalculation.determinable": True, "recalculation.recalculation_required": False}),

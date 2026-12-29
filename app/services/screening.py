@@ -631,8 +631,9 @@ def completeness(db: Session, run, *, as_computed: bool = False) -> dict:
 def _gate(db: Session, run) -> dict:
     from ..models import RunScreeningStatement
     from . import remedies
+    from .screening_remedies import Register
     blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
-    again, register = remedies.Recompute(db, run, _gate), remedies.Register(db, run)
+    again, register = remedies.Recompute(db, run, _gate), Register(db, run)
     version = getattr(run, "screening_version", None)
     if version is None:
         warnings.append("this run predates pre-calculation screening: no exception "

@@ -25,7 +25,7 @@ from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
 from ..services.method_shares import primary_share_shown
 from ..services.run_coverage import coverage_blocker, coverage_shown
-from ..services.residual_mix import scope2_residual_mix_completeness
+from ..services.residual_mix import residual_mix_blockers
 from ..services.instruments import over_declaration_gate
 from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import denominator_period_comparable, period_scope_gate
@@ -317,7 +317,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     # unresolved boundary blocks. Its ENERGY figure stays gross physical energy
     # (UK energy use at operated sites), which is labelled via energy["basis"].
     blockers.extend(boundary_completeness(db, run).get("blockers", []))
-    blockers.extend(scope2_residual_mix_completeness(db, run).get("blockers", []))
+    blockers.extend(residual_mix_blockers(db, run))
     # Declared contractual VOLUME, beside the residual-mix treatment: one gate
     # answers how uncovered load was priced, the other whether the covered load
     # was ever consumed. A market-based figure needs both to be publishable.

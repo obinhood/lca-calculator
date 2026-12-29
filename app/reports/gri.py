@@ -29,7 +29,7 @@ from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.calc import scope_declaration_completeness
 from ..services.finite import ratio as _ratio
 from ..services.residual_mix import (
-    scope2_residual_mix_completeness, residual_mix_comparable,
+    residual_mix_blockers, residual_mix_comparable,
 )
 from ..services.instruments import over_declaration_gate
 from ..services.run_integrity import stale_run_blocker
@@ -87,7 +87,7 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
             blockers.append(_dp)
     # GRI 305-3 discloses Scope 3 by category — screen all 15.
     blockers.extend(scope3_completeness(db, run).get("blockers", []))
-    blockers.extend(scope2_residual_mix_completeness(db, run).get("blockers", []))
+    blockers.extend(residual_mix_blockers(db, run))
     # Declared contractual VOLUME, beside the residual-mix treatment: one gate
     # answers how uncovered load was priced, the other whether the covered load
     # was ever consumed. A market-based figure needs both to be publishable.

@@ -110,7 +110,7 @@ def _measure_all(db: Session, run: CalculationRun, sig: dict, lines: dict, selec
         return period_call(run)                 # a screen is of a period
     return recompute_remedy(
         db, run, select=select, clears=lambda r: not _left_out(_measured(db, r)[0]),
-        first=steps(screen(db, run), categorise(db, lines)))
+        first=steps(screen(db, run), categorise(db, run, lines)))
 
 
 def _run_significance(db: Session, run: CalculationRun, *, select: str) -> tuple:

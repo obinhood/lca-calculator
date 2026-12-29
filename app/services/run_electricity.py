@@ -132,7 +132,7 @@ class ElectricityRead:
     def share_pct(self, electricity_kwh: float) -> tuple:
         """(share, None), or (None, why it is not stated). Never above 100: a share needs
         every line that is or may be electricity in the total it divides by."""
-        from . import remedies, remedy_steps
+        from . import remedies, remedy_steps, scope2_steps
         why = [self._not_recorded()] if self.unrecorded else []
         if self.unidentified:
             why.append(f"nothing identifies the energy {_named(self.unidentified)} carries")
@@ -144,9 +144,9 @@ class ElectricityRead:
                        f"no run prices it as electricity")
         if why:
             again = self._again(remedies.steps(
-                remedy_steps.name_the_carrier(self.db, self.unidentified),
-                remedy_steps.in_kwh(self.db, self.unconverted),
-                remedy_steps.bought(self.db, self.scope1)))
+                scope2_steps.name_the_carrier(self.db, self.run, self.unidentified),
+                scope2_steps.in_kwh(self.db, self.run, self.unconverted),
+                remedy_steps.bought(self.db, self.run, self.scope1)))
             return None, ("the electricity total leaves out lines that are or may be "
                           "electricity, so a share of it is not the renewable share of the "
                           f"electricity consumed: {'; '.join(why)}. {again}")

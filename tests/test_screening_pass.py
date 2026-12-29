@@ -405,7 +405,8 @@ def test_a_run_outside_any_period_is_told_to_compute_a_new_run(client, migrated)
     (warned,) = [w for w in statement(client, hdr, rid)["warnings"]
                  if "no screening pass was recorded" in w]
     assert warned.endswith(". Screen the activities (POST /activities/screen), then recompute "
-                           "the run (POST /calculate/run with gwp_set=AR6)"), warned
+                           "the run (POST /calculate/run with gwp_set=AR6, and with a "
+                           "reporting_period_id where the report is of one period)"), warned
     assert _filed(client, hdr, rid, "no screening pass was recorded")[0].endswith(
         "Screen with POST /activities/screen, then compute a new run with POST "
         "/calculate/run; this run's statement stays as it was frozen")

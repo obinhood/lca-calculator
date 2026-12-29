@@ -121,11 +121,11 @@ def _evaluate_financed(db: Session, run_id: int, select: str) -> str:
     """The computation that puts the portfolio in the one run of the two that lacks it."""
     from ..models import CalculationRun, FinancedPosition
     run = db.get(CalculationRun, run_id)
-    first, also = positions_in_reach(db.query(FinancedPosition).filter(
+    held = positions_in_reach(db.query(FinancedPosition).filter(
         FinancedPosition.organisation_id == run.organisation_id).all(), period_end(db, run))
     return recompute_remedy(
-        db, run, select=select, also=also,
-        first=steps(one_cat15(db, _cat15_activities(db, run_id)), first),
+        db, run, select=select,
+        first=steps(one_cat15(db, run, _cat15_activities(db, run_id)), held),
         clears=lambda r: _financed_component(db, r.id) is not None)
 
 

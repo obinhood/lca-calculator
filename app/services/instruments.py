@@ -15,7 +15,7 @@ import hashlib
 import json
 from typing import Optional
 
-from . import remedies, remedy_steps
+from . import remedies, scope2_steps
 
 #: Bumped if the identifying field set changes. Rows carry the hash their version
 #: produced, so a bump must be accompanied by a backfill, not a silent re-interpretation.
@@ -190,7 +190,7 @@ def _volume_gate(db, run) -> dict:
     if unidentified:
         says, filed, ids = unidentified
         blockers.refuse("carrier", says, lambda: again(
-            "carrier", remedy_steps.name_the_carrier(db, ids), select="run_id"), filed=filed)
+            "carrier", scope2_steps.name_the_carrier(db, run, ids), select="run_id"), filed=filed)
     return {"assessable": True, "legacy": False, "blockers": blockers,
             "warnings": warnings, "statement": cov}
 

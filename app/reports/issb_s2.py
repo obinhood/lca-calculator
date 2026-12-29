@@ -33,7 +33,7 @@ from ..services.run_integrity import recompute_remedy, stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.restated_removals import not_carried_entry
-from ..services.residual_mix import scope2_residual_mix_completeness
+from ..services.residual_mix import residual_mix_blockers
 from ..services.instruments import over_declaration_gate
 
 JURISDICTION_PROFILES = {
@@ -124,7 +124,7 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     # IFRS S2 ¶29(a)(vi): disclose the Scope 3 categories included. Screen all 15.
     s3gate = scope3_completeness(db, run)
     blockers.extend(s3gate.get("blockers", []))
-    blockers.extend(scope2_residual_mix_completeness(db, run).get("blockers", []))
+    blockers.extend(residual_mix_blockers(db, run))
     # Declared contractual VOLUME, beside the residual-mix treatment: one gate
     # answers how uncovered load was priced, the other whether the covered load
     # was ever consumed. A market-based figure needs both to be publishable.

@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from ..models import CalculationRun, ReportingPeriod
 from .calc import _parse_iso_date
 from .comparability import comparable_lengths, run_period
+from .run_calls import set_of
 from .run_integrity import FINISHED_STATUSES
 
 
@@ -218,7 +219,7 @@ def not_earlier(db: Session, earlier: CalculationRun, run: CalculationRun, *, la
     way_out = (f"Run #{there[0]} is of one that does: supply it as {comparative}" if there else
                f"Open one that does (POST /reporting_periods with a label, start_date={first} "
                f"and end_date={last}; no call changes the days of one that exists), compute it "
-               f"(POST /calculate/run with its reporting_period_id and gwp_set={run.gwp_set}) "
+               f"(POST /calculate/run with its reporting_period_id and gwp_set={set_of(run)}) "
                f"and supply the new run as {comparative}")
     return (f"{shared_days(db, earlier, run, label_a=label_a, label_b=label_b)}. The first is "
             f"not a PRIOR period, which ends before the other begins. {way_out}")

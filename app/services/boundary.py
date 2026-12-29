@@ -190,7 +190,7 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
     Detection only: a filed run is never restated.
     """
     # Lazy: run_integrity reads calc, and calc imports this module at load time.
-    from .run_integrity import TARGET, recompute_remedy, run_staleness
+    from .run_integrity import TARGET, recompute_remedy, run_staleness, set_of
     if current_run is not None:
         code = boundary_difference(db, base_run, current_run)
         again = _again(db, code, ("base", base_run, TARGET),
@@ -230,7 +230,7 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
     else:
         remedy = (f"Scope the base year to a reporting period, compute it (POST "
                   f"/calculate/run with that reporting_period_id and "
-                  f"gwp_set={base_run.gwp_set}) and re-base the target on that run (POST "
+                  f"gwp_set={set_of(base_run)}) and re-base the target on that run (POST "
                   f"/targets with its base_run_id)")
     return (f"the base run #{base_run.id} {what}. GHG Protocol Ch.5 and SBTi C8.3 treat a "
             f"corrected base year as a recalculation trigger. {remedy}")

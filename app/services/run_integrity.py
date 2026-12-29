@@ -37,8 +37,9 @@ from typing import Callable, Optional, Union
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..models import (CalculationRun, EmissionLineItem, ReportingPeriod,
-                      Scope3CategoryDeclaration)
+from ..models import CalculationRun, EmissionLineItem, ReportingPeriod
+from .run_calls import (_periods_of_its_dates, lacks_removals, next_period,  # noqa: F401
+                        period_call, recompute_call, run_call, set_of, whose_dates)
 
 # The four buckets `compute_co2e` drops an activity into when it could not be computed.
 EXCLUSION_BUCKETS = ("unmapped", "unit_errors", "data_errors", "gwp_mismatch")
@@ -182,98 +183,12 @@ def zero_quantity_gate(db: Session, run, *, label: str, quantity: str) -> Option
             f"address; if they are not, the quantities are corrected first. {again}")
 
 
-def _periods_of_its_dates(db: Session, period) -> list:
-    """The organisation's reporting periods over exactly the dates of `period`, itself among
-    them, by id. Only itself where a date of its own is open or names no day: two periods
-    that do not say when they begin and end cannot be told to be one."""
-    from .calc import _parse_iso_date
-
-    def days(p):
-        return _parse_iso_date(p.start_date or ""), _parse_iso_date(p.end_date or "")
-    own = days(period)
-    if None in own:
-        return [period]
-    return [p for p in db.query(ReportingPeriod).filter(
-        ReportingPeriod.organisation_id == period.organisation_id).order_by(ReportingPeriod.id)
-        if days(p) == own]
-
-
-def next_period(db: Session, run) -> Optional[ReportingPeriod]:
-    """The reporting period the run's next computation goes to: its own while that is open,
-    and once it is frozen the latest open one over the same dates. None when there is none
-    yet, or the run is of no period."""
-    own = (db.get(ReportingPeriod, run.reporting_period_id)
-           if run.reporting_period_id is not None else None)
-    if own is None or not own.frozen:
-        return own
-    return next((p for p in reversed(_periods_of_its_dates(db, own)) if not p.frozen), None)
-
-
-def run_call(params: list) -> str:
-    listed = " and ".join([", ".join(params[:-1])] * (len(params) > 1) + params[-1:])
-    return "POST /calculate/run" + (f" with {listed}" if listed else "")
-
-
-def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str] = None,
-                   also: tuple = ()) -> str:
-    """The computation that replaces `run`, as a clause naming the call: its reporting period
-    and GWP set, and what a caller adds (`also`).
-
-    A frozen period takes no new run (400), and nothing unfreezes one, so naming that call
-    over a filed run named one the API refuses: the way there is another period over the same
-    dates, which has a Scope 3 screen of its own. Once one is open it is the one named, and
-    its screen only while a category is missing from it. The removals of the filed years are
-    named while that one lacks them (`restated_removals.carry_steps`), each step a sentence
-    of its own, and then the computation begins the last."""
-    from .restated_removals import carry_steps
-    period = (db.get(ReportingPeriod, run.reporting_period_id)
-              if run.reporting_period_id else None)
-    gwp_set = gwp_set or run.gwp_set
-    frozen, there = period is not None and period.frozen, next_period(db, run)
-    params = [p for p in (
-        f"reporting_period_id={there.id}" if there is not None
-        else "its reporting_period_id" if frozen
-        else f"reporting_period_id={run.reporting_period_id}" if run.reporting_period_id
-        else "", f"gwp_set={gwp_set}" if gwp_set else "", *also) if p]
-    call = run_call(params)
-    if not frozen:
-        return f"recompute the {what} ({call})"
-    carry = [s[0].upper() + s[1:] for s in carry_steps(db, period, there)]
-    if there is None:
-        opened = (f"open another reporting period over the dates of period {period.id}, which "
-                  f"is frozen and takes no new run (POST /reporting_periods)")
-        screen = "declare its Scope 3 screen (POST /scope3/declarations)"
-        if carry:
-            return ". ".join([f"{opened}, and {screen}", *carry,
-                              f"After that, compute it ({call})"])
-        return f"{opened}, {screen} and compute it ({call})"
-    declared = db.query(Scope3CategoryDeclaration.category).filter(
-        Scope3CategoryDeclaration.organisation_id == run.organisation_id,
-        Scope3CategoryDeclaration.reporting_period_id == there.id).count()
-    where = (f"reporting period {there.id}, over the dates of period {period.id}, which is "
-             f"frozen and takes no new run")
-    screen = ["declare the rest of its Scope 3 screen (POST /scope3/declarations)"
-              ] * (declared != 15)
-    if carry:
-        first = screen[0] if screen else carry.pop(0)
-        begun = (f"go to {where}. {first}" if first.startswith("If ") else
-                 f"in {where}, {first[0].lower()}{first[1:]}")
-        return ". ".join([begun, *carry, f"After that, compute a run ({call})"])
-    return f"in {where}, " + " and ".join([*screen, f"compute a run ({call})"])
-
-
-def period_call(run) -> str:
-    """For a run of no period, where one is asked for: none of its own can be named."""
-    return (f"Compute a run of a period (POST /calculate/run with its reporting_period_id and "
-            f"gwp_set={run.gwp_set}; POST /reporting_periods opens one)")
-
-
 TARGET = "POST /targets"
 
 
 def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
                      first: Union[str, Callable, None] = None, gwp_set: Optional[str] = None,
-                     also: tuple = (), clears=None, memo: Optional[dict] = None) -> str:
+                     clears=None, memo: Optional[dict] = None) -> str:
     """The step that replaces `run` with a run describing its data today — as a call a
     client can make, never "recompute" alone.
 
@@ -290,11 +205,18 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
     `first` is what must be put right before a new run says anything different (a clause:
     "state the missing fact (POST ...)"), or a function that reads it: a run computed again
     since needs none, and reading one can price thousands of rows. `gwp_set` and `clears` as
-    for `base_period_recomputation`, `also` as for `recompute_call`, `memo` for a caller
-    asking for several remedies of one run.
+    for `base_period_recomputation`, `memo` for a caller asking for several remedies of one
+    run: 3,000 markets priced at the grid average are as many texts, and each looked for the
+    recomputation and read the call again, 8 queries a text.
     """
-    fresh = base_period_recomputation(db, run, gwp_set=gwp_set, clears=clears, memo=memo)
-    if fresh is not None:
+    memo, under = {} if memo is None else memo, gwp_set or set_of(run)
+
+    def once(what: str, read: Callable):
+        if (what, run.id, under) not in memo:
+            memo[what, run.id, under] = read()
+        return memo[what, run.id, under]
+    fresh = once("fresh", lambda: base_period_recomputation(db, run, gwp_set=under, memo=memo))
+    if fresh is not None and (clears is None or clears(fresh)):
         use = (f"re-base the target on it (POST /targets with base_run_id={fresh.id})"
                if select == TARGET else f"pass {select}={fresh.id}" if select
                else f"use it in place of run #{run.id}")
@@ -302,34 +224,14 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
         what = (f"recomputation of {of}" if gwp_set in (None, run.gwp_set)
                 else f"run of {of} under {gwp_set}")
         text = f"Run #{fresh.id} is a sound, current {what} — {use}"
-        return text + lacks_removals(db, run, fresh)
+        return text + once("lacks", lambda: lacks_removals(db, run, fresh))
     first = first() if callable(first) else first
     said = ((f"{first}, then " if first else "")
-            + recompute_call(db, run, gwp_set=gwp_set, also=also)
+            + once("call", lambda: recompute_call(db, run, gwp_set=under))
             + (", then re-base the target on the new run (POST /targets with its base_run_id)"
                if select == TARGET else
                f", then pass the new run as {select}" if select else ""))
     return said[0].upper() + said[1:]
-
-
-def whose_dates(db: Session, run, fresh) -> str:
-    """What `fresh`, the recomputation found for `run`, is a run of: a restatement of a frozen
-    period is in another, and its report is under that period's name."""
-    if fresh.reporting_period_id == run.reporting_period_id:
-        return "the same period"
-    return (f"the same dates, in reporting period {fresh.reporting_period_id} (period "
-            f"{run.reporting_period_id} is frozen)")
-
-
-def lacks_removals(db: Session, run, fresh) -> str:
-    """What a text that offers `fresh` in place of `run` goes on to say where it is of another
-    period and leaves out removals of the filed years: the warning its own reports print, and
-    the way to one that counts them. "" where it leaves out none."""
-    if fresh.reporting_period_id == run.reporting_period_id:
-        return ""
-    from .restated_removals import not_carried_warning
-    text = not_carried_warning(db, fresh)
-    return f". {text[0].upper()}{text[1:]}" if text else ""
 
 
 def stale_run_blocker(db: Session, run, *, select: str = "run_id") -> str:

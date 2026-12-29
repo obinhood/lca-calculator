@@ -253,13 +253,21 @@ _SOURCES = ("activity", "financed position", "removal record", "Scope 3 category
 _POOLS = ("entity", "residual mix market")
 
 
-def remedies(db, found: List[dict], reporting_period_id=None, gwp_set=None) -> List[str]:
+def remedies(db, found: List[dict], reporting_period_id=None, gwp_set=None, *,
+             include_financed: Optional[bool] = None, financed_as_of: Optional[str] = None,
+             financed_include_scope3: bool = True) -> List[str]:
     """For each source a refused run names, once and in order, the remedy the API takes:
     a remedy the product prints must be one it accepts, so where none exists it says so.
-    The run is asked for with the parameters given: a bare call computes every activity the
-    organisation has, under AR6."""
-    of = [p for p in (f"reporting_period_id={reporting_period_id}" if reporting_period_id
-                      is not None else "", f"gwp_set={gwp_set}" if gwp_set else "") if p]
+    The run is asked for with all it was asked with: a bare call computes every activity the
+    organisation has, under AR6, and one that left out the day its financed positions were to
+    be of counted 3,000 kg of them for 1,500."""
+    of = [p for p in (
+        f"reporting_period_id={reporting_period_id}" if reporting_period_id is not None else "",
+        f"gwp_set={gwp_set}" if gwp_set else "",
+        *(("include_financed=false",) if include_financed is False else (
+            "include_financed=true" if include_financed else "",
+            f"financed_as_of={financed_as_of}" if financed_as_of else "",
+            "financed_include_scope3=false" if not financed_include_scope3 else ""))) if p]
     seen, out = set(), []
     for f in found:
         for kind, ident in ([f["source"]] if f.get("source") else f.get("lines") or []):
@@ -270,26 +278,31 @@ def remedies(db, found: List[dict], reporting_period_id=None, gwp_set=None) -> L
 
 
 def _remedy(db, kind: str, ident, period_id, of: list) -> str:
-    from .run_integrity import run_call
+    from .run_calls import run_call
     if kind == "activity":
+        from ..models import ActivityRecord
+        from .declared_again import declared_again
         from .erasure_record import held_by, may_have_left_out
         from .lifecycle import runs_freezing_activity
         froze, may_have = held_by(runs_freezing_activity(db, ident))
+        row = db.get(ActivityRecord, ident)
+        again = declared_again([row]) if row is not None else None
+        again = f", {again}," if again else ""
         if not froze and not may_have:
             return (f"activity {ident}: remove it with DELETE /activities/{ident}?reason="
                     f"correction, then upload the row again with a quantity its factor can "
-                    f"multiply")
+                    f"multiply{again.rstrip(',')}")
         why = f"run(s) {', '.join(map(str, froze))} froze it, so" if froze else \
             f"{may_have_left_out(may_have, 'it')}, and"
         return (f"activity {ident}: {why} DELETE "
                 f"/activities/{ident} keeps it (mode=hard is refused with 409, mode=auto "
                 f"redacts its text only): void it with POST /activities/{ident}/void, whose "
                 f"JSON body says why as `reason`, then upload the row again with a quantity "
-                f"its factor can multiply and compute the run again ({run_call(of)})")
+                f"its factor can multiply{again} and compute the run again ({run_call(of)})")
     if kind == "financed position":
         return (f"financed position {ident}: no route corrects or removes a financed "
                 f"position, so compute the run without financed emissions: "
-                f"{run_call([*of, 'include_financed=false'])}")
+                f"{run_call([*(p for p in of if 'financed' not in p), 'include_financed=false'])}")
     if kind == "removal record":
         return (f"removal record {ident}: void it with POST /removals/{ident}/void, whose "
                 f"JSON body says why as `reason`, then record the right one (POST /removals)")

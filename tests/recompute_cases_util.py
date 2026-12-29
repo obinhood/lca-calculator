@@ -7,6 +7,7 @@ the text; `act(o, text)` does what the text says to do before the computation, e
 parameter read out of it; `figures` is what the new run then reports, derived by hand beside
 the case from electricity at 0.169972 kg/kWh (tests/report_gates_util.py).
 """
+import json
 import re
 from typing import Callable, NamedTuple, Optional
 from urllib.parse import parse_qsl
@@ -116,6 +117,26 @@ def bind_the_grid(o, text):
     assert "/mappings/{activity_id}/override?factor_id=" in text
     for aid in numbered(text, "activities"):
         o.ok(o.post(f"/mappings/{aid}/override", factor_id=factor))
+
+
+def declared_again(o, text, new):
+    """Every declaration the text says to make again, sent as printed for the row `new` {the
+    voided activity: the one uploaded in its place} has; how many there were."""
+    if "declare again on each new row" not in text:
+        return 0
+    said_so = text.split("declare again on each new row")[1]
+    found = re.findall(r"of activit(?:y|ies) ([\d, ]+) \(POST (/[\w/{}-]+)\?([\w=&.%-]*)"
+                       r"(?:, with the JSON body (\[.*?\]))?\)", said_so)
+    assert found and "=&" not in "".join(q.replace("activity_ids=", "") for _, _, q, _ in found)
+    for old, path, query, body in found:
+        for aid in old.split(", "):
+            params = dict(parse_qsl(query))
+            if "{activity_id}" in path:
+                path = path.replace("{activity_id}", str(new[int(aid)]))
+            else:
+                params["activity_ids"] = new[int(aid)]
+            o.ok(o.post(path, json.loads(body) if body else None, **params))
+    return len(found)
 
 
 def upload(*rows):
