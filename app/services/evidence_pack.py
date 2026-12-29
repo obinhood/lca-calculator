@@ -1116,7 +1116,7 @@ def _as_computed(sections: dict) -> dict:
     stale = sections.get("7_completeness_controls", {}).get("stale") is True
     ready = sections.get("10_readiness_and_standard", {})
     checks = [c for c in ready.get("checks", []) if c["check"] != BOUNDARY_CHECK
-              and not (c["check"] == DAYS_CHECK and c["detail"].startswith(NOT_ASKED))]
+              and not (c["check"] == DAYS_CHECK and NOT_ASKED in c["detail"])]
     if not stale and len(checks) == len(ready.get("checks", [])):
         return sections
     if stale:

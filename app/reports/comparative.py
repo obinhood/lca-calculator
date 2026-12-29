@@ -387,7 +387,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         if boundary_difference(db, prior, run) == "moved" else [])
     gate_reasons = [r for r in gate_reasons if r not in ownership]
     refused = [f"{prefix}{clause}: the comparative run #{prior.id} is refused in its own "
-               f"right: {b}" for b in boundary_completeness(db, prior)["blockers"]
+               f"right: {b}" for b in boundary_days.unsaid(
+                   db, prior, boundary_completeness(db, prior)["blockers"])
                if not any(b in r for r in gate_reasons)] if ownership else []
     gate_reasons += refused
 

@@ -16,7 +16,9 @@ A company bought in July is part of half the year. Its share is one figure for t
 what is counted of it has to be of the days it was inside: a run freezes how much is not
 (`off_days`), and that is refused, not the year. A run computed before it was asked says so.
 
-A run of no period has no days to hold an entity to: there the days compare as declared.
+A run of no period has no days to compare: there two boundaries compare as declared. What it
+counts is asked about all the same, as past the side of a period that is left open: it reaches
+back, or on, to days an entity bought or sold since was not inside.
 """
 from typing import Iterable, List, Optional, Tuple
 
@@ -27,8 +29,8 @@ THROUGHOUT = (None, None)
 #: neither a part of the period nor nothing.
 COUNTED = ("counted outside its days",)
 DAYS_CHECK = "entities_counted_on_their_days"
-NOT_ASKED = ("whether what this run counted of it falls on those days was not asked when the "
-             "run was computed")
+NOT_ASKED = ("the run was computed before it was asked whether all it counts of such an entity "
+             "falls on the days the entity was inside")
 
 
 def facts(e) -> tuple:
@@ -92,10 +94,17 @@ def counted_outside(db: Session, run, rows: Iterable) -> list:
 
 
 def cut_short(e, start, end) -> Optional[tuple]:
-    """`days_inside` of one inside for only PART of the period; None for any other. A side the
-    period leaves open is cut short by no day: it states no first day to have missed."""
+    """`days_inside` of one that was not inside on every day a run of the period may count;
+    None for any other. A side left open holds every day, so any day declared there cuts it."""
     days = days_inside(e, start, end)
-    return days if days and ((start and days[0]) or (end and days[1])) else None
+    return days if days and any(days) else None
+
+
+def _missed(e, start, end) -> bool:
+    """Whether it was outside on a day the period STATES: on a side left open none is, and a
+    run says nothing of the one that all it counts is of the right days."""
+    first, last = cut_short(e, start, end) or THROUGHOUT
+    return bool((start and first) or (end and last))
 
 
 def consumed(a) -> tuple:
@@ -131,12 +140,14 @@ def says(db: Session, run, rows: list) -> str:
 
 def _part(run_days: tuple, rows: list) -> str:
     """The entities of `rows` and the days each was inside for."""
+    whole = "the reporting period" if any(run_days) else "the time the run covers"
+
     def of(r):
         first, last = cut_short(r, *run_days)
         return " ".join([r.entity_name, *([f"from {first}"] if first else []),
                          *([f"to {last}"] if last else [])])
     return (f"entities {sorted(r.entity_name for r in rows)} were inside the boundary for only "
-            f"part of the reporting period ({', '.join(sorted(map(of, rows)))})")
+            f"part of {whole} ({', '.join(sorted(map(of, rows)))})")
 
 
 def refusals(db: Session, run, rows: Iterable) -> List[tuple]:
@@ -150,7 +161,7 @@ def refusals(db: Session, run, rows: Iterable) -> List[tuple]:
     out += [("part", f"entity {r.entity_name} was inside the boundary for only part of the "
                      f"reporting period", " — the engine does not time-slice a share within a "
                      "period; split the reporting period", [r])
-            for r in part if r.off_days_count is None]
+            for r in part if r.off_days_count is None and _missed(r, *days)]
     if off := [r for r in part if r.off_days_count]:
         out.append(("part", f"{_part(days, off)}, and {sum(r.off_days_count for r in off)} of "
                             f"the activities and removals counted of theirs fall on other "
@@ -167,15 +178,25 @@ def remedy(db: Session, run, again, key: str, rows: list) -> str:
 
 
 def unplaced(db: Session, run) -> List[tuple]:
-    """Those of `refusals` a claim over the run's total would rest on. One about an entity
-    nothing was counted of moves no total."""
-    found = refusals(db, run, frozen_entities(db, run))
-    removals = _removals(db, run) if found else {}
-    unasked = [r for key, _, _, rows in found for r in rows
-               if key == "part" and r.off_days_count is None
-               and (r.line_count or r.entity_id in removals)]
-    return ([f for f in found if f[0] != "part" or f[3][0].off_days_count is not None]
-            + ([("part", _part(period_days(db, run), unasked), "", unasked)] if unasked else []))
+    """What a claim over the run's total would rest on: `refusals`, less those about an entity
+    that moves no total, having nothing counted of it or a share of 0, and with every one that
+    was not asked about, which a filed disclosure is silent on where the period is open."""
+    rows, days = [r for r in frozen_entities(db, run) if r.share_factor], period_days(db, run)
+    unasked = [r for r in rows if r.off_days_count is None and cut_short(r, *days)]
+    removals = _removals(db, run) if unasked else {}
+    unasked = [r for r in unasked if r.line_count or r.entity_id in removals]
+    return ([f for f in refusals(db, run, rows)
+             if f[0] != "part" or f[3][0].off_days_count is not None]
+            + ([("part", _part(days, unasked), "", unasked)] if unasked else []))
+
+
+def unsaid(db: Session, run, blockers: Iterable[str]) -> List[str]:
+    """Those of its boundary gate's served `blockers` that a refused claim over the run does
+    not state already, once for all the entities it is about."""
+    stated = {r.id for _, _, _, rows in unplaced(db, run) for r in rows}
+    twice = tuple(text for _, text, _, rows in refusals(db, run, frozen_entities(db, run))
+                  if stated.issuperset(r.id for r in rows))
+    return [b for b in blockers if not b.startswith(twice)]
 
 
 def refusal(db: Session, run) -> Optional[str]:
@@ -191,9 +212,11 @@ def refusal(db: Session, run) -> Optional[str]:
 
 def on_part(db: Session, run, rows: Iterable) -> List[str]:
     """What a run says of an entity inside for part of its period, and counted on those days."""
-    held = [r for r in rows if r.off_days_count == 0]
-    days, removals = period_days(db, run), _removals(db, run) if held else {}
-    return [f"{_part(days, [r])}: all that is counted of it falls on those days"
+    days = period_days(db, run)
+    held = [r for r in rows if r.off_days_count == 0 and _missed(r, *days)]
+    removals = _removals(db, run) if held else {}
+    return [f"{_part(days, [r])}: all that is counted of it falls on those days, by the days "
+            f"it covers, or by its date where it states none"
             for r in held if r.line_count or r.entity_id in removals]
 
 
@@ -209,7 +232,7 @@ def readiness_check(db: Session, run) -> tuple:
             (f"{'; '.join(asked)}: correct their days (POST /entities/{{entity_id}}/correct) "
              f"or void what was counted (POST /activities/{{activity_id}}/void, POST "
              f"/removals/{{removal_id}}/void), and compute the run again"
-             ) if asked else f"{NOT_ASKED}: compute it again" if found
+             ) if asked else f"{found[0][1]}, and {NOT_ASKED}: compute it again" if found
             else "none counted outside its days")
 
 
