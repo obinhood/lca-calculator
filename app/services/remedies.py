@@ -17,7 +17,7 @@ A step below names a call the API accepts, with the ids it needs, and returns No
 is nothing left to do but compute the run again.
 """
 from functools import cached_property
-from typing import Callable, Iterable, List, Optional
+from typing import Callable, Iterable, List, Optional, Union
 
 from sqlalchemy.orm import Session
 
@@ -107,7 +107,7 @@ def _first(ids: Iterable) -> tuple:
     return ids, 0
 
 
-def _rest(left: int, joined: str = " ") -> str:
+def _rest(left: Union[int, str], joined: str = " ") -> str:
     """A remedy reads the data as it is now, so what is left is named once the rest is done."""
     return f"{joined}and {left} more, named here once these are done" if left else ""
 

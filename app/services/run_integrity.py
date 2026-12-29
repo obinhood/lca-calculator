@@ -32,7 +32,7 @@ set, or the sound recomputation already on file and where to pass it. Where comp
 alone would say the same, the rows in the way are put right first (`remedy_steps`).
 """
 import math
-from typing import Optional
+from typing import Callable, Optional, Union
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -122,7 +122,7 @@ def completeness_gate(db: Session, run, *, label: str, quantity: str,
     from .remedy_steps import left_out          # it reads the remedies here at load
     return (f"the {label} run is PARTIAL — {left}, so its total covers less than its own "
             f"period and {quantity} would report the missing lines as a real figure. "
-            f"{recompute_remedy(db, run, select=select, first=left_out(db, run))}")
+            f"{recompute_remedy(db, run, select=select, first=lambda: left_out(db, run))}")
 
 
 def empty_run_gate(db: Session, run, *, label: str, quantity: str,
@@ -258,7 +258,7 @@ TARGET = "POST /targets"
 
 
 def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
-                     first: Optional[str] = None, gwp_set: Optional[str] = None,
+                     first: Union[str, Callable, None] = None, gwp_set: Optional[str] = None,
                      also: tuple = (), clears=None, memo: Optional[dict] = None) -> str:
     """The step that replaces `run` with a run describing its data today — as a call a
     client can make, never "recompute" alone.
@@ -274,9 +274,10 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
     `TARGET` is for the base run of a target, which keeps the run it was set on.
 
     `first` is what must be put right before a new run says anything different (a clause:
-    "state the missing fact (POST ...)"). `gwp_set` and `clears` as for
-    `base_period_recomputation`, `also` as for `recompute_call`, `memo` for a caller asking
-    for several remedies of one run.
+    "state the missing fact (POST ...)"), or a function that reads it: a run computed again
+    since needs none, and reading one can price thousands of rows. `gwp_set` and `clears` as
+    for `base_period_recomputation`, `also` as for `recompute_call`, `memo` for a caller
+    asking for several remedies of one run.
     """
     fresh = base_period_recomputation(db, run, gwp_set=gwp_set, clears=clears, memo=memo)
     if fresh is not None:
@@ -287,6 +288,7 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
         what = (f"recomputation of {of}" if gwp_set in (None, run.gwp_set)
                 else f"run of {of} under {gwp_set}")
         return f"Run #{fresh.id} is a sound, current {what} — {use}"
+    first = first() if callable(first) else first
     said = ((f"{first}, then " if first else "")
             + recompute_call(db, run, gwp_set=gwp_set, also=also)
             + (", then re-base the target on the new run (POST /targets with its base_run_id)"

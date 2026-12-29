@@ -33,16 +33,18 @@ def coverage_share(calculated: int, total: int) -> dict:
     return {"coverage_pct": round(100.0 * calculated / total, 2)}
 
 
-def coverage_remedy(db: Session, run) -> dict:
+def coverage_remedy(db: Session, run, memo: Optional[dict] = None) -> dict:
     """What covers every activity record: a key of a share below 100% or null only. The
-    refusals below are worded from the payload, so it travels in it."""
+    refusals below are worded from the payload, so it travels in it. `memo` as for
+    `run_staleness`."""
     from .remedy_steps import left_out, no_data
     from .run_integrity import recompute_remedy
     total = run.total_activities or 0
     if total and (run.mapped or 0) >= total:
         return {}
     return {"coverage_remedy": recompute_remedy(
-        db, run, select="run_id", first=(left_out if total else no_data)(db, run))}
+        db, run, select="run_id", memo=memo,
+        first=lambda: (left_out if total else no_data)(db, run))}
 
 
 def coverage_reason(cov: dict) -> dict:

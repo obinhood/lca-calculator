@@ -723,7 +723,8 @@ def coverage(db: Session, run: CalculationRun):
     # "not assessable" rather than falsely STALE. The ONE definition lives in
     # services.run_integrity, so the flag published here and the gate that refuses a
     # claim over a stale run can never disagree.
-    _currency = run_staleness(db, run)
+    memo = {}
+    _currency = run_staleness(db, run, memo=memo)
     n_activities_now = _currency["activities_now"]
     staleness_assessable = _currency["assessable"]
     stale = _currency["stale"]
@@ -807,7 +808,7 @@ def coverage(db: Session, run: CalculationRun):
         "activities_unmapped_now": n_unmapped_now,
         "stale": stale,
         **coverage_share(n_calc, n_total),
-        **coverage_remedy(db, run),
+        **coverage_remedy(db, run, memo),
         "coverage_basis": "activity_count",
         # Naming the LIMIT of this number is the point: it is coverage of the rows the
         # user uploaded, NOT coverage of the value chain. A firm uploading only

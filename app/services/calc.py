@@ -205,8 +205,8 @@ def activities_fingerprint(acts: List[ActivityRecord]) -> str:
     return f"{FINGERPRINT_VERSION}:{digest}"
 
 
-def activities_in_scope(db: Session, organisation_id: int,
-                        period: Optional[ReportingPeriod]) -> List[ActivityRecord]:
+def activities_in_scope(db: Session, organisation_id: int, period: Optional[ReportingPeriod],
+                        *, read: tuple = (ActivityRecord,), where: tuple = ()) -> List[ActivityRecord]:
     """The activity set a run covers: the org's activities that are not voided
     (services/activity_void.py), filtered to the reporting period when one is set.
 
@@ -215,12 +215,15 @@ def activities_in_scope(db: Session, organisation_id: int,
     activity set: compute_co2e and the staleness check both use it, so a
     period-scoped run can no longer be perpetually 'stale' by comparing a filtered
     fingerprint against the org's unfiltered activity list.
+
+    `read` the columns alone (the days covered_by reads among them) and `where` fewer rows,
+    for a caller that a page of the app waits for.
     """
     # Ordered by id so a run is fully DETERMINISTIC — market-instrument allocation
     # consumes a shared instrument pool cumulatively, so an unspecified row order
     # could otherwise change which consumption a REC covers and thus the market total.
-    return covered_by(db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id, live())
+    return covered_by(db.query(*read).filter(
+        ActivityRecord.organisation_id == organisation_id, live(), *where)
         .order_by(ActivityRecord.id).all(), period)
 
 

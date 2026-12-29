@@ -10,6 +10,7 @@ and is None once nothing does: the recomputation itself is then all that is left
 from typing import Optional
 from urllib.parse import quote
 
+from sqlalchemy import exists
 from sqlalchemy.orm import Session
 
 from .remedies import (_CORRECTED, BIND, BIND_ONE, VOID, VOID_REMOVAL, Recompute, _first, _rest,
@@ -20,15 +21,23 @@ UPLOAD = "POST /activities/upload_csv"
 _VOID_AND_UPLOAD = f"void each ({VOID}) and upload the right one ({UPLOAD})"
 
 
-def _next_scope(db: Session, run) -> tuple:
-    """(the period whose dates the run's next computation covers, the activities it covers).
-    Over a frozen period with no other open yet, the dates are the frozen one's."""
-    from ..models import ReportingPeriod
+# Rows a text prices, once it has some to name: more than the ids one call carries, and in
+# any case no more than this. A page of the app waits for it: over 20,000 activities, a tenth
+# of them left out, pricing all of them took GET /results/summary from 2.2 to 3.7 s.
+_ENOUGH, _LOOKED_AT = 1000, 5000
+
+
+def _next_scope(db: Session, run, *where) -> tuple:
+    """(the period whose dates the run's next computation covers, the id, factor and quantity
+    of each activity it covers). Over a frozen period with no other open yet, the dates are
+    the frozen one's."""
+    from ..models import ActivityRecord as A, ReportingPeriod
     from .calc import activities_in_scope
     period = next_period(db, run) or (
         db.get(ReportingPeriod, run.reporting_period_id)
         if run.reporting_period_id is not None else None)
-    return period, activities_in_scope(db, run.organisation_id, period)
+    return period, activities_in_scope(db, run.organisation_id, period, where=where, read=(
+        A.id, A.factor_id, A.quantity, A.date, A.coverage_start, A.coverage_end))
 
 
 def _dates(period) -> tuple:
@@ -74,36 +83,57 @@ def _put_right(fix: str, bucket: str, why: str, ids: str, load: tuple = ()) -> s
     return f"for activities {ids} ({why}), {_VOID_AND_UPLOAD}{other}"
 
 
-def _of_one_vintage(db: Session, period, acts: list, gwp_set: str) -> Optional[str]:
-    """The other GWP set a run of `acts` leaves none of them out under, or None. A catalogue
-    published under AR5 alone has no AR6 factor to bind."""
-    theirs = {(a.factor.gwp_set or "").upper() for a in acts if a.factor} - {"", gwp_set}
+def _of_one_vintage(db: Session, run, period, refused: list) -> Optional[str]:
+    """The other GWP set a run leaves none of its activities out under, or None. A catalogue
+    published under AR5 alone has no AR6 factor to bind. Asked of the rows found refused, and
+    of one row for each factor of the others: a set is a fact of the factor."""
+    theirs = {(a.factor.gwp_set or "").upper() for a, exc in refused
+              if exc.bucket == "gwp_mismatch"}
     if len(theirs) != 1:
         return None
     (other,) = theirs
-    return None if any(_excluded(db, a, period, other) for a in acts) else other
+    each = {r.factor_id: r.id for r in _next_scope(db, run)[1]}
+    return None if any(_excluded(db, a, period, other) for a in (
+        *(a for a, _ in refused), *_live(db, each.values()))) else other
+
+
+def _refused(db: Session, run) -> tuple:
+    """(the period, [(activity, why the run's next computation leaves it out)], how many more
+    were not looked at). Of the activities it priced no line for: those it left out, and those
+    recorded since. One it priced, put wrong since, is named by the run that leaves it out."""
+    from ..models import ActivityRecord, EmissionLineItem
+    period, rows = _next_scope(db, run, ~exists().where(
+        EmissionLineItem.run_id == run.id, EmissionLineItem.activity_id == ActivityRecord.id))
+    found, looked = [], 0
+    while looked < len(rows) and not (
+            len(found) >= _ENOUGH or found and looked >= _LOOKED_AT):
+        part = [r.id for r in rows[looked:looked + 500]]
+        found += [(a, exc) for a in _live(db, part)
+                  if (exc := _excluded(db, a, period, run.gwp_set)) is not None]
+        looked += len(part)
+    return period, found, len(rows) - looked
 
 
 def left_out(db: Session, run) -> Optional[str]:
     """For a run that left activities out: those its next computation would leave out too."""
-    period, acts = _next_scope(db, run)
+    period, refused, more = _refused(db, run)
     groups = {}
-    for a in acts:
-        exc = _excluded(db, a, period, run.gwp_set)
-        if exc is not None:
-            # A refusal's first sentence says what is wrong; the rest is a remedy of its own.
-            why = (exc.error or "").split(". ")[0]
-            load = _reference(db, a, period) if exc.fix == "reference" else ()
-            groups.setdefault((exc.fix, exc.bucket, why, load), []).append(a.id)
+    for a, exc in refused:
+        # A refusal's first sentence says what is wrong; the rest is a remedy of its own.
+        why = (exc.error or "").split(". ")[0]
+        load = _reference(db, a, period) if exc.fix == "reference" else ()
+        groups.setdefault((exc.fix, exc.bucket, why, load), []).append(a.id)
     if not groups:
         return None
-    said = "; ".join(_put_right(fix, bucket, why, named(ids), load) for (
-        fix, bucket, why, load), ids in list(groups.items())[:_CORRECTED])
-    if any(bucket == "gwp_mismatch" for _, bucket, *_ in groups):
-        other = _of_one_vintage(db, period, acts, run.gwp_set)
-        said += (f", or compute under the set they are all stated in, gwp_set={other} in place "
-                 f"of {run.gwp_set} below" if other else "")
-    return said + _rest(max(len(groups) - _CORRECTED, 0), "; ")
+    each = list(groups.items())
+    said = "; ".join(_put_right(fix, bucket, why, named(ids), load)
+                     for (fix, bucket, why, load), ids in each[:_CORRECTED])
+    other = _of_one_vintage(db, run, period, refused)
+    said += (f", or compute under the set they are all stated in, gwp_set={other} in place "
+             f"of {run.gwp_set} below" if other else "")
+    rest = sum(len(ids) for _, ids in each[_CORRECTED:]) + more
+    # A row not looked at may have been put right since the run.
+    return said + _rest(f"up to {rest}" if more else rest, "; ")
 
 
 def no_data(db: Session, run) -> Optional[str]:
@@ -200,8 +230,10 @@ def _market_lines(db: Session, run) -> list:
 
 def _market_in_full(db: Session, run, stated: str) -> str:
     """The market a statement of `run` is of: its key is shortened where the index cannot
-    hold it."""
+    hold it, and only then are the run's lines read for the whole."""
     from .residual_mix import statement_market
+    if "(SHA-256 " not in stated:
+        return stated
     return next((k for k in (d.get("residual_mix_market_key") for _, d in
                              _market_lines(db, run)) if k and statement_market(k) == stated),
                 stated)
