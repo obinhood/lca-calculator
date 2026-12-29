@@ -74,13 +74,13 @@ def answers(o, said):
     if "stands_for" not in said:
         return []
     ledger = {r["id"]: r for r in o.ok(o.get("/removals", limit=200))["items"]}
-    if "its id" in said:
-        asked, later = re.search(r"of its records? ([\d, ]+) that .*?: (.*)", said).groups()
-        later = " ".join(re.findall(r"records? ([\d, ]+) of period", later))
-        asked, later = (map(int, re.findall(r"\d+", x)) for x in (asked, later))
-        pairs = [(a, b) for later in [list(later)] for a in asked for b in later]
-    else:
-        pairs = [tuple(map(int, re.search(r"stands_for=(\d+):(\d+) if record", said).groups()))]
+    said = said.split("; if instead")[0]
+    of, by = re.search(r"stands_for=(\d+|<its id>):(\d+|<the other's id>) ", said).groups()
+    if of == "<its id>":
+        of = re.search(r"of its records? ([\d, ]+)", said)[1]
+    if by == "<the other's id>":
+        by = " ".join(re.findall(r"records? ([\d, ]+) of period", said.split("right: ")[1]))
+    pairs = [(int(a), int(b)) for a in re.findall(r"\d+", of) for b in re.findall(r"\d+", by)]
 
     def of(i):
         return ledger[i]["record_kind"], ledger[i]["storage_medium"]
@@ -297,7 +297,7 @@ def test_a_long_list_of_them_is_cut_short(live):  # noqa: F811
     more = [removal(o, o.second, 1, storage_medium=f"new plot {n}") for n in range(12)]
     o.upload([LATE], "late.csv")
     text = stale(o, o.runs[0])
-    assert numbered(text, "puts right: records") == more[:10], text
+    assert numbered(text, "put right: records") == more[:10], text
     assert f"{more[9]} and 2 more of period {o.second}). " in text, text
 
 

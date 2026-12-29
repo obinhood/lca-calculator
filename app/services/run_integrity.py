@@ -396,10 +396,12 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
     it, under the same GWP vintage — what the base year says today — or None. Asked of
     any run whose currency is refused, not only a base year (`recompute_remedy`).
 
-    Once that period is frozen, a run of another of the organisation's periods over exactly
-    the same dates counts too: a frozen one takes no new run, so its recomputation can only
-    be there, and looked for by the period's id it was never found, however often the year
-    was restated. While the period is open it does not: the period's own run is one call away.
+    Once that period is frozen, a run of a period that restates it counts too
+    (`restatement.restated_periods`): a frozen one takes no new run, so its recomputation can
+    only be there, and looked for by the period's id it was never found, however often the
+    year was restated. One over the same dates that was filed first restates nothing of it, and
+    holds neither its removals nor its credits. While the period is open none does: the
+    period's own run is one call away.
 
     A run that froze another organisational boundary than is declared now is passed over:
     offered in place of a run refused for exactly that, it was refused for it in turn.
@@ -417,7 +419,9 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
     period = db.get(ReportingPeriod, base_run.reporting_period_id)
     periods = [base_run.reporting_period_id]
     if period is not None and period.frozen:
-        periods = [p.id for p in _periods_of_its_dates(db, period)]
+        from .restatement import restated_periods         # which imports this module
+        periods += [p.id for p in _periods_of_its_dates(db, period)
+                    if period.id in restated_periods(db, p.id)]
     later = (db.query(CalculationRun)
              .filter(CalculationRun.organisation_id == base_run.organisation_id,
                      CalculationRun.reporting_period_id.in_(periods),

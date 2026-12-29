@@ -80,14 +80,42 @@ def _call(years: Years, source, wanted: list) -> str:
     asked, later = years.may_be_put_right(source, wanted)
     if not asked:
         return call
-    if len(asked) == len(later) == 1:
-        (a,), (b,) = asked, later
-        return (f"{call}, with &stands_for={a.id}:{b.id} if record {b.id} of period "
-                f"{b.reporting_period_id} is record {a.id} put right")
-    of = [(p, [r for r in later if r.reporting_period_id == p]) for p in years.at]
-    return (f"{call}, with &stands_for=<its id>:<the other's id> for each of its "
-            f"{_listed(asked)} that one of these puts right: "
-            + ", ".join(f"{_listed(rs)} of period {p}" for p, rs in of if rs))
+    a, b = asked[0].id, later[0].id
+    of = ", ".join(f"{_listed(rs)} of period {p}" for p in years.at
+                   if (rs := [r for r in later if r.reporting_period_id == p]))
+    if len(later) == 1:
+        which = f"{of} is " + (f"record {a}" if len(asked) == 1 else
+                               f"one of its {_listed(asked)}") + " put right"
+        call += f", with &stands_for={a if len(asked) == 1 else '<its id>'}:{b} if {which}"
+    elif len(asked) == 1:
+        call += (f", with &stands_for={a}:<the other's id> if one of these is record {a} put "
+                 f"right: {of}")
+    else:
+        call += (f", with &stands_for=<its id>:<the other's id> for each of its "
+                 f"{_listed(asked)} that one of these puts right: {of}")
+    return call + _or_the_other_way(years, source, asked, later)
+
+
+def _or_the_other_way(years: Years, source, asked: list, later: list) -> str:
+    """What to do where a record `asked` about is the one that puts right: an older year was
+    carried first, so what the new period holds beside it is a copy of what was wrong. Asked
+    one way only, 5 t and the 4 t it should have been counted as 9 t, and no answer was taken.
+    """
+    copies = [(r, was) for r in later if years.target is not None
+              and r.reporting_period_id == years.target.id and (was := years.copied_from(r))
+              and years.at[was.reporting_period_id] < years.at[source.id]]
+    if not copies:
+        return ""
+    if len(asked) == len(copies) == 1:
+        ((r, was),), a = copies, asked[0].id
+        return (f"; if instead record {a} is record {was.id} of period "
+                f"{was.reporting_period_id} put right, of which record {r.id} is a copy, void "
+                f"that copy first by {years.voids(r)}, and send &stands_for={was.id}:{a}")
+    of = ", ".join(f"{r.id} of record {was.id}" for r, was in copies[:_NAMED])
+    more = f" and {len(copies) - _NAMED} more" if len(copies) > _NAMED else ""
+    return (f"; if instead one of its records puts right what one of these is only a copy of, "
+            f"record {of}{more}, void that copy first, a reversal of it before it, by POST "
+            f"/removals/{{id}}/void, and send &stands_for=<the copied record's id>:<its id>")
 
 
 def _steps(years: Years, lacking: list, asked: bool = False) -> list:
@@ -253,7 +281,7 @@ def carry_removals(db: Session, org_id: int, source_id: int, target_id: int, *,
         "organisation_id": org_id, "from_reporting_period_id": source_id,
         "reporting_period_id": target_id, "removals": len(copies), "stands_for": answered,
         "actor": actor, "actor_user_id": actor_user_id}})
-    return _answer(years, source, target, copies, answered)
+    return _answer(years, source, target, copies, answered, _over_reversed(db, copies))
 
 
 def _copy(db: Session, years: Years, source, now: str) -> list:
@@ -282,9 +310,23 @@ def _copy(db: Session, years: Years, source, now: str) -> list:
     return copies
 
 
-def _answer(years: Years, source, target, copies: list, answered: list) -> dict:
+def _over_reversed(db: Session, copies: list) -> list:
+    """[(a removal, the t its live reversals re-emit)] of those that `copies` left with more
+    lost than was removed: 4.5 t of a filed 5 t that is 4 t since."""
+    out = []
+    for i in dict.fromkeys(c["reverses_record_id"] for c in copies if c["reverses_record_id"]):
+        r = db.get(RemovalRecord, i)
+        lost = math.fsum(q for (q,) in db.query(RemovalRecord.quantity_tco2e).filter(
+            RemovalRecord.reverses_record_id == i, RemovalRecord.voided_at.is_(None)))
+        if lost > r.quantity_tco2e and not math.isclose(lost, r.quantity_tco2e):
+            out.append((r, lost))
+    return out
+
+
+def _answer(years: Years, source, target, copies: list, answered: list, over: list) -> dict:
     """What the call did, `years` as they stood before the copies: what of `source` the period
-    holds, what was voided there, and what a later filed year judged."""
+    holds, what was voided there, what a later filed year judged, and what of the copies is
+    `over` (`_over_reversed`)."""
     there, voided, later = [], [], []
     for r in years.of(source):
         state, record = years.where(r)
@@ -317,7 +359,11 @@ def _answer(years: Years, source, target, copies: list, answered: list) -> dict:
         note.append(
             f"Removals {', '.join(map(str, beside))} of the period count beside the copies. "
             f"Where one is a removal copied now, put right, void the copy, a reversal of it "
-            f"first (POST /removals/{{id}}/void, by its id in this answer).")
+            f"first (POST /removals/{{id}}/void, by its id in this answer), and send this again "
+            f"with &stands_for=<the copy's filed_id>:<the other's id>.")
+    note += [f"Record {r.id} removed {r.quantity_tco2e} t and is reversed by {lost:g} t: more "
+             f"than was removed cannot be re-emitted, so put right which of them is wrong."
+             for r, lost in over]
     return {"from_reporting_period_id": source.id, "reporting_period_id": target.id,
             "carried": copies, "stands_for": answered, "already_there": there,
             "voided_there": voided, "judged_later": later,
