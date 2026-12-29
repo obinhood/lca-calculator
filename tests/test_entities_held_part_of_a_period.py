@@ -14,6 +14,7 @@ from app.models import RunEntityBoundary
 from app.reports.comparative import prior_period_candidates
 from app.services.boundary_days import DAYS_CHECK, NOT_ASKED
 from app.services.run_integrity import boundary_gate
+from app.services.sbti_criteria import _base_run_currency
 from tests.refusal_cases_util import compute, names_only_routes, numbered, pack
 from tests.report_gates_util import GAS_KG_PER_KWH, seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
@@ -173,6 +174,17 @@ def test_a_claim_over_a_line_of_other_days_is_refused(live, report):  # noqa: F8
     removed(y, entity=None)
     run = y.run(2025)
     assert [b for b in y.o.report(report, run_id=run)["blockers"] if OFF in b]
+
+
+def test_a_base_year_that_counts_other_days_says_which(live):  # noqa: F811
+    y = Bought(live)
+    wrong = y.bill("2025-02-20")
+    why = y.ask(_base_run_currency, y.run(2025))
+    names_only_routes(why)
+    assert "inside the boundary on only some days of its period, on others too" in why
+    assert numbered(why, "activities") == [wrong]
+    y.o.ok(y.o.post(f"/activities/{wrong}/void", {"reason": WHY}))
+    assert y.ask(_base_run_currency, y.run(2025)) is None
 
 
 def test_a_year_that_counts_other_days_is_no_comparison(live):  # noqa: F811
