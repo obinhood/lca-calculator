@@ -72,6 +72,7 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     """
     from ..services.dates import require_instant
     from ..services.neutrality import claim_credits
+    from ..services.restatement import credits_from_restated_periods
     if as_of is not None:
         as_of = require_instant(as_of, "credits_as_of").isoformat()
     unplaced = []
@@ -112,10 +113,12 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
             "credit_count": len(applied),
             "as_of": as_of,
             "retirement_date_unreadable_credit_ids": unplaced,
+            "credits_from_restated_periods": credits_from_restated_periods(db, run, applied),
             "note": "PURCHASED credits retired for this run's claim period (ISO 14068): "
-                    "against any run of the same reporting period, or this run if it is "
-                    "unscoped. A removal-type credit is a market instrument, distinct from "
-                    "an inventory removal above.",
+                    "against any run of the same reporting period, or of a frozen one over "
+                    "the same dates that it restates, or this run if it is unscoped. A "
+                    "removal-type credit is a market instrument, distinct from an "
+                    "inventory removal above.",
         },
         # Back-compat keys (purchased credits), retained so existing consumers don't break.
         "removals_retired_tco2e": round(removals, 6),
