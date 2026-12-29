@@ -63,7 +63,7 @@ export default function EntityWithdraw({ entity, busy, sending, error, onWithdra
       )}
 
       {error && (
-        <RefusalNotice error={error} omit={held.flatMap(([k, count]) => [k, count])} lead={
+        <RefusalNotice error={error} omit={["entity_id", ...held.flatMap(([k, count]) => [k, count])]} lead={
           error.status && error.status < 500 ? "Not withdrawn."
             : "No answer from the server, so it is not known whether this was withdrawn. " +
               "Reload the entity to see."}>
