@@ -16,9 +16,10 @@ import Reports from "./components/Reports";
 import Obligations from "./components/Obligations";
 import SettingsPage from "./components/SettingsPage";
 import Crosswalks from "./components/Crosswalks";
+import Entities from "./components/Entities";
 
 export type Page =
-  | "home" | "data" | "activities" | "review" | "crosswalks" | "footprint"
+  | "home" | "data" | "activities" | "review" | "crosswalks" | "entities" | "footprint"
   | "audit" | "reports" | "obligations" | "settings";
 
 const NAV: { group: string; items: { key: Page; label: string; ico: string }[] }[] = [
@@ -28,7 +29,8 @@ const NAV: { group: string; items: { key: Page; label: string; ico: string }[] }
       { key: "data", label: "Activity data", ico: "📥" },
       { key: "activities", label: "Activities", ico: "📋" },
       { key: "review", label: "Review queue", ico: "🔍" },
-      { key: "crosswalks", label: "Account crosswalks", ico: "🔀" } ] },
+      { key: "crosswalks", label: "Account crosswalks", ico: "🔀" },
+      { key: "entities", label: "Reporting entities", ico: "🏢" } ] },
   { group: "Carbon footprint", items: [
       { key: "footprint", label: "Footprint", ico: "📊" },
       { key: "audit", label: "Audit trail", ico: "🧾" } ] },
@@ -50,6 +52,7 @@ const TITLES: Record<Page, { title: string; sub: string; roSub?: string }> = {
             roSub: "Factor matches that await a human decision" },
   crosswalks: { title: "Chart-of-accounts crosswalks", sub: "Map your own ledger codes to UNSPSC, CPC, NAICS and other schemes",
                 roSub: "This organisation's ledger codes mapped to UNSPSC, CPC, NAICS and other schemes" },
+  entities: { title: "Reporting entities", sub: "The operations you report for: your share of each, and who controls it" },
   footprint: { title: "Carbon footprint", sub: "Your emissions inventory by scope, with coverage and data quality" },
   audit: { title: "Audit trail", sub: "Trace every number back to its source record and emission factor" },
   obligations: { title: "What applies to you", sub: "Which disclosure regimes compel a filing from your entity, and which merely apply" },
@@ -390,6 +393,10 @@ export default function App() {
           {page === "crosswalks" && (
             <Crosswalks settings={settings} version={version} access={access} meError={meError}
                         onRecheck={checkAgain} />
+          )}
+          {page === "entities" && (
+            <Entities key={mine} settings={settings} version={version} access={access}
+                      meError={meError} onRecheck={checkAgain} go={go} />
           )}
           {page === "footprint" && (
             <Dashboard settings={settings} runId={runId} onSelectRun={selectRun}
