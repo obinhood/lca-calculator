@@ -34,12 +34,14 @@ def taxonomy_report(db: Session, organisation_id: int, reporting_year: int) -> d
                    "aligned": round(aligned, 2)}
         if not total:
             # A share of nothing, not 0%: an organisation with no CapEx recorded was told
-            # that none of its CapEx is aligned. A zero amount and one never entered are
-            # stored alike, so the reason names both.
+            # that none of its CapEx is aligned. Until POST /taxonomy/activities required
+            # the three amounts, one never given was stored as 0 like a stated one, and
+            # nothing tells such a row from another, so the reason says what a 0 may be.
             return {**amounts, "eligible_pct": None, "aligned_pct": None,
                     "pct_reason": f"the {name} recorded for {reporting_year} totals 0, so "
-                                  f"there is nothing to take a share of; an activity "
-                                  f"recorded without a {name} amount counts as 0"}
+                                  f"there is nothing to take a share of; a 0 stored before "
+                                  f"an activity had to state its {name} may stand for an "
+                                  f"amount nobody gave"}
         return {**amounts, "eligible_pct": round(100.0 * eligible / total, 2),
                 "aligned_pct": round(100.0 * aligned / total, 2)}
 

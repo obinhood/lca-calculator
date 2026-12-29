@@ -6285,14 +6285,24 @@ def get_secr_report(run_id: Optional[DbInt] = None,
 
 @app.post("/taxonomy/activities")
 def add_taxonomy_activity(name: str = Query(...), reporting_year: int = Query(...),
-                          turnover: float = 0.0, capex: float = 0.0, opex: float = 0.0,
+                          turnover: Optional[float] = None, capex: Optional[float] = None,
+                          opex: Optional[float] = None,
                           eligible: bool = False, substantial_contribution: bool = False,
                           dnsh_pass: bool = False, minimum_safeguards_pass: bool = False,
                           objective: Optional[str] = None,
                           org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
+    """Record an economic activity for the EU Taxonomy KPIs, with its `turnover`, `capex`
+    and `opex`. All three are required, 0 where there was none: each KPI is a share of the
+    year's total, so an amount left out and stored as 0 raised every other activity's share."""
     from .models import TaxonomyActivity
     from .services.calc import _utcnow_iso
-    for nm, v in (("turnover", turnover), ("capex", capex), ("opex", opex)):
+    amounts = (("turnover", turnover), ("capex", capex), ("opex", opex))
+    missing = [nm for nm, v in amounts if v is None]
+    if missing:
+        raise HTTPException(status_code=400, detail=(
+            f"missing: {', '.join(missing)}. Send 0 for an amount the activity had none of; "
+            f"one left out is unknown, and nothing was stored"))
+    for nm, v in amounts:
         if not math.isfinite(v) or v < 0:
             raise HTTPException(status_code=400, detail=f"{nm} must be a finite number >= 0")
     a = TaxonomyActivity(organisation_id=org.id, name=name, reporting_year=reporting_year,
