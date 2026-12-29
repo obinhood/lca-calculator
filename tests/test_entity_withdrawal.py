@@ -204,7 +204,7 @@ def test_a_removal_of_its_would_have_been_counted_whole(api):  # noqa: F811
     assert removed() == pytest.approx(4000)
     said, context = refused(withdraw(o, jv))
     assert context == {"entity_id": jv, "removal_ids": [removal], "removals": 1}
-    assert "POST /removals/{removal_id}/void" in said
+    assert "POST /removals/{removal_id}/void" in said and "in the order" not in said
     o.ok(o.post(f"/removals/{removal}/void", {"reason": "Not the group's."}))
     o.ok(withdraw(o, jv))
     # And nothing records one of its after.
@@ -214,6 +214,32 @@ def test_a_removal_of_its_would_have_been_counted_whole(api):  # noqa: F811
     assert o.ok(o.get("/removals"))["items"] == was
     o.ok(o.post("/removals", **REMOVAL))
     assert removed() == pytest.approx(10000)
+
+
+@pytest.mark.parametrize("where", ["its own", "elsewhere"])
+def test_a_reversal_is_to_be_voided_before_the_removal_it_reverses(live, where):  # noqa: F811
+    """A removal a live record reverses is not voided (409), so ids in the order they were
+    made sent the reader to the refusal first. A reversal can be reversed in its turn, and
+    can be attributed to another entity, where nothing of this one's names it."""
+    o = live.org("Reverses")
+    jv, other = declared(o), declared(o, name="Other", equity_share_pct=25)
+
+    def record(entity=jv, tonnes=10, **reverses):
+        kind = {"record_kind": "reversal"} if reverses else {}
+        return o.ok(o.post("/removals", entity_id=entity, **{
+            **REMOVAL, "quantity_tco2e": tonnes, **kind, **reverses}))["id"]
+    first, plain = record(), record(tonnes=20)
+    back = record(jv if where == "its own" else other, reverses_record_id=first)
+    again = record(reverses_record_id=back)
+    said, context = refused(withdraw(o, jv))
+    own = [again, back, first, plain] if where == "its own" else [again, first, plain]
+    assert context == {"entity_id": jv, "removal_ids": own, "removals": len(own)}
+    order = [int(i) for i in re.search(r"in the order ([\d, ]+) \(", said)[1].split(",")]
+    assert order == [again, back, first, plain], said
+    assert (f"{back}, not attributed to this entity" in said) == (where == "elsewhere"), said
+    for removal in order:
+        o.ok(o.post(f"/removals/{removal}/void", {"reason": "Entered by mistake."}))
+    o.ok(withdraw(o, jv))
 
 
 @pytest.mark.parametrize("remedy", ["correct", "withdraw"])

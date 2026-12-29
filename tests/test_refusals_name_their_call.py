@@ -15,8 +15,8 @@ SQLite and on PostgreSQL.
 import pytest
 
 from app.models import ActivityRecord, CalculationRun
-from tests.refusal_cases_util import (CASES, FACTS, ODD, POSITION, categorise, compute,
-                                       edit, holding, legacy, names_only_routes,
+from tests.refusal_cases_util import (CASES, FACTS, ODD, POSITION, calls, categorise,
+                                       compute, edit, holding, legacy, names_only_routes,
                                        of_a_joint_venture, org, pack, refusal, uncategorised)
 from tests.report_gates_util import JUSTIFY, seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
@@ -45,8 +45,11 @@ def test_the_call_a_refusal_prints_clears_it_and_the_stamp_stays(live, case):  #
     (beside,) = [r for r in was["current_state"]["remedies"] if r["says"] == said]
     assert beside["section"] in HASHED and text.endswith(f". {beside['remedy']}")
 
+    # Once done, a step is not asked for again: the computation is all that is left.
     act(o, text)
-    again = compute(o, text)
+    left = refusal(o, run, words)
+    assert calls(left) == [("POST", "/calculate/run")], left
+    again = compute(o, left)
     assert refusal(o, again, words) is None, refusal(o, again, words)
 
     # The filed run goes on refusing, and now names the run that does not: unless that one

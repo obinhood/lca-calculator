@@ -215,7 +215,8 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
                     "this structural change triggers a base-year recalculation; re-base the target "
                     "rather than comparing a trajectory across boundaries (organic growth would not)")
     # Lazy: run_integrity reads calc, and calc imports this module at load time.
-    from .run_integrity import base_period_recomputation, recompute_call, run_staleness
+    from .run_integrity import (base_period_recomputation, recompute_call, run_staleness,
+                                whose_dates)
     st = run_staleness(db, base_run)
     if st["assessable"] and not st["stale"]:
         return None
@@ -226,8 +227,9 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
             "still matches its own data cannot be determined")
     fresh = base_period_recomputation(db, base_run)
     if fresh is not None:
-        remedy = (f"run #{fresh.id} is a sound, current recomputation of the same period — "
-                  f"re-base the target on it (POST /targets with base_run_id={fresh.id})")
+        remedy = (f"run #{fresh.id} is a sound, current recomputation of "
+                  f"{whose_dates(db, base_run, fresh)} — re-base the target on it (POST "
+                  f"/targets with base_run_id={fresh.id})")
     elif base_run.reporting_period_id:
         # The period AND the GWP set: the recomputation is found by both, so a call
         # naming only the period computes an AR6 run that never becomes the recomputation
@@ -392,8 +394,9 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             f"asserted — IFRS S2 29(a)(iv) requires Scope 1 and 2 to be disaggregated between "
             f"the consolidated accounting group and other investees",
             # An entity that does not exist states nothing: its activities are attributed.
-            lambda: again("unclassified", remedies.state_group(
-                db, run, [r.entity_id for r in unclassified]) or remedies.attribute(db, run)))
+            lambda: again("unclassified", remedies.steps(
+                remedies.state_group(db, run, [r.entity_id for r in unclassified]),
+                remedies.attribute(db, run))))
 
     # B6 — the reason for the approach. Fail-closed ONLY where the approach actually
     # determines the number (the org holds entities); a single-entity org whose

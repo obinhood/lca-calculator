@@ -631,7 +631,7 @@ def _gate(db: Session, run) -> dict:
     from ..models import RunScreeningStatement
     from . import remedies
     blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
-    again = remedies.Recompute(db, run, _gate)
+    again, register = remedies.Recompute(db, run, _gate), remedies.Register(db, run)
     version = getattr(run, "screening_version", None)
     if version is None:
         warnings.append("this run predates pre-calculation screening: no exception "
@@ -654,9 +654,9 @@ def _gate(db: Session, run) -> dict:
             f"{st.open_blocking} blocking finding(s) were open when this run was "
             f"computed (non-physical quantity, or a missing unit). Those rows cannot "
             f"produce a defensible figure until corrected or explicitly dispositioned",
-            lambda: again("open_blocking", remedies.fix_rows(
-                db, run, lambda f: f.severity == "blocking" and f.status == "open",
-                dispose=True)))
+            lambda: again("open_blocking", register.fix_rows(
+                lambda now: now["open_blocking"],
+                lambda f: f.severity == "blocking" and f.status == "open", dispose=True)))
     if st.exceeds_materiality:
         blockers.refuse(
             "exceeds_materiality",
@@ -665,8 +665,8 @@ def _gate(db: Session, run) -> dict:
             f"{st.materiality_pct}% materiality threshold "
             f"({st.materiality_kg:.1f} kgCO2e) — ISAE 3410 para 51(b) has the "
             f"practitioner revise the plan at this point",
-            lambda: again("exceeds_materiality", remedies.fix_rows(
-                db, run, lambda f: f.estimated_effect_kg)))
+            lambda: again("exceeds_materiality", register.fix_rows(
+                lambda now: now["exceeds_materiality"], lambda f: f.estimated_effect_kg)))
     if st.uncorrected_unquantifiable > 0 and st.screening_version == "scr-v1":
         warnings.append(
             f"{st.uncorrected_unquantifiable} uncorrected finding(s) have an effect "
@@ -679,7 +679,7 @@ def _gate(db: Session, run) -> dict:
     extra = {}
     if st.screening_version != "scr-v1":
         from .screening_pass import statement_checks
-        more_blockers, more, extra = statement_checks(db, st, run, again)
+        more_blockers, more, extra = statement_checks(db, st, run, again, register)
         blockers.take(more_blockers)
         warnings.take(more)
 

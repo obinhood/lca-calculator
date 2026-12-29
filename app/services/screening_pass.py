@@ -169,12 +169,12 @@ def _filed_remedy(period_id: Optional[int]) -> str:
     return text
 
 
-def statement_checks(db: Session, st, run, again) -> tuple:
+def statement_checks(db: Session, st, run, again, register) -> tuple:
     """(blockers, warnings, statement keys) a statement frozen from scr-v2 on adds. `again`
     is the run's `remedies.Recompute`."""
     from . import remedies
     remedy = _filed_remedy(run.reporting_period_id)
-    blockers, verdict = _materiality(db, st, run, again, remedy)
+    blockers, verdict = _materiality(st, again, register, remedy)
     warnings, corrected_counted = remedies.GateTexts(), 0
     if st.uncorrected_unquantifiable:
         warnings.append(
@@ -184,7 +184,7 @@ def statement_checks(db: Session, st, run, again) -> tuple:
             f"figure")
 
     def unscreened(says: str) -> None:
-        warnings.refuse("unscreened", says, lambda: again("unscreened", remedies.SCREEN),
+        warnings.refuse("unscreened", says, lambda: again("unscreened", register.screen()),
                         filed=f". {remedy}")
     if st.screening_pass_id is None:
         screened_against = None
@@ -219,8 +219,9 @@ def statement_checks(db: Session, st, run, again) -> tuple:
                 f"uncorrected in the accumulated total: this run was computed from the "
                 f"data the screening pass of {st.screened_at} found them in, so no "
                 f"correction has reached it",
-                lambda: again("corrected_counted", remedies.fix_rows(
-                    db, run, lambda f: f.status == "corrected")),
+                lambda: again("corrected_counted", register.fix_rows(
+                    lambda now: now["corrected_counted_as_uncorrected"],
+                    lambda f: f.status == "corrected")),
                 filed=f". Correct the activity data. {remedy}")
     return blockers, warnings, {
         "exceeds_materiality": verdict,
@@ -235,7 +236,7 @@ def statement_checks(db: Session, st, run, again) -> tuple:
     }
 
 
-def _materiality(db: Session, st, run, again, remedy: str) -> tuple:
+def _materiality(st, again, register, remedy: str) -> tuple:
     """(blockers, verdict) of the materiality gate, from scr-v2: the stored exceedance read
     back through the shared rule. An exceedance is completeness()'s own blocker; one that
     cannot be determined blocks too, since a gate that passes over an unknown figure fails
@@ -254,8 +255,9 @@ def _materiality(db: Session, st, run, again, remedy: str) -> tuple:
         f"have an effect that could not be quantified, and the "
         f"{st.accumulated_uncorrected_effect_kg:.1f} kgCO2e that could does not exceed it "
         f"alone — ISAE 3410 para 51(b)",
-        lambda: again("materiality_unknown", remedies.fix_rows(
-            db, run, lambda f: not f.effect_quantifiable, unpriced=True)),
+        lambda: again("materiality_unknown", register.fix_rows(
+            lambda now: now["exceeds_materiality"] is None,
+            lambda f: not f.effect_quantifiable, unpriced=True)),
         # Filed naming an erasure, which leaves a row a run froze counted by the next.
         filed=f". GET /activities/findings names their rows: approve "
               f"a row's suggested factor (POST /mappings/{{activity_id}}/approve) or bind one "
