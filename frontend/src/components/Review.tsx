@@ -108,7 +108,7 @@ export default function Review({ settings, version, onChanged, access }:
       ) : page?.total_matched === 0 ? (
         <p className="ok">Queue is empty — every mapped activity was an exact match or human-reviewed.</p>
       ) : (
-        <table>
+        <div className="review-table"><table>
           <thead>
             <tr>
               <th>Activity</th><th>Qty</th><th>Suggestion</th>
@@ -120,13 +120,13 @@ export default function Review({ settings, version, onChanged, access }:
               const sf = q.suggested_factor;
               return (
                 <tr key={q.activity_id}>
-                  <td>
+                  <td className="wraps">
                     #{q.activity_id} {q.date}<br />
                     <b>{q.category}</b>{q.subcategory ? `/${q.subcategory}` : ""} ({q.geo})
                     <div className="muted">{q.description}</div>
                   </td>
                   <td>{q.quantity} {q.unit}</td>
-                  <td>
+                  <td className="wraps">
                     {sf ? (
                       <>
                         {sf.category}{sf.subcategory ? `/${sf.subcategory}` : ""} [{sf.geography}]<br />
@@ -139,7 +139,7 @@ export default function Review({ settings, version, onChanged, access }:
                     <span className="muted">confidence {q.mapping_confidence}</span>
                   </td>
                   {!ro && <td>
-                    <div className="row">
+                    <div className="decide">
                       <button className="primary" disabled={isActing || !sf}
                               onClick={() => act(q, () => api.approve(settings, q.activity_id))}>
                         Approve
@@ -166,7 +166,7 @@ export default function Review({ settings, version, onChanged, access }:
               );
             })}
           </tbody>
-        </table>
+        </table></div>
       )}
     </div>
   );

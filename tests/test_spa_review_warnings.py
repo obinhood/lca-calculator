@@ -9,8 +9,10 @@ The page keeps the warnings with the activity they are about, until the next dec
 made or they are dismissed. How the answer is taken is pinned in
 tests/test_spa_late_answers.py (`act`); this holds the words shown and the API's answer.
 """
+import re
+
 from app.models import EmissionFactor
-from tests.spa_source_util import flat, source
+from tests.spa_source_util import SRC, flat, source
 from tests.test_spa_unknown_is_not_no import _call, env  # noqa: F401  (env is a fixture)
 
 
@@ -63,3 +65,21 @@ def test_what_the_page_reads_is_what_both_decisions_answer(env):  # noqa: F811
     assert f"factor {rate_id}" in said and "cannot price this line" in said, said
     fine = env.post(f"/mappings/{second}/approve", headers=org)
     assert fine.status_code == 200 and fine.json()["warnings"] == [], fine.text
+
+
+def test_a_long_factor_name_does_not_push_the_decision_out_of_its_card():
+    """A select is as wide as its longest option: "purchased_goods_and_services/... [GB]
+    0.169972/kWh" made the decision, and the table, wider than the card at 1024 px. What the
+    browser does with the rule is looked at in a browser; this pins the rule and its use."""
+    css = " ".join((SRC / "styles.css").read_text().split())
+    decide = re.search(r"\.decide \{([^}]*)\}", css)[1]
+    # `1fr` alone is minmax(auto, 1fr): at least as wide as the select.
+    assert "grid-template-columns: minmax(0, 1fr);" in decide, decide
+    assert ".decide input, .decide select { width: 100%; min-width: 0; }" in css
+    assert ".review-table { overflow-x: auto; }" in css
+    review = flat(source("components/Review.tsx"))
+    assert '<div className="review-table"><table>' in review and "</table></div>" in review
+    cell = review[review.index('{!ro && <td> <div className="decide">'):]
+    assert cell.index('<input className="factor-search"') < cell.index("<select ") < \
+        cell.index("Override </button> </div> </td>}"), cell
+    assert review.count("<select ") == 1

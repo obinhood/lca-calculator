@@ -109,6 +109,16 @@ th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: u
   letter-spacing: .05em; }
 tbody tr:last-child td { border-bottom: none; }
 
+/* The review queue. A select is as wide as its longest option, and a factor's name is long:
+   in a `minmax(0, 1fr)` track it takes the width of its cell instead, so the decision never
+   pushes the table out of its card. The names in the other cells break where they must. A
+   window too narrow even so scrolls the table inside the card. */
+.review-table { overflow-x: auto; }
+.review-table .wraps { overflow-wrap: anywhere; min-width: 100px; }
+.decide { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 200px; }
+.decide input, .decide select { width: 100%; min-width: 0; }
+.decide button { justify-self: start; }
+
 /* ---------- Badges / chips ---------- */
 .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
   border: 1px solid var(--border); background: var(--surface-2); color: var(--muted); }
