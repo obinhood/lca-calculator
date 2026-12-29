@@ -460,9 +460,12 @@ def test_gri_305_5_blocks_a_period_length_mismatch(db):
     assert r["disclosure_ready"] is False
     assert any("305-5" in b and "elapsed time as abatement" in b
                for b in r["blockers"]), r["blockers"]
-    # The delta is still published — with both windows beside it, so the artefact is
-    # visible rather than suppressed.
-    assert r["gri_305_5_reductions"]["reduction_location_based_tco2e"] == pytest.approx(0.15)
+    # 200 kg less 50 kg is no reduction of 0.15 t: both totals are published, with both
+    # windows beside them, and the difference is withheld.
+    red = r["gri_305_5_reductions"]
+    assert red["reduction_location_based_tco2e"] is None and "elapsed time" in red["reason"]
+    assert red["base_total_location_based_tco2e"] == pytest.approx(0.2)
+    assert red["reporting_total_location_based_tco2e"] == pytest.approx(0.05)
     pc = r["gri_305_5_period_comparability"]
     assert (pc["base_days"], pc["reporting_days"]) == (366, 90)
     assert pc["tolerance_pct"] == pytest.approx(5.0)
@@ -654,8 +657,10 @@ def test_ecovadis_trend_blocks_a_period_length_mismatch(db):
     assert r["assessment_ready"] is False
     assert any("trend_vs_baseline" in b and "elapsed time" in b
                for b in r["blockers"]), r["blockers"]
-    assert r["trend_vs_baseline"]["direction"] == "reduction"   # still shown...
-    tc = r["trend_period_comparability"]                       # ...with both windows
+    t = r["trend_vs_baseline"]
+    assert (t["direction"], t["change_tco2e"], t["change_pct"]) == (None, None, None)
+    assert (t["baseline_tco2e"], t["current_tco2e"]) == (0.2, 0.05)
+    tc = r["trend_period_comparability"]                       # with both windows
     assert (tc["baseline_days"], tc["current_days"]) == (366, 90)
 
 

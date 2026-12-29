@@ -25,6 +25,7 @@ from ..services.csv_cells import cell as _cell
 from ..services.finite import sanitise as _sanitise
 from ..services.report_inputs import (ReportInputError, owned, read_inputs,
                                       require_finite_positive, require_one_of)
+from ..services.run_change import CANNOT_DETERMINE
 
 # ---------------------------------------------------------------------------------------
 # Builders: framework key -> callable(db, organisation_id, inputs) -> report payload, where
@@ -465,7 +466,11 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     for key, title in _FIGURE_BLOCKS:
         block = payload.get(key)
         if isinstance(block, dict):
-            rows = [[_p(k.replace("_", " ")), _p(_fmt(v))]
+            # A figure the block withholds, with its `reason`: an empty cell reads as one
+            # the document forgot.
+            withheld = block.get("status") == CANNOT_DETERMINE
+            rows = [[_p(k.replace("_", " ")),
+                     _p("not stated" if v is None and withheld else _fmt(v))]
                     for k, v in block.items() if not isinstance(v, (dict, list))]
             if rows:
                 _table(rows, title)

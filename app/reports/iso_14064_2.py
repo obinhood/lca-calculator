@@ -41,6 +41,7 @@ from ..services.comparability import (period_comparable, period_payload,
                                       cross_run_gates)
 from ..services.boundary import boundary_comparable, boundary_edited_since_run
 from ..services.boundary_days import refusal
+from ..services.run_change import change_between
 
 # Things a credible 14064-2 assertion requires that a calculation engine does not produce.
 # Listed so their absence is explicit, never implied complete.
@@ -87,10 +88,12 @@ def iso_14064_2_report(db: Session, organisation_id: int,
 
     # A project cannot be its own baseline: the delta would be a trivial zero and read as a
     # (nonsensical) fully-substantiated no-op reduction.
+    no_effect = []          # why the pair's difference is no project effect at all
     if baseline_run_id == project_run_id:
-        blockers.append(
+        no_effect.append(
             "baseline_run_id and project_run_id are the same run — a project scenario "
             "cannot be its own baseline (the reduction would be a trivial zero)")
+    blockers.extend(no_effect)
 
     # Both runs must exist AND belong to this organisation (id filter closes IDOR: another
     # tenant's run resolves to None, reported as 'not found').
@@ -140,8 +143,9 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             scenario_notes[label] = ". ".join(since)
         # What a run counted outside an entity's days was frozen with it, and is no scenario.
         if (outside := refusal(db, run)):
-            blockers.append(f"the {label} run #{run.id} cannot carry the project reduction: "
-                            f"{outside}")
+            no_effect.append(f"the {label} run #{run.id} cannot carry the project reduction: "
+                             f"{outside}")
+            blockers.append(no_effect[-1])
 
     # Baseline justification — the crux of 14064-2. Without a documented counterfactual the
     # reduction is unsubstantiated no matter how exact the arithmetic.
@@ -180,7 +184,8 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # PROJECT effect if the runs are otherwise alike: a 12-month baseline minus a 3-month
     # project run reports the missing nine months as abatement, and a change of GWP set or
     # organisational boundary shows up the same way. Each is a blocker, not a note —
-    # a non-comparable delta is not a smaller reduction, it is not a reduction at all.
+    # a non-comparable delta is not a smaller reduction, it is not a reduction at all, so
+    # it is withheld with the reason (services/run_change), and both scenarios are stated.
     #
     # Frozen questions only (`live=False`), for the reason given above. And asked twice,
     # with the market-based total and without: what only the first returns (a change in
@@ -192,12 +197,13 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     market_only = [r for r in cross_run_gates(db, base, proj, **_ask)
                    if r not in _location]
     blockers.extend(_location)
+    change = change_between(db, base, proj, no_effect + _location, market_only=market_only)
 
     # The exact delta. Positive = the project emitted LESS than the baseline = a reduction.
-    gross_loc = (base.total_co2e - proj.total_co2e) / 1000.0
-    gross_mkt = (None if market_only else
+    gross_loc = (None if change.withheld else (base.total_co2e - proj.total_co2e) / 1000.0)
+    gross_mkt = (None if change.market_withheld else
                  (base.total_co2e_market - proj.total_co2e_market) / 1000.0)
-    net_loc = (gross_loc - leakage) if leakage is not None else None
+    net_loc = (gross_loc - leakage) if leakage is not None and gross_loc is not None else None
     net_mkt = (gross_mkt - leakage) if leakage is not None and gross_mkt is not None else None
 
     # A net INCREASE is a legitimate quantification result — the project didn't reduce. It
@@ -207,9 +213,10 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # is a location reduction but a market-based increase). A single location-only flag next
     # to both net figures would label that market increase as abatement, so each basis
     # carries its own flag and the note says they can diverge.
-    is_reduction_location_based = (net_loc is not None and net_loc > 0)
-    # A withheld market-based reduction is not determined, which is not "no reduction".
-    is_reduction_market_based = (None if market_only else
+    # A withheld reduction is not determined, which is not "no reduction".
+    is_reduction_location_based = (None if change.withheld else
+                                   (net_loc is not None and net_loc > 0))
+    is_reduction_market_based = (None if change.market_withheld else
                                  (net_mkt is not None and net_mkt > 0))
 
     return {
@@ -239,7 +246,9 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             "project_scenario_location_based": round(proj.total_co2e / 1000.0, 6),
             "baseline_scenario_market_based": round(base.total_co2e_market / 1000.0, 6),
             "project_scenario_market_based": round(proj.total_co2e_market / 1000.0, 6),
-            "gross_reduction_location_based": round(gross_loc, 6),
+            **change.said(),
+            "gross_reduction_location_based": (round(gross_loc, 6) if gross_loc is not None
+                                               else None),
             "gross_reduction_market_based": (round(gross_mkt, 6) if gross_mkt is not None
                                              else None),
             "leakage": (round(leakage, 6) if leakage is not None else None),
@@ -247,8 +256,7 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             "net_reduction_market_based": (round(net_mkt, 6) if net_mkt is not None else None),
             "is_reduction_location_based": is_reduction_location_based,
             "is_reduction_market_based": is_reduction_market_based,
-            "market_based_status": "cannot_determine" if market_only else "computed",
-            "market_based_reason": "; ".join(market_only) or None,
+            **change.said_of_market(),
             "note": ("baseline - project - leakage; POSITIVE = a reduction, NEGATIVE = the "
                      "project scenario emitted MORE than the baseline (an increase, not "
                      "abatement). Leakage is subtracted from the gross benefit. Reduction "
@@ -275,7 +283,8 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             f"ISO 14064-2 project quantification: exact difference between immutable "
             f"baseline run #{base.id} and project run #{proj.id}, less supplied leakage; "
             f"{proj.gwp_set} GWP-100. Fossil CO2e total on each side; biogenic removals "
-            f"tracked separately and not folded in. Reductions across a GWP vintage are "
-            f"blocked as non-comparable; a residual-mix methodology change withholds the "
+            f"tracked separately and not folded in. No reduction is stated between runs "
+            f"that cannot be compared (another GWP vintage, boundary or period length: "
+            f"status, reason); a residual-mix methodology change withholds the "
             f"market-based reduction alone (market_based_status)."),
     }

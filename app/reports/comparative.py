@@ -43,6 +43,8 @@ Three properties are load-bearing:
    A company bought or sold between the years is none of these. No computation clears it, and
    the prior year's figures are due all the same: both years are stated, and every change is
    withheld with that reason (`ownership_changed`), which blocks nothing.
+   So is every change while the reporting run is itself behind its data or its boundary
+   (`reporting_run_not_current`): the report already refuses that run for it.
    Collapsing these into one "unavailable" would hide the only one that is a filer error.
 """
 from typing import Callable, Optional
@@ -60,10 +62,7 @@ from ..services.prior_period import intervening_period_problem
 from ..services.run_integrity import (FINISHED_STATUSES, boundary_gate, completeness_gate,
                                       empty_run_gate, of_this_boundary,
                                       run_integrity_gate, sound_and_current)
-
-# How a comparative reports a figure it cannot compute. Mirrors the engine's convention
-# that a missing input yields a cannot-determine and never a silent zero.
-CANNOT_DETERMINE = "cannot_determine"
+from ..services.run_change import CANNOT_DETERMINE, reporting_run_behind
 
 
 # Whether a run's total covers its own period — its status, its exclusion buckets, its
@@ -392,6 +391,9 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                if not any(b in r for r in gate_reasons)] if ownership else []
     gate_reasons += refused
 
+    behind = [f"{prefix}{clause}: {r}" for r in reporting_run_behind(
+        db, run, label="reporting", quantity=quantity)]
+
     # The period block is published whether or not the gates passed: a reader of a
     # COMPARABLE delta needs both windows just as much as a reader of a refused one.
     periods = period_payload(
@@ -453,7 +455,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         return out
 
     def _figure(name: str) -> dict:
-        why = ownership + (market_only if name in market_figures else [])
+        why = ownership + behind + (market_only if name in market_figures else [])
         if not why:
             return _delta(cur_figs[name], prior_figs[name])
         return {"current": cur_figs[name], "prior": prior_figs[name], "change": None,
@@ -461,8 +463,9 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
 
     figures = {name: _figure(name) for name in sorted(cur_figs)}
     scoped = {
-        "reason_code": "ownership_changed", "reason": "; ".join(ownership + market_only),
-    } if ownership else {
+        "reason_code": "ownership_changed" if ownership else "reporting_run_not_current",
+        "reason": "; ".join(ownership + behind + market_only),
+    } if ownership or behind else {
         "reason_code": "market_based_not_comparable",
         "reason": (f"the market-based figures ({', '.join(sorted(market_figures))}) are "
                    f"NOT differenced — {len(market_only)} comparability gate(s) refused "
