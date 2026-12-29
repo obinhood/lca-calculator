@@ -415,6 +415,11 @@ export const api = {
   // Final. Refused (409) while something live names the entity; `error.context` lists it.
   withdrawEntity: (s: Settings, id: number, reason: string) =>
     request<EntityWriteResult>(s, "POST", `/entities/${id}/withdraw`, { json: { reason } }),
+  // Every live activity attributed to `from` now, moved to another entity, or to the
+  // organisation itself (null).
+  moveActivities: (s: Settings, from: number, to: number | null) =>
+    request<{ updated: number; note: string }>(s, "POST", "/activities/entity", { params: {
+      from_entity_id: from, ...(to === null ? { to_organisation: "true" } : { entity_id: to }) } }),
   // Who this credential is and whether it may write: a READ, callable by any credential.
   me: (s: Settings): Promise<Me> => request<Me>(s, "GET", "/me"),
   // Server-rendered CSV/PDF download. Returns a Blob (not JSON), so it bypasses `request`.

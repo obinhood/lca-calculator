@@ -3203,12 +3203,16 @@ def upsert_scope3_declaration(
 
 
 @app.post("/activities/ghgp-categories")
-def bulk_assign_ghgp_category(category: str = Query(...), ghgp_category: int = Query(..., ge=1, le=15),
+def bulk_assign_ghgp_category(category: Optional[str] = None,
+                              ghgp_category: int = Query(..., ge=1, le=15),
                               subcategory: Optional[str] = None,
+                              activity_ids: Optional[str] = Query(None),
                               principal: "Principal" = Depends(current_principal),
                               db: Session = Depends(get_db)):
-    """Bulk-assign a GHGP category to the org's activities matching a free-text
-    category (so `unassigned` Scope 3 lines can be resolved without re-uploading).
+    """Assign a GHGP Scope 3 category to the activities `activity_ids` names (all or nothing,
+    as on every declaration), or to every one of a free-text `category`; one of the two is
+    required, and together they narrow. So `unassigned` Scope 3 lines can be resolved without
+    re-uploading, and without moving the lines of the same activity that have a category.
 
     The category decides which Scope 3 line a figure is disclosed under, so it is a
     judgement and records the authenticated principal that made it
@@ -3216,18 +3220,26 @@ def bulk_assign_ghgp_category(category: str = Query(...), ghgp_category: int = Q
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
     org = principal.org
-    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live(),
-                                        ActivityRecord.category == category)
+    if category is None and activity_ids is None:
+        _refuse(400, "name the activities to categorise: activity_ids, category, or both")
+    q = db.query(ActivityRecord).filter(ActivityRecord.organisation_id == org.id, _live())
+    ids = _named_activity_ids(db, org.id, activity_ids)
+    if ids is not None:
+        q = q.filter(ActivityRecord.id.in_(ids))
+    if category is not None:
+        q = q.filter(ActivityRecord.category == category)
     if subcategory is not None:
         q = q.filter(ActivityRecord.subcategory == subcategory)
     rows = q.all()
+    _refuse_ids_excluded(ids, rows)
     who, now = actor_fields(principal), _utcnow_iso()
     for a in rows:
         a.ghgp_category = ghgp_category
         stamp_declaration(a, "ghgp_category", who, now)
     db.commit()
-    return {"updated": len(rows), "category": category, "ghgp_category": ghgp_category,
-            "declared_by": who[0], "note": "Recompute the run to apply."}
+    return {"updated": len(rows), "category": category, "activity_ids": ids,
+            "ghgp_category": ghgp_category, "declared_by": who[0],
+            "note": "Recompute the run to apply."}
 
 
 @app.get("/reports/scope3_inventory")

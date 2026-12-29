@@ -16,14 +16,18 @@ refusal is on file, and which facts are still missing.
 A step below names a call the API accepts, with the ids it needs, and returns None once there
 is nothing left to do but compute the run again.
 """
+from functools import cached_property
 from typing import Callable, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
 
-from .run_integrity import recompute_remedy
+from .run_integrity import next_period, recompute_remedy
 
-# Ids a text names before it counts the rest.
-_NAMED = 20
+# Characters of ids one call carries. A server is asked to take a URI of 8,000 octets
+# (RFC 9110, 4.1), and a call has a path, a host and other parameters beside its ids.
+_IDS_LENGTH = 6000
+# Entities one text says how to correct, a call each, before it counts the rest.
+_CORRECTED = 20
 VOID = "POST /activities/{activity_id}/void, with a reason"
 VOID_REMOVAL = "POST /removals/{removal_id}/void, with a reason"
 SCREEN = "screen the activities (POST /activities/screen)"
@@ -88,19 +92,37 @@ class Recompute:
         return any(self._later[r.id][k].raises(key) for k in ("blockers", "warnings"))
 
 
+def _first(ids: Iterable) -> tuple:
+    """(those of `ids`, in their order, that one call carries; how many are left). Twenty were
+    named of any number, so a call sent as printed left the refusal standing for the rest."""
+    ids, room = [str(i) for i in ids], _IDS_LENGTH
+    for n, i in enumerate(ids):
+        room -= len(i) + 1
+        if room < 0:
+            return ids[:n], len(ids) - n
+    return ids, 0
+
+
+def _rest(left: int, joined: str = " ") -> str:
+    """A remedy reads the data as it is now, so what is left is named once the rest is done."""
+    return f"{joined}and {left} more, named here once these are done" if left else ""
+
+
 def named(ids: Iterable) -> str:
-    ids = sorted(set(ids))
-    more = f" and {len(ids) - _NAMED} more" if len(ids) > _NAMED else ""
-    return ", ".join(str(i) for i in ids[:_NAMED]) + more
+    shown, left = _first(sorted(set(ids)))
+    return ", ".join(shown) + _rest(left)
+
+
+def steps(*parts: Optional[str]) -> Optional[str]:
+    """The steps there is something left for, one after another."""
+    return "; ".join(p for p in parts if p) or None
 
 
 def period_of(db: Session, run) -> str:
     """The `reporting_period_id=` a declaration for the run's next computation goes to: a
     frozen period takes no new run, so there it is the new period's."""
-    from ..models import ReportingPeriod
-    p = (db.get(ReportingPeriod, run.reporting_period_id)
-         if run.reporting_period_id is not None else None)
-    return ("reporting_period_id= the new period's id" if p is None or p.frozen
+    p = next_period(db, run)
+    return ("reporting_period_id= the new period's id" if p is None
             else f"reporting_period_id={p.id}")
 
 
@@ -130,8 +152,9 @@ def _entities(db: Session, run, ids: Iterable) -> list:
 def _correct(facts: list) -> Optional[str]:
     if not facts:
         return None
-    calls = "; ".join(f"POST /entities/{i}/correct with {fact}" for i, fact in facts[:_NAMED])
-    more = f"; and {len(facts) - _NAMED} more" if len(facts) > _NAMED else ""
+    calls = "; ".join(f"POST /entities/{i}/correct with {fact}"
+                      for i, fact in facts[:_CORRECTED])
+    more = _rest(max(len(facts) - _CORRECTED, 0), "; ")
     return f"state the missing fact, in JSON with a reason ({calls}{more})"
 
 
@@ -192,18 +215,22 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
 
 
 def attribute(db: Session, run) -> Optional[str]:
-    """The counted activities that name no entity of this organisation."""
-    from ..models import ActivityRecord, ReportingEntity
+    """The activities the run counted that name no entity of this organisation still. One of
+    another period is not this refusal's, and named here it kept the step after the run's
+    own were attributed."""
+    from ..models import ActivityRecord, EmissionLineItem, ReportingEntity
     from .activity_void import live
     own = db.query(ReportingEntity.id).filter(
         ReportingEntity.organisation_id == run.organisation_id)
+    lines = db.query(EmissionLineItem.activity_id).filter(EmissionLineItem.run_id == run.id)
     ids = sorted(i for (i,) in db.query(ActivityRecord.id).filter(
         ActivityRecord.organisation_id == run.organisation_id, live(),
+        ActivityRecord.id.in_(lines),
         ActivityRecord.entity_id.isnot(None), ActivityRecord.entity_id.notin_(own)))
     if not ids:
         return None
     return (f"attribute activities {named(ids)} to an entity of this organisation (POST "
-            f"/activities/entity?entity_id=&activity_ids={','.join(map(str, ids[:_NAMED]))}), "
+            f"/activities/entity?entity_id=&activity_ids={','.join(_first(ids)[0])}), "
             f"or to the organisation itself (to_organisation=true in place of entity_id)")
 
 
@@ -222,46 +249,70 @@ def state_approach(db: Session, run) -> Optional[str]:
 # --- the Scope 3 statement --------------------------------------------------------------
 
 def _counted(db: Session, ids: Iterable) -> list:
-    """Those of `ids` still counted: not voided."""
+    """Those of the activities `ids` still counted, not voided, as they are stored now."""
     from ..models import ActivityRecord
     from .activity_void import live
-    ids, out = sorted(set(ids)), []
+    ids, out = sorted({i for i in ids if i is not None}), []
     for i in range(0, len(ids), 500):       # under SQLite's oldest variable limit
-        out += [a for (a,) in db.query(ActivityRecord.id).filter(
-            ActivityRecord.id.in_(ids[i:i + 500]), live())]
+        out += db.query(*(getattr(ActivityRecord, c) for c in (
+            "id", "scope", "category", "ghgp_category", "quantity", "unit", "factor_id"))).filter(
+            ActivityRecord.id.in_(ids[i:i + 500]), live()).order_by(ActivityRecord.id)
     return out
+
+
+def _ghgp_now(a) -> tuple:
+    """(GHGP category, its source) a run would give the activity `a` as it is now."""
+    from .calc import scope_of
+    from .ghgp import derive_ghgp_category
+    return derive_ghgp_category(scope_of(a.scope, a.category)[0], a.category,
+                                a.ghgp_category)[:2]
 
 
 def categorise(db: Session, by_source: dict) -> Optional[str]:
     """`by_source`: source -> [(activity id, activity category)] of the lines a run could
-    attribute to none of the fifteen categories."""
-    steps = []
-    free = sorted({repr(c) for s, rows in by_source.items() if s != "conflict_non_scope3"
-                   for _, c in rows if c})
-    if free:
-        steps.append(f"give them one (POST /activities/ghgp-categories?category="
-                     f"&ghgp_category=, for category {' and '.join(free)})")
-    clash = _counted(db, (i for i, _ in by_source.get("conflict_non_scope3", ())))
+    attribute to none of the fifteen categories.
+
+    Each is read as it is now, and named by its id. A call that named their activity category
+    wrote the lines that had a GHGP category too (480 kg of Cat 12 became Cat 5), and put one
+    on a Scope 2 line, which no call takes off again."""
+    from .ghgp import UNASSIGNED_SOURCES
+    free, clash = [], []
+    for a in _counted(db, (i for rows in by_source.values() for i, _ in rows)):
+        source = _ghgp_now(a)[1]
+        if source == "conflict_non_scope3":
+            clash.append(a.id)
+        elif source in UNASSIGNED_SOURCES:
+            free.append((a.category or "", a.id))
+    free.sort()
+    shown, left = _first(i for _, i in free)
+    calls, give, declare = {}, None, None
+    for (category, _), i in zip(free, shown):
+        calls.setdefault(category, []).append(i)
+    if calls:
+        give = ("give each activity the category it belongs to, in a call for each category ("
+                + "; ".join(f"POST /activities/ghgp-categories?ghgp_category=&activity_ids="
+                            f"{','.join(ids)} for {category!r}" for category, ids in calls.items())
+                + _rest(left, "; ") + ")")
     if clash:
-        steps.append(
+        declare = (
             f"for activities {named(clash)}, which carry a Scope 3 category in Scope 1 or 2, "
             f"declare the scope if they are Scope 3 (POST /activities/scope?scope=3"
-            f"&activity_ids={','.join(str(i) for i in sorted(clash)[:_NAMED])}), or void each "
+            f"&activity_ids={','.join(_first(clash)[0])}), or void each "
             f"({VOID}) and upload it without one (POST /activities/upload_csv)")
-    return "; ".join(steps) or None
+    return steps(give, declare)
 
 
 def redeclare_basis(db: Session, run, category: int, status: str, *,
                     or_gap: bool = False) -> Optional[str]:
-    """A temporal basis the category's own standard accepts, unless the screen has one now,
-    or claims no figure for the category. `or_gap`: a figure on no such basis has another way
+    """A temporal basis the category's own standard accepts, unless the screen of the period
+    the next run goes to has one now, or claims no figure for the category. `or_gap`: a figure on no such basis has another way
     out, to say it was not measured; that is honest, and refused as the gap it is."""
     from ..models import Scope3CategoryDeclaration as Declared
     from .ghgp import temporal_bases_for
-    vocab = temporal_bases_for(category)
+    vocab, period = temporal_bases_for(category), next_period(db, run)
     now = db.query(Declared.status, Declared.temporal_basis).filter(
         Declared.organisation_id == run.organisation_id, Declared.category == category,
-        Declared.reporting_period_id == run.reporting_period_id).first()
+        Declared.reporting_period_id == (period.id if period is not None else None)).first()
     if now and (now.status not in ("included", "not_material")
                 or vocab.get(now.temporal_basis, (False,))[0]):
         return None
@@ -287,8 +338,8 @@ def state_sector(db: Session, run) -> Optional[str]:
 
 def one_cat15(db: Session, activity_ids: Iterable) -> Optional[str]:
     """Cat 15 from activities AND positions: a position has no route that removes it, so the
-    activities go."""
-    ids = _counted(db, activity_ids)
+    activities go, those still in Cat 15."""
+    ids = [a.id for a in _counted(db, activity_ids) if _ghgp_now(a)[0] == 15]
     if not ids:
         return None
     return (f"record any holding that has no position (POST /finance/positions) and void the "
@@ -320,37 +371,77 @@ def positions_in_reach(positions: list, cutoff: Optional[str]) -> tuple:
 
 # --- the screening register -------------------------------------------------------------
 
-def _finding_rows(db: Session, run, wanted: Callable) -> tuple:
-    """(activity ids, finding ids) of the live findings `wanted` accepts."""
-    import json
-    from ..models import ActivityFinding
-    acts, found = set(), []
-    for f in db.query(ActivityFinding).filter(
-            ActivityFinding.organisation_id == run.organisation_id,
-            ActivityFinding.status != "superseded"):
-        if wanted(f):
-            found.append(f.id)
-            acts.update(json.loads(f.related_activity_ids or "[]") or [f.activity_id])
-    return _counted(db, acts), found
+class Register:
+    """The screening register as it stands now, read once for the remedies of one gate, about
+    one run.
 
+    A finding stands until the next screen, so it is no sign that something is left to do: a
+    row is bound to a factor and its finding still says it cannot be priced. What the next run
+    is refused for is the ledger, read as that run's freeze reads it (screening.summary)."""
 
-def fix_rows(db: Session, run, wanted: Callable, *, dispose: bool = False,
-             unpriced: bool = False) -> str:
-    """Take the wrong rows out and screen what is left. `dispose`: accepting the finding
-    clears the refusal too; `unpriced`: so does a factor the row can be priced with."""
-    acts, found = _finding_rows(db, run, wanted)
-    if not acts:
-        return SCREEN
-    ways = []
-    if unpriced:
-        ways.append("approve a row's suggested factor (POST /mappings/{activity_id}/approve) "
-                    "or bind one (POST /mappings/{activity_id}/override?factor_id=)")
-    ways.append(f"void {'a row that cannot be priced' if unpriced else 'each wrong row'} "
-                f"({VOID}) and upload the right one, unless it is there already (POST "
-                f"/activities/upload_csv)")
-    if dispose:
-        ways.append(f"accept what was found (POST /activities/findings/{{finding_id}}/dispose"
-                    f"?status=accepted&reason_code=, with JSON note, for findings "
-                    f"{named(found)})")
-    return (f"for activities {named(acts)} (GET /activities/findings says what was found), "
-            f"{', or '.join(ways)}; {SCREEN}")
+    def __init__(self, db: Session, run):
+        self.db, self.run = db, run
+
+    @cached_property
+    def _data(self) -> tuple:
+        """(the latest pass, the fingerprint of the activities as they are stored now)."""
+        from . import screening_pass
+        org = self.run.organisation_id
+        return screening_pass.latest(self.db, org), screening_pass.fingerprint(self.db, org)[2]
+
+    @cached_property
+    def current(self) -> bool:
+        last, now = self._data
+        return last is not None and last.activities_fingerprint == now
+
+    @cached_property
+    def ledger(self) -> dict:
+        from .screening import summary
+        last, now = self._data
+        s = summary(self.db, self.run.organisation_id, data_digest=now, judged_against=last)
+        return {**s["misstatement_ledger"], "open_blocking": s["open_blocking"]}
+
+    def screen(self) -> Optional[str]:
+        """The latest pass must have read the data the next run is computed from."""
+        return None if self.current else SCREEN
+
+    def _rows(self, wanted: Callable) -> tuple:
+        """(activities, finding ids) of the live findings `wanted` accepts. One marked
+        corrected counts while the data is what the screen found it in, and not after."""
+        import json
+        from ..models import ActivityFinding
+        acts, found = set(), []
+        for f in self.db.query(ActivityFinding).filter(
+                ActivityFinding.organisation_id == self.run.organisation_id,
+                ActivityFinding.status != "superseded"):
+            if wanted(f) and (f.status != "corrected" or self.current):
+                found.append(f.id)
+                acts.update(json.loads(f.related_activity_ids or "[]") or [f.activity_id])
+        return _counted(self.db, acts), found
+
+    def fix_rows(self, refused: Callable, wanted: Callable, *, dispose: bool = False,
+                 unpriced: bool = False) -> Optional[str]:
+        """Take the wrong rows out and screen what is left, while the ledger is still one a
+        run is `refused` for. `dispose`: accepting the finding clears the refusal too;
+        `unpriced`: so does a factor, for the rows that cannot be priced now."""
+        if not refused(self.ledger):
+            return self.screen()
+        rows, found = self._rows(wanted)
+        if unpriced:
+            from .screening import _effect_kg
+            rows = [a for a in rows if _effect_kg(self.db, a) is None]
+        if not rows:
+            return SCREEN
+        ways = []
+        if unpriced:
+            ways.append("approve a row's suggested factor (POST /mappings/{activity_id}/approve"
+                        ") or bind one (POST /mappings/{activity_id}/override?factor_id=)")
+        ways.append(f"void {'a row that cannot be priced' if unpriced else 'each wrong row'} "
+                    f"({VOID}) and upload the right one, unless it is there already (POST "
+                    f"/activities/upload_csv)")
+        if dispose:
+            ways.append(f"accept what was found (POST /activities/findings/{{finding_id}}"
+                        f"/dispose?status=accepted&reason_code=, with JSON note, for findings "
+                        f"{named(found)})")
+        return (f"for activities {named(a.id for a in rows)} (GET /activities/findings says "
+                f"what was found), {', or '.join(ways)}; {SCREEN}")

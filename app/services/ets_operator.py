@@ -26,7 +26,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from ..models import EmissionLineItem, ReportingEntity, RunEntityBoundary
+from ..models import EmissionLineItem, ReportingEntity, ReportingPeriod, RunEntityBoundary
 from ..reports import derivation as D
 from .boundary import entity_weight
 from .frozen import parse_detail
@@ -175,9 +175,18 @@ def _known(db: Session, run) -> bool:
     return not unplaced and all(r["counted"] is not None for r in rows)
 
 
+def _entities_with_scope1(db: Session, run) -> set:
+    """The entities a run of the period would count a Scope 1 activity of now."""
+    from .calc import activities_in_scope, scope_of
+    period = (db.get(ReportingPeriod, run.reporting_period_id)
+              if run.reporting_period_id is not None else None)
+    return {a.entity_id for a in activities_in_scope(db, run.organisation_id, period)
+            if scope_of(a.scope, a.category)[0] == "1"}
+
+
 def _unknown(db: Session, run, unknown: list, unplaced: list) -> tuple:
     """(why the figure is not known, the calls that make it known)."""
-    whys, steps = [], []
+    whys, steps, asked = [], [], _entities_with_scope1(db, run)
     for r in unknown:
         e = r["entity"]
         if e is None or e.entity_id is None:
@@ -185,8 +194,9 @@ def _unknown(db: Session, run, unknown: list, unplaced: list) -> tuple:
             continue
         whys.append(f"who operates {e.entity_name} is not asserted")
         now = db.get(ReportingEntity, e.entity_id)
-        # A withdrawn one takes no correction, and is in no run computed from now on.
-        if (now is not None and now.withdrawn_at is None
+        # A withdrawn one takes no correction, and is in no run computed from now on; one
+        # with no Scope 1 activity left is one the next run need not know about.
+        if (now is not None and now.withdrawn_at is None and now.id in asked
                 and now.operational_control is None):
             steps.append(f"state who operates {e.entity_name} (POST /entities/{e.entity_id}"
                          f"/correct with operational_control true or false, and a reason, in "
