@@ -11,7 +11,7 @@ import re
 from typing import Callable, NamedTuple, Optional
 from urllib.parse import parse_qsl
 
-from app.models import ActivityRecord, EmissionFactor
+from app.models import ActivityRecord, CalculationRun, EmissionFactor, RemovalRecord
 from tests.refusal_cases_util import ODD, POWER, UNKNOWN, WHY, edit, numbered, org
 from tests.report_gates_util import ADMIN
 
@@ -74,6 +74,14 @@ def figure(o, run, path):
     for key in path.split("."):
         at = at[key]
     return at
+
+
+def before(*columns):
+    """`after`: the run as one computed before `columns` existed."""
+    def after(api, o, run):
+        edit(api, lambda db: db.query(CalculationRun).filter_by(id=run).update(
+            dict.fromkeys(columns)))
+    return after
 
 
 # --- a run that left activities out, or had none ------------------------------------------
@@ -188,3 +196,78 @@ INTEGRITY = {
     "every quantity zero": Case(over(ZERO), "removals", "recorded a ZERO",
                                 void_and_upload(POWER), {"total_co2e": lambda g: 10000 * g}),
 }
+
+
+# --- the removals statement ----------------------------------------------------------------
+
+REMOVAL = dict(removal_category="technological", method="DAC", scope="1",
+               quantification_method="metered", monitoring_method="Metered at the well head",
+               expected_durability_years=1000)
+
+
+def remove(o, tonnes=5, day="2025-06-30", period=None):
+    return o.ok(o.post("/removals", quantity_tco2e=tonnes, as_of_date=day,
+                       reporting_period_id=period or o.p, **REMOVAL))["id"]
+
+
+def removing(*days):
+    """10,000 kWh, and 5 t removed on each of `days`."""
+    def setup(api):
+        o = org(api)
+        for day in days:
+            remove(o, day=day)
+        return o
+    return setup
+
+
+def copied(api):
+    """One removal stored twice, as a replayed POST /removals was before it was refused."""
+    o = removing("2025-06-30")(api)
+
+    def copy(db):
+        r = db.query(RemovalRecord).filter_by(organisation_id=o.id).one()
+        kept = {c.name: getattr(r, c.name) for c in RemovalRecord.__table__.columns
+                if c.name not in ("id", "submission_hash")}
+        db.add(RemovalRecord(**kept))
+    edit(api, copy)
+    return o
+
+
+def record_again(o, text, day="2025-06-30"):
+    """What the text says to record in the period opened in place of the frozen one."""
+    if "again in the new period" not in text:
+        return
+    live = {r["id"]: r for r in o.ok(o.get("/removals"))["items"]}
+    assert "POST /removals with reporting_period_id=" in text
+    for rid in numbered(text, "its removals"):
+        remove(o, live[rid]["quantity_tco2e"], day, o.fresh)
+
+
+def on_a_day_in_the_period(o, text):
+    assert re.search(r"as_of_date up to ([\d-]+)", text)[1] == "2025-12-31"
+    record_again(o, text)
+    if "record each again" in text:
+        for rid in numbered(text, "oid removals"):
+            o.ok(o.post(f"/removals/{rid}/void", {"reason": WHY}))
+            remove(o)
+
+
+def void_the_copy(o, text):
+    said_of = re.search(r"POST /removals/(\d+)/void", text)
+    o.ok(o.post(f"/removals/{said_of[1]}/void", {"reason": WHY}))
+
+
+REMOVALS = {
+    "older than the removals": Case(
+        removing("2025-06-30"), "removals", "predates the GHGP Land Sector", record_again,
+        {"removals_co2e_separate": lambda g: 5000}, before("removals_lsrg_version")),
+    "every removal after the period": Case(
+        removing("2026-02-28"), "removals", "excluded every removal record",
+        on_a_day_in_the_period, {"removals_co2e_separate": lambda g: 5000}),
+    # 5 t when it was computed, 3 t recorded since.
+    "a removal recorded since": Case(
+        removing("2025-06-30"), "removals", "removals ledger changed", record_again,
+        {"removals_co2e_separate": lambda g: 8000}, lambda api, o, run: remove(o, 3, "2025-07-31")),
+}
+COPIED = Case(copied, "removals", "repeat one submission", void_the_copy,
+              {"removals_co2e_separate": lambda g: 5000})

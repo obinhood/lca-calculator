@@ -11,7 +11,8 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from .remedies import _CORRECTED, BIND, BIND_ONE, VOID, _rest, named, steps
+from .remedies import (_CORRECTED, BIND, BIND_ONE, VOID, VOID_REMOVAL, _first, _rest, named,
+                       period_of, steps)
 
 UPLOAD = "POST /activities/upload_csv"
 _VOID_AND_UPLOAD = f"void each ({VOID}) and upload the right one ({UPLOAD})"
@@ -119,3 +120,56 @@ def zeros(db: Session, run) -> Optional[str]:
         return None
     return steps(no_data(db, run) or f"for activities {named(a.id for a in acts)}, "
                                      f"{_VOID_AND_UPLOAD}")
+
+
+# --- the removals statement --------------------------------------------------------------
+
+def _removals_next(db: Session, run) -> tuple:
+    """(the live removals of the run's own period, those of the period its next computation
+    goes to, that period): the same ones while its own is open."""
+    from ..models import RemovalRecord
+    from .run_integrity import next_period
+    there = next_period(db, run)
+    q = db.query(RemovalRecord).filter(
+        RemovalRecord.organisation_id == run.organisation_id,
+        RemovalRecord.voided_at.is_(None)).order_by(RemovalRecord.id)
+    if run.reporting_period_id is None:
+        return q.all(), q.all(), None
+    own, next_ = (q.filter(RemovalRecord.reporting_period_id == p).all()
+                  for p in (run.reporting_period_id, there.id if there else None))
+    return own, next_ if there is not None else [], there
+
+
+def removals_again(db: Session, run) -> Optional[str]:
+    """A removal is recorded in one period. A frozen period's are in no run of the period
+    opened in its place until they are recorded there."""
+    own, there, _ = _removals_next(db, run)
+    if there or not own:
+        return None
+    return (f"record its removals {named(r.id for r in own)} again in the new "
+            f"period (POST /removals with {period_of(db, run)})")
+
+
+def removals_in_reach(db: Session, run) -> Optional[str]:
+    """For a run whose cut-off, its period's end, left out every removal: a day in the period
+    for one at least. No call takes another cut-off, so the days are what is wrong, or the
+    period they were recorded in."""
+    from ..models import ReportingPeriod
+    from .dates import stored_day
+    from .entity_withdrawal import void_order
+    from .removals import counted_by_as_of
+    own, next_, there = _removals_next(db, run)
+    if run.reporting_period_id is None or not (next_ or own):
+        return None
+    end = stored_day((there or db.get(ReportingPeriod, run.reporting_period_id)).end_date)
+    if counted_by_as_of(next_, end)[0]:
+        return None
+    dated = f"(POST /removals with {period_of(db, run)} and an as_of_date up to {end})"
+    if not next_:
+        return f"record its removals {named(r.id for r in own)} again in the new period {dated}"
+    ids, order = void_order(db, run.organisation_id, [r.id for r in next_],
+                            others_are="not of this period")
+    shown, left = _first(ids)
+    return (f"void removals {', '.join(shown)}{_rest(left)} ({VOID_REMOVAL}{order or ''}) and "
+            f"record each again with the day it was made {dated}, or in the reporting period "
+            f"that day is in")
