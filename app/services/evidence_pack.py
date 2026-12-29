@@ -103,13 +103,27 @@ NOTHING_MEASURED_PACK_VERSION = "evp-v14"
 # evp-v15, for runs that froze a calculation method in ANOTHER SPELLING only
 # ('Supplier_Specific') and whose shares it moved: section 8's primary-data and spend-based
 # shares left those lines out, and now count them and name the spelling
-# (method_types_reread). The next change to every pack is evp-v16.
+# (method_types_reread).
 METHOD_REREAD_PACK_VERSION = "evp-v15"
+# evp-v16, for runs that froze an entity STATING joint financial control, or the basis of
+# its equity share, only: section 3 left both out, so a joint venture counted at 50% showed
+# the 50% and neither the judgement that decides it nor what justifies it. Section 3 now
+# prints them for each entity of such a run, null for one that states neither; the pack of
+# every other run is byte for byte the one it was, under the stamp it had.
+# More than one of evp-v14, v15 and v16 can hold of one run. The stamp is the latest that
+# does, since each assembler does all that the earlier ones did; which others hold is read
+# from the keys they added (coverage_pct_reason or share_pct_reason, method_types_reread).
+# The next change to every pack is evp-v17.
+BOUNDARY_FACTS_PACK_VERSION = "evp-v16"
 
 
 def _pack_version(sections: dict) -> str:
-    """The stamp these sections are filed under, read from the reasons they state. Not from
-    the nulls: `finite.sanitise` nulls a figure that is not finite, which evp-v13 did too."""
+    """The stamp these sections are filed under, the latest whose condition holds, read from
+    the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
+    that is not finite, which evp-v13 did too."""
+    if any("joint_financial_control" in e
+           for e in sections.get("3_organisational_boundary", {}).get("entities", ())):
+        return BOUNDARY_FACTS_PACK_VERSION
     if "method_types_reread" in sections.get("8_data_quality_and_uncertainty", {}):
         return METHOD_REREAD_PACK_VERSION
     if ("coverage_pct_reason" in sections.get("7_completeness_controls", {})
@@ -173,10 +187,16 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
     Includes entities weighted 0.0 and entities that contributed nothing: those
     rows ARE the "excluded from the consolidation, and why" list an assuror asks
     for, and dropping them would turn a complete population into an assertion.
+
+    Joint control decides a joint venture's share under financial control, and the basis
+    justifies the percentage. Both are printed for every entity once one states either, and
+    for none otherwise: a key added to every pack would move every filed content_hash.
     """
     rows = (db.query(RunEntityBoundary)
             .filter(RunEntityBoundary.run_id == run.id)
             .order_by(RunEntityBoundary.id).all())
+    stated = any(r.joint_financial_control is not None or (r.equity_share_basis or "").strip()
+                 for r in rows)
     return {
         "entity_count": len(rows),
         "consolidation_approach": rows[0].approach if rows else None,
@@ -200,6 +220,8 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
             "control_rationale": r.control_rationale,
             "effective_from": r.effective_from,
             "effective_to": r.effective_to,
+            **({"joint_financial_control": r.joint_financial_control,
+                "equity_share_basis": r.equity_share_basis} if stated else {}),
         } for r in rows],
         "note": "Rows weighted 0.0 or carrying no activity are retained deliberately: "
                 "they are the excluded-entity population, not padding.",
