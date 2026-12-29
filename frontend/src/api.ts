@@ -141,6 +141,22 @@ export type RetireCrosswalkResult = {
   frozen_runs: string;
 };
 
+/** What POST /mappings/{id}/approve and /override answer. `warnings` says why a run will
+ *  refuse the line as it is now bound: [] when there is nothing to say. */
+export type MappingDecision = {
+  activity_id: number; factor_id: number; mapping_status: string; warnings: string[];
+};
+
+/** One row of GET /activities. A VOIDED row (`voided_at` set) stays listed, and no run
+ *  counts it. `null_reasons` says why a stored value is served as null. */
+export type Activity = {
+  id: number; date: string | null; category: string | null; subcategory: string | null;
+  description: string | null; quantity: number | null; unit: string | null;
+  geo: string | null; source_file: string | null;
+  voided_at: string | null; void_reason: string | null; voided_actor: string | null;
+  null_reasons?: Record<string, string>;
+};
+
 /** A 401 says the credential a request carried is no longer accepted: unknown, rotated,
  *  revoked, expired, or its user suspended. ONE place decides what that means for the
  *  session. App registers it here; `request` and `exportReport` call it with the error
@@ -241,9 +257,10 @@ export const api = {
   reviewQueue: (s: Settings, limit = 100, offset = 0): Promise<ReviewPage> =>
     request<ReviewPage>(s, "GET", "/mappings/review", { params: { limit, offset } }),
   approve: (s: Settings, activityId: number) =>
-    request(s, "POST", `/mappings/${activityId}/approve`),
+    request<MappingDecision>(s, "POST", `/mappings/${activityId}/approve`),
   override: (s: Settings, activityId: number, factorId: number) =>
-    request(s, "POST", `/mappings/${activityId}/override`, { params: { factor_id: factorId } }),
+    request<MappingDecision>(s, "POST", `/mappings/${activityId}/override`,
+                             { params: { factor_id: factorId } }),
   // Returns { factors, page }. `q` searches category/subcategory/source/geography; the
   // dropdown used to receive the first 200 catalogue rows with no filter and no way to
   // reach the rest, so most of the catalogue could not be chosen at all.
