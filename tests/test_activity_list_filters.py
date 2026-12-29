@@ -81,6 +81,35 @@ def test_each_filter_lists_what_it_names_and_no_more(o):
     assert named(o, mapping_status="auto") == ["winter", "january", "late", "undated", "old"]
 
 
+# Every declaration made on the activities of a category, and what else it needs.
+DECLARATIONS = [
+    ("/activities/entity", {"to_organisation": True}, "updated"),
+    ("/activities/scope", {"scope": "1"}, "activities_updated"),
+    ("/activities/ghgp-categories", {"ghgp_category": 3}, "updated"),
+    ("/activities/series_key", {"series_key": "boiler"}, "activities_updated"),
+    ("/activities/coverage_window", {"coverage_start": "2025-01-01",
+                                     "coverage_end": "2025-01-31"}, "updated"),
+]
+
+
+@pytest.mark.parametrize("path, declared_, count", DECLARATIONS)
+def test_a_declaration_reaches_the_rows_the_list_shows_for_a_category(o, path, declared_, count):
+    """`category=Gas` listed 2 rows, and moving "Gas" to an entity answered 200 with
+    `updated: 0`: every declaration but one read the category as typed."""
+    for asked in ("gas", " Gas ", "GAS"):
+        assert len(named(o, category=asked)) == 2
+        assert o.ok(o.post(path, category=asked, **declared_))[count] == 2, asked
+    assert o.ok(o.post(path, category="gases", **declared_))[count] == 0
+
+
+def test_a_conversion_chain_reaches_the_rows_the_list_shows_for_a_category(o):
+    chain = [{"from_scheme": "UNSPSC", "from_code": "15111501", "to_scheme": "ISIC"}]
+    counts = [o.c.post("/activities/crosswalk_chain", params={"category": c}, json=chain,
+                       headers=o.h) for c in ("gas", " Gas ")]
+    assert [r.status_code for r in counts] == [200, 200], counts[0].text
+    assert [r.json()["activities_updated"] for r in counts] == [2, 2], counts[1].text
+
+
 def test_filters_together_narrow_each_other(o):
     assert named(o, entity_id=o.plant, category="gas") == ["winter"]
     assert named(o, entity_id=o.plant, category="gas", source_file="second.csv") == []

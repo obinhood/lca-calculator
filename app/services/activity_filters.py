@@ -36,6 +36,14 @@ MAPPING_STATUSES = ("unmapped", "auto", "needs_review", "approved", "overridden"
 _BATCH = 500
 
 
+def of_category(category: str):
+    """The condition that an activity is of `category`, for the list and for every declaration
+    made on the activities of one. An upload stores a category trimmed and in lower case, so
+    that is how one asked for is read: matched as typed, `Electricity` picked no row and the
+    declaration answered 200 with `updated: 0`. A blank one names the rows that state none."""
+    return func.coalesce(ActivityRecord.category, "") == category.strip().lower()
+
+
 def narrowed(query: Query, organisation_id: int, *, entity_id: Optional[int] = None,
              to_organisation: Optional[bool] = None, category: Optional[str] = None,
              source_file: Optional[str] = None, mapping_status: Optional[str] = None) -> Query:
@@ -51,9 +59,8 @@ def narrowed(query: Query, organisation_id: int, *, entity_id: Optional[int] = N
     if to_organisation is not None:
         itself = ActivityRecord.entity_id.is_(None)
         query = query.filter(itself if to_organisation else ~itself)
-    if category is not None:                    # as an upload stores it
-        query = query.filter(
-            func.coalesce(ActivityRecord.category, "") == category.strip().lower())
+    if category is not None:
+        query = query.filter(of_category(category))
     if source_file is not None:
         query = query.filter(func.coalesce(ActivityRecord.source_file, "") == source_file)
     if mapping_status is not None:

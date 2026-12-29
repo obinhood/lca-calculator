@@ -48,6 +48,7 @@ from .services.qa import check_records
 from .services.calc import ReportingPeriodError, _parse_iso_date
 from .services.dates import canonical_day, reporting_period_bounds
 from .services.tenant_ids import NotFoundForThisOrganisation, own as _own_records
+from .services.activity_filters import of_category as _of_category
 from .services.activity_void import live as _live, refuse_voided as _refuse_voided
 from .services.carbon_register import RegisterRefused as _RegisterRefused
 from .services.register_numbers import NumberRefused as _NumberRefused
@@ -2855,7 +2856,7 @@ def set_activity_coverage_window(
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category:
-        q = q.filter(ActivityRecord.category == category.strip().lower())
+        q = q.filter(_of_category(category))
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
@@ -2903,7 +2904,7 @@ def attribute_activities_to_entity(entity_id: Optional[int] = Query(None),
     if from_entity_id is not None:
         q = q.filter(entity_withdrawal.attributed_to(db, org.id, from_entity_id))
     if category is not None:
-        q = q.filter(ActivityRecord.category == category)
+        q = q.filter(_of_category(category))
     if source_file is not None:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
@@ -2984,7 +2985,7 @@ def declare_activity_scope(scope: str = Query(...),
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category:
-        q = q.filter(ActivityRecord.category == category)
+        q = q.filter(_of_category(category))
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
@@ -3227,7 +3228,7 @@ def bulk_assign_ghgp_category(category: Optional[str] = None,
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category is not None:
-        q = q.filter(ActivityRecord.category == category)
+        q = q.filter(_of_category(category))
     if subcategory is not None:
         q = q.filter(ActivityRecord.subcategory == subcategory)
     rows = q.all()
@@ -4145,7 +4146,7 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category:
-        q = q.filter(ActivityRecord.category == category)
+        q = q.filter(_of_category(category))
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
 
@@ -4802,7 +4803,7 @@ def declare_series_key(series_key: str = Query(...),
     if ids is not None:
         q = q.filter(ActivityRecord.id.in_(ids))
     if category:
-        q = q.filter(ActivityRecord.category == category)
+        q = q.filter(_of_category(category))
     if source_file:
         q = q.filter(ActivityRecord.source_file == source_file)
     rows = q.all()
