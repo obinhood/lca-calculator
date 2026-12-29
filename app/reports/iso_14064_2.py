@@ -40,6 +40,7 @@ from ..services.residual_mix import residual_mix_comparable
 from ..services.comparability import (period_comparable, period_payload,
                                       cross_run_gates)
 from ..services.boundary import boundary_comparable, boundary_edited_since_run
+from ..services.boundary_days import refusal
 
 # Things a credible 14064-2 assertion requires that a calculation engine does not produce.
 # Listed so their absence is explicit, never implied complete.
@@ -137,6 +138,10 @@ def iso_14064_2_report(db: Session, organisation_id: int,
                          "frozen 14064-2 scenario; noted, not a blocker")
         if since:
             scenario_notes[label] = ". ".join(since)
+        # What a run counted outside an entity's days was frozen with it, and is no scenario.
+        if (outside := refusal(db, run)):
+            blockers.append(f"the {label} run #{run.id} cannot carry the project reduction: "
+                            f"{outside}")
 
     # Baseline justification — the crux of 14064-2. Without a documented counterfactual the
     # reduction is unsubstantiated no matter how exact the arithmetic.

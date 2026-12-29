@@ -51,7 +51,8 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from ..services import boundary_days
-from ..services.boundary import boundary_comparable, boundary_difference
+from ..services.boundary import (boundary_comparable, boundary_completeness,
+                                 boundary_difference)
 from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
@@ -379,12 +380,18 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
         select_a="comparative_run_id")
     # The one reason that is a fact of the two years and not a fault of either run. Where a
-    # run is also behind what was declared since, its figures are not the year's to state.
+    # run is also behind what was declared since, its figures are not the year's to state; nor
+    # are those of a year its own statement refuses, of which this year's asks nothing where
+    # the entity left before it.
     ownership = ([f"{prefix}{clause}: " + boundary_comparable(
         db, prior, run, label_a="comparative", label_b="reporting", quantity=quantity)]
         if boundary_difference(db, prior, run) == "moved"
         and not boundary_days.compare(db, prior, run)[0] else [])
     gate_reasons = [r for r in gate_reasons if r not in ownership]
+    refused = [f"{prefix}{clause}: the comparative run #{prior.id} is refused in its own "
+               f"right: {b}" for b in boundary_completeness(db, prior)["blockers"]
+               if not any(b in r for r in gate_reasons)] if ownership else []
+    gate_reasons += refused
 
     # The period block is published whether or not the gates passed: a reader of a
     # COMPARABLE delta needs both windows just as much as a reader of a refused one.
@@ -400,7 +407,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     # question returned that the same question, asked without the market-based total,
     # did not. Asked of the shared function twice rather than assembled from its parts.
     market_only = []
-    if gate_reasons and market_figures:
+    if gate_reasons and market_figures and not refused:
         location_reasons = cross_run_gates(
             db, prior, run, label_a="comparative", label_b="reporting",
             quantity=quantity, measures=measures, prefix=f"{prefix}{clause}: ",
