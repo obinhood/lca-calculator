@@ -262,8 +262,8 @@ _CLOCK = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\+00:00")
 
 def _anon(value, name):
     """`value` with ONE organisation's identity taken out (the ids the database chose,
-    a run's number quoted in text, its name, its certificate references, the clock), so
-    two organisations compare."""
+    a run's or a period's number quoted in text, its name, its certificate references, the
+    clock), so two organisations compare."""
     if isinstance(value, dict):
         return {k: ("<id>" if (k == "id" or k.endswith("_id")) and isinstance(v, int)
                     else "<at>" if k.endswith("_at") and isinstance(v, str)
@@ -273,6 +273,7 @@ def _anon(value, name):
     if isinstance(value, str):
         value = re.sub(r"DEMO-(ORG\d+|[0-9a-f]{16})-", "DEMO-<ref>-",
                        value.replace(name, "<org>"))
+        value = re.sub(r"\breporting_period_id=\d+", "reporting_period_id=<id>", value)
         return _CLOCK.sub("<now>", re.sub(r"\brun #\d+", "run #<id>", value))
     return value
 

@@ -11,10 +11,12 @@ meter (hourly_meter_corrections). What the entity would become is checked by `ch
 one rule a declaration is checked by too, so neither call can store what the other refuses.
 
 FILED RUNS DO NOT MOVE. A run froze every entity's facts and share (RunEntityBoundary) and
-reads those. When a fact that decides the boundary changes, the reports that state the
-boundary refuse disclosure over it until it is computed again, as on any edit of the boundary
-(boundary.boundary_edited_since_run). Not every report asks: neutrality, removals, SBTi and
-ETS MRV show such a run's figures as before, so the answer to a correction says so.
+reads those. When a fact that decides the boundary changes, every report that rests on the
+boundary refuses over it until it is computed again, as on any edit of the boundary
+(boundary.boundary_edited_since_run): the disclosures that state it, and the claims made over
+its total, neutrality, removals, SBTi and ETS MRV. ISO 14064-2 notes it and goes on, because
+its two runs are scenarios kept as they were, and a run's uncertainty and lineage describe the
+run itself. The answer to a correction says all of it.
 
 WHO AND WHEN. The entity names whoever stated its ownership and control last
 (`declared_actor`) and when (`declared_at`; null while neither was corrected: then it is
@@ -24,6 +26,10 @@ as first declared can always be read back (GET /entities/{id}/history).
 
 Both writes look before they write (is the name free, what was the value), so both take the
 organisation's lock first: the second of two waits, then looks at what the first committed.
+
+An entity that should never have been declared is withdrawn, not corrected
+(services/entity_withdrawal.py). It takes no correction and no attribution from then on
+(`refuse_withdrawn`, `attributable`), and a new declaration may take its name.
 """
 import json
 import logging
@@ -32,7 +38,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import ReportingEntity, ReportingEntityCorrection
-from .boundary import ACCOUNTING_CATEGORIES, consolidation_fingerprint
+from .boundary import ACCOUNTING_CATEGORIES, consolidation_fingerprint, live_entities
 from .carbon_register import RegisterRefused, valid_reason
 from .crosswalk_chain import too_long
 from .tenant_ids import own_row
@@ -45,7 +51,8 @@ CORRECTABLE = ("name", "entity_ref", "accounting_category", "equity_share_pct",
                "effective_from", "effective_to")
 LABELS = ("name", "entity_ref")         # what it is called; the rest judges what it is
 _WHO = ("declared_actor", "declared_actor_user_id", "declared_at")
-VIEW = ("id",) + CORRECTABLE + ("created_at",) + _WHO
+WITHDRAWN = ("withdrawn_at", "withdrawn_actor", "withdrawn_actor_user_id", "withdrawn_reason")
+VIEW = ("id",) + CORRECTABLE + ("created_at",) + _WHO + WITHDRAWN
 
 
 def view(e: ReportingEntity) -> dict:
@@ -80,11 +87,36 @@ def checked(facts: dict) -> dict:
     return {**facts, "equity_share_pct": None if share is None else float(share)}
 
 
+def refuse_withdrawn(e: ReportingEntity) -> None:
+    """RegisterRefused (409) for a withdrawn entity: nothing more is stated about it, and
+    nothing more is attributed to it."""
+    if e.withdrawn_at is not None:
+        raise RegisterRefused(409, (
+            f"entity {e.id} ({e.name!r}) was withdrawn at {e.withdrawn_at}, and a withdrawal "
+            f"is final: nothing was changed. If the operation belongs in the boundary, declare "
+            f"it again (POST /entities) and use the new id"),
+            entity_id=e.id, withdrawn_at=e.withdrawn_at)
+
+
+def attributable(db: Session, organisation_id: int, entity_id: int) -> ReportingEntity:
+    """The entity a write is about to attribute a record to: 404 when it is not this
+    organisation's, 409 when it is withdrawn. Read under the organisation's lock, which the
+    caller's commit releases: a withdrawal at the same moment waits for the write and is
+    refused over it, or is waited for and refuses it."""
+    from ..database import lock_organisation
+    lock_organisation(db, organisation_id)
+    e = own_row(db, organisation_id, ReportingEntity, entity_id)
+    if e is None:
+        raise RegisterRefused(404, "entity not found for this organisation")
+    db.refresh(e)
+    refuse_withdrawn(e)
+    return e
+
+
 def _name_taken(db: Session, organisation_id: int, name: str,
                 other_than: Optional[int] = None) -> None:
-    same = db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == organisation_id, ReportingEntity.name == name,
-        ReportingEntity.id != (other_than or 0)).first()
+    same = live_entities(db, organisation_id).filter(
+        ReportingEntity.name == name, ReportingEntity.id != (other_than or 0)).first()
     if same is not None:
         raise RegisterRefused(409, (
             f"entity {name!r} already exists (id {same.id}); to change what it states, "
@@ -122,6 +154,7 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
     if e is None:
         raise RegisterRefused(404, "entity not found for this organisation")
     db.refresh(e)                                   # as it is under the lock
+    refuse_withdrawn(e)
     before = {k: getattr(e, k) for k in CORRECTABLE + _WHO}
     after = checked({k: fields.get(k, before[k]) for k in CORRECTABLE})
     if all(after[k] == before[k] for k in CORRECTABLE):
@@ -152,18 +185,22 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
         "correction_id": row.id, "changed": sorted(changes)}})
     return {"entity": view(e), "changes": changes, "correction_id": row.id,
             "boundary_changed": moved, "note": (
-        "Every run already computed keeps the facts, shares and figures it froze. The reports "
-        "that state the organisational boundary refuse disclosure over a run that froze "
-        "another one than is declared now; the others, neutrality, removals, SBTi and ETS MRV "
-        "among them, show its figures as before. So compute again each run you still report "
-        "from (POST /calculate/run), the base year included: a changed share or control is a "
-        "structural change (GHG Protocol Ch.5)." if moved else
+        "Every run already computed keeps the facts, shares and figures it froze. Every report "
+        "that rests on the organisational boundary, neutrality, removals, SBTi and ETS MRV "
+        "included, refuses disclosure over a run that froze another one than is declared now. "
+        "ISO 14064-2 goes on, and notes it, because its scenarios are kept as they were; a "
+        "run's own uncertainty and lineage describe it as it was computed. "
+        "So compute again each run you still report from (POST /calculate/run), the base year "
+        "included: a changed share or control is a structural change (GHG Protocol Ch.5). A "
+        "target keeps the base run it was set on, so set it on the new one (POST /targets)."
+        if moved else
         "No figure depends on what changed. A run already computed shows the text it froze; "
         "the next one shows this.")}
 
 
 def history(db: Session, organisation_id: int, entity_id: int) -> dict:
-    """The entity as it stands, as it was first declared, and every correction between."""
+    """The entity as it stands, as it was first declared, every correction between, and its
+    withdrawal (None while it is in the boundary)."""
     e = own_row(db, organisation_id, ReportingEntity, entity_id)
     if e is None:
         raise RegisterRefused(404, "entity not found for this organisation")
@@ -173,7 +210,10 @@ def history(db: Session, organisation_id: int, entity_id: int) -> dict:
         ReportingEntityCorrection.id).all()
     corrections = [{"id": r.id, "at": r.at, "actor": r.actor, "actor_user_id": r.actor_user_id,
                     "reason": r.reason, "changes": json.loads(r.changes)} for r in rows]
-    first = view(e)
+    first = {**view(e), **dict.fromkeys(WITHDRAWN)}
     for c in reversed(corrections):
         first.update({k: v["before"] for k, v in c["changes"].items()})
-    return {"entity": view(e), "as_declared": first, "corrections": corrections}
+    return {"entity": view(e), "as_declared": first, "corrections": corrections,
+            "withdrawal": None if e.withdrawn_at is None else {
+                "at": e.withdrawn_at, "actor": e.withdrawn_actor,
+                "actor_user_id": e.withdrawn_actor_user_id, "reason": e.withdrawn_reason}}

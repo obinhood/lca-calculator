@@ -9,7 +9,7 @@ from .activity_void import live
 from ..models import (
     ActivityRecord, EmissionFactor, CalculationRun, EmissionLineItem, ReportingPeriod,
     MarketInstrument, Scope3CategoryDeclaration, RunScope3Declaration,
-    Organisation, ReportingEntity, RunEntityBoundary, RunResidualMixStatement,
+    Organisation, RunEntityBoundary, RunResidualMixStatement,
 )
 from .ghgp import (
     GHGP_STANDARD_VERSION, CATEGORY_MAP_VERSION, CATEGORIES, taxonomy,
@@ -17,7 +17,7 @@ from .ghgp import (
     BOUNDARY_POLICY_VERSION, TEMPORAL_BASIS_VERSION,
 )
 from .boundary import (
-    BOUNDARY_VERSION, entity_weight, group_class, consolidation_fingerprint,
+    BOUNDARY_VERSION, entity_weight, group_class, consolidation_fingerprint, live_entities,
 )
 from .residual_mix import (
     RESIDUAL_MIX_VERSION, MARKET_UNKNOWN, YEAR_UNKNOWN, market_key,
@@ -34,7 +34,7 @@ from .frozen import parse_detail
 from .finite import guard_run
 from .calc_method import SPEND_BASED, method_of
 from .energy_carrier import ELECTRICITY, carrier as energy_carrier
-from .resolver_rules import location_refusal
+from .resolver_rules import run_refusal
 from .biogenic import factor_biogenic
 
 # GHG Protocol scope by activity category. Purchased energy carriers (electricity,
@@ -758,9 +758,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
     org = db.get(Organisation, organisation_id)
     approach = ((org.consolidation_approach if org else None) or "operational_control").strip()
     cons_reason = org.consolidation_approach_reason if org else None
-    entities = db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == organisation_id)\
-        .order_by(ReportingEntity.id).all()
+    entities = live_entities(db, organisation_id).all()
     ent_by_id = {e.id: e for e in entities}       # loaded ONCE — no N+1 in the loop
     total_non_consolidated = 0.0
     per_entity = {}   # entity_key -> {"gross","consolidated","n","weight","basis","resolved"}
@@ -833,8 +831,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 run.data_errors += 1
                 errors.append({"activity_id": a.id, "error": "negative quantity"})
                 continue
-            # Location-based Scope 2 is the grid average, however the line was bound (CC-06).
-            _refused = location_refusal(a, scope_of(a.scope, a.category)[0])
+            # Location-based Scope 2 is the grid average, however the line was bound (CC-06),
+            # and a factor whose method is unknown prices nothing.
+            _refused = run_refusal(a, scope_of(a.scope, a.category)[0])
             if _refused:
                 run.data_errors += 1
                 errors.append({"activity_id": a.id, "error": _refused})

@@ -202,6 +202,10 @@ class ApiToken(Base):
 
 class ActivityRecord(Base):
     __tablename__ = "activities"
+    # SQLite gives a new row the highest id plus one, so an upload after the highest was
+    # erased took the id that findings and screening passes name. AUTOINCREMENT never gives
+    # an id twice (migration f5c2e8a70b14); PostgreSQL's sequence never does.
+    __table_args__ = {"sqlite_autoincrement": True}
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"))
     date = Column(String)  # ISO date — the single point the record is attributed by
@@ -1312,7 +1316,12 @@ class ReportingEntity(Base):
     """
     __tablename__ = "reporting_entities"
     __table_args__ = (
-        UniqueConstraint("organisation_id", "name", name="uq_entity_org_name"),
+        # Over the entities not withdrawn: a withdrawn one's name can be declared again.
+        # `alembic check` does not compare the WHERE, so
+        # tests/test_entity_withdrawal_migration.py does.
+        Index("uq_entity_live_org_name", "organisation_id", "name", unique=True,
+              sqlite_where=text("withdrawn_at IS NULL"),
+              postgresql_where=text("withdrawn_at IS NULL")),
         CheckConstraint("equity_share_pct IS NULL OR "
                         "(equity_share_pct >= 0 AND equity_share_pct <= 100)",
                         name="ck_entity_equity_pct_range"),
@@ -1356,6 +1365,13 @@ class ReportingEntity(Base):
     declared_actor_user_id = Column(Integer, nullable=True)
     # When those facts were last corrected. NULL = never: they were asserted at created_at.
     declared_at = Column(String, nullable=True)
+    # A withdrawal (POST /entities/{id}/withdraw): declared by mistake. The row stays, since
+    # runs, corrections and history name it, and it is in no boundary from then on
+    # (services/boundary.live_entities). NULL = in the boundary.
+    withdrawn_at = Column(String, nullable=True)
+    withdrawn_actor = Column(String, nullable=True)
+    withdrawn_actor_user_id = Column(Integer, nullable=True)
+    withdrawn_reason = Column(Text, nullable=True)
 
 
 class ReportingEntityCorrection(Base):

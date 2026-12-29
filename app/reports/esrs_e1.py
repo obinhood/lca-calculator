@@ -43,7 +43,7 @@ from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
-from ..services.run_integrity import stale_run_blocker
+from ..services.run_integrity import recompute_remedy, stale_run_blocker
 from ..services.finite import ratio as _ratio
 
 NOT_COVERED = [
@@ -428,7 +428,8 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
             "warnings": s3inv["completeness"]["warnings"],
         } if s3inv.get("assessable") else {
             "assessable": False,
-            "note": "run predates the 15-category dimension — recompute"}),
+            "note": "run predates the 15-category dimension. " + recompute_remedy(
+                db, run, select="run_id", clears=lambda r: r.ghgp_standard_version)}),
         "e1_5_energy_consumption": energy,
         "e1_7_removals_and_credits": _e1_7(db, run, as_of=credits_as_of),
         "not_covered": NOT_COVERED,

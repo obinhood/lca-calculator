@@ -240,17 +240,19 @@ def test_the_stamp_is_read_from_the_reason_not_from_a_null(one_of_two):
 
 def _no_total(name):
     return (f"the {name} recorded for 2025 totals 0, so there is nothing to take a share of; "
-            f"an activity recorded without a {name} amount counts as 0")
+            f"a 0 stored before an activity had to state its {name} may stand for an amount "
+            f"nobody gave")
 
 
 @pytest.fixture
 def green(api):  # noqa: F811
-    """One eligible activity and one that is not, by turnover alone: 60 of 240 is 25%
-    eligible, and with no DNSH pass 0% of a turnover there is, aligned."""
+    """One eligible activity and one that is not, with turnover and no CapEx or OpEx: 60 of
+    240 is 25% eligible, and with no DNSH pass 0% of a turnover there is, aligned."""
     org = api.org("Green")
     org.ok(org.post("/taxonomy/activities", name="a", reporting_year=2025, turnover=60,
-                    eligible="true", substantial_contribution="true"))
-    org.ok(org.post("/taxonomy/activities", name="b", reporting_year=2025, turnover=180))
+                    capex=0, opex=0, eligible="true", substantial_contribution="true"))
+    org.ok(org.post("/taxonomy/activities", name="b", reporting_year=2025, turnover=180,
+                    capex=0, opex=0))
     return org
 
 
@@ -293,7 +295,31 @@ def test_the_checklist_does_not_count_a_null_kpi_as_present(green):
     assert check() == (False, {"Turnover KPI": ("present", None),
                                "CapEx KPI": ("missing", "capex.pct_reason"),
                                "OpEx KPI": ("missing", "opex.pct_reason")})
-    green.ok(green.post("/taxonomy/activities", name="c", reporting_year=2025, capex=1,
-                        opex=1))
+    green.ok(green.post("/taxonomy/activities", name="c", reporting_year=2025, turnover=0,
+                        capex=1, opex=1))
     assert check() == (True, {k: ("present", None)
                               for k in ("Turnover KPI", "CapEx KPI", "OpEx KPI")})
+
+
+@pytest.mark.parametrize("given, missing", [
+    ({}, "turnover, capex, opex"), ({"turnover": 60}, "capex, opex"),
+    ({"turnover": 60, "opex": 0}, "capex")])
+def test_an_amount_nobody_gave_is_asked_for_and_never_stored_as_zero(  # noqa: F811
+        green, given, missing):
+    """An activity sent without its CapEx was stored with a CapEx of 0, like one that had
+    none. Beside an aligned CapEx of 40, a second activity whose CapEx of 60 was left out
+    read 100% aligned; with it, 40 / (40 + 60) is 40%."""
+    aligned = dict(eligible="true", substantial_contribution="true", dnsh_pass="true",
+                   minimum_safeguards_pass="true")
+    green.ok(green.post("/taxonomy/activities", name="c", reporting_year=2025, turnover=0,
+                        capex=40, opex=0, **aligned))
+    r = green.post("/taxonomy/activities", name="d", reporting_year=2025, **given)
+    assert r.status_code == 400, r.text                     # was 200, each absent one a 0
+    assert r.json()["detail"].startswith(f"missing: {missing}. ")
+    assert "Send 0 " in r.json()["detail"]
+    assert green.report("eu_taxonomy", reporting_year=2025)["activities"] == 3    # not stored
+    # As the message says: an amount for each, 0 where there was none.
+    green.ok(green.post("/taxonomy/activities", name="d", reporting_year=2025, **{
+        "turnover": 0, "opex": 0, **given, "capex": 60}))
+    rep = green.report("eu_taxonomy", reporting_year=2025)
+    assert (rep["activities"], rep["capex"]["aligned_pct"]) == (4, 40.0)

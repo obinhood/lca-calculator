@@ -186,23 +186,41 @@ def test_fixing_a_name_does_not_make_the_clerk_the_judge_of_the_share(api):  # n
         assert out["entity"]["declared_at"] == out["changes"]["declared_at"]["after"]
 
 
-def test_the_answer_says_which_reports_go_on_showing_the_run(api):  # noqa: F811
-    """It said every report of an earlier run refuses disclosure. Neutrality and removals ask
-    nothing about the boundary, and stayed ready."""
+# Every report over one run that rests on its boundary.
+RESTS_ON_THE_BOUNDARY = {
+    "gri": {}, "cdp": {}, "secr": {}, "issb_s2": {}, "tcfd": {}, "esrs_e1": {}, "sb253": {},
+    "ecovadis": {}, "scope3_inventory": {}, "esos": {}, "neutrality": {}, "removals": {},
+    "ets_mrv": {"scheme": "EU ETS"}, "sbti_v2": {}, "assurance_readiness": {}}
+
+
+def test_the_answer_says_every_report_that_rests_on_the_boundary_refuses(api):  # noqa: F811
+    """It named neutrality, removals, SBTi and ETS MRV as going on showing the run's figures,
+    which they did: the group stayed neutral and its target on track."""
     o = api.org("Note")
     jv = declared(o)
     attributed(o, jv)
     filed = o.run()
-    note = o.ok(correct(o, jv, equity_share_pct=90))["note"]
+    target = o.ok(o.post("/targets", name="T", base_run_id=filed, base_year=2024,
+                         target_year=2030, target_reduction_pct=0.42, scopes="1+2",
+                         target_type="near_term"))["id"]
     said = "boundary has been EDITED since this run froze it"
-    for report in ("gri", "cdp", "secr", "issb_s2"):
-        assert said in json.dumps(o.report(report, run_id=filed)), report
-    for report in ("neutrality", "removals"):
-        assert report in note and said not in json.dumps(o.report(report, run_id=filed)), report
+
+    def says():
+        found = {k: said in json.dumps(o.report(k, run_id=filed, **p))
+                 for k, p in RESTS_ON_THE_BOUNDARY.items()}
+        found["sbti"] = said in json.dumps(o.report("sbti", target_id=target,
+                                                    current_run_id=filed))
+        return found
+    assert not any(says().values()), says()
+    note = o.ok(correct(o, jv, equity_share_pct=90))["note"]
+    assert all(says().values()), says()
+    for word in ("neutrality", "removals", "SBTi", "ETS MRV", "refuses disclosure"):
+        assert word in note, note
+    assert "ISO 14064-2 goes on, and notes it" in note
     # Back where the run froze it, the run is not edited, and the note does not say it is.
     note = o.ok(correct(o, jv, equity_share_pct=40))["note"]
     assert "over a run that froze another one than is declared now" in note
-    assert said not in json.dumps(o.report("gri", run_id=filed))
+    assert not any(says().values()), says()
 
 
 def test_a_run_keeps_who_stated_the_facts_it_used_and_when(api):  # noqa: F811

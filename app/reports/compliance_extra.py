@@ -12,7 +12,8 @@ from ..models import TaxonomyActivity, CalculationRun
 from ..services.boundary import boundary_completeness
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import period_scope_gate
-from ..services.run_integrity import stale_run_blocker
+from ..services.ets_operator import direct_emissions
+from ..services.run_integrity import boundary_gate, stale_run_blocker
 from .summary import summary
 from .secr import _energy_kwh
 from ..services.energy_carriers import COUNTED_CARRIERS
@@ -34,12 +35,14 @@ def taxonomy_report(db: Session, organisation_id: int, reporting_year: int) -> d
                    "aligned": round(aligned, 2)}
         if not total:
             # A share of nothing, not 0%: an organisation with no CapEx recorded was told
-            # that none of its CapEx is aligned. A zero amount and one never entered are
-            # stored alike, so the reason names both.
+            # that none of its CapEx is aligned. Until POST /taxonomy/activities required
+            # the three amounts, one never given was stored as 0 like a stated one, and
+            # nothing tells such a row from another, so the reason says what a 0 may be.
             return {**amounts, "eligible_pct": None, "aligned_pct": None,
                     "pct_reason": f"the {name} recorded for {reporting_year} totals 0, so "
-                                  f"there is nothing to take a share of; an activity "
-                                  f"recorded without a {name} amount counts as 0"}
+                                  f"there is nothing to take a share of; a 0 stored before "
+                                  f"an activity had to state its {name} may stand for an "
+                                  f"amount nobody gave"}
         return {**amounts, "eligible_pct": round(100.0 * eligible / total, 2),
                 "aligned_pct": round(100.0 * aligned / total, 2)}
 
@@ -63,8 +66,9 @@ def taxonomy_report(db: Session, organisation_id: int, reporting_year: int) -> d
 
 def ets_mrv_report(db: Session, organisation_id: int, scheme: str,
                    run_id: Optional[int] = None, verified: bool = False) -> dict:
-    """EU/UK ETS Monitoring, Reporting & Verification — annual Scope 1 (direct)
-    emissions from the run, which is what an ETS installation surrenders against."""
+    """EU/UK ETS Monitoring, Reporting & Verification — annual Scope 1 (direct) emissions
+    from the run, on the operator's basis whatever approach the run was consolidated under
+    (services/ets_operator.py), which is what an ETS installation surrenders against."""
     s = summary(db, organisation_id=organisation_id, run_id=run_id)
     run_info = s.get("run")
     if run_info is None:
@@ -78,6 +82,16 @@ def ets_mrv_report(db: Session, organisation_id: int, scheme: str,
         blockers.append(f"run is PARTIAL — {s['partial_reasons']}")
     if s["coverage"]["stale"]:
         blockers.append(stale_run_blocker(db, run))
+    # Whose installation it is comes from the boundary the run froze, so one edited since is
+    # refused: a plant sold, and corrected as sold, stayed in the figure, ready. The boundary
+    # findings beside this one (a reason for the approach, the S2 disaggregation, the Scope 3
+    # home of what was excluded) are the inventory's to answer: no allowance is surrendered
+    # over them.
+    if (_edited := boundary_gate(db, run, label="reporting",
+                                 quantity="the direct emissions of the period")):
+        blockers.append(_edited)
+    direct = direct_emissions(db, run, scheme=scheme, scope1_kg=scope1)
+    blockers.extend(direct.pop("blockers"))
     if not verified:
         blockers.append("ETS requires accredited third-party verification — set "
                         "verified=true once an accredited verifier has issued an opinion")
@@ -106,7 +120,8 @@ def ets_mrv_report(db: Session, organisation_id: int, scheme: str,
         # installation surrenders allowances against — an UNDERSTATEMENT, and the one
         # caveat this report cannot afford to drop. None when nothing was assumed.
         "scope_assumptions": s.get("scope_assumptions"),
-        "direct_emissions_tco2e": round(scope1 / 1000.0, 3),  # Scope 1 = ETS direct
+        # Scope 1 = ETS direct, with its basis and working. None where it is not known.
+        **direct,
         "verified": verified,
         "note": "Reportable emissions are direct (Scope 1) under the MRR/AVR; "
                 "verification is mandatory before surrendering allowances.",

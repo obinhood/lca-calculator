@@ -18,6 +18,7 @@ from ..models import (
 )
 from ..reports.summary import summary
 from .assurance_standards import applicable_standards, run_period_start
+from .boundary import boundary_edited_since_run
 from .calc import credential_expired, parse_instant
 from .frozen import parse_detail, parse_optional
 from .run_coverage import coverage_blocker, coverage_shown
@@ -306,6 +307,11 @@ def assuror_body(db: Session, organisation_id: int, body):
     return out
 
 
+# The one check about the boundary AS IT STANDS NOW. The evidence pack keeps it out of the
+# run's stamp by this name (evidence_pack._as_computed).
+BOUNDARY_CHECK = "boundary_unchanged_since_run"
+
+
 def readiness_assessment(db: Session, run: CalculationRun) -> dict:
     """Map a run's quality signals to the assurance criteria (completeness,
     consistency, accuracy, traceability, reproducibility, data quality)."""
@@ -340,6 +346,14 @@ def readiness_assessment(db: Session, run: CalculationRun) -> dict:
     chk("reproducibility", not cov["stale"],
         "run is immutable and not superseded by later activity changes",
         f"stale={cov['stale']}")
+    # A run that counted 40% of a venture since corrected to 90% was `ready` for an
+    # unqualified opinion. Its own check, so an engagement concluded before it was asked reads
+    # that a check was added, never that its run changed (`_verdict_drift`).
+    edited = boundary_edited_since_run(db, run)
+    chk(BOUNDARY_CHECK, bool(run.consolidation_fingerprint) and not edited,
+        "GHG Protocol Ch. 3 — the run was consolidated under the boundary declared now",
+        edited or ("edited=False" if run.consolidation_fingerprint else "cannot be "
+                   "determined: the run froze no boundary fingerprint; recompute it"))
     chk("data_quality_quantified", bool(dq.get("has_data")),
         "quantified data-quality (ecoinvent pedigree) supporting the estimate",
         f"score={dq.get('emissions_weighted_score')}")

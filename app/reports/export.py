@@ -154,17 +154,22 @@ def _b_removals(db, org, a):
     if run is None:
         return {"framework": framework, "disclosure_ready": False, "blockers": [_NO_RUN]}
     g = removals_completeness(db, run, statement=True)
+    # Over a run that is no sound measurement of the boundary declared now the gross is not
+    # known, as in neutrality: null, with the reasons in `blockers`, and what the run itself
+    # holds under its own name. It was printed as the gross beside the refusal.
+    gross = None if g["run_integrity_blockers"] else run.total_co2e
     return {
         "framework": framework,
         "disclosure_ready": bool(g.get("assessable")) and not g.get("blockers"),
         "blockers": g.get("blockers", []), "warnings": g.get("warnings", []),
-        "gross_emissions_kg": run.total_co2e,
+        "gross_emissions_kg": gross,
+        "run_total_kg": run.total_co2e,
         "inventory_removals_kg": run.total_removals_co2e,
         "reversed_kg": run.removals_reversed_co2e,
         "net_removals_kg": g.get("net_removals_kg"),
         "net_emissions_after_removals_kg": (
-            (run.total_co2e or 0.0) - g.get("net_removals_kg", 0.0)
-            if run.total_removals_co2e is not None else None),
+            gross - g.get("net_removals_kg", 0.0)
+            if gross is not None and run.total_removals_co2e is not None else None),
         "note": "Removals are reported SEPARATELY from gross emissions (never netted); "
                 "net is derived. Distinct from purchased offset credits.",
         "run": {"id": run.id},
@@ -509,8 +514,9 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
             story.append(Paragraph(f"<b>{_escape(str(dvs['warning']))}</b>", body))
         for d in dvs["figures"]:
             unit = f" {d['unit']}" if d.get("unit") else ""
+            said = "not stated" if d.get("reported") is None else _fmt(d["reported"]) + unit
             story.append(Paragraph(f"<b>{_escape(str(d['figure']))}</b> = "
-                                   f"{_escape(_fmt(d.get('reported')) + unit)}", body))
+                                   f"{_escape(said)}", body))
             drows = []
             if d.get("basis"):
                 drows.append([Paragraph("basis", body), _p(d["basis"])])

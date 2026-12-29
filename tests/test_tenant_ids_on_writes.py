@@ -89,8 +89,9 @@ ROUTES = {
     ("POST", "/activities/coverage_window"): lambda t: (
         {"activity_ids": str(t.activity), "coverage_start": "2025-01-01",
          "coverage_end": "2025-01-31"}, None),
-    ("POST", "/activities/entity"): lambda t: ({"entity_id": t.entity,
-                                                "category": "electricity"}, None),
+    ("POST", "/activities/entity"): lambda t: (
+        {"entity_id": t.entity, "from_entity_id": t.holder, "activity_ids": str(t.activity),
+         "category": "electricity"}, None),
     ("POST", "/activities/scope"): lambda t: ({"activity_ids": str(t.activity),
                                                "scope": "2"}, None),
     ("POST", "/scope3/declarations"): lambda t: (
@@ -161,6 +162,8 @@ ROUTES = {
         {"activity_id": t.activity}, {"reason": "The quantity was typed ten times over."}),
     ("POST", "/entities/{entity_id}/correct"): lambda t: (
         {"entity_id": t.entity}, {"reason": "The register shows 30%.", "equity_share_pct": 30}),
+    ("POST", "/entities/{entity_id}/withdraw"): lambda t: (
+        {"entity_id": t.entity}, {"reason": "The shareholding was never bought."}),
     ("DELETE", "/activities/{activity_id}"): lambda t: ({"activity_id": t.activity}, None),
     ("DELETE", "/hourly/loads/{load_id}"): lambda t: ({"load_id": t.load}, None),
 }
@@ -267,6 +270,9 @@ def _seed(c, Session, name):
     acts = c.get("/activities", headers=t.hdr).json()["items"]
     t.activity = next(a["id"] for a in acts if a["description"] == "Head office")
     t.kg_activity = next(a["id"] for a in acts if a["unit"] == "kg")
+    t.holder = post("/entities", params={"name": "Holder", "operational_control": True,
+                                         "accounting_category": "subsidiary"})["id"]
+    post("/activities/entity", params={"entity_id": t.holder, "category": "electricity"})
     t.period = post("/reporting_periods", params={"label": "FY2025", "start_date": "2025-01-01",
                                                   "end_date": "2025-12-31"})["id"]
     t.run = post("/calculate/run", params={"reporting_period_id": t.period})["run"]["id"]

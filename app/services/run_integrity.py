@@ -155,7 +155,34 @@ def zero_quantity_gate(db: Session, run, *, label: str, quantity: str) -> Option
             f"real, the period has no emissions for {quantity} to address")
 
 
-def recompute_remedy(db: Session, run, *, select: Optional[str] = None) -> str:
+def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str] = None,
+                   also: tuple = ()) -> str:
+    """The computation that replaces `run`, as a clause naming the call: its reporting period
+    and GWP set, and what a caller adds (`also`).
+
+    A frozen period takes no new run (400), and nothing unfreezes one, so naming that call
+    over a filed run named one the API refuses: the way there is another period over the same
+    dates, which has a Scope 3 screen of its own."""
+    period = (db.get(ReportingPeriod, run.reporting_period_id)
+              if run.reporting_period_id else None)
+    gwp_set = gwp_set or run.gwp_set
+    frozen = period is not None and period.frozen
+    params = [p for p in (
+        "its reporting_period_id" if frozen
+        else f"reporting_period_id={run.reporting_period_id}" if run.reporting_period_id
+        else "", f"gwp_set={gwp_set}" if gwp_set else "", *also) if p]
+    listed = " and ".join([", ".join(params[:-1])] * (len(params) > 1) + params[-1:])
+    call = "POST /calculate/run" + (f" with {listed}" if listed else "")
+    if frozen:
+        return (f"open another reporting period over the dates of period {period.id}, which is "
+                f"frozen and takes no new run (POST /reporting_periods), declare its Scope 3 "
+                f"screen (POST /scope3/declarations) and compute it ({call})")
+    return f"recompute the {what} ({call})"
+
+
+def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
+                     first: Optional[str] = None, gwp_set: Optional[str] = None,
+                     also: tuple = (), clears=None, memo: Optional[dict] = None) -> str:
     """The step that replaces `run` with a run describing its data today — as a call a
     client can make, never "recompute" alone.
 
@@ -166,18 +193,22 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None) -> str:
     caller chose the run through (base_run_id, comparative_run_id, run_id...). Once a
     sound, current recomputation is on file the remedy is to pass it there — computing
     another would change nothing.
+
+    `first` is what must be put right before a new run says anything different (a clause:
+    "state the missing fact (POST ...)"). `gwp_set` and `clears` as for
+    `base_period_recomputation`, `also` as for `recompute_call`, `memo` for a caller asking
+    for several remedies of one run.
     """
-    fresh = base_period_recomputation(db, run)
+    fresh = base_period_recomputation(db, run, gwp_set=gwp_set, clears=clears, memo=memo)
     if fresh is not None:
         use = f"pass {select}={fresh.id}" if select else f"use it in place of run #{run.id}"
-        return (f"Run #{fresh.id} is a sound, current recomputation of the same period — "
-                f"{use}")
-    params = [p for p in (
-        f"reporting_period_id={run.reporting_period_id}" if run.reporting_period_id else "",
-        f"gwp_set={run.gwp_set}" if run.gwp_set else "") if p]
-    call = "POST /calculate/run" + (f" with {' and '.join(params)}" if params else "")
-    then = f", then pass the new run as {select}" if select else ""
-    return f"Recompute the run ({call}){then}"
+        what = ("recomputation of the same period" if gwp_set in (None, run.gwp_set)
+                else f"run of the same period under {gwp_set}")
+        return f"Run #{fresh.id} is a sound, current {what} — {use}"
+    said = ((f"{first}, then " if first else "")
+            + recompute_call(db, run, gwp_set=gwp_set, also=also)
+            + (f", then pass the new run as {select}" if select else ""))
+    return said[0].upper() + said[1:]
 
 
 def stale_run_blocker(db: Session, run, *, select: str = "run_id") -> str:
@@ -208,6 +239,31 @@ def currency_gate(db: Session, run, *, label: str, quantity: str,
                 f"re-mapped or voided), so {quantity} would rest on superseded figures. "
                 f"{recompute_remedy(db, run, select=select)}")
     return None
+
+
+def boundary_gate(db: Session, run, *, label: str, quantity: str) -> Optional[str]:
+    """Why the run's total is not one of the organisational boundary declared now, or None.
+
+    A joint venture corrected from 40% to 90% left the run that had counted 40% of it
+    neutral at 1,758.336 kg and its target on track; computed again the period is
+    2,582.556 kg, neither neutral nor on track. The test and its words are the one shared
+    rule, `boundary.boundary_edited_since_run`; this says which run, and what would rest
+    on it.
+
+    For a CLAIM made now over a run's total. Not part of `run_integrity_gate`, whose other
+    callers have the question answered already: a disclosure asks it through
+    `boundary.boundary_completeness`, and a pair of runs is asked whether the two froze one
+    boundary (`boundary_comparable`). That pair test is silent when both froze the same
+    outdated one, so a claim over two runs asks this of each.
+
+    None also for a run that froze no boundary fingerprint. No claim passes on that: every
+    such run is older than the current activity fingerprint, and `currency_gate` refuses it.
+    """
+    from .boundary import boundary_edited_since_run     # it reads the remedies here at load
+    edited = boundary_edited_since_run(db, run)
+    if edited is None:
+        return None
+    return (f"the {label} run #{run.id} cannot carry {quantity}: {edited}")
 
 
 def run_integrity_gate(db: Session, run, *, label: str, quantity: str,
@@ -244,10 +300,18 @@ def sound_and_current(db: Session, run, *, memo: Optional[dict] = None) -> bool:
 
 # --- The base year, recomputed --------------------------------------------------------
 
-def base_period_recomputation(db: Session, base_run) -> Optional[CalculationRun]:
+def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] = None,
+                              clears=None, memo: Optional[dict] = None
+                              ) -> Optional[CalculationRun]:
     """The latest SOUND, CURRENT run of the base run's own reporting period computed after
     it, under the same GWP vintage — what the base year says today — or None. Asked of
     any run whose currency is refused, not only a base year (`recompute_remedy`).
+
+    A run that froze another organisational boundary than is declared now is passed over:
+    offered in place of a run refused for exactly that, it was refused for it in turn.
+    `gwp_set` asks for another vintage than the base run's (a report that needs AR6), and
+    `clears` whether that run answers what the base run is refused for. Asked of the latest
+    only: it is what the data says now, and asking reads every line of the run it is asked of.
 
     Sound and current by the gates above, so a recomputation that is itself partial or
     stale is never offered as the corrected base year. The same vintage, so the change it
@@ -259,13 +323,19 @@ def base_period_recomputation(db: Session, base_run) -> Optional[CalculationRun]
     later = (db.query(CalculationRun)
              .filter(CalculationRun.organisation_id == base_run.organisation_id,
                      CalculationRun.reporting_period_id == base_run.reporting_period_id,
-                     CalculationRun.gwp_set == base_run.gwp_set,
+                     CalculationRun.gwp_set == (gwp_set or base_run.gwp_set),
                      CalculationRun.id > base_run.id)
              .order_by(CalculationRun.id.desc()).all())
-    memo = {}
+    if not later:
+        return None
+    from .boundary import boundary_matches, live_boundary_fingerprint
+    memo = {} if memo is None else memo
+    if "boundary" not in memo:
+        memo["boundary"] = live_boundary_fingerprint(db, base_run.organisation_id)
     for r in later:
-        if sound_and_current(db, r, memo=memo):
-            return r
+        if (sound_and_current(db, r, memo=memo)
+                and boundary_matches(db, r, live=memo["boundary"]) is not False):
+            return r if clears is None or clears(r) else None
     return None
 
 

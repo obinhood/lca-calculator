@@ -8,6 +8,8 @@ each one a way an upload used to bind the wrong factor:
   (pact-numbers-02);
 * Scope 2 energy is priced from the grid, never from a contractual factor (CC-06). The
   run applies the same rule (`location_refusal`) to a line bound any other way;
+* a factor whose stored method is none of the four is never offered, and the run refuses a
+  line bound to one (`method_refusal`);
 * the activity's own year picks the vintage (CC-04);
 * a spend factor serves spend in any currency the engine can convert (CC-09).
 """
@@ -18,7 +20,7 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import aliased
 
 from ..models import EmissionFactor, ProductFootprint
-from .calc_method import CONTRACTUAL_METHODS, is_contractual, method_sql
+from .calc_method import CONTRACTUAL_METHODS, METHODS, is_contractual, method_of, method_sql
 from .pact_factor import PACT_FACTOR_SOURCE
 from .units import _CURRENCIES
 
@@ -44,6 +46,43 @@ def location_refusal(activity, scope: str, factor=None) -> Optional[str]:
             f"(POST /mappings/{activity.id}/override?factor_id=), and give the supplier's rate "
             "to the market-based figure as an instrument (POST /market_instruments?"
             "instrument_type=supplier_specific). Then recompute.")
+
+
+def method_refusal(activity, factor=None) -> Optional[str]:
+    """Why the run cannot price `activity` at all: the stored method of its factor is none
+    the engine knows. None when it can.
+
+    A load refuses such a method, but a row stored before keeps its text (calc_method), and
+    was priced as average data: 1,000 USD of 2025 spend on an 'Economic' factor of 0.5
+    kg/USD in 2020 money read 500 kg with no price alignment, where spend_based names the
+    index that is missing. Refused in any unit: the method also decides the line's data
+    quality and whether it counts as primary data.
+    """
+    f = activity.factor if factor is None else factor
+    if f is None or method_of(f.method_type) in METHODS:
+        return None
+    return (f"factor {f.id} states its calculation method as {f.method_type.strip()!r}, which "
+            f"is none of {', '.join(METHODS)}, so how it prices a quantity is unknown. Bind a "
+            f"factor that states one of them "
+            f"(POST /mappings/{activity.id}/override?factor_id=). Then recompute.")
+
+
+def run_refusal(activity, scope: str, factor=None) -> Optional[str]:
+    """Why the run leaves `activity` out for the factor it is bound to, or None: the one
+    question asked by the run, and by each request that leaves a line bound."""
+    return method_refusal(activity, factor) or location_refusal(activity, scope, factor)
+
+
+def run_may_refuse():
+    """SQL: the factors `run_refusal` can say something of."""
+    return or_(method_sql().in_(CONTRACTUAL_METHODS), method_sql().notin_(METHODS))
+
+
+def known_method():
+    """SQL: a factor whose stored method is one the engine knows (`method_refusal`).
+
+    Not offered as a suggestion either: approved, it would bind a line the run refuses."""
+    return method_sql().in_(METHODS)
 
 
 def not_superseded(org_id: Optional[int]):

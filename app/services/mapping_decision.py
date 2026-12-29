@@ -14,9 +14,8 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, EmissionFactor
 from .calc import scope_of
-from .calc_method import CONTRACTUAL_METHODS, method_sql
 from .pact_withdrawal import WITHDRAWN_BASES
-from .resolver_rules import location_refusal
+from .resolver_rules import run_may_refuse, run_refusal
 
 #: Marks the basis of a suggestion an override set aside (``override_basis``).
 REJECTED = "rejected:"
@@ -57,13 +56,13 @@ MAX_WARNINGS = 50
 
 
 def _refused_by_the_run(db: Session, activities: list) -> list:
-    """[(activity id, why)] for each activity whose bound factor cannot price it as Scope 2,
-    in the run's own words (resolver_rules.location_refusal). Reads the binding and the
-    scope as the request leaves them, before it commits."""
+    """[(activity id, why)] for each activity whose bound factor cannot price it, in the
+    run's own words (resolver_rules.run_refusal). Reads the binding and the scope as the
+    request leaves them, before it commits."""
     ids = {a.factor_id for a in activities if a.factor_id is not None}
     bound = {f.id: f for f in db.query(EmissionFactor).filter(
-        EmissionFactor.id.in_(ids), method_sql().in_(CONTRACTUAL_METHODS))} if ids else {}
-    said = [(a.id, location_refusal(a, scope_of(a.scope, a.category)[0], bound[a.factor_id]))
+        EmissionFactor.id.in_(ids), run_may_refuse())} if ids else {}
+    said = [(a.id, run_refusal(a, scope_of(a.scope, a.category)[0], bound[a.factor_id]))
             for a in activities if a.factor_id in bound]
     return sorted((aid, why) for aid, why in said if why)
 
@@ -74,7 +73,10 @@ def binding_warnings(db: Session, activity: ActivityRecord) -> list:
     A contractual factor (a supplier's rate, a PACT footprint) cannot price location-based
     Scope 2, and the run refuses the line. An override, an approval and a PACT bind each
     answered 200 with nothing said, so the preparer met it as a data error and a missing
-    figure. A warning and not a refusal: the line's scope can be declared later."""
+    figure. A warning and not a refusal: the line's scope can be declared later.
+
+    Nor can a factor whose stored method is none of the four, in any scope: said here the
+    same way, and the run leaves the line out until another factor is bound."""
     return [why for _aid, why in _refused_by_the_run(db, [activity])]
 
 

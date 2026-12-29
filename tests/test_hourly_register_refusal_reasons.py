@@ -113,12 +113,14 @@ def _entity_deleted_after_the_check(monkeypatch, engine):
     return fired
 
 
-def test_an_entity_deleted_meanwhile_is_a_404_not_already_registered(tmp_path, monkeypatch):
+def test_an_entity_deleted_meanwhile_is_a_404_not_already_registered(
+        tmp_path, postgres_engine, monkeypatch):
     """The foreign key refused the row, not a live-point index: nothing is registered, so
     "already registered" was false. The answer is the one a request after the deletion
-    gets."""
+    gets. On PostgreSQL, where a DELETE made by hand asks for no organisation's lock: the
+    check holds one until the registration commits, which on SQLite stops every writer."""
     try:
-        _, hdr, engine = _app_engine_api(tmp_path)
+        _, hdr, engine = _app_engine_api(tmp_path, postgres_engine)
         client = TestClient(main_mod.app, raise_server_exceptions=False)  # a 500 is an answer
         site = _entity(client, hdr)
         fired = _entity_deleted_after_the_check(monkeypatch, engine)

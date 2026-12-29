@@ -256,7 +256,9 @@ def _check_row_level(acts: list) -> list:
                            "every quantity carries a unit",
                            "unit is non-empty",
                            "unit is missing — units are never guessed, so this row "
-                           "will fail unit conversion until corrected"))
+                           f"will fail unit conversion. Void it (POST /activities/{a.id}/void, "
+                           "with a reason) and upload it with its unit (POST "
+                           "/activities/upload_csv)"))
             continue
 
         allowed = CATEGORY_UNIT_ALLOWLIST.get(_norm(a.category))
@@ -606,7 +608,7 @@ def summary(db: Session, organisation_id: int, *,
     }
 
 
-def completeness(db: Session, run) -> dict:
+def completeness(db: Session, run, *, as_computed: bool = False) -> dict:
     """Screening blockers and warnings for one run, in the house gate shape.
 
     A run frozen before screening existed returns the LEGACY branch and is never
@@ -616,39 +618,55 @@ def completeness(db: Session, run) -> dict:
     so its evidence pack keeps its content hash; from scr-v2 the statement also says
     which screening pass it was judged against and whether the run's data is the data
     that pass screened, and warns when there was none or it is not.
+
+    Each text names the call that clears it; `as_computed` returns them as they were filed,
+    which is what the evidence pack's content_hash covers (`remedies.GateTexts`).
     """
+    from .remedies import served
+    gate = _gate(db, run)
+    return gate if as_computed else served(gate)
+
+
+def _gate(db: Session, run) -> dict:
     from ..models import RunScreeningStatement
+    from . import remedies
+    blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
+    again = remedies.Recompute(db, run, _gate)
     version = getattr(run, "screening_version", None)
     if version is None:
-        return {
-            "assessable": True, "legacy": True, "blockers": [],
-            "warnings": ["this run predates pre-calculation screening: no exception "
-                         "register was frozen onto it, so nothing here states whether "
-                         "its activity data was screened"],
-            "statement": None,
-        }
+        warnings.append("this run predates pre-calculation screening: no exception "
+                        "register was frozen onto it, so nothing here states whether "
+                        "its activity data was screened")
+        return {"assessable": True, "legacy": True, "blockers": blockers,
+                "warnings": warnings, "statement": None}
 
     st = db.query(RunScreeningStatement).filter(
         RunScreeningStatement.run_id == run.id).first()
     if st is None:
-        return {"assessable": False, "legacy": False,
-                "blockers": ["the run carries a screening version but no frozen "
-                             "screening statement — the freeze did not complete"],
-                "warnings": [], "statement": None}
+        blockers.append("the run carries a screening version but no frozen "
+                        "screening statement — the freeze did not complete")
+        return {"assessable": False, "legacy": False, "blockers": blockers,
+                "warnings": warnings, "statement": None}
 
-    blockers, warnings = [], []
     if st.open_blocking > 0:
-        blockers.append(
+        blockers.refuse(
+            "open_blocking",
             f"{st.open_blocking} blocking finding(s) were open when this run was "
             f"computed (non-physical quantity, or a missing unit). Those rows cannot "
-            f"produce a defensible figure until corrected or explicitly dispositioned")
+            f"produce a defensible figure until corrected or explicitly dispositioned",
+            lambda: again("open_blocking", remedies.fix_rows(
+                db, run, lambda f: f.severity == "blocking" and f.status == "open",
+                dispose=True)))
     if st.exceeds_materiality:
-        blockers.append(
+        blockers.refuse(
+            "exceeds_materiality",
             f"accumulated UNCORRECTED misstatement of "
             f"{st.accumulated_uncorrected_effect_kg:.1f} kgCO2e exceeds the "
             f"{st.materiality_pct}% materiality threshold "
             f"({st.materiality_kg:.1f} kgCO2e) — ISAE 3410 para 51(b) has the "
-            f"practitioner revise the plan at this point")
+            f"practitioner revise the plan at this point",
+            lambda: again("exceeds_materiality", remedies.fix_rows(
+                db, run, lambda f: f.estimated_effect_kg)))
     if st.uncorrected_unquantifiable > 0 and st.screening_version == "scr-v1":
         warnings.append(
             f"{st.uncorrected_unquantifiable} uncorrected finding(s) have an effect "
@@ -661,9 +679,9 @@ def completeness(db: Session, run) -> dict:
     extra = {}
     if st.screening_version != "scr-v1":
         from .screening_pass import statement_checks
-        more_blockers, more, extra = statement_checks(st, run.reporting_period_id)
-        blockers.extend(more_blockers)
-        warnings.extend(more)
+        more_blockers, more, extra = statement_checks(db, st, run, again)
+        blockers.take(more_blockers)
+        warnings.take(more)
 
     return {"assessable": True, "legacy": False, "blockers": blockers,
             "warnings": warnings,

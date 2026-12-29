@@ -39,7 +39,7 @@ from .summary import summary
 from ..services.residual_mix import residual_mix_comparable
 from ..services.comparability import (period_comparable, period_payload,
                                       cross_run_gates)
-from ..services.boundary import boundary_comparable
+from ..services.boundary import boundary_comparable, boundary_edited_since_run
 
 # Things a credible 14064-2 assertion requires that a calculation engine does not produce.
 # Listed so their absence is explicit, never implied complete.
@@ -120,14 +120,23 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # longer matches today's activities — recompute it" is the wrong instruction for a
     # scenario that is supposed to stay fixed. Immutability of the run is the guarantee,
     # not currency. Staleness (if any) is surfaced as an informational note, not a blocker.
+    # A boundary edited since is the same kind of fact and is noted the same way. Whether the
+    # two scenarios froze ONE boundary is a different question, and `cross_run_gates` below
+    # refuses a pair that did not.
     scenario_notes = {}
     for label, run in (("baseline", base), ("project", proj)):
         s = summary(db, organisation_id=organisation_id, run_id=run.id)
         cov = s.get("coverage") or {}
+        since = []
         if cov.get("stale"):
-            scenario_notes[label] = ("run no longer matches the org's current activities — "
-                                     "expected for a frozen 14064-2 scenario; noted, not a blocker")
-
+            since.append("run no longer matches the org's current activities — "
+                         "expected for a frozen 14064-2 scenario; noted, not a blocker")
+        if boundary_edited_since_run(db, run):
+            since.append("the organisational boundary has been edited since the run froze it, "
+                         "so the scenario is of the boundary as it was then — expected for a "
+                         "frozen 14064-2 scenario; noted, not a blocker")
+        if since:
+            scenario_notes[label] = ". ".join(since)
 
     # Baseline justification — the crux of 14064-2. Without a documented counterfactual the
     # reduction is unsubstantiated no matter how exact the arithmetic.

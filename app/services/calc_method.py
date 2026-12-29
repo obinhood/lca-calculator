@@ -34,7 +34,8 @@ CONTRACTUAL_METHODS = PRIMARY_METHODS = (SUPPLIER_SPECIFIC, HYBRID)
 def method_of(stored: Optional[str]) -> str:
     """The method `stored` names: any case, and the Standard's own spelling ('Spend-based')
     beside this one. No method is average data, the column's default. A text that is none
-    of METHODS comes back as it reads, for the caller to refuse or to score as unknown."""
+    of METHODS comes back as it reads: the resolver offers no such factor and the run
+    refuses the line (resolver_rules.method_refusal), and quality scores it as unknown."""
     text = (stored or "").strip().lower().replace("-", "_").replace(" ", "_")
     return text or AVERAGE_DATA
 
