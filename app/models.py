@@ -1838,6 +1838,9 @@ class HourlyLoad(Base):
               "hour_start", unique=True, sqlite_where=text("entity_id IS NULL"),
               postgresql_where=text("entity_id IS NULL")),
         CheckConstraint("kwh >= 0", name="ck_hourly_load_nonneg"),
+        # The hourly report names a row it withholds by id, to be deleted by it: on SQLite
+        # that id is never given to another row (migration b6e9d4c1f728).
+        {"sqlite_autoincrement": True},
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -2113,6 +2116,9 @@ class ActivityFinding(Base):
             "status IN ('open','superseded') OR "
             "(disposition_reason_code IS NOT NULL AND disposition_note IS NOT NULL)",
             name="ck_finding_disposition_complete"),
+        # A finding goes with its erased activity, and is accepted by id: on SQLite that id
+        # is never given to another finding (migration b6e9d4c1f728).
+        {"sqlite_autoincrement": True},
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
