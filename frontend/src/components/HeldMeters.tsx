@@ -1,15 +1,15 @@
 import { Fragment, useState } from "react";
-import { Entity, HeldMeter, Settings, StillAttributed } from "../api";
+import { Entity, HeldMeter, StillAttributed } from "../api";
 import FinalForm from "./FinalForm";
 import RefusalNotice from "./RefusalNotice";
-import TargetSelect, { Target, useEntities } from "./TargetSelect";
+import TargetSelect, { Entities, Target } from "./TargetSelect";
 
 // The hourly meters in the way of withdrawing an entity: registered for another one, or for
 // none (POST /hourly/meters/{id}/correct), or withdrawn when registered by mistake
 // (POST /hourly/meters/{id}/withdraw), which is final.
-export default function HeldMeters({ settings, entity, held, busy, sending, open, error, onOpen,
+export default function HeldMeters({ entities, entity, held, busy, sending, open, error, onOpen,
                                      onReload, onMove, onWithdraw }:
-    { settings: Settings; entity: Entity; held: StillAttributed; busy: boolean;
+    { entities: Entities; entity: Entity; held: StillAttributed; busy: boolean;
       sending: string | null; open: string | null; error: any;
       onOpen: (form: string | null) => void; onReload: () => void;
       onMove: (m: HeldMeter, to: Target, reason: string) => void;
@@ -44,7 +44,7 @@ export default function HeldMeters({ settings, entity, held, busy, sending, open
                 </tr>
                 {open === move && (
                   <tr><td colSpan={3}>
-                    <MeterMove settings={settings} entity={entity} m={m} busy={busy}
+                    <MeterMove entities={entities} entity={entity} m={m} busy={busy}
                                sending={sending === move} error={error} onReload={onReload}
                                onCancel={() => onOpen(null)}
                                onMove={(to, reason) => onMove(m, to, reason)} />
@@ -82,11 +82,10 @@ export default function HeldMeters({ settings, entity, held, busy, sending, open
   );
 }
 
-function MeterMove({ settings, entity, m, busy, sending, error, onMove, onCancel, onReload }:
-    { settings: Settings; entity: Entity; m: HeldMeter; busy: boolean; sending: boolean;
+function MeterMove({ entities, entity, m, busy, sending, error, onMove, onCancel, onReload }:
+    { entities: Entities; entity: Entity; m: HeldMeter; busy: boolean; sending: boolean;
       error: any; onMove: (to: Target, reason: string) => void; onCancel: () => void;
       onReload: () => void }) {
-  const entities = useEntities(settings);
   const [to, setTo] = useState<Target | null>(null);
   const [reason, setReason] = useState("");
   return (

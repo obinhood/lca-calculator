@@ -169,5 +169,5 @@ def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():
         assert "No row matches" not in said and "No activities" not in said, said
     # An entity whose name was not read is named by its id, never as none.
     whose = flat(definition(source("components/Activities.tsx"), "Whose"))
-    assert "if (a.entity_id === null) return <>The organisation itself</>;" in whose, whose
-    assert ": `Entity #${a.entity_id}`" in whose, whose
+    assert ('a.entity_id === null ? "The organisation itself" : entityText(entities, a.entity_id)'
+            ) in whose, whose

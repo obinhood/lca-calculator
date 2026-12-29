@@ -1,14 +1,13 @@
 import { useState } from "react";
-import { Entity, Settings } from "../api";
+import { Entity } from "../api";
 import RefusalNotice from "./RefusalNotice";
-import TargetSelect, { Target, useEntities } from "./TargetSelect";
+import TargetSelect, { Entities, Target } from "./TargetSelect";
 
 // Move every activity attributed to an entity somewhere else (POST /activities/entity), so
 // it can be withdrawn. The page sends the request.
-export default function EntityMove({ settings, entity, count, busy, sending, error, onMove }:
-    { settings: Settings; entity: Entity; count: number; busy: boolean; sending: boolean;
+export default function EntityMove({ entities, entity, count, busy, sending, error, onMove }:
+    { entities: Entities; entity: Entity; count: number; busy: boolean; sending: boolean;
       error: any; onMove: (to: Target) => void }) {
-  const entities = useEntities(settings);
   const [to, setTo] = useState<Target | null>(null);
   const all = count === 1 ? "this activity" : `all ${count.toLocaleString()} activities`;
 

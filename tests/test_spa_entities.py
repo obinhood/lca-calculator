@@ -183,8 +183,8 @@ def test_the_activities_in_the_way_are_moved_from_the_page(env, key):  # noqa: F
 
 
 def test_moving_offers_no_target_until_one_is_chosen():
-    props = {"settings": {**S, "apiKey": "k"}, "entity": STORED, "count": 1, "busy": False,
-             "sending": False, "error": None, "onMove": "<fn>"}
+    props = {"entities": {"list": None, "failed": None}, "entity": STORED, "count": 1,
+             "busy": False, "sending": False, "error": None, "onMove": "<fn>"}
     one, silent = _render("components/EntityMove", [
         props, {**props, "error": {"message": "Failed to fetch"}}])
     assert "Move this activity to" in text(one) and "The organisation itself" in text(one), one

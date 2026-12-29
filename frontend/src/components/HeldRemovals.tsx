@@ -1,17 +1,19 @@
 import { Fragment } from "react";
 import { Entity, HeldRemoval, StillAttributed } from "../api";
 import FinalForm from "./FinalForm";
+import { Entities, entityText } from "./TargetSelect";
 
 const ids = (list: number[]) => list.map((i) => `#${i}`).join(", ");
 
 // The removal records in the way of withdrawing an entity, in the order they can be voided
 // (POST /removals/{id}/void). One that a live record reverses is not offered: that one goes
 // first, although it may belong to another entity.
-export default function HeldRemovals({ entity, held, busy, sending, open, error, onOpen,
-                                       onReload, onVoid }:
-    { entity: Entity; held: StillAttributed; busy: boolean; sending: string | null;
-      open: string | null; error: any; onOpen: (form: string | null) => void;
-      onReload: () => void; onVoid: (r: HeldRemoval, reason: string) => void }) {
+export default function HeldRemovals({ entities, entity, held, busy, sending, open, error,
+                                       onOpen, onReload, onVoid }:
+    { entities: Entities; entity: Entity; held: StillAttributed; busy: boolean;
+      sending: string | null; open: string | null; error: any;
+      onOpen: (form: string | null) => void; onReload: () => void;
+      onVoid: (r: HeldRemoval, reason: string) => void }) {
   const listed = held.removal_records;
   const more = held.removals - listed.filter((r) => r.entity_id === entity.id).length;
   return (
@@ -36,9 +38,8 @@ export default function HeldRemovals({ entity, held, busy, sending, open, error,
                     {r.reverses_record_id !== null && ` of #${r.reverses_record_id}`}
                     <div className="muted">
                       {r.removal_category}, {r.method}, {r.as_of_date || "no date"}
-                      {r.entity_id !== entity.id && (r.entity_id === null
-                        ? " · belongs to the organisation itself"
-                        : ` · belongs to another entity, #${r.entity_id}`)}
+                      {r.entity_id !== entity.id && ` · belongs to ${r.entity_id === null
+                        ? "the organisation itself" : entityText(entities, r.entity_id)}`}
                     </div>
                   </td>
                   <td>{r.quantity_tco2e === null

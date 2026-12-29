@@ -35,6 +35,13 @@ export function EntitiesNote({ entities: { list, failed } }: { entities: Entitie
   );
 }
 
+/** An entity in words: by its name once that was read, else by its number, and always as an
+ *  entity. A bare "#2" beside "#2 reversal of #1" reads as record 2. */
+export function entityText({ list }: Entities, id: number): string {
+  const e = list?.items.find((x) => x.id === id);
+  return e ? `${e.name} (entity #${id})` : `entity #${id}`;
+}
+
 // Choosing where a record goes: the organisation itself, or an entity still in the boundary
 // other than the one it is being taken from (`except`).
 export default function TargetSelect({ label, entities, except, value, busy, onChange, children }:

@@ -9,7 +9,7 @@ import ActivityVoid, { VoidOutcome } from "./ActivityVoid";
 import { Actor, When } from "./CrosswalkTable";
 import { movedText } from "./EntityMove";
 import Pager from "./Pager";
-import { Entities, Target, useEntities } from "./TargetSelect";
+import { Entities, entityText, Target, useEntities } from "./TargetSelect";
 import { useOneAtATime } from "./useOneAtATime";
 import { useScrollUp } from "./useScrollUp";
 import WriteAccessNote, { useWriteAccess } from "./WriteAccess";
@@ -222,11 +222,8 @@ function What({ a }: { a: Activity }) {
   );
 }
 
-/** Whose a row is. An entity whose name was not read is named by its id, never as none. */
 function Whose({ a, entities }: { a: Activity; entities: Entities }) {
-  if (a.entity_id === null) return <>The organisation itself</>;
-  const e = entities.list?.items.find((x) => x.id === a.entity_id);
-  return <>{e ? `${e.name} (#${e.id})` : `Entity #${a.entity_id}`}</>;
+  return <>{a.entity_id === null ? "The organisation itself" : entityText(entities, a.entity_id)}</>;
 }
 
 function Quantity({ a }: { a: Activity }) {

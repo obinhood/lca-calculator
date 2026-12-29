@@ -4,6 +4,7 @@ import type { Page } from "../App";
 import EntityMove, { movedText } from "./EntityMove";
 import HeldMeters from "./HeldMeters";
 import HeldRemovals, { removalVoided } from "./HeldRemovals";
+import { Entities, useEntities } from "./TargetSelect";
 import type { Alone } from "./useOneAtATime";
 
 // What stands in the way of withdrawing an entity, and the calls that take it out of the way,
@@ -23,6 +24,7 @@ export default function EntityInTheWay({ settings, entity, refusals, busy, sendi
   const [open, setOpen] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<any>(null);
+  const entities = useEntities(settings);
 
   useEffect(() => {
     let live = true;
@@ -52,7 +54,7 @@ export default function EntityInTheWay({ settings, entity, refusals, busy, sendi
       ) : held === null ? (
         <p className="muted">Asking what is still in the way…</p>
       ) : (
-        <StillInTheWay {...{ settings, entity, held, busy, sending, open, error, go }}
+        <StillInTheWay {...{ settings, entities, entity, held, busy, sending, open, error, go }}
                        onOpen={show} onReload={askAgain} onClear={clear} />
       )}
     </div>
@@ -60,9 +62,9 @@ export default function EntityInTheWay({ settings, entity, refusals, busy, sendi
 }
 
 /** What was read, and a way out for each kind of it. */
-export function StillInTheWay({ settings, entity, held, busy, sending, open, error, go, onOpen,
-                                onReload, onClear }:
-    { settings: Settings; entity: Entity; held: StillAttributed; busy: boolean;
+export function StillInTheWay({ settings, entities, entity, held, busy, sending, open, error, go,
+                                onOpen, onReload, onClear }:
+    { settings: Settings; entities: Entities; entity: Entity; held: StillAttributed; busy: boolean;
       sending: string | null; open: string | null; error: any; go: (p: Page) => void;
       onOpen: (form: string | null) => void; onReload: () => void;
       onClear: (what: string, send: () => Promise<string>) => void }) {
@@ -70,12 +72,12 @@ export function StillInTheWay({ settings, entity, held, busy, sending, open, err
     return <p style={{ marginBottom: 0 }}>Nothing that counts
       belongs to it any more. You can withdraw it above.</p>;
   }
-  const forms = { busy, sending, open, error, onOpen, onReload };
+  const forms = { entities, entity, held, busy, sending, open, error, onOpen, onReload };
   return (
     <>
       {held.activities > 0 && (
         <>
-          <EntityMove settings={settings} entity={entity} count={held.activities} busy={busy}
+          <EntityMove entities={entities} entity={entity} count={held.activities} busy={busy}
                       sending={sending === "move"} error={open === null ? error : null}
                       onMove={(to) => { onOpen(null); onClear("move", async () => movedText(
                         (await api.moveActivities(settings, entity.id, to.id)).updated, to)); }} />
@@ -87,12 +89,12 @@ export function StillInTheWay({ settings, entity, held, busy, sending, open, err
         </>
       )}
       {held.removals > 0 && (
-        <HeldRemovals entity={entity} held={held} {...forms}
+        <HeldRemovals {...forms}
                       onVoid={(r, reason) => onClear(`void ${r.id}`, async () => removalVoided(
                         await api.voidRemoval(settings, r.id, reason)))} />
       )}
       {held.meters > 0 && (
-        <HeldMeters settings={settings} entity={entity} held={held} {...forms}
+        <HeldMeters {...forms}
                     onMove={(m, to, reason) => onClear(`move meter ${m.id}`, async () => {
                       await api.moveMeter(settings, m.id, to.id, reason);
                       return `Meter ${m.metering_point} (#${m.id}) is registered for ${to.name} ` +

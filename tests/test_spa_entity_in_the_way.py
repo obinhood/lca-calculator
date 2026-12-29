@@ -51,6 +51,10 @@ class Held:
     def page(self, fn, *args, key=None):
         return sent_by_the_page(self.c, key or self.key, fn, *args)
 
+    def view(self, entity_id):
+        listed = self.c.get("/entities", headers=self.h).json()["items"]
+        return next(e for e in listed if e["id"] == entity_id)
+
     def still(self):
         r = self.page("api.entityHistory", self.jv)[1]
         assert r.status_code == 200, r.text
@@ -62,11 +66,15 @@ def held(env):  # noqa: F811
     return Held(env)
 
 
+ENTITIES = {"list": None, "failed": None}
+
+
 def shown(still, **more):
     """The page's way out, rendered from what the API answered."""
     out, = _node("spa_render.mjs", {
         "component": "components/EntityInTheWay", "export": "StillInTheWay", "renders": [{
             "settings": {**S, "apiKey": "k"}, "entity": {**STORED, "id": 1}, "held": still,
+            "entities": ENTITIES,
             "busy": False, "sending": None, "open": None, "error": None, "go": "<fn>",
             "onOpen": "<fn>", "onReload": "<fn>", "onClear": "<fn>", **more}]},
         ["esbuild", "react", "react-dom"])
@@ -130,7 +138,12 @@ def test_the_page_offers_each_call_and_the_reversal_first(held):
                        f"Move meter P-1, #{held.meters[0]}", f"Withdraw meter P-1, #{held.meters[0]}",
                        f"Move meter P-2, #{held.meters[1]}", f"Withdraw meter P-2, #{held.meters[1]}"]
     assert f"Void #{held.reversal} first" in said, said
-    assert f"belongs to another entity, #{held.plant}" in said, said
+    # "#2" alone, beside "#2 reversal of #1", read as record 2: by its name, as an entity,
+    # and by its number alone only while the name is not known.
+    assert f"belongs to entity #{held.plant}" in said, said
+    named = {"items": [held.view(held.plant)], "total_matched": 1}
+    assert f"belongs to Plant (entity #{held.plant})" in text(
+        shown(still, entities={"list": named, "failed": None}))
     assert "4 tCO₂e" in said and "POST /removals" in said, said
     # Once the reversal is voided, the removal is what is offered.
     held.page("api.voidRemoval", held.reversal, "entered twice")
