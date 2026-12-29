@@ -110,7 +110,8 @@ export default function Lineage({ settings, runId, version }:
               ))}
             </tbody>
           </table>
-          {data.exclusions.length > 0 && (
+          {data.exclusions_note && <p className="warn">{data.exclusions_note}</p>}
+          {data.exclusions?.length > 0 && (
             <>
               <h2 style={{ marginTop: 14 }} className="warn">Excluded from this run</h2>
               <table>

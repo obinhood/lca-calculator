@@ -5,17 +5,21 @@ meant one malformed row raised and took down every report for that organisation.
 These parse defensively — and `corrupt_details` is the counterpart that keeps the
 softness honest.
 """
+import io
+
 import pytest
 from fastapi.testclient import TestClient
+from pypdf import PdfReader
 
 from app import main as main_mod
 from app.models import (
-    ActivityRecord, EmissionFactor, EmissionLineItem, Organisation,
+    ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem, Organisation,
 )
 from app.services.calc import compute_co2e
 from app.services.frozen import (
     corrupt_details, parse_detail, parse_list, parse_optional,
 )
+from tests.spa_source_util import flat, source
 from tests.test_window_decides_pricing_date import _tenant, env  # noqa: F401  (fixture)
 
 
@@ -112,3 +116,71 @@ def test_one_line_whose_details_cannot_be_read_leaves_the_lineage_readable(env, 
                 "no calculation detail can be read from what is stored for this line")
         for li in lines[1:]:
             assert got[li["id"]]["detail"] == li["detail"] and "detail_note" not in got[li["id"]]
+
+
+ONE_COUNTED_ONE_LEFT_OUT = ONE_LINE + "2025-07-16,electricity,,credit note,-5,kWh,GB,,\n"
+SAID = ("This run's record of the activities it left out, if any, cannot be read: which they "
+        "are and why is not shown.")
+
+
+def _after(env, notes):
+    """(headers, run id, an asker) of a run over 100 kWh and a negative line, which it leaves
+    out, its notes then stored as `notes` ("as computed" leaves them)."""
+    hdr, s, _ = _tenant(env, ONE_COUNTED_ONE_LEFT_OUT)
+    run = s["run"]["id"]
+    if notes != "as computed":
+        db = next(main_mod.app.dependency_overrides[main_mod.get_db]())
+        db.query(CalculationRun).filter(CalculationRun.id == run).update({"notes": notes})
+        db.commit()
+    c = TestClient(main_mod.app, raise_server_exceptions=False)
+
+    def ask(path, **params):
+        r = c.get(path, headers=hdr, params={"run_id": run, "year": 2025, **params})
+        assert r.status_code == 200, (path, r.status_code, r.text[:300])
+        return r
+    return run, ask
+
+
+@pytest.mark.parametrize("stored", ["{broken", '{"activity_id": 2}', "null", "7"])
+def test_exclusions_that_cannot_be_read_are_not_reported_as_none(env, stored):
+    """One of two activities was left out. The run's lineage answered 500 for notes that are
+    not JSON; the summary, six reports and the pack read them as an empty list, so the pack
+    stated `excluded_count: 0` beside `data_errors: 1`."""
+    run, ask = _after(env, stored)
+    for body in (ask(f"/runs/{run}/lineage").json(), ask("/results/summary").json()):
+        assert body["exclusions"] is None and SAID in body.get("exclusions_note", ""), body
+    assert len(ask(f"/runs/{run}/lineage").json()["line_items"]) == 2
+    pack = ask("/assurance/evidence_pack").json()["sections"]["7_completeness_controls"]
+    assert (pack["excluded_activities"], pack["excluded_count"]) == (None, None)
+    assert SAID in pack["exclusions_note"] and pack["counters"]["data_errors"] == 1
+    for key in ("cdp", "esrs_e1", "gri", "issb_s2", "sb253", "secr"):
+        report = ask(f"/reports/{key}").json()
+        assert report["exclusions"] is None and SAID in report["coverage"]["warning"], key
+        assert SAID in ask(f"/export/{key}", format="csv").text, key
+        assert SAID.replace(" ", "") in _pdf(ask(f"/export/{key}", format="pdf")), key
+
+
+def _pdf(r):
+    pages = PdfReader(io.BytesIO(r.content)).pages
+    return "".join("".join(p.extract_text() for p in pages).split())
+
+
+@pytest.mark.parametrize("notes,listed", [("as computed", 1), ("[]", 0), ("", 0), (None, 0)])
+def test_exclusions_that_can_be_read_are_listed_as_before(env, notes, listed):
+    """An empty list is none, and so is a run that stored nothing: only a finished
+    computation writes the list, and it has always written one."""
+    run, ask = _after(env, notes)
+    pack = ask("/assurance/evidence_pack").json()["sections"]["7_completeness_controls"]
+    summary, lineage = ask("/results/summary").json(), ask(f"/runs/{run}/lineage").json()
+    for held in (summary["exclusions"], lineage["exclusions"], pack["excluded_activities"]):
+        assert [e["error"] for e in held] == ["negative quantity"] * listed
+    assert pack["excluded_count"] == listed
+    assert "exclusions_note" not in {**pack, **summary, **lineage}
+    assert SAID not in summary["coverage"]["warning"]
+    assert SAID.replace(" ", "") not in _pdf(ask("/export/secr", format="pdf"))
+
+
+def test_the_lineage_page_says_the_exclusions_cannot_be_read():
+    page = flat(source("components/Lineage.tsx"))
+    assert '{data.exclusions_note && <p className="warn">{data.exclusions_note}</p>}' in page
+    assert "{data.exclusions?.length > 0 && (" in page      # null here took the page down

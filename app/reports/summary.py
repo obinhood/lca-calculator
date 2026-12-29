@@ -11,7 +11,7 @@ from ..services.activity_void import live
 from ..services.biogenic import run_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.dates import unread_date_note
-from ..services.frozen import parse_detail, parse_list
+from ..services.frozen import parse_detail, run_exclusions
 from ..services.method_shares import method_shares
 from ..services.run_coverage import coverage_share
 from ..services.run_integrity import recompute_remedy, run_staleness
@@ -420,7 +420,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "coverage": coverage(db, run),
         # Per-activity exclusion reasons captured at compute time (assurer lineage).
-        "exclusions": parse_list(run.notes),
+        **run_exclusions(run.notes),
         # How each headline figure was arrived at. Built LAST so it checks the payload
         # the report actually publishes, not a parallel recomputation of it.
         "derivations": _derivations(
@@ -769,6 +769,8 @@ def coverage(db: Session, run: CalculationRun):
     warnings = []
     if uncovered:
         warnings.append(f"{uncovered} activities EXCLUDED from total_co2e (footprint understated).")
+    if (unread := run_exclusions(run.notes).get("exclusions_note")):
+        warnings.append(unread)
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
                         f"(now {n_activities_now} activities vs {n_total} at run time, "

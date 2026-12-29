@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 
 from .biogenic import run_pool as biogenic_pool
 from .dates import date_note
-from .frozen import corrupt_details, parse_detail, parse_list
+from .frozen import corrupt_details, parse_detail, run_exclusions
 from .method_shares import share_reason
 from .run_coverage import coverage_reason
 from ..models import (
@@ -390,7 +390,8 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
                               scope3_gate: dict) -> dict:
     """Coverage, every excluded activity with its reason, and the Scope 3 statement."""
     cov = summary_payload.get("coverage") or {}
-    exclusions = parse_list(run.notes)
+    held = run_exclusions(run.notes)
+    exclusions = held.pop("exclusions")
     scope3 = (summary_payload.get("scope3_ghgp") or {}).get("completeness")
     if scope3:              # what changed since is LIVE, and in the header (_scope3_since)
         scope3 = dict(scope3, **_as_filed(scope3_gate))
@@ -405,7 +406,8 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
                      "unit_errors": run.unit_errors, "data_errors": run.data_errors,
                      "gwp_mismatch": run.gwp_mismatch},
         "excluded_activities": exclusions,
-        "excluded_count": len(exclusions),
+        "excluded_count": None if exclusions is None else len(exclusions),
+        **held,                             # exclusions_note, where they cannot be read
         "partial": summary_payload.get("partial"),
         "partial_reasons": summary_payload.get("partial_reasons"),
         # Frozen blobs parse defensively so one corrupt row cannot take down every
