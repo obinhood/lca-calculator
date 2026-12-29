@@ -55,6 +55,27 @@ def test_a_year_before_that_is_behind_is_not_stated(
         assert now_kg / 1000 in [pytest.approx(f["prior"]) for f in block["figures"].values()]
 
 
+@pytest.mark.parametrize("report", ["secr", "esrs_e1"])
+def test_a_correction_taken_back_leaves_the_year_before_as_it_was(live, report):  # noqa: F811
+    """This year's run froze the share in between. Of a plant sold before the year it counts
+    nothing, so both totals are right and the years are stated: they were refused, and the text
+    named no way out. Of one held throughout, it is this year's run that is behind."""
+    for sold in (True, False):
+        y = Years(live, plant_in=(2024,) if sold else (2024, 2025), name=f"Sold {sold}",
+                  approach="equity_share", **(SOLD if sold else {}))
+        prior = y.run(2024)
+        y.correct(equity_share_pct=90)
+        y.o.screen(y.p[2025], not_material=(3, 15))
+        run = y.run(2025)
+        y.correct(equity_share_pct=100)
+        assert not y.says(prior, EDITED) and bool(y.says(run, EDITED)) != sold
+        block, said = comparative(y, report, run, prior)
+        if sold:
+            assert not said and block["reason_code"] == "ownership_changed", (said, block)
+        else:
+            assert (block["reason_code"], block["figures"]) == ("not_comparable", None), block
+
+
 def test_no_reduction_is_claimed_from_a_base_year_that_is_behind(live):  # noqa: F811
     """Both runs denied a control since stated: one boundary, and both of them behind."""
     y = Years(live, plant_in=(2024, 2025), operational_control=False)
