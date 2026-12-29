@@ -205,7 +205,7 @@ def readiness_check(db: Session, run) -> tuple:
     asked = [text for key, text, _, rows in found
              if key != "part" or rows[0].off_days_count is not None]
     return (DAYS_CHECK, not found,
-            "GHG Protocol Ch. 3 — an entity is counted only on the days it was inside the boundary",
+            "GHG Protocol Ch. 3 — nothing is counted of an entity in a period it was no part of",
             (f"{'; '.join(asked)}: correct their days (POST /entities/{{entity_id}}/correct) "
              f"or void what was counted (POST /activities/{{activity_id}}/void, POST "
              f"/removals/{{removal_id}}/void), and compute the run again"
