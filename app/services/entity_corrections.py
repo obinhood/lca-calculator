@@ -24,6 +24,10 @@ as first declared can always be read back (GET /entities/{id}/history).
 
 Both writes look before they write (is the name free, what was the value), so both take the
 organisation's lock first: the second of two waits, then looks at what the first committed.
+
+An entity that should never have been declared is withdrawn, not corrected
+(services/entity_withdrawal.py). It takes no correction and no attribution from then on
+(`refuse_withdrawn`, `attributable`), and a new declaration may take its name.
 """
 import json
 import logging
@@ -32,7 +36,7 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from ..models import ReportingEntity, ReportingEntityCorrection
-from .boundary import ACCOUNTING_CATEGORIES, consolidation_fingerprint
+from .boundary import ACCOUNTING_CATEGORIES, consolidation_fingerprint, live_entities
 from .carbon_register import RegisterRefused, valid_reason
 from .crosswalk_chain import too_long
 from .tenant_ids import own_row
@@ -45,7 +49,8 @@ CORRECTABLE = ("name", "entity_ref", "accounting_category", "equity_share_pct",
                "effective_from", "effective_to")
 LABELS = ("name", "entity_ref")         # what it is called; the rest judges what it is
 _WHO = ("declared_actor", "declared_actor_user_id", "declared_at")
-VIEW = ("id",) + CORRECTABLE + ("created_at",) + _WHO
+WITHDRAWN = ("withdrawn_at", "withdrawn_actor", "withdrawn_actor_user_id", "withdrawn_reason")
+VIEW = ("id",) + CORRECTABLE + ("created_at",) + _WHO + WITHDRAWN
 
 
 def view(e: ReportingEntity) -> dict:
@@ -80,11 +85,36 @@ def checked(facts: dict) -> dict:
     return {**facts, "equity_share_pct": None if share is None else float(share)}
 
 
+def refuse_withdrawn(e: ReportingEntity) -> None:
+    """RegisterRefused (409) for a withdrawn entity: nothing more is stated about it, and
+    nothing more is attributed to it."""
+    if e.withdrawn_at is not None:
+        raise RegisterRefused(409, (
+            f"entity {e.id} ({e.name!r}) was withdrawn at {e.withdrawn_at}, and a withdrawal "
+            f"is final: nothing was changed. If the operation belongs in the boundary, declare "
+            f"it again (POST /entities) and use the new id"),
+            entity_id=e.id, withdrawn_at=e.withdrawn_at)
+
+
+def attributable(db: Session, organisation_id: int, entity_id: int) -> ReportingEntity:
+    """The entity a write is about to attribute a record to: 404 when it is not this
+    organisation's, 409 when it is withdrawn. Read under the organisation's lock, which the
+    caller's commit releases: a withdrawal at the same moment waits for the write and is
+    refused over it, or is waited for and refuses it."""
+    from ..database import lock_organisation
+    lock_organisation(db, organisation_id)
+    e = own_row(db, organisation_id, ReportingEntity, entity_id)
+    if e is None:
+        raise RegisterRefused(404, "entity not found for this organisation")
+    db.refresh(e)
+    refuse_withdrawn(e)
+    return e
+
+
 def _name_taken(db: Session, organisation_id: int, name: str,
                 other_than: Optional[int] = None) -> None:
-    same = db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == organisation_id, ReportingEntity.name == name,
-        ReportingEntity.id != (other_than or 0)).first()
+    same = live_entities(db, organisation_id).filter(
+        ReportingEntity.name == name, ReportingEntity.id != (other_than or 0)).first()
     if same is not None:
         raise RegisterRefused(409, (
             f"entity {name!r} already exists (id {same.id}); to change what it states, "
@@ -122,6 +152,7 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
     if e is None:
         raise RegisterRefused(404, "entity not found for this organisation")
     db.refresh(e)                                   # as it is under the lock
+    refuse_withdrawn(e)
     before = {k: getattr(e, k) for k in CORRECTABLE + _WHO}
     after = checked({k: fields.get(k, before[k]) for k in CORRECTABLE})
     if all(after[k] == before[k] for k in CORRECTABLE):
@@ -163,7 +194,8 @@ def correct(db: Session, organisation_id: int, entity_id: int, *, fields: dict,
 
 
 def history(db: Session, organisation_id: int, entity_id: int) -> dict:
-    """The entity as it stands, as it was first declared, and every correction between."""
+    """The entity as it stands, as it was first declared, every correction between, and its
+    withdrawal (None while it is in the boundary)."""
     e = own_row(db, organisation_id, ReportingEntity, entity_id)
     if e is None:
         raise RegisterRefused(404, "entity not found for this organisation")
@@ -173,7 +205,10 @@ def history(db: Session, organisation_id: int, entity_id: int) -> dict:
         ReportingEntityCorrection.id).all()
     corrections = [{"id": r.id, "at": r.at, "actor": r.actor, "actor_user_id": r.actor_user_id,
                     "reason": r.reason, "changes": json.loads(r.changes)} for r in rows]
-    first = view(e)
+    first = {**view(e), **dict.fromkeys(WITHDRAWN)}
     for c in reversed(corrections):
         first.update({k: v["before"] for k, v in c["changes"].items()})
-    return {"entity": view(e), "as_declared": first, "corrections": corrections}
+    return {"entity": view(e), "as_declared": first, "corrections": corrections,
+            "withdrawal": None if e.withdrawn_at is None else {
+                "at": e.withdrawn_at, "actor": e.withdrawn_actor,
+                "actor_user_id": e.withdrawn_actor_user_id, "reason": e.withdrawn_reason}}

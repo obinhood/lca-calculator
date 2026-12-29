@@ -274,6 +274,17 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
     return None
 
 
+def live_entities(db: Session, organisation_id: int):
+    """THE organisation's boundary as it stands: a query of its declared entities, in id
+    order, less those withdrawn (services/entity_withdrawal.py). Whoever asks what the
+    boundary is now asks here; what a RUN's boundary was is in RunEntityBoundary, and a
+    reader that names an entity by id finds a withdrawn one too."""
+    from ..models import ReportingEntity
+    return db.query(ReportingEntity).filter(
+        ReportingEntity.organisation_id == organisation_id,
+        ReportingEntity.withdrawn_at.is_(None)).order_by(ReportingEntity.id)
+
+
 def boundary_edited_since_run(db: Session, run) -> Optional[str]:
     """B7: the LIVE boundary no longer matches the one this run froze, as the blocker
     message; None when it still matches (or the run predates the fingerprint).
@@ -283,16 +294,14 @@ def boundary_edited_since_run(db: Session, run) -> Optional[str]:
     pack's content_hash) can tell this one blocker apart from the frozen verdicts beside
     it, and report it as current state instead.
     """
-    from ..models import Organisation, ReportingEntity
+    from ..models import Organisation
     if not run.consolidation_fingerprint:
         return None
     org = db.get(Organisation, run.organisation_id)
-    live_entities = db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == run.organisation_id)\
-        .order_by(ReportingEntity.id).all()
     live_fp = consolidation_fingerprint(
         (org.consolidation_approach or "operational_control") if org else None,
-        org.consolidation_approach_reason if org else None, live_entities)
+        org.consolidation_approach_reason if org else None,
+        live_entities(db, run.organisation_id).all())
     if live_fp == run.consolidation_fingerprint:
         return None
     return ("the organisational boundary has been EDITED since this run froze it — the filed "

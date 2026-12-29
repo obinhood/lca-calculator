@@ -61,6 +61,7 @@ from sqlalchemy.orm import Session
 
 from . import attribution_crosswalk as _xw
 from .activity_void import live
+from .boundary import live_entities
 
 # attr-v3: activity declarations are judgements with a recorded decider, counted under
 # by_record (one per activity per declaration) instead of under `not_captured`.
@@ -266,10 +267,10 @@ def _live_rows(db: Session, organisation_id: int, record: str) -> list:
             Organisation.consolidation_approach_reason.isnot(None)).all()
     if record == "boundary_entity":
         # A correction restates the entity's facts, so its author and time are theirs.
-        return db.query(ReportingEntity.declared_actor,
-                        func.coalesce(ReportingEntity.declared_at, ReportingEntity.created_at),
-                        ReportingEntity.declared_actor_user_id).filter(
-            ReportingEntity.organisation_id == organisation_id).all()
+        return live_entities(db, organisation_id).with_entities(
+            ReportingEntity.declared_actor,
+            func.coalesce(ReportingEntity.declared_at, ReportingEntity.created_at),
+            ReportingEntity.declared_actor_user_id).all()
     def _findings(*cols):
         # AssuranceFinding has no organisation_id; the tenant is its engagement's.
         return db.query(*cols).join(
