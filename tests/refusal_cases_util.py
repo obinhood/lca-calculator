@@ -105,18 +105,21 @@ def state_facts(o, text):
 
 
 def dangling(api):
-    o = org(api)
-    o.ok(o.post("/entities", name="Site", accounting_category="subsidiary", **FACTS))
+    """One activity points at no entity, beside one of the same category that is the Site's."""
+    o = org(api, POWER, ("2025-04-15", "electricity", "", "Site", 500, "kWh", "GB"))
+    site = o.ok(o.post("/entities", name="Site", accounting_category="subsidiary", **FACTS))
+    first, second = sorted(a["id"] for a in o.ok(o.get("/activities"))["items"])
+    o.ok(o.post("/activities/entity", entity_id=site["id"], activity_ids=str(second)))
     edit(api, lambda db: db.query(ActivityRecord).filter_by(
-        organisation_id=o.id).update({"entity_id": 9999}))
+        id=first).update({"entity_id": 9999}))
     return o, o.run(o.p)
 
 
 def attribute(o, text):
     assert "/entities/" not in text                     # 9999 is no entity to correct
-    (site,) = o.ok(o.get("/entities"))["items"]
-    assert o.ok(o.post("/activities/entity", entity_id=site["id"],
-                       category=quoted(text)))["updated"] == 1
+    ids = re.search(r"entity_id=&activity_ids=([\d,]+)", text)[1]
+    assert o.ok(o.post("/activities/entity", to_organisation=True,
+                       activity_ids=ids))["updated"] == 1
 
 
 def no_reason(api):

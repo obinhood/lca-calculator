@@ -118,11 +118,12 @@ _MISSING_FACT = {
 
 
 def _entities(db: Session, run, ids: Iterable) -> list:
+    """Those of `ids` that can be corrected: one withdrawn since takes no correction (409),
+    and is in no run computed from now on."""
     from ..models import ReportingEntity
-    return db.query(ReportingEntity).filter(
-        ReportingEntity.organisation_id == run.organisation_id,
-        ReportingEntity.id.in_([i for i in ids if i is not None])).order_by(
-        ReportingEntity.id).all()
+    from .boundary import live_entities
+    return live_entities(db, run.organisation_id).filter(
+        ReportingEntity.id.in_([i for i in ids if i is not None])).all()
 
 
 def _correct(facts: list) -> Optional[str]:
@@ -165,14 +166,14 @@ def attribute(db: Session, run) -> Optional[str]:
     from .activity_void import live
     own = db.query(ReportingEntity.id).filter(
         ReportingEntity.organisation_id == run.organisation_id)
-    rows = db.query(ActivityRecord.id, ActivityRecord.category).filter(
+    ids = sorted(i for (i,) in db.query(ActivityRecord.id).filter(
         ActivityRecord.organisation_id == run.organisation_id, live(),
-        ActivityRecord.entity_id.isnot(None), ActivityRecord.entity_id.notin_(own)).all()
-    if not rows:
+        ActivityRecord.entity_id.isnot(None), ActivityRecord.entity_id.notin_(own)))
+    if not ids:
         return None
-    return (f"attribute activities {named(i for i, _ in rows)} to an entity of this "
-            f"organisation (POST /activities/entity?entity_id=&category=, their category "
-            f"{' or '.join(sorted({repr(c) for _, c in rows}))})")
+    return (f"attribute activities {named(ids)} to an entity of this organisation (POST "
+            f"/activities/entity?entity_id=&activity_ids={','.join(map(str, ids[:_NAMED]))}), "
+            f"or to the organisation itself (to_organisation=true in place of entity_id)")
 
 
 def state_approach(db: Session, run) -> Optional[str]:

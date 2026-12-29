@@ -156,6 +156,25 @@ def test_a_plant_withdrawn_since_the_run_is_not_to_be_corrected(api):  # noqa: F
     assert done["direct_emissions_tco2e"] == 2.747
 
 
+def test_the_remedy_over_a_frozen_period_is_another_period(api):  # noqa: F811
+    """A frozen period takes no new run (400), so the call that would compute one in it is not
+    named; and a later run is offered only once it knows who operates the plant."""
+    g, run = held(api, "Filed", operational_control=None, equity_share_pct=40)
+    still = g.compute()[1]
+    [said] = ets(g.o, run)["blockers"]
+    assert f"#{still}" not in said and f"reporting_period_id={g.fy25}" in said
+    g.o.ok(correct(g.o, g.jv, "The group appoints the site manager.", operational_control=True))
+    known = g.compute()[1]
+    [said] = [b for b in ets(g.o, run)["blockers"] if UNKNOWN in b]
+    assert f"Run #{known} is a sound, current" in said and f"run_id={known}" in said
+    # Filed, and corrected again since, so that no run on file answers it.
+    g.o.ok(g.o.post(f"/reporting_periods/{g.fy25}/freeze"))
+    g.o.ok(correct(g.o, g.jv, "The partner took over on review.", operational_control=False))
+    [said] = [b for b in ets(g.o, run)["blockers"] if UNKNOWN in b]
+    assert f"period {g.fy25}, which is frozen" in said and "POST /reporting_periods" in said
+    assert f"reporting_period_id={g.fy25}" not in said
+
+
 def test_the_groups_other_reports_stand_beside_it(api):  # noqa: F811
     """One run, consolidated under equity share, carries both. The report used to ask for the
     whole organisation to be switched to operational control, which refused every other one."""

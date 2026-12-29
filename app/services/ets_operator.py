@@ -30,6 +30,8 @@ from ..models import EmissionLineItem, ReportingEntity, RunEntityBoundary
 from ..reports import derivation as D
 from .boundary import entity_weight
 from .frozen import parse_detail
+from .remedies import attribute
+from .run_integrity import recompute_remedy
 
 _LAW = {
     "EU ETS": "Directive 2003/87/EC Art. 3(f) and 12(3), Regulation (EU) 2018/2066 Art. 5 "
@@ -52,8 +54,7 @@ def direct_emissions(db: Session, run, *, scheme: str, scope1_kg: float) -> dict
     control is not asserted, it is no entity of this organisation, or a line does not say
     whose it is.
     """
-    frozen = {r.entity_key: r for r in db.query(RunEntityBoundary).filter(
-        RunEntityBoundary.run_id == run.id).order_by(RunEntityBoundary.id)}
+    frozen = _frozen(db, run)
     if not set(frozen) - {"self"}:
         return {"direct_emissions_tco2e": round(scope1_kg / 1000.0, _DP),
                 "direct_emissions_basis": "the whole of the run's Scope 1: the run froze no "
@@ -96,9 +97,14 @@ def direct_emissions(db: Session, run, *, scheme: str, scope1_kg: float) -> dict
         "run_consolidated_scope1_tco2e": own_scope1,
         "derivations": D.summarise(working),
         "blockers": [] if kg is not None else [
-            f"the direct emissions are not known: {why}, and {_RULE} ({_LAW[scheme]}). To "
-            f"report them: {remedy}"],
+            f"the direct emissions are not known: {why}, and {_RULE} ({_LAW[scheme]}). "
+            f"{remedy}"],
     }
+
+
+def _frozen(db: Session, run) -> dict:
+    return {r.entity_key: r for r in db.query(RunEntityBoundary).filter(
+        RunEntityBoundary.run_id == run.id).order_by(RunEntityBoundary.id)}
 
 
 def _by_entity(db: Session, run, frozen: dict) -> tuple:
@@ -164,6 +170,11 @@ def _working(name: str, terms: list, stated: float, dp: int) -> dict:
     return shown
 
 
+def _known(db: Session, run) -> bool:
+    rows, unplaced = _by_entity(db, run, _frozen(db, run))
+    return not unplaced and all(r["counted"] is not None for r in rows)
+
+
 def _unknown(db: Session, run, unknown: list, unplaced: list) -> tuple:
     """(why the figure is not known, the calls that make it known)."""
     whys, steps = [], []
@@ -171,8 +182,6 @@ def _unknown(db: Session, run, unknown: list, unplaced: list) -> tuple:
         e = r["entity"]
         if e is None or e.entity_id is None:
             whys.append(f"{_name(r)} is no entity of this organisation")
-            steps.append("attribute the activities that point at no entity of this "
-                         "organisation (POST /activities/entity)")
             continue
         whys.append(f"who operates {e.entity_name} is not asserted")
         now = db.get(ReportingEntity, e.entity_id)
@@ -182,12 +191,11 @@ def _unknown(db: Session, run, unknown: list, unplaced: list) -> tuple:
             steps.append(f"state who operates {e.entity_name} (POST /entities/{e.entity_id}"
                          f"/correct with operational_control true or false, and a reason, in "
                          f"the JSON body)")
+    stray = attribute(db, run) if any(
+        r["entity"] is None or r["entity"].entity_id is None for r in unknown) else None
     if unplaced:
         whys.append(f"{len(unplaced)} Scope 1 line(s) of the run do not say whose emissions "
                     f"they are")
-    params = " and ".join(p for p in (
-        f"reporting_period_id={run.reporting_period_id}" if run.reporting_period_id else "",
-        f"gwp_set={run.gwp_set}" if run.gwp_set else "") if p)
-    steps.append(f"compute the run (POST /calculate/run{' with ' + params if params else ''}) "
-                 f"and pass it as run_id")
-    return "; ".join(whys), "; ".join(dict.fromkeys(steps))
+    return "; ".join(whys), recompute_remedy(
+        db, run, select="run_id", first="; ".join(steps + [stray] * bool(stray)) or None,
+        clears=lambda r: _known(db, r))

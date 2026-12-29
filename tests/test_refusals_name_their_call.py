@@ -16,8 +16,8 @@ import pytest
 
 from app.models import ActivityRecord, CalculationRun
 from tests.refusal_cases_util import (CASES, FACTS, ODD, POSITION, categorise, compute,
-                                       edit, holding, legacy, names_only_routes, org, pack,
-                                       refusal, uncategorised)
+                                       edit, holding, legacy, names_only_routes,
+                                       of_a_joint_venture, org, pack, refusal, uncategorised)
 from tests.report_gates_util import JUSTIFY, seeded  # noqa: F401
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 
@@ -84,6 +84,20 @@ def test_what_changed_since_a_run_names_its_call_too(live, words, change):  # no
     assert now["pack"]["content_hash"] == was
     assert not any(words in t for t in filed_texts(now))
     assert any(words in t for t in now["pack"]["changed_since_this_run"])
+
+
+def test_an_entity_withdrawn_since_is_not_to_be_corrected(live):  # noqa: F811
+    """It takes no correction (409) and is in no run from now on: the run is all that is left."""
+    o, run = of_a_joint_venture("equity_share")(live)
+    words = ("have an UNRESOLVED share", "no financial-statement consolidation status")
+    (jv,) = [e["id"] for e in o.ok(o.get("/entities"))["items"]]
+    assert all(f"/entities/{jv}/correct" in refusal(o, run, w) for w in words)
+    o.ok(o.post("/activities/entity", from_entity_id=jv, to_organisation=True))
+    o.ok(o.post(f"/entities/{jv}/withdraw", {"reason": "Never a venture."}))
+    said = [refusal(o, run, w) for w in words]
+    assert not any("/entities/" in t or "/activities/entity" in t for t in said), said
+    again = compute(o, said[0])
+    assert [refusal(o, again, w) for w in words] == [None, None]
 
 
 def test_a_run_older_than_a_gate_names_its_call(live):  # noqa: F811
