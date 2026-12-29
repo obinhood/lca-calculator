@@ -340,14 +340,21 @@ def test_data_changed_while_the_run_computes_is_not_called_screened(client, migr
 
 # --- NEW-4: the remedy a statement prints is one the API accepts ---------------------
 
+def _filed(c, hdr, run_id, words):
+    """(the text with `words` as the evidence pack holds it, the pack's content hash)."""
+    body = c.get("/assurance/evidence_pack", headers=hdr, params={"run_id": run_id}).json()
+    (said,) = [w for w in body["sections"]["11_screening_register"]["warnings"] if words in w]
+    return said, body["pack"]["content_hash"]
+
+
 def test_a_run_in_a_period_is_told_what_a_frozen_period_refuses(client, migrated):
     """A run in a reporting period, computed after its data changed. Its warning ended
     'then recompute', and once the period is frozen the API refuses a new run in it. The
-    warning now says so, in a text that reads the same before and after the freeze (the
-    evidence pack hashes it), and names the period the new run is computed in: a run
-    computed as the remedy said, with no reporting_period_id, was not in the period. The
-    remedy is followed below as it is printed, while the period is open, and gives a run
-    screened against its data; after the freeze, the API refuses one, as it says."""
+    text it was given instead reads the same before and after the freeze, because the
+    evidence pack hashes it, and still does: in the pack, not in the report. The report
+    names the call, with the run's period and GWP set, which is followed below as it is
+    printed, while the period is open, and gives a run screened against its data. That run
+    is what the report names from then on; the period, once frozen, takes no other."""
     hdr, _ = org(client, "N4 frozen period")
     r = client.post("/reporting_periods", headers=hdr, params={
         "label": "CY2025", "start_date": "2025-01-01", "end_date": "2025-12-31"})
@@ -357,28 +364,36 @@ def test_a_run_in_a_period_is_told_what_a_frozen_period_refuses(client, migrated
     screen(client, hdr)
     upload(client, hdr, [("2025-02-15", "electricity", "Feb bill", 800)], fname="later.csv")
     stale = run(client, hdr, reporting_period_id=pid)["run"]["id"]
-    before = statement(client, hdr, stale)
-    (warned,) = [w for w in before["warnings"] if "after the screening pass of" in w]
-    assert "recompute" not in warned
-    remedy = (f"Screen with POST /activities/screen, then compute a new run with POST "
-              f"/calculate/run?reporting_period_id={pid}; this run's statement stays as it "
-              f"was frozen. A frozen reporting period accepts no new run: once period {pid} "
-              f"is frozen, this statement is the final record for it")
-    assert warned.endswith(remedy), warned
+    late = "after the screening pass of"
 
-    followed = [p.split(" ", 1) for p in re.findall(r"POST /[^\s;,]+", remedy)]
-    assert followed == [["POST", "/activities/screen"],
-                        ["POST", f"/calculate/run?reporting_period_id={pid}"]]
-    answers = [client.post(path, headers=hdr) for _, path in followed]
-    assert [a.status_code for a in answers] == [200, 200], answers[-1].text
+    def served():
+        (w,) = [w for w in statement(client, hdr, stale)["warnings"] if late in w]
+        return w
+    before = _filed(client, hdr, stale, late)
+    assert before[0].endswith(
+        f"Screen with POST /activities/screen, then compute a new run with POST "
+        f"/calculate/run?reporting_period_id={pid}; this run's statement stays as it "
+        f"was frozen. A frozen reporting period accepts no new run: once period {pid} "
+        f"is frozen, this statement is the final record for it"), before[0]
+    warned = served()
+    assert warned.endswith(
+        f". Screen the activities (POST /activities/screen), then recompute the run (POST "
+        f"/calculate/run with reporting_period_id={pid} and gwp_set=AR6)"), warned
+
+    assert client.post("/activities/screen", headers=hdr).status_code == 200
+    params = dict(re.findall(r"(reporting_period_id|gwp_set)=(\w+)", warned))
+    answer = client.post("/calculate/run", headers=hdr, params=params)
+    assert answer.status_code == 200, answer.text
     newest = client.get("/runs", headers=hdr).json()["runs"][0]
-    assert (newest["id"], newest["reporting_period_id"]) == \
-        (answers[1].json()["run"]["id"], pid)
+    assert (newest["id"], newest["reporting_period_id"]) == (answer.json()["run"]["id"], pid)
     again = statement(client, hdr, newest["id"])
     assert again["statement"]["screened_against_run_data"] is True
 
+    assert _filed(client, hdr, stale, late) == before
     assert client.post(f"/reporting_periods/{pid}/freeze", headers=hdr).status_code == 200
-    assert statement(client, hdr, stale) == before
+    # Section 2 says the period is frozen now, so the hash moves; this text does not.
+    assert _filed(client, hdr, stale, late)[0] == before[0]
+    assert f"Run #{newest['id']} is a sound, current recomputation" in served()
     refused = client.post("/calculate/run", headers=hdr, params={"reporting_period_id": pid})
     assert refused.status_code == 400 and "frozen" in refused.text
 
@@ -386,11 +401,14 @@ def test_a_run_in_a_period_is_told_what_a_frozen_period_refuses(client, migrated
 def test_a_run_outside_any_period_is_told_to_compute_a_new_run(client, migrated):
     hdr, _ = org(client, "N4 no period")
     upload(client, hdr, [("2025-01-15", "electricity", "Site", 800)])
-    st = statement(client, hdr, run(client, hdr)["run"]["id"])
-    (warned,) = [w for w in st["warnings"] if "no screening pass was recorded" in w]
-    assert warned.endswith(
+    rid = run(client, hdr)["run"]["id"]
+    (warned,) = [w for w in statement(client, hdr, rid)["warnings"]
+                 if "no screening pass was recorded" in w]
+    assert warned.endswith(". Screen the activities (POST /activities/screen), then recompute "
+                           "the run (POST /calculate/run with gwp_set=AR6)"), warned
+    assert _filed(client, hdr, rid, "no screening pass was recorded")[0].endswith(
         "Screen with POST /activities/screen, then compute a new run with POST "
-        "/calculate/run; this run's statement stays as it was frozen"), warned
+        "/calculate/run; this run's statement stays as it was frozen")
 
 
 # --- the version stamp: a statement frozen before scr-v2 is read exactly as it was ----

@@ -234,8 +234,9 @@ def _unplaced_reason(unplaced: dict) -> str:
             f"({dict(unplaced.get('by_activity_category') or {})}), so it is in the "
             f"inventory and in none of categories 1-14. Left out of the denominator it "
             f"would inflate every share it was not counted in, and it may itself belong "
-            f"to a significant category ({where}). Assign the category (POST "
-            f"/activities/ghgp-categories) and recompute.")
+            f"to a significant category ({where}). Give each line its category (POST "
+            f"/activities/ghgp-categories?ghgp_category=&activity_ids=, the ids as the "
+            f"blockers of GET /reports/scope3_inventory name them) and recompute.")
 
 
 def significance(category_emissions_tco2e: dict, *,

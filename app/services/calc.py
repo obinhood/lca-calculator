@@ -34,7 +34,7 @@ from .frozen import parse_detail
 from .finite import guard_run
 from .calc_method import SPEND_BASED, method_of
 from .energy_carrier import ELECTRICITY, carrier as energy_carrier
-from .resolver_rules import location_refusal
+from .resolver_rules import run_refusal
 from .biogenic import factor_biogenic
 
 # GHG Protocol scope by activity category. Purchased energy carriers (electricity,
@@ -831,8 +831,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 run.data_errors += 1
                 errors.append({"activity_id": a.id, "error": "negative quantity"})
                 continue
-            # Location-based Scope 2 is the grid average, however the line was bound (CC-06).
-            _refused = location_refusal(a, scope_of(a.scope, a.category)[0])
+            # Location-based Scope 2 is the grid average, however the line was bound (CC-06),
+            # and a factor whose method is unknown prices nothing.
+            _refused = run_refusal(a, scope_of(a.scope, a.category)[0])
             if _refused:
                 run.data_errors += 1
                 errors.append({"activity_id": a.id, "error": _refused})

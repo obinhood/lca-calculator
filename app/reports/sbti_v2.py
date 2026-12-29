@@ -14,7 +14,7 @@ from ..services.calc import scope_declaration_completeness
 from ..services.ghgp import PASSING_STATUSES, UNASSIGNED_SOURCES
 from ..services.run_integrity import (
     base_period_recomputation, boundary_gate, currency_gate, run_integrity_gate,
-    scope_variation,
+    scope_variation, whose_dates,
 )
 from ..services.sbti_v2 import (
     SBTI_V2_VERSION, HIGH_INCOME_SCOPE12_TCO2E,
@@ -313,7 +313,8 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             recalculation["scope_variation_basis"] = (
                 f"the base run is stale against its own data, so each scope of the base "
                 f"year is compared with run #{recomputed.id}, a sound and current "
-                f"recomputation of the same period under the same GWP vintage"
+                f"recomputation of {whose_dates(db, base_run, recomputed)} under the same "
+                f"GWP vintage"
                 if recomputed is not None else
                 "the base run still matches its own period's data, so the base year has "
                 "not varied since it was computed and no per-scope variation is measured")

@@ -155,11 +155,10 @@ def freeze_fields(p: Optional[ScreeningPass], count: Optional[int],
             "activities_at_freeze": count, "fingerprint_at_freeze": dig}
 
 
-def _remedy(period_id: Optional[int]) -> str:
-    """What closes the gap, in requests the API accepts. A frozen statement never changes,
-    so the remedy is a new run, in the run's own period: one computed as a remedy without
-    reporting_period_id said is in no period. The evidence pack hashes this text, so it says
-    what a frozen period does rather than reading whether the run's period is frozen now."""
+def _filed_remedy(period_id: Optional[int]) -> str:
+    """What the texts below ended with when runs were filed under them. The evidence pack
+    hashes it, so it stays; it is served no longer, since its call names no GWP set (a run
+    under AR5 was recomputed under AR6). A reader is given `again`, the shared remedy."""
     run = "POST /calculate/run" + (f"?reporting_period_id={period_id}"
                                    if period_id is not None else "")
     text = ("Screen with POST /activities/screen, then compute a new run with "
@@ -170,50 +169,60 @@ def _remedy(period_id: Optional[int]) -> str:
     return text
 
 
-def statement_checks(st, period_id: Optional[int]) -> tuple:
-    """(blockers, warnings, statement keys) a statement frozen from scr-v2 on adds.
-    `period_id` is the run's reporting period, which the remedy names."""
-    remedy = _remedy(period_id)
-    blockers, verdict = _materiality(st, remedy)
-    corrected_counted = 0
+def statement_checks(db: Session, st, run, again, register) -> tuple:
+    """(blockers, warnings, statement keys) a statement frozen from scr-v2 on adds. `again`
+    is the run's `remedies.Recompute`."""
+    from . import remedies
+    remedy = _filed_remedy(run.reporting_period_id)
+    blockers, verdict = _materiality(st, again, register, remedy)
+    warnings, corrected_counted = remedies.GateTexts(), 0
+    if st.uncorrected_unquantifiable:
+        warnings.append(
+            f"{st.uncorrected_unquantifiable} uncorrected finding(s) have an effect that "
+            f"could not be wholly quantified: only the part that could is in the "
+            f"accumulated total, so the true uncorrected effect is at least the stated "
+            f"figure")
+
+    def unscreened(says: str) -> None:
+        warnings.refuse("unscreened", says, lambda: again("unscreened", register.screen()),
+                        filed=f". {remedy}")
     if st.screening_pass_id is None:
         screened_against = None
-        warnings = [
+        unscreened(
             "no screening pass was recorded for this organisation before this run was "
             "computed, so nothing states whether the activity data it was computed from "
             "was screened, and the register's findings, or their absence, say nothing "
-            f"about it. {remedy}"]
+            "about it")
     elif st.fingerprint_at_freeze is None:
         screened_against = None
-        warnings = [
+        unscreened(
             f"the activity data changed while this run was being computed, so whether it "
             f"is the data the screening pass of {st.screened_at} read "
             f"({st.activities_screened} activities screened) cannot be determined, and the "
-            f"register's findings, or their absence, may not describe it. {remedy}"]
+            f"register's findings, or their absence, may not describe it")
     elif st.screened_fingerprint != st.fingerprint_at_freeze:
         screened_against = False
-        warnings = [
+        unscreened(
             f"activities were added, changed or deleted after the screening pass of "
             f"{st.screened_at} ({st.activities_screened} activities screened; "
             f"{st.activities_at_freeze} when this run was computed), so the register does "
-            f"not describe the data this run was computed from. {remedy}"]
+            f"not describe the data this run was computed from")
     else:
-        screened_against, warnings = True, []
+        screened_against = True
         # The ledger counted every finding marked corrected as uncorrected
         # (screening.summary): the data is the data the pass found them in.
         corrected_counted = st.findings_corrected
         if corrected_counted:
-            warnings.append(
+            warnings.refuse(
+                "corrected_counted",
                 f"{corrected_counted} finding(s) marked corrected are counted as "
                 f"uncorrected in the accumulated total: this run was computed from the "
                 f"data the screening pass of {st.screened_at} found them in, so no "
-                f"correction has reached it. Correct the activity data. {remedy}")
-    if st.uncorrected_unquantifiable:
-        warnings.insert(0, (
-            f"{st.uncorrected_unquantifiable} uncorrected finding(s) have an effect that "
-            f"could not be wholly quantified: only the part that could is in the "
-            f"accumulated total, so the true uncorrected effect is at least the stated "
-            f"figure"))
+                f"correction has reached it",
+                lambda: again("corrected_counted", register.fix_rows(
+                    lambda now: now["corrected_counted_as_uncorrected"],
+                    lambda f: f.status == "corrected")),
+                filed=f". Correct the activity data. {remedy}")
     return blockers, warnings, {
         "exceeds_materiality": verdict,
         "trivial_floor_pct": st.trivial_floor_pct,
@@ -227,23 +236,33 @@ def statement_checks(st, period_id: Optional[int]) -> tuple:
     }
 
 
-def _materiality(st, remedy: str) -> tuple:
+def _materiality(st, again, register, remedy: str) -> tuple:
     """(blockers, verdict) of the materiality gate, from scr-v2: the stored exceedance read
     back through the shared rule. An exceedance is completeness()'s own blocker; one that
     cannot be determined blocks too, since a gate that passes over an unknown figure fails
     open."""
+    from . import remedies
     from .screening_rules import materiality_verdict
+    blockers = remedies.GateTexts()
     verdict = materiality_verdict(st.exceeds_materiality, st.uncorrected_unquantifiable)
     if verdict is not None:
-        return [], verdict
-    return [
+        return blockers, verdict
+    blockers.refuse(
+        "materiality_unknown",
         f"whether the accumulated UNCORRECTED misstatement exceeds the "
         f"{st.materiality_pct}% materiality threshold ({st.materiality_kg:.1f} kgCO2e) "
         f"cannot be determined: {st.uncorrected_unquantifiable} uncorrected finding(s) "
         f"have an effect that could not be quantified, and the "
         f"{st.accumulated_uncorrected_effect_kg:.1f} kgCO2e that could does not exceed it "
-        f"alone — ISAE 3410 para 51(b). GET /activities/findings names their rows: approve "
-        f"a row's suggested factor (POST /mappings/{{activity_id}}/approve) or bind one "
-        f"(POST /mappings/{{activity_id}}/override?factor_id={{factor_id}}), or erase a row "
-        f"whose quantity or unit cannot be priced (DELETE /activities/{{activity_id}}) and "
-        f"upload it corrected (POST /activities/upload_csv). {remedy}"], None
+        f"alone — ISAE 3410 para 51(b)",
+        lambda: again("materiality_unknown", register.fix_rows(
+            lambda now: now["exceeds_materiality"] is None,
+            lambda f: not f.effect_quantifiable, unpriced=True)),
+        # Filed naming an erasure, which leaves a row a run froze counted by the next.
+        filed=f". GET /activities/findings names their rows: approve "
+              f"a row's suggested factor (POST /mappings/{{activity_id}}/approve) or bind one "
+              f"(POST /mappings/{{activity_id}}/override?factor_id={{factor_id}}), or erase a "
+              f"row whose quantity or unit cannot be priced (DELETE /activities/"
+              f"{{activity_id}}) and upload it corrected (POST /activities/upload_csv). "
+              f"{remedy}")
+    return blockers, None
