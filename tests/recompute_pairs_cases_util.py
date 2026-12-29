@@ -102,6 +102,22 @@ def an_entity_declared(api):
     return o, {"base": base, "current": o.run(o.p)}
 
 
+def a_share_corrected(*since):
+    """Both years counted 40 % of the site; its share is corrected to 90 %, and the years
+    `since` are computed again."""
+    def setup(api):
+        o = two_years(api)
+        o.consolidate("equity_share", EQUITY)
+        site = o.ok(o.post("/entities", name="Site", accounting_category="subsidiary", **FACTS))
+        rows = ",".join(str(a["id"]) for a in o.ok(o.get("/activities"))["items"])
+        o.ok(o.post("/activities/entity", entity_id=site["id"], activity_ids=rows))
+        periods = {"base": o.last, "current": o.p}
+        runs = {which: o.run(period) for which, period in periods.items()}
+        o.ok(o.post(f"/entities/{site['id']}/correct", {"reason": WHY, "equity_share_pct": 90}))
+        return o, {**runs, **{which: o.run(periods[which]) for which in since}}
+    return setup
+
+
 def of_no_boundary(*which):
     """`which` runs as they were computed before the boundary was frozen onto them."""
     def setup(api):
@@ -226,6 +242,8 @@ AT_ONE_MIX = {COMPARATIVE + "scope2_market_based_tco2e.prior": 8 * MIX,         
 ALLOWED, ACTUAL = "trajectory.pathway_allowed_tco2e", "trajectory.actual_tco2e"
 HELD = 1.5
 REDUCED = "gri_305_5_reductions.reduction_market_based_tco2e"
+CUT = "gri_305_5_reductions.reduction_location_based_tco2e"
+OF_90_PCT = {CUT: round((8 - 10) * G * 0.9, 6)}
 PAIRS = {
     "another approach since": Pair(
         restated, esrs, "the consolidation approach changed", ("base",), CHANGE),
@@ -233,6 +251,10 @@ PAIRS = {
         restated_back, esrs, "the consolidation approach changed", ("current",), CHANGE),
     "an entity declared since": Pair(
         an_entity_declared, esrs, "the entity population changed", ("base",), CHANGE),
+    "a share corrected, the base run computed again": Pair(
+        a_share_corrected("base"), gri, "the entity population changed", ("current",), OF_90_PCT),
+    "a share corrected, the reporting run computed again": Pair(
+        a_share_corrected("current"), gri, "the entity population changed", ("base",), OF_90_PCT),
     "a base run of no boundary": Pair(
         of_no_boundary("base"), esrs, "predates the GHGP organisational-boundary dimension, so", ("base",),
         CHANGE),
