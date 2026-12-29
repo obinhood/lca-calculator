@@ -18,6 +18,7 @@ import re
 import pytest
 from sqlalchemy import text
 
+from app.models import ActivityRecord
 from app.services import calc
 from app.services.filed_document import OWN_VERDICTS
 from tests.finite_util import (  # noqa: F401  (fixtures)
@@ -52,6 +53,30 @@ def test_a_line_that_overflows_refuses_the_run_naming_its_activity(fenv_both):
     gone = e.c.delete(f"/activities/{big}", headers=e.hdr, params={"reason": "correction"})
     assert gone.status_code == 200, gone.text
     assert _run(e, pid).status_code == 200
+
+
+def test_a_row_a_run_froze_is_put_right_and_the_run_asked_for_again(fenv_both):
+    """5 L at 2.5 kg/L was filed, and the row's quantity is 1e308 now. "Compute the run
+    again" named no call, and a bare one is a run of no period under AR6: the text names the
+    period and the GWP set it was asked for with. 4 L in the row's place is 10 kg."""
+    e = fenv_both
+    pid, f = period(e), factor(e, value=2.5)
+    row = activity(e, f, 5.0)
+    assert _run(e, pid).status_code == 200
+    with e.Session() as s:
+        s.get(ActivityRecord, row).quantity = 1e308
+        s.commit()
+    said = detail(_run(e, pid))
+    assert f"void it with POST /activities/{row}/void" in said, said
+    asked = re.search(r"compute the run again \(POST /calculate/run with ([^)]*)\)", said)
+    assert asked and asked[1] == f"reporting_period_id={pid} and gwp_set=AR6", said
+    v = e.c.post(f"/activities/{row}/void", headers=e.hdr, json={"reason": "A slipped exponent."})
+    assert v.status_code == 200, v.text
+    activity(e, f, 4.0)
+    done = e.c.post("/calculate/run", headers=e.hdr,
+                    params=dict(re.findall(r"(\w+)=(\w+)", asked[1])))
+    assert done.status_code == 200, done.text
+    assert body(done)["total_co2e"] == pytest.approx(10.0)
 
 
 def test_a_finite_line_is_computed_and_committed(fenv_both):
@@ -107,7 +132,8 @@ def test_a_financed_line_that_overflows_refuses_the_run_naming_its_position(fenv
     _nothing_committed(e)
     # No route corrects or removes a position: the remedy it prints is the run without
     # financed emissions, and that run is the 5 L at 2.5 kg/L, 12.5 kg.
-    fix = f"POST /calculate/run?reporting_period_id={pid}&include_financed=false"
+    fix = (f"POST /calculate/run with reporting_period_id={pid}, gwp_set=AR6 and "
+           f"include_financed=false")
     assert fix in detail(r), detail(r)
     done = e.c.post("/calculate/run", headers=e.hdr,
                     params={"reporting_period_id": pid, "include_financed": "false"})

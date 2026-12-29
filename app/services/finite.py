@@ -227,19 +227,24 @@ _SOURCES = ("activity", "financed position", "removal record", "Scope 3 category
 _POOLS = ("entity", "residual mix market")
 
 
-def remedies(db, found: List[dict], reporting_period_id=None) -> List[str]:
+def remedies(db, found: List[dict], reporting_period_id=None, gwp_set=None) -> List[str]:
     """For each source a refused run names, once and in order, the remedy the API takes:
-    a remedy the product prints must be one it accepts, so where none exists it says so."""
+    a remedy the product prints must be one it accepts, so where none exists it says so.
+    The run is asked for with the parameters given: a bare call computes every activity the
+    organisation has, under AR6."""
+    of = [p for p in (f"reporting_period_id={reporting_period_id}" if reporting_period_id
+                      is not None else "", f"gwp_set={gwp_set}" if gwp_set else "") if p]
     seen, out = set(), []
     for f in found:
         for kind, ident in ([f["source"]] if f.get("source") else f.get("lines") or []):
             if (kind, ident) not in seen:
                 seen.add((kind, ident))
-                out.append(_remedy(db, kind, ident, reporting_period_id))
+                out.append(_remedy(db, kind, ident, reporting_period_id, of))
     return out
 
 
-def _remedy(db, kind: str, ident, period_id) -> str:
+def _remedy(db, kind: str, ident, period_id, of: list) -> str:
+    from .run_integrity import run_call
     if kind == "activity":
         from .lifecycle import runs_freezing_activity
         froze = [str(b["run_id"]) for b in runs_freezing_activity(db, ident)]
@@ -251,12 +256,11 @@ def _remedy(db, kind: str, ident, period_id) -> str:
                 f"/activities/{ident} keeps it (mode=hard is refused with 409, mode=auto "
                 f"redacts its text only): void it with POST /activities/{ident}/void, whose "
                 f"JSON body says why as `reason`, then upload the row again with a quantity "
-                f"its factor can multiply and compute the run again")
+                f"its factor can multiply and compute the run again ({run_call(of)})")
     if kind == "financed position":
-        of = f"reporting_period_id={period_id}&" if period_id is not None else ""
         return (f"financed position {ident}: no route corrects or removes a financed "
-                f"position, so compute the run without financed emissions: POST "
-                f"/calculate/run?{of}include_financed=false")
+                f"position, so compute the run without financed emissions: "
+                f"{run_call([*of, 'include_financed=false'])}")
     if kind == "removal record":
         return (f"removal record {ident}: void it with POST /removals/{ident}/void, whose "
                 f"JSON body says why as `reason`, then record the right one (POST /removals)")
