@@ -123,7 +123,9 @@ tbody tr:last-child td { border-bottom: none; }
 .move-bar label { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center;
   white-space: nowrap; }
 .move-bar select { flex: 1; width: 100%; min-width: 0; }
-.move-bar .says { flex: 1; min-height: 0; overflow-y: auto; font-size: 12.5px; line-height: 1.4; }
+.move-bar .says { flex: 1; min-height: 0; display: flex; gap: 10px; align-items: flex-start; }
+.move-bar .says > div { flex: 1; min-width: 0; max-height: 100%; overflow-y: auto;
+  font-size: 12.5px; line-height: 1.4; }
 .move-bar .callout.refusal { font-size: inherit; margin: 0; padding: 0; background: none; border: none; }
 .rows table :is(input, button, textarea, [tabindex]) {
   scroll-margin-bottom: calc(var(--move-bar) + 12px); }

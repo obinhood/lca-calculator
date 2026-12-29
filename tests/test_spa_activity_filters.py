@@ -150,7 +150,7 @@ def test_only_live_rows_on_screen_are_ticked_and_only_by_a_writer():
     move = flat(definition(source("components/Activities.tsx"), "move"))
     assert "api.moveTheseActivities(settings, chosen, to.id);" in move, move
     # The place goes with the move it was chosen for: the bar stays, and would keep it.
-    assert ("setTicked([]); setTo(null); wrote(chosen, { entity_id: to.id }); }, setMoveError);"
+    assert ("setTicked([]); setTo(null); wrote(chosen, { entity_id: to.id }); }, (e) =>"
             ) in move, move
     # The rows on screen go with the page and the filter they were ticked under.
     assert "const leave = () => { show(null); tick([]); };" in page, page
@@ -174,7 +174,9 @@ def test_ticking_choosing_and_a_refusal_move_no_row():
     assert "position: sticky; bottom: 0;" in bar and " height: var(--move-bar);" in bar, bar
     assert re.findall(r"--move-bar: (\d+)px", css) == ["106", "172"], css
     says = re.search(r"\.move-bar \.says \{([^}]*)\}", css)[1]
-    assert "min-height: 0; overflow-y: auto;" in says, says
+    assert "min-height: 0;" in says, says
+    said = re.search(r"\.move-bar \.says > div \{([^}]*)\}", css)[1]
+    assert "max-height: 100%; overflow-y: auto;" in said, said
     # What the keyboard reaches in a row is not left under it.
     assert ("scroll-margin-bottom: calc(var(--move-bar) + 12px);" in re.search(
         r"\.rows table :is\(input, button, textarea, \[tabindex\]\) \{([^}]*)\}", css)[1]), css
@@ -197,6 +199,37 @@ def test_what_the_bar_says_takes_the_focus_and_moves_no_row():
     assert "Move 2 ticked rows to" in out["ticked"], out
     assert out["refused"].startswith("Not moved. entity 8 was withdrawn"), out
     assert out["unticked"] == ["Tick the rows to move.", False] and out["scrolled"] == [], out
+
+
+def test_a_row_somebody_else_voided_does_not_stop_the_others():
+    """The refusal of a move over it offered nothing, and it stayed ticked: the same three rows
+    were sent again, and refused again, until the page was opened afresh."""
+    out = drive(ACTIVITIES + """
+      const at = {}, sent_ = () => sent.filter((c) => c.path === "/activities/entity").at(-1).query;
+      for (const id of [3, 2, 1]) await press(`Tick activity #${id}`);
+      await type("ticked rows to", "8"); await press("Move them");
+      at.held = ["Tick activity #2", "Tick every row on this page that is not voided"].map(offered);
+      await wrote("/activities/entity", { detail: "voided activity: [2]", error: { context: {
+        message: "voided activity: [2]", activity_ids: [2], voided: 1 } } }, 409);
+      at.refused = focus(); at.left = text().match(/Move \\d ticked rows? to/)[0];
+      at.ticked = [3, 2, 1].map((id) => named(`Tick activity #${id}`).checked);
+      await press("Reload the list"); at.reloading = focus();
+      await read("/activities", list([row(3), row(2, { voided_at: "2026-12-29T10:00:00+00:00" }), row(1)]));
+      at.boxes = [3, 2, 1].map((id) => named(`Tick activity #${id}`)?.checked ?? null);
+      await press("Move them"); at.sent = sent_().activity_ids;
+      // A refusal names 50 rows at most: one it left out goes with the list that has it no more.
+      await wrote("/activities/entity", { detail: "activity not found" }, 404);
+      await press("Reload the list"); await read("/activities", list([row(3)]));
+      at.erased = text().match(/Move \\d ticked rows? to/)[0];
+      return at;""")
+    # Nothing is ticked or unticked while a move is out: it would change what was sent.
+    assert out["held"] == [False, False], out
+    assert out["refused"].startswith("Not moved. voided activity: [2]"), out
+    assert (out["left"], out["ticked"]) == ("Move 2 ticked rows to", [True, False, True]), out
+    # Whatever is still there stays ticked, and the voided one can be ticked no more.
+    assert out["reloading"].startswith("What belongs to the organisation itself"), out
+    assert (out["boxes"], out["sent"]) == ([True, None, True], "3,1"), out
+    assert out["erased"] == "Move 1 ticked row to", out
 
 
 def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():

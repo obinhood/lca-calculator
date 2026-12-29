@@ -62,6 +62,8 @@ export default function Activities({ settings, version, access, meError, onReche
   const tick = (ids: number[]) => { setTicked(ids); setMoveError(null); };
   const leave = () => { show(null); tick([]); };         // the rows on screen are going
   const again = () => { leave(); setReload((n) => n + 1); };
+  // The rows that are still there stay ticked: a voided or erased one is none of `live`.
+  const readRows = () => { setMoveError(null); setReload((n) => n + 1); };
   // Rows of another filter are not left up under this one while it is asked for.
   const filterBy = (f: FilterForm) => { leave(); setView(null); setOffset(0); setFilter({ ...f }); };
   // The buttons of these three go with what they are on: the focus goes to the list instead.
@@ -93,7 +95,13 @@ export default function Activities({ settings, version, access, meError, onReche
     const r = await api.moveTheseActivities(settings, chosen, to.id);
     setMoved({ text: movedText(r.updated, to) }); setOutcome(null); setTicked([]); setTo(null);
     wrote(chosen, { entity_id: to.id });
-  }, setMoveError);
+  }, (e) => {
+    setMoveError(e);
+    // The refusal names the rows somebody else voided or erased meanwhile: left ticked, they
+    // would have the next move refused too, and the other rows with them.
+    const gone: number[] = e?.context?.activity_ids ?? [];
+    setTicked((ids) => ids.filter((id) => !gone.includes(id)));
+  });
 
   const filtered = Object.values(filter).some((v) => v !== "");
 
@@ -197,7 +205,8 @@ export default function Activities({ settings, version, access, meError, onReche
             {canWrite && (
               <ActivityMove entities={entities} count={chosen.length} to={to} busy={busy}
                             sending={sending === "move"} error={moveError} onTo={setTo}
-                            onMove={move} onClear={() => tick([])} />
+                            onMove={move} onClear={() => tick([])}
+                            onReload={readRows} />
             )}</div>
           </>
         )}
