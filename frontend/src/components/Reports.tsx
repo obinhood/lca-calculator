@@ -381,7 +381,10 @@ function Comparative({ block }: { block: any }) {
   // Both years stated, and some or every change withheld with the reason: a company bought
   // or sold between them, or a Scope 2 pricing change. Not a pair to call comparable.
   const withheld = computed && !!block.reason_code;
-  const firstYear = block.reason_code === "no_prior_period_on_file";
+  // Two of the reasons are no refusal, and the report is as ready with either: there is no
+  // earlier year, or the one there is ends on a day this one holds too (31 March years).
+  const noneTaken = ({ no_prior_period_on_file: "first reporting period",
+    prior_period_shares_days: "no comparative taken" } as Record<string, string>)[block.reason_code];
   const periods = block.period_comparability;
 
   const fmtNum = (v: number | null | undefined) =>
@@ -397,13 +400,13 @@ function Comparative({ block }: { block: any }) {
           ? withheld
             ? <span className="badge warn" style={{ marginLeft: 8 }}>change not stated</span>
             : <span className="badge ok" style={{ marginLeft: 8 }}>✓ comparable</span>
-          : firstYear
-            ? <span className="badge" style={{ marginLeft: 8 }}>first reporting period</span>
+          : noneTaken
+            ? <span className="badge" style={{ marginLeft: 8 }}>{noneTaken}</span>
             : <span className="badge warn" style={{ marginLeft: 8 }}>cannot determine</span>}
       </h4>
 
       {!computed && (
-        <div className={"callout " + (firstYear ? "" : "bad")}>
+        <div className={"callout " + (noneTaken ? "" : "bad")}>
           <p style={{ margin: 0 }}>{block.reason}</p>
           {(block.blockers || []).length > 0 && (
             <>

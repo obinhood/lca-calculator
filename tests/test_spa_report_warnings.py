@@ -130,6 +130,25 @@ def test_the_reasons_of_a_report_that_holds_them_further_down_are_shown():
     assert out[2] == {"badge": [], "notices": [["callout bad", MISSING, [BLOCKED]]]}
 
 
+def test_a_year_that_shares_a_day_with_the_one_before_is_no_failed_comparison():
+    """31 March years: SECR and ESRS E1 are ready, name no comparative and say why. The page
+    knew one reason that is no failure, a first year, and had this one in red."""
+    out = drive(REPORT + f"""
+      const block = async (reason_code) => {{
+        await report("UK SECR", "secr", {{ disclosure_ready: true, blockers: [],
+          prior_year_comparative: {{ clause: "SECR", status: "cannot_determine", reason_code,
+            reason: {BOTH!r}, blockers: [] }} }});
+        const at = root.all((e) => e.localName === "p" && said(e) === {BOTH!r})[0].parentNode;
+        return [at.className.trim(), said(at.parentNode.all((e) => e.localName === "h4")[0])];
+      }};
+      return [await block("prior_period_shares_days"), await block("no_prior_period_on_file"),
+              await block("not_comparable"), await block("a_reason_not_known_here")];""")
+    assert out == [["callout", "SECR" + "no comparative taken"],
+                   ["callout", "SECR" + "first reporting period"],
+                   ["callout bad", "SECR" + "cannot determine"],
+                   ["callout bad", "SECR" + "cannot determine"]]
+
+
 def test_a_report_that_warns_of_nothing_shows_nothing():
     out = drive(REPORT + f"""
       return [
