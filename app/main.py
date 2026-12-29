@@ -1769,9 +1769,8 @@ def freeze_reporting_period(period_id: int, org: Organisation = Depends(current_
     period = db.get(ReportingPeriod, period_id)
     if period is None or period.organisation_id != org.id:
         raise HTTPException(status_code=404, detail="reporting period not found for this organisation")
-    period.frozen = True
-    db.commit()
-    return {"id": period.id, "frozen": True}
+    from .services.restatement import freeze
+    return freeze(db, period)
 
 
 @app.post("/market_instruments")

@@ -247,7 +247,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     from .restatement import restated_periods
     rows = db.query(GranularCertificate).filter(
         GranularCertificate.organisation_id == organisation_id).all()
-    claimed_here = {None, period_id, *restated_periods(db, organisation_id, period_id)}
+    claimed_here = {None, period_id, *restated_periods(db, period_id)}
     from_restated, by_hour = [], defaultdict(list)
     retired_elsewhere, unparseable, outside = 0, 0, 0
     apportioned, retired = [], []

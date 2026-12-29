@@ -262,15 +262,14 @@ _WONT_COUNT = {
 }
 
 
-def _retired_elsewhere(db: Session, organisation_id: int, held_for: int, asked: int,
-                       meanwhile: bool) -> Refused:
+def _retired_elsewhere(db: Session, held_for: int, asked: int, meanwhile: bool) -> Refused:
     # Imported here: it reads the carbon register, which nothing else of this module needs.
     from .restatement import counts_there_too
     return Refused(409, (
         f"certificate already retired against period {held_for}"
         f"{' (by another request, while this one ran)' if meanwhile else ''}; retiring it "
         f"again would be the double count this guard prevents"
-        + counts_there_too(db, organisation_id, held_for, asked, (
+        + counts_there_too(db, held_for, asked, (
             f"the certificate counts in the hourly report of period {asked} as it does in "
             f"that of period {held_for}"))))
 
@@ -296,8 +295,7 @@ def retire(db: Session, organisation_id: int, certificate_id: int, period_id: in
         if void:
             raise _retired_for_nothing(c, void)
         if c.retired_for_period_id != period_id:
-            raise _retired_elsewhere(db, organisation_id, c.retired_for_period_id, period_id,
-                                     meanwhile=False)
+            raise _retired_elsewhere(db, c.retired_for_period_id, period_id, meanwhile=False)
     misfit = counts_nowhere(c, p)
     if misfit is not None:
         kind, why = misfit
@@ -320,8 +318,7 @@ def retire(db: Session, organisation_id: int, certificate_id: int, period_id: in
             GranularCertificate.organisation_id == organisation_id).first()
         if now_held is None:
             raise Refused(404, "certificate not found for this organisation")
-        raise _retired_elsewhere(db, organisation_id, now_held.retired_for_period_id,
-                                 period_id, meanwhile=True)
+        raise _retired_elsewhere(db, now_held.retired_for_period_id, period_id, meanwhile=True)
     db.commit()
     db.refresh(c)
     return {"id": c.id, "retired_for_period_id": c.retired_for_period_id,

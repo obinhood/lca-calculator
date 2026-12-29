@@ -138,19 +138,19 @@ def test_another_organisations_filed_year_gives_nothing(live):  # noqa: F811
     assert claim(o, o.run(o.p)) == pytest.approx((18.316, 0.0, 18.316))
 
 
-def test_the_restatement_is_the_year_computed_last_whichever_was_opened_first(live):  # noqa: F811
+def test_the_restatement_is_the_year_still_open_whichever_was_opened_first(live):  # noqa: F811
     """The refusals send a filed run to the latest open period of its dates, which may have
     been opened before it (`run_integrity.next_period`). And two frozen years never both count
-    each other's: only the one computed last does."""
+    each other's: only the one filed last does."""
     o = year_of(live)
     filed_period = o.period("FY25 as filed")
     early, filed = o.run(o.p), o.run(filed_period)
     retired(o, filed, 10, "PURO-1")
+    assert claim(o, early)[1] == 0.0
     freeze(o, filed_period)
-    assert claim(o, early)[1] == 0.0        # a run made before the filed year was computed
     restated = o.run(o.p)
-    assert claim(o, restated)[1] == 10.0
-    assert claim(o, early)[1] == 10.0       # one claim over the year's period, as before
+    # One claim over the year's period, the run made before the other was computed included.
+    assert claim(o, restated)[1] == claim(o, early)[1] == 10.0
     retired(o, restated, 3, "PURO-2")
     freeze(o, o.p)
     assert (claim(o, restated)[1], claim(o, filed)[1]) == (13.0, 10.0)

@@ -149,8 +149,7 @@ def claim_credits(db: Session, organisation_id: int, run: CalculationRun, *,
         same_claim = db.query(CalculationRun.id).filter(
             CalculationRun.organisation_id == organisation_id,
             CalculationRun.reporting_period_id.in_(
-                [run.reporting_period_id, *restated_periods(
-                    db, run.organisation_id, run.reporting_period_id)]))
+                [run.reporting_period_id, *restated_periods(db, run.reporting_period_id)]))
         q = q.filter(CarbonCredit.applied_to_run_id.in_(same_claim))
     else:
         q = q.filter(CarbonCredit.applied_to_run_id == run.id)

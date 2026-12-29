@@ -1082,6 +1082,10 @@ class ReportingPeriod(Base):
     start_date = Column(String)  # ISO
     end_date = Column(String)    # ISO
     frozen = Column(Boolean, default=False)
+    # When it was filed: written by the first freeze and by no later one. It says which of two
+    # years over the same dates restates the other (services/restatement.py). NULL on a frozen
+    # period says it was frozen before this was recorded.
+    frozen_at = Column(String, nullable=True)
 
 class CalculationRun(Base):
     """An immutable snapshot of one calculation for one organisation.
@@ -1236,6 +1240,10 @@ class RemovalRecord(Base):
         Index("uq_removal_live_submission", "organisation_id", "submission_hash",
               unique=True, sqlite_where=text("voided_at IS NULL"),
               postgresql_where=text("voided_at IS NULL")),
+        # One live record of a period stands for a filed record, or the tonne counts twice.
+        Index("uq_removal_live_stands_for", "reporting_period_id", "stands_for_record_id",
+              unique=True, sqlite_where=text("voided_at IS NULL"),
+              postgresql_where=text("voided_at IS NULL")),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -1245,6 +1253,10 @@ class RemovalRecord(Base):
     reporting_period_id = Column(Integer, ForeignKey("reporting_periods.id"), nullable=True)
     record_kind = Column(String, nullable=False, default="removal")   # removal | reversal
     reverses_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
+    # The record of a filed year this one is in the year that restates it, as copied or put
+    # right (services/restated_removals.py). No part of what the record states: not of its
+    # submission identity, of a run's fingerprint or of a pack.
+    stands_for_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
     removal_category = Column(String, nullable=False)      # technological | land_based
     method = Column(String, nullable=False)                # dac | beccs | biochar | afforestation | ...
     scope = Column(String, nullable=False)                 # 1 (own ops) | 3 (value chain)

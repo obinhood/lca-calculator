@@ -19,11 +19,12 @@ version stamp are committed together, or none is.
 from sqlalchemy import event
 
 
-def _objects(bind, table: str) -> list:
-    """SQL of the table's own indexes and triggers, less those SQLite makes for a UNIQUE."""
-    return [r[0] for r in bind.exec_driver_sql(
-        "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') "
-        "AND sql IS NOT NULL ORDER BY rowid", (table,))]
+def _objects(bind, table: str, without: tuple) -> list:
+    """SQL of the table's own indexes and triggers, less those SQLite makes for a UNIQUE and
+    those named in `without`."""
+    return [sql for name, sql in bind.exec_driver_sql(
+        "SELECT name, sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', "
+        "'trigger') AND sql IS NOT NULL ORDER BY rowid", (table,)) if name not in without]
 
 
 def _dangling(bind) -> set:
@@ -46,16 +47,17 @@ def _foreign_keys_off(bind) -> None:
         "PRAGMA foreign_keys=ON"), once=True)
 
 
-def rebuild(bind, table: str, *edits) -> None:
+def rebuild(bind, table: str, *edits, without: tuple = ()) -> None:
     """Rebuild `table` as its stored CREATE TABLE reads after `edits`: pairs (old, new), each
     `old` found exactly once. Every row, column, constraint, index and trigger is kept but for
     what an edit changes. An AUTOINCREMENT table's sequence starts again at its highest id:
-    the caller sets it where a higher one was given. Raises, with nothing changed, when an
-    edit does not apply or a child row would lose its parent."""
+    the caller sets it where a higher one was given. `without` names the indexes that go with a
+    column an edit drops. Raises, with nothing changed, when an edit does not apply or a child
+    row would lose its parent."""
     _foreign_keys_off(bind)
     if not bind.connection.dbapi_connection.in_transaction:
         bind.exec_driver_sql("BEGIN IMMEDIATE")
-    dangling, objects = _dangling(bind), _objects(bind, table)
+    dangling, objects = _dangling(bind), _objects(bind, table, without)
     sql = bind.exec_driver_sql("SELECT sql FROM sqlite_master WHERE type = 'table' AND "
                                "name = ?", (table,)).scalar()
     rebuilt = f"{table}_rebuilt"

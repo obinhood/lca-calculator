@@ -170,33 +170,14 @@ def test_a_certificate_across_midnight_is_claimed_in_one_of_the_two_days(live): 
     assert (of_filed(r), r["certificates"]["excluded"]["retired_for_another_period"]) == ({}, 1)
 
 
-def test_the_later_run_restates_whichever_was_opened_first(live):  # noqa: F811
+def test_the_one_filed_later_restates_whichever_was_opened_first(live):  # noqa: F811
     o = day_of(live)
     second = another(o)
     c = retired(o, second)
-    o.run(second)
     freeze(o, second)
-    o.run(o.p)
     assert of_filed(hourly(o, o.p)) == {second: (100.0, [c])}
     freeze(o, o.p)
     assert (figures(hourly(o, o.p)), of_filed(hourly(o, second))) == (ONE, {})
-
-
-def test_a_period_frozen_with_no_run_is_restated_by_none(live):  # noqa: F811
-    """A certificate is retired against a period and not a run of it, so one never computed
-    may hold some. It says of no other that it came first: counting them would move the filed
-    day's report when it was frozen. It still counts the filed day's, open or frozen."""
-    o = day_of(live)
-    first = retired(o, o.p)
-    o.run(o.p)
-    freeze(o, o.p)
-    never_run = another(o)
-    retired(o, never_run, "GC-0002", hour=1)
-    for _ in range(2):
-        assert (figures(hourly(o, o.p)), of_filed(hourly(o, o.p))) == (ONE, {})
-        r = hourly(o, never_run)
-        assert (figures(r), of_filed(r)) == (TWO, {o.p: (100.0, [first])})
-        freeze(o, never_run)
 
 
 def test_a_report_with_no_load_names_them_too(live):  # noqa: F811

@@ -187,7 +187,7 @@ def retire_credit(db: Session, org_id: int, credit_id: int, run_id: int, now: st
     held_for = db.query(CalculationRun.reporting_period_id).filter(
         CalculationRun.id == c.applied_to_run_id).scalar()
     raise RegisterRefused(409, "credit already retired" + counts_there_too(
-        db, org_id, held_for, run.reporting_period_id, (
+        db, held_for, run.reporting_period_id, (
             f"the credit counts toward a claim over run {run_id} as it does toward one over "
             f"run {c.applied_to_run_id}")))
 
