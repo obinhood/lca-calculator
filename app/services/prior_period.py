@@ -45,6 +45,22 @@ def _in_both(p_a: ReportingPeriod, p_b: ReportingPeriod) -> Optional[tuple]:
     return (first, last, (last - first).days + 1) if first <= last else None
 
 
+def not_a_baseline(baseline: ReportingPeriod, current: ReportingPeriod) -> Optional[str]:
+    """Why a period of known days is not one that `current` is a change from, or None. A
+    baseline begins and ends before it, and may run into it, as a base year may (`not_earlier`)."""
+    (a_start, a_end), (b_start, b_end) = _window(baseline), _window(current)
+    if a_start < b_start and a_end < b_end:
+        return None
+    a, b = _named("baseline", baseline), _named("current", current)
+    if a_start > b_start and a_end > b_end:
+        return (f"{a} is later than {b}, so a rise from the earlier to the later would be stated "
+                f"as a fall. Send current_period_id={baseline.id} and "
+                f"baseline_period_id={current.id}")
+    return (f"{a} and {b} are the same days, or a part of a time and the whole of it, so a ratio "
+            f"of the two is no change from one to the other. Name as the baseline a period that "
+            f"begins and ends before the current one does")
+
+
 def _lies_between(p: ReportingPeriod, earlier: Optional[ReportingPeriod],
                   later: ReportingPeriod) -> bool:
     """Whether `p` lies after `earlier` (None: whatever is before `later` does) and before
