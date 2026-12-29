@@ -84,7 +84,8 @@ from ..models import (
 # no financed position, and section 9's B8 counts a routed category only when it holds a
 # figure, so both alter the content_hash of an unchanged run. Old packs keep evp-v12.
 # No bump for `_as_computed`: a run that is not stale has the hash it had, and a stale one
-# has again the hash it was filed with. A pack drawn under evp-v13 WHILE its run was stale
+# has again the hash it was filed with. Nor for section 10's check on today's boundary, listed
+# only where it fails and never stamped. A pack drawn under evp-v13 WHILE its run was stale
 # stamped the staleness too, so its hash differs from this assembler's; its own section 7
 # says `stale: true`. The same goes for the Scope 3 screen edited, or a financed position
 # recorded, after the run: such a pack's own section 7 lists the blocker. The freeze of the
@@ -607,9 +608,13 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
 
 
 def _s10_readiness_and_standard(db: Session, run: CalculationRun) -> dict:
-    from .assurance import readiness_assessment
+    """The readiness checks. The one about the boundary AS IT STANDS NOW is listed only where
+    it fails, so the section of a run nothing has happened to is the one it was filed with;
+    where it fails the section says so, and `_as_computed` leaves it out of the stamp."""
+    from .assurance import BOUNDARY_CHECK, readiness_assessment
     r = readiness_assessment(db, run)
-    return {"ready": r["ready"], "checks": r["checks"],
+    return {"ready": r["ready"],
+            "checks": [c for c in r["checks"] if c["check"] != BOUNDARY_CHECK or not c["pass"]],
             "applicable_standard": r.get("assurance_standard"),
             "note": r["note"]}
 
@@ -1040,24 +1045,30 @@ def _content_hash(sections: dict, gaps: list, run_id: int) -> str:
 
 def _as_computed(sections: dict) -> dict:
     """The sections as content_hash reads them: whether the run still matches the CURRENT
-    data is not part of what it froze.
+    data, or the boundary declared now, is not part of what it froze.
 
     Sections 7 and 10 state it, so any row uploaded, voided or re-mapped after a run moved
     the stamp of the run already filed, which the pack says nothing done after it does
     (evp-v8). The pack SERVES what is true now, a stale run that is not ready; the stamp
     reads the three answers as they were when the run was computed over the data it matched:
-    `stale` false, the reproducibility check passed, and `ready` from the checks. So a run
-    that is not stale is stamped as it always was, and a stale one as before it went stale.
+    `stale` false, the reproducibility check passed, and `ready` from the checks. The check on
+    today's boundary is left out of it altogether: it is in section 10 only where it fails.
+    So a run nothing has happened to is stamped as it always was, and any other as before it
+    happened.
     """
-    if sections.get("7_completeness_controls", {}).get("stale") is not True:
+    from .assurance import BOUNDARY_CHECK
+    stale = sections.get("7_completeness_controls", {}).get("stale") is True
+    ready = sections.get("10_readiness_and_standard", {})
+    checks = [c for c in ready.get("checks", []) if c["check"] != BOUNDARY_CHECK]
+    if not stale and len(checks) == len(ready.get("checks", [])):
         return sections
-    ready = sections["10_readiness_and_standard"]
-    checks = [dict(c, **{"pass": True, "detail": "stale=False"})
-              if c["check"] == "reproducibility" else c for c in ready["checks"]]
-    return {**sections,
-            "7_completeness_controls": dict(sections["7_completeness_controls"], stale=False),
-            "10_readiness_and_standard": dict(ready, checks=checks,
-                                              ready=all(c["pass"] for c in checks))}
+    if stale:
+        sections = {**sections, "7_completeness_controls": dict(
+            sections["7_completeness_controls"], stale=False)}
+        checks = [dict(c, **{"pass": True, "detail": "stale=False"})
+                  if c["check"] == "reproducibility" else c for c in checks]
+    return {**sections, "10_readiness_and_standard": dict(
+        ready, checks=checks, ready=all(c["pass"] for c in checks))}
 
 
 def _current_state_hash(sections: dict, run_id: int,
@@ -1100,6 +1111,7 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     from .calc import _utcnow_iso
 
     from .attribution import judgement_attribution, run_statement
+    from .assurance import BOUNDARY_CHECK
     from .boundary import boundary_edited_since_run
 
     org = db.get(Organisation, run.organisation_id)
@@ -1185,6 +1197,9 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                       "figures stay as they were computed, and sections 7 and 10 say it is "
                       "stale")
 
+    boundary_checked = any(c["check"] == BOUNDARY_CHECK
+                           for c in sections["10_readiness_and_standard"]["checks"])
+
     pack = {
         "pack": {
             "pack_version": _pack_version(sections),
@@ -1215,7 +1230,12 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                             "taken as it was computed. To derive it from this body, read "
                             "section 7's stale as false, and section 10's reproducibility "
                             "check as passed with detail stale=False and its ready as "
-                            "whether every check then passes." if stale else ""),
+                            "whether every check then passes." if stale else "")
+                         + (f" Section 10 lists the check {BOUNDARY_CHECK}, which asks about "
+                            f"the boundary as it stands now and is not in content_hash: to "
+                            f"derive the hash from this body, leave that check out and read "
+                            f"ready as whether every other check passes."
+                            if boundary_checked else ""),
             "hashed_sections": {"content_hash": list(_FROZEN_SECTIONS),
                                 "current_state_hash": list(_CURRENT_STATE_SECTIONS)},
             "section_order": list(_SECTION_ORDER),

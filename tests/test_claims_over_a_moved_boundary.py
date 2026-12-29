@@ -106,3 +106,104 @@ def test_a_frozen_scenario_is_noted_and_not_refused(api):  # noqa: F811
     # One scenario of each boundary is no project effect, and is refused as before.
     _, again = g.compute()
     assert project(base, again)["disclosure_ready"] is False
+
+
+# --- assurance -----------------------------------------------------------------------------------
+
+BOUNDARY_CHECK = "boundary_unchanged_since_run"
+
+
+def _checks(readiness):
+    return {c["check"]: c["pass"] for c in readiness["checks"]}
+
+
+def test_readiness_states_the_edit_and_the_run_keeps_its_stamp(api):  # noqa: F811
+    from app.services.evidence_pack import _FROZEN_SECTIONS, _hash_over
+    g = Group(api, "Assured")
+    filed = g.current
+
+    def readiness(run=filed):
+        return g.o.report("assurance_readiness", run_id=run)
+
+    def pack(run=filed):
+        return g.o.ok(g.o.get("/assurance/evidence_pack", run_id=run))
+    was, before = pack(), readiness()
+    assert before["ready"] is True and _checks(before)[BOUNDARY_CHECK] is True
+    # Section 10 of a run nothing has happened to is the one it was filed with.
+    assert BOUNDARY_CHECK not in _checks(was["sections"]["10_readiness_and_standard"])
+
+    g.owned(90)
+    after = readiness()
+    assert after["ready"] is False
+    assert [c["check"] for c in after["checks"] if not c["pass"]] == [BOUNDARY_CHECK]
+    assert [c["detail"] for c in after["checks"] if EDITED in c["detail"]]
+    now = pack()
+    ten = now["sections"]["10_readiness_and_standard"]
+    assert ten["ready"] is False and _checks(ten)[BOUNDARY_CHECK] is False
+    assert now["pack"]["content_hash"] == was["pack"]["content_hash"]
+    assert now["pack"]["current_state_hash"] != was["pack"]["current_state_hash"]
+    # The header says how to derive the stamp from this body, and it works.
+    assert BOUNDARY_CHECK in now["pack"]["hash_note"]
+    assert BOUNDARY_CHECK not in was["pack"]["hash_note"]
+    kept = [c for c in ten["checks"] if c["check"] != BOUNDARY_CHECK]
+    body = {**now["sections"], "10_readiness_and_standard": dict(
+        ten, checks=kept, ready=all(c["pass"] for c in kept))}
+    assert _hash_over(body, _FROZEN_SECTIONS, filed,
+                      extra=now["evidence_gaps"]) == was["pack"]["content_hash"]
+
+    # Stale as well: both answers are left out of the stamp, and the remedy clears both.
+    g.o.upload([("2025-05-01", "gas", "", "late bill", 100, "kWh", "GB")], "late.csv")
+    both = pack()
+    assert both["pack"]["content_hash"] == was["pack"]["content_hash"]
+    assert not _checks(both["sections"]["10_readiness_and_standard"])["reproducibility"]
+    _, again = g.compute()
+    assert readiness(again)["ready"] is True
+
+
+def test_no_unqualified_opinion_is_entered_over_an_edited_boundary(api):  # noqa: F811
+    g = Group(api, "Opinion")
+
+    def engage(run):
+        return g.o.ok(g.o.post("/assurance/engagements", {"assuror_name": "A LLP"}, run_id=run,
+                               standard="ISAE_3410", level="limited"))["id"]
+    held, open_ = engage(g.current), engage(g.current)
+    g.o.ok(g.o.post(f"/assurance/engagements/{held}/conclude", opinion="unqualified"))
+    g.owned(90)
+    r = g.o.post(f"/assurance/engagements/{open_}/conclude", opinion="unqualified")
+    assert r.status_code == 409 and "readiness" in r.json()["detail"]
+    g.o.ok(g.o.post(f"/assurance/engagements/{open_}/conclude", opinion="qualified"))
+    _, again = g.compute()
+    g.o.ok(g.o.post(f"/assurance/engagements/{engage(again)}/conclude", opinion="unqualified"))
+
+
+def test_an_engagement_concluded_before_the_check_reads_added_and_not_drifted(api):  # noqa: F811
+    """Its snapshot has no such check. The run it assured did not change."""
+    from app.models import AssuranceEngagement
+    g = Group(api, "Concluded")
+    e = g.o.ok(g.o.post("/assurance/engagements", {"assuror_name": "A LLP"}, run_id=g.current,
+                        standard="ISAE_3410", level="limited"))["id"]
+    g.o.ok(g.o.post(f"/assurance/engagements/{e}/conclude", opinion="unqualified"))
+    with api.Session() as db:
+        row = db.get(AssuranceEngagement, e)
+        snapshot = json.loads(row.readiness_snapshot)
+        snapshot["checks"] = [c for c in snapshot["checks"] if c["check"] != BOUNDARY_CHECK]
+        row.readiness_snapshot = json.dumps(snapshot)
+        db.commit()
+    g.owned(90)
+    v = g.o.ok(g.o.get(f"/assurance/engagements/{e}"))
+    assert v["readiness"]["ready"] is True and v["readiness_is_snapshot_at_conclusion"] is True
+    assert v["run_changed_since_conclusion"] is False
+    assert v["readiness_checks_added_since_conclusion"] == [BOUNDARY_CHECK]
+
+
+def test_a_run_that_froze_no_boundary_is_not_shown_unedited(api):  # noqa: F811
+    g = Group(api, "Unfrozen")
+    was = g.o.ok(g.o.get("/assurance/evidence_pack", run_id=g.current))["pack"]
+    with api.Session() as db:
+        db.query(CalculationRun).update({"consolidation_fingerprint": None})
+        db.commit()
+    r = g.o.report("assurance_readiness", run_id=g.current)
+    [c] = [c for c in r["checks"] if c["check"] == BOUNDARY_CHECK]
+    assert r["ready"] is False and c["pass"] is False and "cannot be determined" in c["detail"]
+    now = g.o.ok(g.o.get("/assurance/evidence_pack", run_id=g.current))["pack"]
+    assert now["content_hash"] == was["content_hash"]
