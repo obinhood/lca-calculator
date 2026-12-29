@@ -66,6 +66,7 @@ whose rows carry no biogenic figure leaves a run's pool NOT DETERMINED.
 import csv
 import io
 import re
+from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from ...services.gwp import GAS_BLENDS, GWP_100, gwp, is_known_gas
@@ -125,10 +126,14 @@ def _norm_uom(uom: str) -> str:
 
 
 def _decimals(raw: str) -> int:
-    """Decimal places in a published figure, used to size the rounding tolerance."""
-    if "." not in raw:
-        return 0
-    return len(raw.split(".", 1)[1].rstrip())
+    """Decimal places in a published figure, used to size the rounding tolerance: 6 in
+    1.2E-05. Counted as the characters after the point, "1E-05" had none, and a split missing
+    a gas passed within half a kilogram.
+
+    A figure rounded above its units (1.9E+03) is held to 0 places like any whole number: a
+    bound of hundreds would pass anything, and a row refused only stays aggregate."""
+    exponent = Decimal(raw.replace(",", "")).as_tuple().exponent
+    return max(0, -exponent) if isinstance(exponent, int) else 0       # not one for "nan"
 
 
 def _rounding_tolerance(decimals: List[int], n_terms: int) -> float:
