@@ -104,13 +104,27 @@ NOTHING_MEASURED_PACK_VERSION = "evp-v14"
 # evp-v15, for runs that froze a calculation method in ANOTHER SPELLING only
 # ('Supplier_Specific') and whose shares it moved: section 8's primary-data and spend-based
 # shares left those lines out, and now count them and name the spelling
-# (method_types_reread). The next change to every pack is evp-v16.
+# (method_types_reread).
 METHOD_REREAD_PACK_VERSION = "evp-v15"
+# evp-v16, for runs that froze an entity STATING joint financial control, or the basis of
+# its equity share, only: section 3 left both out, so a joint venture counted at 50% showed
+# the 50% and neither the judgement that decides it nor what justifies it. Section 3 now
+# prints them for each entity of such a run, null for one that states neither; the pack of
+# every other run is byte for byte the one it was, under the stamp it had.
+# More than one of evp-v14, v15 and v16 can hold of one run. The stamp is the latest that
+# does, since each assembler does all that the earlier ones did; which others hold is read
+# from the keys they added (coverage_pct_reason or share_pct_reason, method_types_reread).
+# The next change to every pack is evp-v17.
+BOUNDARY_FACTS_PACK_VERSION = "evp-v16"
 
 
 def _pack_version(sections: dict) -> str:
-    """The stamp these sections are filed under, read from the reasons they state. Not from
-    the nulls: `finite.sanitise` nulls a figure that is not finite, which evp-v13 did too."""
+    """The stamp these sections are filed under, the latest whose condition holds, read from
+    the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
+    that is not finite, which evp-v13 did too."""
+    if any("joint_financial_control" in e
+           for e in sections.get("3_organisational_boundary", {}).get("entities", ())):
+        return BOUNDARY_FACTS_PACK_VERSION
     if "method_types_reread" in sections.get("8_data_quality_and_uncertainty", {}):
         return METHOD_REREAD_PACK_VERSION
     if ("coverage_pct_reason" in sections.get("7_completeness_controls", {})
@@ -174,10 +188,16 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
     Includes entities weighted 0.0 and entities that contributed nothing: those
     rows ARE the "excluded from the consolidation, and why" list an assuror asks
     for, and dropping them would turn a complete population into an assertion.
+
+    Joint control decides a joint venture's share under financial control, and the basis
+    justifies the percentage. Both are printed for every entity once one states either, and
+    for none otherwise: a key added to every pack would move every filed content_hash.
     """
     rows = (db.query(RunEntityBoundary)
             .filter(RunEntityBoundary.run_id == run.id)
             .order_by(RunEntityBoundary.id).all())
+    stated = any(r.joint_financial_control is not None or (r.equity_share_basis or "").strip()
+                 for r in rows)
     return {
         "entity_count": len(rows),
         "consolidation_approach": rows[0].approach if rows else None,
@@ -201,6 +221,8 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
             "control_rationale": r.control_rationale,
             "effective_from": r.effective_from,
             "effective_to": r.effective_to,
+            **({"joint_financial_control": r.joint_financial_control,
+                "equity_share_basis": r.equity_share_basis} if stated else {}),
         } for r in rows],
         "note": "Rows weighted 0.0 or carrying no activity are retained deliberately: "
                 "they are the excluded-entity population, not padding.",
@@ -342,15 +364,14 @@ def _s6_mapping_decisions(db: Session, run: CalculationRun, max_lines: int) -> d
     }
 
 
-def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload: dict) -> dict:
+def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload: dict,
+                              scope3_gate: dict) -> dict:
     """Coverage, every excluded activity with its reason, and the Scope 3 statement."""
-    from .ghgp import scope3_completeness
     cov = summary_payload.get("coverage") or {}
     exclusions = parse_list(run.notes)
     scope3 = (summary_payload.get("scope3_ghgp") or {}).get("completeness")
     if scope3:              # what changed since is LIVE, and in the header (_scope3_since)
-        scope3 = dict(scope3, blockers=scope3_completeness(
-            db, run, as_computed=True)["blockers"])
+        scope3 = dict(scope3, **_as_filed(scope3_gate))
     return {
         "coverage_pct": cov.get("coverage_pct"),
         **coverage_reason(cov),
@@ -375,12 +396,25 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
     }
 
 
-def _scope3_since(section7: dict, summary_payload: dict) -> list:
+def _as_filed(gate: dict) -> dict:
+    """A gate's texts in the words the run was filed in: what a section states of it. The
+    call that clears each is in current_state.remedies, where moving is expected, so a better
+    sentence does not move content_hash."""
+    return {"blockers": list(gate["blockers"]), "warnings": list(gate["warnings"])}
+
+
+def _remedies(gates: dict) -> list:
+    """What clears each blocker and warning of the frozen sections, asked of the data now."""
+    return [{"section": section, **r} for section, gate in gates.items()
+            for kind in ("blockers", "warnings") for r in gate[kind].remedies()]
+
+
+def _scope3_since(scope3_gate: dict, summary_payload: dict) -> list:
     """The Scope 3 blockers that rest on something done AFTER the run: its screen edited, or
     a financed position recorded. Section 7 states the run's own, which content_hash covers;
     these moved it."""
     now = ((summary_payload.get("scope3_ghgp") or {}).get("completeness") or {}).get("blockers")
-    was = (section7["scope3_completeness"] or {}).get("blockers") or []
+    was = scope3_gate["blockers"].served()
     return [b for b in now or [] if b not in was]
 
 
@@ -572,20 +606,19 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
 
 
 def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
-                    boundary_drift: Optional[str] = None) -> dict:
+                    boundary_gate: dict) -> dict:
     """The methodology the run was computed under, as frozen.
 
     The consolidation block comes from the summary every renderer reads, and that block
     includes B7 — a LIVE comparison of today's boundary against the one the run froze. In
     a disclosure that is the point. In this section it moved content_hash whenever an
     entity was declared after the run, so an assuror holding the stamp read "not this
-    run" for a run that had not changed. B7 is lifted out here and reported under
-    current_state.boundary_drift, where moving is expected.
+    run" for a run that had not changed. The gate `as_computed` leaves B7 out, and it is
+    reported under current_state.boundary_drift, where moving is expected.
     """
     consolidation = summary_payload.get("consolidation")
-    if boundary_drift and isinstance(consolidation, dict):
-        consolidation = dict(consolidation, blockers=[
-            b for b in (consolidation.get("blockers") or []) if b != boundary_drift])
+    if isinstance(consolidation, dict) and "blockers" in consolidation:
+        consolidation = dict(consolidation, **_as_filed(boundary_gate))
     return {
         "gwp_set": run.gwp_set,
         "ghgp_standard_version": run.ghgp_standard_version,
@@ -619,18 +652,15 @@ def _s10_readiness_and_standard(db: Session, run: CalculationRun) -> dict:
             "note": r["note"]}
 
 
-def _s11_screening_register(db: Session, run: CalculationRun) -> dict:
+def _s11_screening_register(c: dict) -> dict:
     """The exception register frozen onto the run — the misstatement ledger.
 
     ISSA 5000 para 161 requires the engagement file to contain "all misstatements
     accumulated during the engagement, other than those that are clearly trivial
     ... and whether they have been corrected". This is that table, pre-built.
     """
-    from .screening import completeness
-    c = completeness(db, run)
     return {
-        "assessable": c["assessable"], "legacy": c["legacy"],
-        "blockers": c["blockers"], "warnings": c["warnings"],
+        "assessable": c["assessable"], "legacy": c["legacy"], **_as_filed(c),
         "statement": c["statement"],
         "note": "ISAE 3410 paras 50-56 / ISSA 5000 paras 153-161: accumulate every "
                 "non-trivial misstatement, record whether it was corrected or "
@@ -1112,13 +1142,21 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
 
     from .attribution import judgement_attribution, run_statement
     from .assurance import BOUNDARY_CHECK
-    from .boundary import boundary_edited_since_run
+    from .boundary import boundary_completeness, boundary_edited_since_run
+    from .ghgp import scope3_completeness
+    from .screening import completeness as screening_completeness
 
     org = db.get(Organisation, run.organisation_id)
     summary_payload = summary(db, organisation_id=run.organisation_id, run_id=run.id)
     # LIVE by design (B7), so it is lifted out of the frozen section 9 and reported under
     # current_state instead.
     boundary_drift = boundary_edited_since_run(db, run)
+    # Each gate as the run was filed under it, with the call that clears each text beside it.
+    gates = {
+        "7_completeness_controls": scope3_completeness(db, run, as_computed=True),
+        "9_methodology": boundary_completeness(db, run, as_computed=True),
+        "11_screening_register": screening_completeness(db, run, as_computed=True),
+    }
 
     sections = {
         "1_inventory_statement": _s1_inventory_statement(db, run),
@@ -1127,12 +1165,13 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
         "4_transaction_detail": _s4_transaction_detail(db, run, max_lines),
         "5_factor_register": _s5_factor_register(db, run),
         "6_mapping_decisions": _s6_mapping_decisions(db, run, max_lines),
-        "7_completeness_controls": _s7_completeness_controls(db, run, summary_payload),
+        "7_completeness_controls": _s7_completeness_controls(
+            db, run, summary_payload, gates["7_completeness_controls"]),
         "8_data_quality_and_uncertainty": _s8_data_quality_and_uncertainty(
             db, run, summary_payload, uncertainty_iterations),
-        "9_methodology": _s9_methodology(db, run, summary_payload, boundary_drift),
+        "9_methodology": _s9_methodology(db, run, summary_payload, gates["9_methodology"]),
         "10_readiness_and_standard": _s10_readiness_and_standard(db, run),
-        "11_screening_register": _s11_screening_register(db, run),
+        "11_screening_register": _s11_screening_register(gates["11_screening_register"]),
         "12_mapping_audit": _s12_mapping_audit(db, run),
     }
     # EVERY MEASURED GAP READS WHAT THE RUN FROZE. The three gaps that are measured rather
@@ -1185,9 +1224,12 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             f"{'was' if n == 1 else 'were'} voided after it was computed: no later run "
             f"counts {'it' if n == 1 else 'them'}, and this run's figures stay as they were "
             f"computed (GET /activities says who voided each, when and why)")
-    scope3_since = _scope3_since(sections["7_completeness_controls"], summary_payload)
+    scope3_since = _scope3_since(gates["7_completeness_controls"], summary_payload)
     if scope3_since:
         current_state["scope3_blockers_since"] = scope3_since
+    remedies = _remedies(gates)
+    if remedies:
+        current_state["remedies"] = remedies
     stale = sections["7_completeness_controls"]["stale"] is True
     stale_note = None
     if stale:
@@ -1219,7 +1261,8 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                          "current_state_hash covers the sections "
                          f"describing the catalogue TODAY ({', '.join(_CURRENT_STATE_SECTIONS)}) "
                          "and the current_state block (judgements, journal coverage, "
-                         "boundary drift and the Scope 3 statement as they stand now): "
+                         "boundary drift, the Scope 3 statement and the call that clears "
+                         "each blocker or warning, as they stand now): "
                          "it is EXPECTED to move when a factor is edited, an activity "
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "

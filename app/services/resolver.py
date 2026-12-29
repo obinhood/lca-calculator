@@ -20,9 +20,10 @@ from rapidfuzz import process, fuzz
 from typing import Optional, Tuple
 from ..models import EmissionFactor, ActivityRecord, FactorGasMass, factor_visible_to
 from .pact_factor import usable_factor_clause
-from .calc_method import AVERAGE_DATA, METHODS, SPEND_BASED, method_of, method_sql
-from .resolver_rules import (activity_year as _activity_year, is_currency, not_contractual,
-                             not_superseded, pact_only, supplier_footprints, vintage_order)
+from .calc_method import METHODS, SPEND_BASED, method_of, method_sql
+from .resolver_rules import (activity_year as _activity_year, is_currency, known_method,
+                             not_contractual, not_superseded, pact_only,
+                             supplier_footprints, vintage_order)
 from .units import are_compatible
 
 # GHG Protocol Scope 3 calculation-method hierarchy (lower = preferred).
@@ -108,6 +109,9 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     insertion order. `year` is a filter; `activity_year` only a preference, so a missing
     vintage falls back to the newest (CC-04 part B).
 
+    A factor whose stored method is none of the four has no rank and is not a candidate
+    (resolver_rules.known_method): it was ranked, and so bound, as average data.
+
     `contractual=False` leaves out supplier-specific and hybrid factors: Scope 2 energy
     is priced location-based from the grid (resolver_rules.not_contractual).
     `footprints` selects the tenant's PACT factors instead of every other factor: the
@@ -118,12 +122,13 @@ def _base_query(db: Session, gwp_set: Optional[str], year: Optional[int],
     correction is a new footprint, not a catalogue row — so the first filter alone let an
     upload auto-bind, at basis exact, a figure its supplier had withdrawn.
     """
-    method_rank = case(METHOD_RANK, value=method_sql(), else_=METHOD_RANK[AVERAGE_DATA])
+    method_rank = case(METHOD_RANK, value=method_sql())
     q = db.query(EmissionFactor)\
         .filter(not_superseded(org_id))\
         .filter(usable_factor_clause())\
         .filter(factor_visible_to(org_id))\
         .filter(pact_only(footprints))\
+        .filter(known_method())\
         .order_by(method_rank.asc(), *vintage_order(activity_year))
     if not contractual:
         q = q.filter(not_contractual())
