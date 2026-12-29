@@ -185,21 +185,28 @@ def state_group(db: Session, run, entity_ids: Iterable) -> Optional[str]:
 
 
 def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
-    """For entities a run counted outside their days: those that still are, and which of the
-    activities and removals it counted are still theirs."""
+    """For entities a run counted outside their days: which of the activities and removals it
+    counted are still theirs, and still of other days than theirs."""
     from ..models import ActivityRecord, EmissionLineItem, RemovalRecord, RunRemovalLine
     from .activity_void import live
-    from .boundary_days import days_inside, period_days
+    from .boundary_days import consumed, days_inside, off_days, period_days
+    from .calc import _parse_iso_date, coverage_overlap
     from .entity_withdrawal import void_order
-    still = [e.id for e in _entities(db, run, entity_ids)
-             if days_inside(e, *period_days(db, run)) is None]
-    emitted = db.query(ActivityRecord.id, ActivityRecord.entity_id).join(
-        EmissionLineItem, EmissionLineItem.activity_id == ActivityRecord.id).filter(
-        EmissionLineItem.run_id == run.id, ActivityRecord.entity_id.in_(still), live()).all()
-    removed = db.query(RemovalRecord.id, RemovalRecord.entity_id).join(
+    days = period_days(db, run)
+    theirs = {e.id: e for e in _entities(db, run, entity_ids)}
+
+    def off(r, span) -> bool:
+        e = theirs[r.entity_id]
+        return days_inside(e, *days) is None or bool(off_days(e, span, *days))
+    emitted = [a for a in db.query(ActivityRecord).filter(
+        ActivityRecord.id.in_(db.query(EmissionLineItem.activity_id).filter(
+            EmissionLineItem.run_id == run.id)),
+        ActivityRecord.entity_id.in_(list(theirs)), live()).order_by(ActivityRecord.id)
+        if off(a, consumed(a, coverage_overlap(a, *days)[1]))]
+    removed = [r for r in db.query(RemovalRecord).join(
         RunRemovalLine, RunRemovalLine.removal_record_id == RemovalRecord.id).filter(
-        RunRemovalLine.run_id == run.id, RemovalRecord.entity_id.in_(still),
-        RemovalRecord.voided_at.is_(None)).all()
+        RunRemovalLine.run_id == run.id, RemovalRecord.entity_id.in_(list(theirs)),
+        RemovalRecord.voided_at.is_(None)) if off(r, (_parse_iso_date(r.as_of_date),) * 2)]
     if not (emitted or removed):
         return None
     whose = sorted({r.entity_id for r in (*emitted, *removed)})
@@ -212,10 +219,17 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
                                 others_are="not counted of theirs in this run")
         shown, left = _first(ids)
         what.append(f"removals {', '.join(shown)}{_rest(left)}: {VOID_REMOVAL}{order or ''}")
+    # Of one that was inside for part of the period, some of it may be the organisation's.
+    part = [i for i in whose if days_inside(theirs[i], *days) is not None]
+    dated = (f"state the days an activity covers, if its date is the bill's and not the "
+             f"consumption's (POST /activities/coverage_window?activity_ids=&coverage_start="
+             f"&coverage_end=), " if part and emitted else "")
+    again = (", and record again the part that is, with its own days (POST "
+             "/activities/upload_csv, POST /removals with as_of_date)" if part else "")
     return (f"correct their days, if those are wrong ({calls} with effective_from or "
-            f"effective_to, in JSON with a reason; null leaves it open), or void what is "
+            f"effective_to, in JSON with a reason; null leaves it open), {dated}or void what is "
             f"counted of theirs, if it is not the organisation's to report "
-            f"({'; '.join(what)})")
+            f"({'; '.join(what)}){again}")
 
 
 def attribute(db: Session, run) -> Optional[str]:

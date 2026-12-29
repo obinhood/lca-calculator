@@ -21,6 +21,7 @@ Doctrine (inherited from ghgp.py):
      `equity_share_pct >= 50` is wrong. The category drives DISCLOSURE only.
 """
 import hashlib
+from functools import partial
 from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
@@ -360,8 +361,8 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
     # Nothing below is asked of an entity inside the boundary on no day of the period, unless
     # the run counted lines or removals of it all the same.
     counted = boundary_days.counted_outside(db, run, rows)
-    apart = [r for r in boundary_days.outside(db, run, rows) if r not in counted]
-    rows = [r for r in rows if r not in apart]
+    apart = boundary_days.outside(db, run, rows)
+    rows = [r for r in rows if r in counted or r not in apart]
 
     # B2 — unknown approach.
     if run.consolidation_approach not in APPROACHES:
@@ -468,16 +469,13 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
                 + (f"; category {unquantified} is declared included but this run holds "
                    f"nothing in it" if unquantified else ""))
 
-    # B9 — an entity counted though inside the boundary on no day of the period, or inside
-    # for only part of it.
-    if counted:
-        blockers.refuse(
-            "outside", boundary_days.says(db, run, counted),
-            lambda: again("outside", remedies.place_in_time(
-                db, run, [r.entity_id for r in counted])))
-    blockers.extend(boundary_days.for_part_of(db, run, [r for r in rows if r not in counted]))
+    # B9 — what is counted of an entity, and not shown to be of the days it was inside.
+    for key, text, filed, held in boundary_days.refusals(db, run, rows):
+        blockers.refuse(key, text, partial(boundary_days.remedy, db, run, again, key, held),
+                        filed=filed)
 
     # --- warnings ---
+    warnings.extend(boundary_days.on_part(db, run, rows))
     for r in rows:
         if r.entity_key != "self" and r.line_count == 0:
             warnings.append(f"entity {r.entity_name} is declared but has no activities in this "

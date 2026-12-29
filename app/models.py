@@ -1446,6 +1446,10 @@ class RunEntityBoundary(Base):
     scope1_consolidated_co2e = Column(Float, nullable=True)   # KG, after the share
     scope2_consolidated_co2e = Column(Float, nullable=True)   # KG, after the share, location-based
     line_count = Column(Integer, nullable=False, default=0)
+    # Activities and removals counted of it on days it was not inside (boundary_days.off_days),
+    # for one inside for only part of the period. NULL for any other, and on a run frozen
+    # before it was asked, which is never read as none.
+    off_days_count = Column(Integer, nullable=True)
     boundary_version = Column(String, nullable=False)
     frozen_at = Column(String, nullable=False)
     # WHO asserted this entity's ownership and control facts, FROZEN with them — the

@@ -119,8 +119,13 @@ BOUNDARY_FACTS_PACK_VERSION = "evp-v16"
 # section 9 refused such a run as holding it "for only part of the reporting period", and
 # asked for facts and activities of it, over a year it was no part of. Section 3 now says of
 # each entity of such a run whether it was inside (inside_boundary_in_period).
-# The next change to every pack is evp-v18.
 OUT_OF_PERIOD_PACK_VERSION = "evp-v17"
+# evp-v18, for runs that asked of an entity inside for only PART of their period whether what
+# they counted of it falls on its days, only: section 9 refused every such run and asked for the
+# period to be split, which no split answers. Section 3 now prints how much does not
+# (off_days_count, null for an entity it is not asked of). A run frozen before it was asked keeps
+# the texts it was filed with. The next change to every pack is evp-v19.
+PART_OF_PERIOD_PACK_VERSION = "evp-v18"
 
 
 def _pack_version(sections: dict) -> str:
@@ -128,6 +133,8 @@ def _pack_version(sections: dict) -> str:
     the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
     that is not finite, which evp-v13 did too."""
     entities = sections.get("3_organisational_boundary", {}).get("entities", ())
+    if any("off_days_count" in e for e in entities):
+        return PART_OF_PERIOD_PACK_VERSION
     if any("inside_boundary_in_period" in e for e in entities):
         return OUT_OF_PERIOD_PACK_VERSION
     if any("joint_financial_control" in e for e in entities):
@@ -199,7 +206,8 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
     Joint control decides a joint venture's share under financial control, and the basis
     justifies the percentage. Both are printed for every entity once one states either, and
     for none otherwise: a key added to every pack would move every filed content_hash. So is
-    whether each was inside the boundary in the period, once one was on no day of it.
+    whether each was inside the boundary in the period, once one was on no day of it, and how
+    much is counted of it on other days than its own, once one was inside for part of it.
     """
     from .boundary_days import outside
     rows = (db.query(RunEntityBoundary)
@@ -207,7 +215,7 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
             .order_by(RunEntityBoundary.id).all())
     stated = any(r.joint_financial_control is not None or (r.equity_share_basis or "").strip()
                  for r in rows)
-    apart = outside(db, run, rows)
+    apart, asked = outside(db, run, rows), any(r.off_days_count is not None for r in rows)
     return {
         "entity_count": len(rows),
         "consolidation_approach": rows[0].approach if rows else None,
@@ -234,6 +242,7 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
             **({"joint_financial_control": r.joint_financial_control,
                 "equity_share_basis": r.equity_share_basis} if stated else {}),
             **({"inside_boundary_in_period": r not in apart} if apart else {}),
+            **({"off_days_count": r.off_days_count} if asked else {}),
         } for r in rows],
         "note": "Rows weighted 0.0 or carrying no activity are retained deliberately: "
                 "they are the excluded-entity population, not padding.",
@@ -656,7 +665,7 @@ def _s10_readiness_and_standard(db: Session, run: CalculationRun) -> dict:
     it fails, so the section of a run nothing has happened to is the one it was filed with;
     where it fails the section says so, and `_as_computed` leaves it out of the stamp. The one
     about entities counted outside their days reads what the run froze: listed where it fails,
-    which is a pack of evp-v17, and stamped."""
+    which is a pack of evp-v17 or v18, and stamped."""
     from .assurance import BOUNDARY_CHECK, readiness_assessment
     from .boundary_days import DAYS_CHECK
     r = readiness_assessment(db, run)
@@ -1097,14 +1106,17 @@ def _as_computed(sections: dict) -> dict:
     (evp-v8). The pack SERVES what is true now, a stale run that is not ready; the stamp
     reads the three answers as they were when the run was computed over the data it matched:
     `stale` false, the reproducibility check passed, and `ready` from the checks. The check on
-    today's boundary is left out of it altogether: it is in section 10 only where it fails.
+    today's boundary is left out of it altogether: it is in section 10 only where it fails. So
+    is the one on an entity's days, where the run was never asked.
     So a run nothing has happened to is stamped as it always was, and any other as before it
     happened.
     """
     from .assurance import BOUNDARY_CHECK
+    from .boundary_days import DAYS_CHECK, NOT_ASKED
     stale = sections.get("7_completeness_controls", {}).get("stale") is True
     ready = sections.get("10_readiness_and_standard", {})
-    checks = [c for c in ready.get("checks", []) if c["check"] != BOUNDARY_CHECK]
+    checks = [c for c in ready.get("checks", []) if c["check"] != BOUNDARY_CHECK
+              and not (c["check"] == DAYS_CHECK and c["detail"].startswith(NOT_ASKED))]
     if not stale and len(checks) == len(ready.get("checks", [])):
         return sections
     if stale:

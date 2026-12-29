@@ -117,14 +117,17 @@ def test_an_entity_outside_the_year_leaves_its_run_as_it_was(live, days):  # noq
 
 def test_one_inside_from_the_last_day_is_part_of_the_year(live):  # noqa: F811
     """The days are inclusive at both ends, so the edges are where a rule slips."""
-    for n, (days, part) in enumerate((
-            (dict(effective_from="2025-12-31"), 1), (dict(effective_to="2025-01-01"), 1),
-            (dict(effective_from="2025-01-01", effective_to="2025-12-31"), 0))):
+    for n, (days, off) in enumerate((
+            (dict(effective_from="2025-12-31"), 0), (dict(effective_to="2025-01-01"), 0),
+            (dict(effective_from="2025-01-01", effective_to="2025-12-31"), None))):
         y = Years(live, name=f"Edge {n}")
         before = y.run(2025)
         y.declare("Edge", **days)
         assert y.says(before, EDITED)
-        assert len(y.says(y.run(2025), PART)) == part
+        run = y.run(2025)
+        with live.Session() as db:
+            assert db.query(RunEntityBoundary.off_days_count).filter_by(
+                run_id=run, entity_name="Edge").scalar() == off
 
 
 def test_a_day_that_moves_outside_the_year_is_no_edit_of_it(live):  # noqa: F811
@@ -200,13 +203,6 @@ def test_a_fact_changed_of_one_counted_outside_its_days_is_an_edit(live):  # noq
     assert not y.says(run, EDITED)
     y.correct(equity_share_pct=90)
     assert y.says(run, EDITED)
-
-
-def test_a_part_of_the_year_is_refused_as_it_was(live):  # noqa: F811
-    y = Years(live, plant_in=(2025,), effective_from="2025-06-01")
-    assert y.says(y.run(2025), PART) == [
-        "entity Plant was inside the boundary for only part of the reporting period — the "
-        "engine does not time-slice a share within a period; split the reporting period"]
 
 
 # --- two years ---------------------------------------------------------------------------

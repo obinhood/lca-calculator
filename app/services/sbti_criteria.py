@@ -444,7 +444,7 @@ def _base_run_currency(db: Session, run) -> Optional[str]:
     boundary rules a claim is held to (`run_integrity.boundary_gate`)."""
     from ..reports.summary import coverage
     from .boundary import boundary_edited_since_run
-    from .boundary_days import counted_outside, frozen_entities
+    from .boundary_days import unplaced
     from .remedies import place_in_time
     cov = coverage(db, run)
     whys = []
@@ -455,14 +455,15 @@ def _base_run_currency(db: Session, run) -> Optional[str]:
         whys.append("is STALE: activity data of its period changed after it was computed")
     if boundary_edited_since_run(db, run):
         whys.append("froze an organisational boundary that has been edited since")
-    apart = counted_outside(db, run, frozen_entities(db, run))
-    if apart:
-        whys.append(f"counted entities {sorted(r.entity_name for r in apart)}, inside the "
-                    f"boundary on no day of its period")
+    apart = {key: rows for key, _, _, rows in unplaced(db, run)}
+    for key, rows in apart.items():
+        whys.append(f"counted entities {sorted(r.entity_name for r in rows)}, inside the "
+                    f"boundary on " + ("no day of its period" if key == "outside" else
+                                       "only some days of its period, on others too"))
     if not whys:
         return None
     from .run_integrity import recompute_call
-    first = place_in_time(db, run, [r.entity_id for r in apart])
+    first = place_in_time(db, run, [r.entity_id for rows in apart.values() for r in rows])
     why, again = " and ".join(whys), ((f"{first}; then " if first else "")
                                       + recompute_call(db, run, what="base period"))
     return (f"the base run #{run.id} {why}, so its Scope 3 share is not shown to be the "
