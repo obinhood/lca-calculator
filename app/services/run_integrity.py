@@ -27,8 +27,9 @@ claim is made now — and a difference published today is one, on BOTH its runs:
 base or prior run is subtracted as superseded figures. Only a frozen counterfactual (an
 ISO 14064-2 scenario) is judged on the frozen questions alone.
 
-A currency refusal names the call that clears it (`recompute_remedy`): the run's period
-and GWP set, or the sound recomputation already on file and where to pass it.
+Each refusal names the call that clears it (`recompute_remedy`): the run's period and GWP
+set, or the sound recomputation already on file and where to pass it. Where computing again
+alone would say the same, the rows in the way are put right first (`remedy_steps`).
 """
 import math
 from typing import Optional
@@ -86,36 +87,74 @@ def run_staleness(db: Session, run, *, memo: Optional[dict] = None) -> dict:
     return {"assessable": assessable, "stale": stale, "activities_now": n_now}
 
 
-def completeness_gate(run, *, label: str, quantity: str) -> Optional[str]:
-    """Why the run's total does not cover the whole of its own period, or None.
+def _unfinished(run) -> Optional[str]:
+    """What the run's total leaves out of its own period, or None.
 
     The status AND the counters, because either alone fails open: a 'pending' run has no
     exclusions yet because it has not finished, and a run whose every line was excluded
     has historically called itself 'complete'. `mapped < total_activities` is the
     summary's own `partial` flag, asked too so the two can never disagree.
     """
+    n = excluded_lines(run)
+    total = int(run.total_activities or 0)
+    if n:
+        return f"{n} of its {total} activities were EXCLUDED ({exclusion_summary(run)})"
+    if run.status != "complete" or int(run.mapped or 0) < total:
+        return (f"only {int(run.mapped or 0)} of its {total} activities were computed "
+                f"(status {run.status!r})")
+    return None
+
+
+def _empty(run) -> bool:
+    return int(run.total_activities or 0) == 0
+
+
+def completeness_gate(db: Session, run, *, label: str, quantity: str,
+                      select: Optional[str] = None) -> Optional[str]:
+    """Why the run's total does not cover the whole of its own period, or None. `select` as
+    for `currency_gate`."""
     if run.status not in FINISHED_STATUSES:
         return (f"the {label} run has status {run.status!r} — it has not finished "
                 f"computing, so it has no total {quantity} can rest on")
-    n = excluded_lines(run)
-    total = int(run.total_activities or 0)
-    if n or run.status != "complete" or int(run.mapped or 0) < total:
-        detail = (f"{n} of its {total} activities were EXCLUDED ({exclusion_summary(run)})"
-                  if n else f"only {int(run.mapped or 0)} of its {total} activities were "
-                            f"computed (status {run.status!r})")
-        return (f"the {label} run is PARTIAL — {detail}, so its total covers less than "
-                f"its own period and {quantity} would report the missing lines as a "
-                f"real figure. Fix the excluded activities and recompute the run")
-    return None
+    left = _unfinished(run)
+    if left is None:
+        return None
+    from .remedy_steps import left_out          # it reads the remedies here at load
+    return (f"the {label} run is PARTIAL — {left}, so its total covers less than its own "
+            f"period and {quantity} would report the missing lines as a real figure. "
+            f"{recompute_remedy(db, run, select=select, first=left_out(db, run))}")
 
 
-def empty_run_gate(run, *, label: str, quantity: str) -> Optional[str]:
+def empty_run_gate(db: Session, run, *, label: str, quantity: str,
+                   select: Optional[str] = None) -> Optional[str]:
     """Why a run that covered no activities cannot carry a figure, or None."""
-    if int(run.total_activities or 0) == 0:
-        return (f"the {label} run computed over ZERO activities — its 0 kg total is an "
-                f"absence of data, not a measured zero, so {quantity} would turn a data "
-                f"gap into a result. Upload the period's activity data and recompute")
-    return None
+    if not _empty(run):
+        return None
+    from .remedy_steps import no_data
+    return (f"the {label} run computed over ZERO activities — its 0 kg total is an "
+            f"absence of data, not a measured zero, so {quantity} would turn a data "
+            f"gap into a result. "
+            f"{recompute_remedy(db, run, select=select, first=no_data(db, run))}")
+
+
+def _nothing_measured(db: Session, run) -> bool:
+    """Whether every line the run computed recorded a zero quantity.
+
+    A line with no recorded quantity (a run frozen before the field) is not a zero, so it
+    never counts as one. Nor does a run that evaluated a PCAF portfolio: its financed
+    emissions are measured, outside the activity lines, and in the claim's gross.
+    """
+    from .frozen import parse_detail
+    # A zero quantity computes a zero line, so a run with any non-zero total has a
+    # non-zero quantity somewhere: answered without reading every frozen line.
+    if any((v or 0.0) != 0.0 for v in (run.total_co2e, run.total_co2e_market,
+                                       run.financed_co2e)):
+        return False
+    rows = (db.query(EmissionLineItem.details)
+            .filter(EmissionLineItem.run_id == run.id).all())
+    recorded = [parse_detail(d).get("quantity_as_recorded") for (d,) in rows]
+    # No computed line is the empty-run gate's answer.
+    return bool(rows) and all(isinstance(q, (int, float)) and q == 0 for q in recorded)
 
 
 def zero_quantity_gate(db: Session, run, *, label: str, quantity: str) -> Optional[str]:
@@ -128,32 +167,19 @@ def zero_quantity_gate(db: Session, run, *, label: str, quantity: str) -> Option
     which would then rest on nothing having been measured. Not part of
     `run_integrity_gate`: a vacant site's genuine zero is a fact about the period, and
     only a claim made over it needs something measured to make.
-
-    A line with no recorded quantity (a run frozen before the field) is not a zero, so it
-    never trips the gate. Nor does a run that evaluated a PCAF portfolio: its financed
-    emissions are measured, outside the activity lines, and in the claim's gross.
     """
-    from .frozen import parse_detail
-    # A zero quantity computes a zero line, so a run with any non-zero total has a
-    # non-zero quantity somewhere: answered without reading every frozen line.
-    if (run.total_co2e or 0.0) != 0.0 or (run.total_co2e_market or 0.0) != 0.0:
+    if not _nothing_measured(db, run):
         return None
-    if (run.financed_co2e or 0.0) != 0.0:
-        return None
-    rows = (db.query(EmissionLineItem.details)
-            .filter(EmissionLineItem.run_id == run.id).all())
-    if not rows:
-        return None                       # no computed line: the empty-run gate's answer
-    recorded = [parse_detail(d).get("quantity_as_recorded") for (d,) in rows]
-    if not all(isinstance(q, (int, float)) and q == 0 for q in recorded):
-        return None
+    from .remedy_steps import zeros
     n = int(run.mapped or 0)
+    again = recompute_remedy(db, run, select="run_id", first=zeros(db, run),
+                             clears=lambda r: not _nothing_measured(db, r))
     return (f"every activity the {label} run computed ({n} of {n}) recorded a ZERO "
             f"quantity — ingest keeps such a row and asks for it to be verified as a real "
             f"zero-consumption record, so the run's 0 kg total is the sum of those zeros, "
             f"not a measured footprint, and {quantity} would rest on nothing having been "
-            f"measured. Correct the quantities and recompute the run; if the zeros are "
-            f"real, the period has no emissions for {quantity} to address")
+            f"measured. If the zeros are real, the period has no emissions for {quantity} to "
+            f"address; if they are not, the quantities are corrected first. {again}")
 
 
 def _periods_of_its_dates(db: Session, period) -> list:
@@ -322,11 +348,11 @@ def run_integrity_gate(db: Session, run, *, label: str, quantity: str,
 
     `label` names the run in the caller's voice ("base", "current", "reporting");
     `quantity` names what would rest on it ("the trajectory"); `select` the request
-    parameter it was chosen through ("base_run_id"), for the currency remedy. With
+    parameter it was chosen through ("base_run_id"), for the remedies. With
     `live=False` only the frozen questions are asked — see the module docstring.
     """
-    reasons = [completeness_gate(run, label=label, quantity=quantity),
-               empty_run_gate(run, label=label, quantity=quantity)]
+    reasons = [gate(db, run, label=label, quantity=quantity, select=select)
+               for gate in (completeness_gate, empty_run_gate)]
     if live:
         reasons.append(currency_gate(db, run, label=label, quantity=quantity,
                                      select=select))
@@ -341,8 +367,7 @@ def sound_and_current(db: Session, run, *, memo: Optional[dict] = None) -> bool:
     so asking the gate itself there would recurse over every later run once per stale
     one — exponentially in their number. `memo` as for `run_staleness`.
     """
-    if (completeness_gate(run, label="", quantity="")
-            or empty_run_gate(run, label="", quantity="")):
+    if run.status not in FINISHED_STATUSES or _unfinished(run) or _empty(run):
         return False
     st = run_staleness(db, run, memo=memo)
     return st["assessable"] and not st["stale"]

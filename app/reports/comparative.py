@@ -157,7 +157,8 @@ def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRu
     for r in latest.values():
         reasons = run_integrity_gate(db, r, label="comparative", quantity=quantity,
                                      select="comparative_run_id")
-        empty = empty_run_gate(r, label="comparative", quantity=quantity)
+        empty = empty_run_gate(db, r, label="comparative", quantity=quantity,
+                               select="comparative_run_id")
         edited = boundary_gate(db, r, label="comparative", quantity=quantity)
         reasons += [edited] if edited else []
         if [x for x in reasons if x != empty]:
@@ -347,7 +348,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
             blockers=[f"{prefix}{clause}: comparative_run_id {comparative_run_id} not "
                       f"found for this organisation"])
 
-    _incomplete = completeness_gate(prior, label="comparative", quantity=quantity)
+    _incomplete = completeness_gate(db, prior, label="comparative", quantity=quantity,
+                                    select="comparative_run_id")
     if _incomplete:
         # Asked here, ahead of the shared gates (which ask it too), for its own
         # reason_code: a partial prior run is a different fact, with a different remedy,
@@ -359,9 +361,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         # finished. Subtracting either publishes the missing lines as a change.
         return _cannot(
             "prior_run_incomplete",
-            f"comparative run #{prior.id}: {_incomplete} — a total that does not cover "
-            f"the whole of its own period is not a figure this year's can be subtracted "
-            f"from",
+            f"a total that does not cover the whole of its own period is not a figure this "
+            f"year's can be subtracted from: comparative run #{prior.id}: {_incomplete}",
             blockers=[f"{prefix}{clause}: comparative run #{prior.id} is not a complete "
                       f"inventory — {_incomplete}"],
             prior=_run_descriptor(db, prior))

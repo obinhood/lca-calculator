@@ -20,6 +20,8 @@ pre-derived ratio. Reference rows are append-only; lookups take the LATEST
 entry for a key (corrections insert new rows, history is preserved).
 """
 from typing import Optional
+from urllib.parse import quote
+
 from sqlalchemy.orm import Session
 
 from ..models import FxRate, PriceIndex
@@ -50,6 +52,21 @@ def _fx_rate(db: Session, base: str, quote: str, year: int):
     if inv and inv.rate:
         return 1.0 / inv.rate, inv.id, True
     return None
+
+
+def missing_reference(db: Session, spend_currency: str, spend_year: int, factor_currency: str,
+                      base_year: int) -> list:
+    """The calls that put on file every index and rate this alignment lacks. The refusal
+    below names the first it meets, so loading that one alone met the next."""
+    spend_currency, factor_currency = spend_currency.upper(), factor_currency.upper()
+    years = {spend_year, base_year} if spend_year != base_year else ()
+    calls = [f"POST /reference/price_indices?currency={quote(spend_currency)}&year={y}"
+             f"&index_value=" for y in sorted(years)
+             if _price_index(db, spend_currency, y) is None]
+    if _fx_rate(db, spend_currency, factor_currency, base_year) is None:
+        calls.append(f"POST /reference/fx_rates?base_currency={quote(spend_currency)}"
+                     f"&quote_currency={quote(factor_currency)}&year={base_year}&rate=")
+    return calls
 
 
 def normalize_spend(db: Session, amount: float, spend_currency: str, spend_year: Optional[int],

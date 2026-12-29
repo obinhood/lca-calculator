@@ -31,6 +31,9 @@ _CORRECTED = 20
 VOID = "POST /activities/{activity_id}/void, with a reason"
 VOID_REMOVAL = "POST /removals/{removal_id}/void, with a reason"
 SCREEN = "screen the activities (POST /activities/screen)"
+BIND_ONE = "POST /mappings/{activity_id}/override?factor_id="
+BIND = ("approve a row's suggested factor (POST /mappings/{activity_id}/approve) or bind one "
+        f"({BIND_ONE})")
 
 
 class GateTexts(list):
@@ -479,8 +482,7 @@ class Register:
             return SCREEN
         ways = []
         if unpriced:
-            ways.append("approve a row's suggested factor (POST /mappings/{activity_id}/approve"
-                        ") or bind one (POST /mappings/{activity_id}/override?factor_id=)")
+            ways.append(BIND)
         ways.append(f"void {'a row that cannot be priced' if unpriced else 'each wrong row'} "
                     f"({VOID}) and upload the right one, unless it is there already (POST "
                     f"/activities/upload_csv)")
