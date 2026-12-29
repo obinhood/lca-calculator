@@ -14,7 +14,7 @@ from sqlalchemy import exists
 from sqlalchemy.orm import Session
 
 from .remedies import (_CORRECTED, BIND, BIND_ONE, VOID, VOID_REMOVAL, Recompute, _first, _rest,
-                       named, period_of, steps)
+                       named, period_end, period_of, steps)
 from .run_integrity import next_period
 
 UPLOAD = "POST /activities/upload_csv"
@@ -355,6 +355,18 @@ def screen(db: Session, run) -> Optional[str]:
     return (f"declare each of categories {named(left)}: included, once its activities are "
             f"uploaded, or not_applicable or not_material, with its justification (POST "
             f"/scope3/declarations?reporting_period_id={period.id}&category=&status=)")
+
+
+def exposure_rates(db: Session, run, currencies, declared: str) -> Optional[str]:
+    """The rates a computation today still lacks to state the exposure of the financed
+    positions in the `declared` currency. It converts at the year of the run's cutoff."""
+    from .calc import _parse_iso_date
+    from .spend import _fx_rate
+    day = _parse_iso_date(period_end(db, run) or run.financed_as_of or "")
+    calls = [f"POST /reference/fx_rates?base_currency={quote(c)}&quote_currency="
+             f"{quote(declared)}&year={day.year}&rate="
+             for c in sorted(set(currencies)) if day and _fx_rate(db, c, declared, day.year) is None]
+    return f"have the operator load each missing rate ({', '.join(calls)})" if calls else None
 
 
 # --- the split between scopes -------------------------------------------------------------

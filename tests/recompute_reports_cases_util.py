@@ -110,6 +110,7 @@ COVERAGE = {
 # --- the Scope 3 screen -------------------------------------------------------------------
 
 DENOMINATOR = "sbti_v2:significance.denominator_tco2e"
+EXPOSURE = "scope3_ghgp.categories.15.financed_emissions."
 
 
 def with_waste(screened):
@@ -140,6 +141,35 @@ def no_screen_kept(api, o, run):
     edit(api, lambda db: db.query(RunScope3Declaration).filter_by(run_id=run).delete())
 
 
+def declare_the_gross(o, period):
+    o.ok(o.post("/scope3/declarations", {"method_description": METHOD}, category=15,
+                reporting_period_id=period, status="included", gross_exposure_total=1_500_000,
+                gross_exposure_currency="USD"))
+
+
+def in_two_currencies(api):
+    """1,000,000 JPY and 100,000 NOK held against a gross exposure declared in USD."""
+    o = org(api)
+    declare_the_gross(o, o.p)
+    for currency, amount in (("JPY", 1_000_000), ("NOK", 100_000)):
+        o.ok(o.post("/finance/positions", as_of_date="2025-06-30", **{
+            **POSITION, "currency": currency, "outstanding_amount": amount,
+            "attribution_denominator": 10_000_000, "investee_name": currency}))
+    return o
+
+
+def load_both_rates(o, text):
+    if o.fresh != o.p:
+        declare_the_gross(o, o.fresh)
+    asked = [dict(parse_qsl(q, keep_blank_values=True)) for q in
+             re.findall(r"POST /reference/fx_rates\?([^,)]*)", text)]
+    assert [a["base_currency"] for a in asked] == ["JPY", "NOK"], text
+    for a, rate in zip(asked, (0.0075, 0.1)):
+        r = o.c.post("/reference/fx_rates", headers={"X-Admin-Key": ADMIN},
+                     params={**a, "rate": rate})
+        assert r.status_code == 200, r.text
+
+
 SCREEN = {
     "categories nobody decided on": Case(
         with_waste(screened=False), "sbti_v2", "cannot be shown to sit below 5%", decide_on_all,
@@ -150,4 +180,12 @@ SCREEN = {
     "a run that kept no screen": Case(
         over(POWER), "sbti_v2", "This run predates frozen Scope 3 declarations", nothing,
         {"sbti_v2:significance.denominator_tco2e": lambda g: 0}, no_screen_kept),
+    "a run of no category at all": Case(
+        over(POWER), "scope3_inventory", "It has no Scope 3 completeness statement", nothing,
+        {"scope3_inventory:disclosure_ready": lambda g: True}, before("ghgp_standard_version")),
+    # 1,000,000 x 0.0075 + 100,000 x 0.1 = 17,500 USD, of 1,500,000.
+    "exposure in two currencies": Case(
+        in_two_currencies, "scope3_inventory", "FX rate is loaded for 2025", load_both_rates,
+        {EXPOSURE + "exposure_covered": lambda g: 17_500,
+         EXPOSURE + "pct_gross_exposure_covered": lambda g: 1.17}),
 }
