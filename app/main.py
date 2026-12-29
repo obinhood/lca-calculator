@@ -2866,9 +2866,10 @@ def set_activity_coverage_window(
     for a in rows:
         a.coverage_start, a.coverage_end = cs.isoformat(), ce.isoformat()
         stamp_declaration(a, "coverage_window", who, now)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return {"updated": len(rows), "coverage_start": cs.isoformat(),
-            "coverage_end": ce.isoformat(), "activity_ids": [a.id for a in rows],
+            "coverage_end": ce.isoformat(), "activity_ids": declared,
             "declared_by": who[0],
             "note": "Recompute the run: the window is part of the activity fingerprint, "
                     "so existing runs are now STALE rather than silently changed."}
@@ -4166,10 +4167,11 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
     for a in rows:
         a.crosswalk_chain = _json.dumps(hops)
         stamp_declaration(a, "crosswalk_chain", who, now)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return JSONResponse({
         "activities_updated": len(rows),
-        "activity_ids": [a.id for a in rows],
+        "activity_ids": declared,
         "declared_by": who[0],
         "chain": preview,
         "note": "The chain is frozen onto each line at the NEXT calculation, so a "
@@ -4819,9 +4821,10 @@ def declare_series_key(series_key: str = Query(...),
     for a in rows:
         a.series_key = series_key.strip()
         stamp_declaration(a, "series_key", who, now)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return {"series_key": series_key.strip(), "activities_updated": len(rows),
-            "activity_ids": [a.id for a in rows], "declared_by": who[0]}
+            "activity_ids": declared, "declared_by": who[0]}
 
 
 @app.post("/bills/validate")
