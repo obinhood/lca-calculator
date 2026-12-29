@@ -4,7 +4,7 @@ import hashlib
 from datetime import date as date_cls, datetime, timezone
 from typing import Optional, List, Tuple
 from sqlalchemy.orm import Session
-from . import sectors
+from . import boundary_days, sectors
 from .activity_void import live
 from ..models import (
     ActivityRecord, EmissionFactor, CalculationRun, EmissionLineItem, ReportingPeriod,
@@ -909,10 +909,12 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             total_non_consolidated += (co2e_gross - co2e)
             _b = per_entity.setdefault(_key, {
                 "gross": 0.0, "consolidated": 0.0, "scope1": 0.0, "scope2": 0.0, "n": 0,
-                "weight": _w, "basis": _basis, "resolved": _resolved, "entity": _ent})
+                "off": 0, "weight": _w, "basis": _basis, "resolved": _resolved, "entity": _ent})
             _b["gross"] += co2e_gross
             _b["consolidated"] += co2e
             _b["n"] += 1
+            _b["off"] += boundary_days.off_days(
+                _ent, boundary_days.consumed(a), _p_start, _p_end) or 0
             if not _resolved:
                 _b["resolved"] = False
 
@@ -1256,6 +1258,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         # construction: an assurer sees the whole entity population, not an absence.
         frozen_at_b = _utcnow_iso()
         _rows = [("self", None)] + [(f"e:{e.id}", e) for e in entities]
+        part_of_period = {}             # entity id -> its row, for one inside for only part
         for key, e in _rows:
             agg = per_entity.get(key, {})
             if key in per_entity:
@@ -1263,7 +1266,7 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             else:
                 # Declared but contributed nothing to this run — still freeze its verdict.
                 w, basis, resolved = entity_weight(approach, e)
-            db.add(RunEntityBoundary(
+            row = RunEntityBoundary(
                 run_id=run.id, entity_key=key, entity_id=(e.id if e else None),
                 entity_name=(e.name if e else (org.name if org else "reporting organisation")),
                 entity_ref=(e.entity_ref if e else None),
@@ -1290,7 +1293,11 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                 declared_actor=(e.declared_actor if e else None),
                 declared_actor_user_id=(e.declared_actor_user_id if e else None),
                 declared_at=((e.declared_at or e.created_at) if e else None),
-            ))
+            )
+            if e is not None and boundary_days.cut_short(e, _p_start, _p_end):
+                row.off_days_count = agg.get("off", 0)
+                part_of_period[e.id] = row
+            db.add(row)
         # Activities pointing at an entity that does not exist for this org get their
         # own frozen row too — otherwise the run would carry emissions attributed to a
         # bucket the boundary statement never mentions.
@@ -1545,6 +1552,9 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
                         _rw, _rbasis, _rres = entity_weight(approach, _rent)
                     gross_kg = r.quantity_tco2e * 1000.0
                     cons_kg = gross_kg * _rw
+                    if r.entity_id in part_of_period:       # of a day it states, or of none
+                        part_of_period[r.entity_id].off_days_count += boundary_days.off_days(
+                            _rent, (_parse_iso_date(r.as_of_date),) * 2, _p_start, _p_end)
                     permanence_class = "high" if r.removal_category == "technological" else "low"
                     db.add(RunRemovalLine(
                         run_id=run.id, removal_record_id=r.id,

@@ -114,7 +114,7 @@ def prior_period_candidates(db: Session, organisation_id: int,
     memo = {}
     return [_run_descriptor(db, r) for r in _prior_period_runs(db, organisation_id, run)
             if sound_and_current(db, r, memo=memo) and of_this_boundary(db, r, memo=memo)
-            and not boundary_days.counted_outside(db, r, boundary_days.frozen_entities(db, r))]
+            and not boundary_days.unplaced(db, r)]
 
 
 def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -> list:
@@ -387,7 +387,8 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         if boundary_difference(db, prior, run) == "moved" else [])
     gate_reasons = [r for r in gate_reasons if r not in ownership]
     refused = [f"{prefix}{clause}: the comparative run #{prior.id} is refused in its own "
-               f"right: {b}" for b in boundary_completeness(db, prior)["blockers"]
+               f"right: {b}" for b in boundary_days.unsaid(
+                   db, prior, boundary_completeness(db, prior)["blockers"])
                if not any(b in r for r in gate_reasons)] if ownership else []
     gate_reasons += refused
 
