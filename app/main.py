@@ -2543,6 +2543,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
                    credit_registry: Optional[str] = None, credit_serial_if_sold: Optional[str] = None,
                    uncertainty_pct: Optional[float] = None, buffer_pct: Optional[float] = None,
                    vintage_year: Optional[int] = None, as_of_date: Optional[str] = None,
+                   stands_for_record_id: Optional[int] = None,
                    org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     """Record an inventory carbon removal (GHG Protocol Land Sector & Removals).
 
@@ -2557,6 +2558,9 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
     `monitoring_period_years` 0 or more; `vintage_year` 1990 to this year; `as_of_date`
     one day, YYYY-MM-DD. The same removal sent again is 409, naming the record already
     there; one entered by mistake is voided (POST /removals/{id}/void).
+
+    `stands_for_record_id`, in a period that restates a filed year, is the filed year's
+    record that this one puts right: that one is then not carried (POST /removals/carry).
     """
     from .models import RemovalRecord, ReportingEntity
     from .services import carbon_register, register_numbers
@@ -2579,7 +2583,8 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         monitoring_period_years=monitoring_period_years, vintage_year=vintage_year,
         this_year=int(now[:4]))
     _own_records(db, org.id, (ReportingPeriod, reporting_period_id), (ReportingEntity, entity_id),
-                 (RemovalRecord, reverses_record_id))     # each one this org's own, or 404
+                 (RemovalRecord, reverses_record_id),
+                 (RemovalRecord, stands_for_record_id))   # each one this org's own, or 404
     r = carbon_register.add_removal(db, org.id, dict(
         entity_id=entity_id, reporting_period_id=reporting_period_id, record_kind=record_kind,
         reverses_record_id=reverses_record_id, removal_category=removal_category,
@@ -2590,7 +2595,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         reversal_accounting=reversal_accounting, attribute_retained=attribute_retained,
         credit_registry=credit_registry, credit_serial_if_sold=credit_serial_if_sold,
         uncertainty_pct=uncertainty_pct, buffer_pct=buffer_pct, vintage_year=vintage_year,
-        as_of_date=as_of_date), now)
+        as_of_date=as_of_date), now, stands_for=stands_for_record_id)
     return {"id": r.id, "removal_category": r.removal_category, "record_kind": r.record_kind,
             "quantity_tco2e": r.quantity_tco2e,
             "note": "Recompute the run to freeze it into the inventory."}
@@ -2599,6 +2604,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
 @app.post("/removals/carry")
 def carry_removals(from_reporting_period_id: int = Query(...),
                    reporting_period_id: int = Query(...),
+                   stands_for: list[str] = Query([]),
                    principal: "Principal" = Depends(current_principal),
                    db: Session = Depends(get_db)):
     """Copy a filed year's removals into the open period that restates it: a frozen period
@@ -2608,15 +2614,19 @@ def carry_removals(from_reporting_period_id: int = Query(...),
     `reporting_period_id`, open and over exactly the same dates (409 otherwise), all or none.
     Each copy states what the record states; the copy of a reversal reverses the copy of its
     removal. A removal the period holds already, typed in again or voided there, is left as it
-    is and listed, so the call sent again changes nothing. Compute the period afterwards."""
+    is and listed, so the call sent again changes nothing. Compute the period afterwards.
+
+    `stands_for`, once for each, is `<filed id>:<id>`: the second, a record of
+    `reporting_period_id` or of a year filed in between, is the first put right, so the first
+    is left out and its reversal re-emits the second. It is kept, and not asked again."""
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
-    from .services.restatement import carry_removals as carry
+    from .services.restated_removals import carry_removals as carry
     _own_records(db, principal.org.id, (ReportingPeriod, from_reporting_period_id),
                  (ReportingPeriod, reporting_period_id))
     actor, actor_user_id = actor_fields(principal)
     return carry(db, principal.org.id, from_reporting_period_id, reporting_period_id,
-                 actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
+                 stands_for=stands_for, actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
 
 
 @app.get("/reports/removals")

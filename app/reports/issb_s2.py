@@ -32,7 +32,7 @@ from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.run_integrity import recompute_remedy, stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
-from ..services.restatement import not_carried_entry
+from ..services.restated_removals import not_carried_entry
 from ..services.residual_mix import scope2_residual_mix_completeness
 from ..services.instruments import over_declaration_gate
 

@@ -1254,7 +1254,7 @@ class RemovalRecord(Base):
     record_kind = Column(String, nullable=False, default="removal")   # removal | reversal
     reverses_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
     # The record of a filed year this one is in the year that restates it, as copied or put
-    # right (services/restated_removals.py). No part of what the record states: not of its
+    # right (services/removal_years.py). No part of what the record states: not of its
     # submission identity, of a run's fingerprint or of a pack.
     stands_for_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
     removal_category = Column(String, nullable=False)      # technological | land_based

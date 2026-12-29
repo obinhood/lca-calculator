@@ -15,7 +15,7 @@ import threading
 import pytest
 
 from app.models import RemovalRecord, ReportingPeriod
-from app.services import restatement
+from app.services import restated_removals
 from tests.credit_register_util import message
 from tests.refusal_cases_util import compute, edit, names_only_routes, pack
 from tests.report_gates_util import seeded  # noqa: F401
@@ -117,8 +117,9 @@ def test_a_restated_year_is_the_filed_one_with_its_credits_and_removals(live):  
 
 
 def test_a_copy_states_what_the_record_does(live):  # noqa: F811
-    """Every column but whose period it is of, and a sale with it: the copy of a removal sold
-    as a credit is that removal, refused as sold in both years, and no second sale."""
+    """Every column but whose period it is of and which record it stands for, and a sale with
+    it: the copy of a removal sold as a credit is that removal, refused as sold in both years,
+    and no second sale."""
     o = year_of(live)
     site = o.ok(o.post("/entities", name="Forest", accounting_category="subsidiary",
                        operational_control=True, equity_share_pct=60))["id"]
@@ -134,7 +135,7 @@ def test_a_copy_states_what_the_record_does(live):  # noqa: F811
             row = db.get(RemovalRecord, i)
             return {c.key: getattr(row, c.key) for c in RemovalRecord.__table__.columns
                     if c.key not in ("id", "reporting_period_id", "created_at",
-                                     "submission_hash")}
+                                     "submission_hash", "stands_for_record_id")}
         assert stands(copy["id"]) == stands(sold)
         assert stands(sold)["credit_serial_if_sold"] == "VCS-77"
     for run, record in ((filed, sold), (o.run(second), copy["id"])):
@@ -161,7 +162,8 @@ def test_what_was_typed_in_again_is_not_counted_twice(live, names):  # noqa: F81
     assert [c["filed_id"] for c in out["carried"]] == [o.records[1]]
     assert [(x["filed_id"], x["id"]) for x in out["already_there"]] == [
         (o.records[0], a), (o.records[2], r)]
-    assert out["others_there"] == [extra] and f"POST /removals/{extra}/void" in out["note"]
+    assert out["others_there"] == [extra]
+    assert f"Removals {extra} of the period count beside the copies" in out["note"]
     assert stated(o, o.run(second)) == pytest.approx((18316, 7500, 1000, 6500, 11816))
 
 
@@ -323,7 +325,7 @@ def test_a_carry_overtaken_every_time_says_to_send_it_again(live, monkeypatch): 
     """On PostgreSQL alone: on SQLite nothing is written while the carry holds its lock."""
     if live.engine.dialect.name != "postgresql":
         pytest.skip("a write waits for the carry")
-    monkeypatch.setattr(restatement, "_TRIES", 1)
+    monkeypatch.setattr(restated_removals, "_TRIES", 1)
     o = filed_year(live)
     second = o.period("FY25 restated")
     with before_first(live.engine, "INSERT INTO REMOVAL_RECORDS",
@@ -414,8 +416,9 @@ def test_the_call_is_named_only_where_there_is_something_to_carry(live, why):  #
         assert "/removals/carry" in stale(o, run)
         (copy,) = o.ok(carry(o, second))["carried"]
         o.ok(o.post(f"/removals/{copy['id']}/void", void))
-    if why == "restatement frozen":                         # it takes no removal now
-        assert "/removals/carry" in stale(o, run)
+    if why == "restatement frozen":     # it takes no removal now, so the call is for a third
         o.run(second)
         freeze(o, second)
+        assert named(stale(o, run)) == (str(o.p), " the new")
+        return
     assert "/removals/carry" not in stale(o, run)

@@ -72,7 +72,8 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     """
     from ..services.dates import require_instant
     from ..services.neutrality import claim_credits
-    from ..services.restatement import credits_from_restated_periods, not_carried_entry
+    from ..services.restated_removals import not_carried_entry
+    from ..services.restatement import credits_from_restated_periods
     if as_of is not None:
         as_of = require_instant(as_of, "credits_as_of").isoformat()
     unplaced = []

@@ -12,7 +12,7 @@ from ..services.biogenic import run_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.frozen import parse_detail, parse_list
 from ..services.method_shares import method_shares
-from ..services.restatement import not_carried_entry
+from ..services.restated_removals import not_carried_entry
 from ..services.run_coverage import coverage_share
 from ..services.run_integrity import recompute_remedy, run_staleness
 

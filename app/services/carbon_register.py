@@ -31,7 +31,8 @@ from typing import Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models import CalculationRun, CarbonCredit, RemovalRecord, RunRemovalLine
+from ..models import (CalculationRun, CarbonCredit, RemovalRecord, ReportingPeriod,
+                      RunRemovalLine)
 from . import credit_identity as ident
 from .crosswalk_chain import too_long
 from .tenant_ids import own_row
@@ -43,7 +44,7 @@ CREDIT_VIEW = ("id", "registry", "serial_number", "registry_key", "serial_key",
                "vcmi_claim", "retired", "retirement_date", "applied_to_run_id") + _VOID + (
                "voided_applied_to_run_id",)
 REMOVAL_VIEW = ("id", "reporting_period_id", "record_kind", "reverses_record_id",
-                "removal_category", "method", "scope", "quantity_tco2e",
+                "stands_for_record_id", "removal_category", "method", "scope", "quantity_tco2e",
                 "as_of_date") + _VOID
 
 
@@ -219,10 +220,15 @@ def void_credit(db: Session, org_id: int, credit_id: int, *, reason: Optional[st
 
 # --- removals --------------------------------------------------------------------------------
 
-def add_removal(db: Session, org_id: int, fields: dict, now: str) -> RemovalRecord:
+def add_removal(db: Session, org_id: int, fields: dict, now: str,
+                stands_for: Optional[int] = None) -> RemovalRecord:
     """Record a removal whose fields are validated and whose ids are the organisation's
     own. 409 if a live record has every identity field it was sent with, or if the entity
-    it is attributed to is withdrawn: a run would count it whole, at no entity's share."""
+    it is attributed to is withdrawn: a run would count it whole, at no entity's share.
+
+    `stands_for` is the filed record it stands for in the period that restates it
+    (removal_years.say_standing, which refuses one it cannot stand for): both or neither is
+    written, under the organisation's lock."""
     if fields.get("entity_id") is not None:
         from .entity_corrections import attributable      # which imports this module
         attributable(db, org_id, fields["entity_id"])
@@ -236,14 +242,33 @@ def add_removal(db: Session, org_id: int, fields: dict, now: str) -> RemovalReco
                 voided_at=target.voided_at)
     r = RemovalRecord(organisation_id=org_id, created_at=now, **fields)
     r.submission_hash = ident.removal_hash_of(r)
-    db.add(r)
     try:
+        if stands_for is None:
+            db.add(r)
+        else:
+            _add_standing(db, r, stands_for)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise _removal_held(db, org_id, ident.removal_submission_hash(org_id, fields))
     db.refresh(r)
     return r
+
+
+def _add_standing(db: Session, r: RemovalRecord, stands_for: int) -> None:
+    from ..database import lock_organisation
+    from .removal_years import say_standing               # which imports this module
+    from .restatement import restated_periods
+    period = r.reporting_period_id and db.get(ReportingPeriod, r.reporting_period_id)
+    if period is None:
+        raise RegisterRefused(400, (
+            f"stands_for_record_id={stands_for} needs the reporting_period_id of the period "
+            f"that restates the filed year record {stands_for} is of. Nothing was added"))
+    lock_organisation(db, r.organisation_id)
+    db.add(r)
+    db.flush()
+    say_standing(db, [db.get(ReportingPeriod, i) for i in restated_periods(db, period.id)],
+                 period, [(stands_for, r.id)])
 
 
 def _removal_held(db, org_id: int, h: str) -> RegisterRefused:
@@ -287,12 +312,32 @@ def void_removal(db: Session, org_id: int, removal_id: int, *, reason: Optional[
         db.refresh(r)
         froze = sorted({run_id for (run_id,) in db.query(RunRemovalLine.run_id).filter(
             RunRemovalLine.removal_record_id == r.id)})
+        still, said = _still_counted(db, r)
         return {"voided": True, "removal": _view(r, REMOVAL_VIEW),
-                "runs_that_froze_it": froze,
+                "runs_that_froze_it": froze, "still_counted": still,
                 "note": ("The record stays listed, voided, and no run counts it from now "
                          "on. Each run that froze it no longer matches the ledger, so its "
                          "removals statement is blocked until it is recomputed (POST "
-                         "/calculate/run).")}
+                         "/calculate/run)." + said)}
     db.rollback()
     db.refresh(r)
     raise _final("removal record", r)
+
+
+def _still_counted(db: Session, r: RemovalRecord) -> tuple:
+    """The records that go on counting the removal `r` was of, in the periods that restate its
+    own, and the sentences that say so: each with the calls that void it, those of the live
+    reversals of it first, without which its own is refused."""
+    from .removal_years import still_counted              # which imports this module
+    still, said = [], ""
+    for c in still_counted(db, r):
+        first = [i for (i,) in db.query(RemovalRecord.id).filter(
+            RemovalRecord.reverses_record_id == c.id, RemovalRecord.voided_at.is_(None))
+            .order_by(RemovalRecord.id)]
+        still.append({"reporting_period_id": c.reporting_period_id, "id": c.id,
+                      "reversed_by": first})
+        said += (f" Reporting period {c.reporting_period_id} restates this one and still "
+                 f"counts it, as record {c.id}: if it is no removal there either, void that "
+                 f"record too (" + ", then ".join(
+                     f"POST /removals/{i}/void" for i in [*first, c.id]) + ").")
+    return still, said

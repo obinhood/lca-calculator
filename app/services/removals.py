@@ -74,7 +74,7 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
     g = _removal_gates(db, run)
     if not statement:
         return g
-    from .restatement import removals_not_carried
+    from .restated_removals import not_carried_warning
     from .run_integrity import boundary_gate, run_integrity_gate, zero_quantity_gate
     integrity = run_integrity_gate(db, run, label="reporting",
                                    quantity="the removals statement", select="run_id")
@@ -85,7 +85,7 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
                               quantity="the removals statement")
     return {**g, "blockers": integrity + ([zero] if zero else [])
             + list(g.get("blockers", [])),
-            "warnings": g["warnings"] + list(filter(None, [removals_not_carried(db, run)])),
+            "warnings": g["warnings"] + list(filter(None, [not_carried_warning(db, run)])),
             "run_integrity_blockers": integrity}
 
 
