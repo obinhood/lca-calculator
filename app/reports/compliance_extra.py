@@ -12,6 +12,7 @@ from ..models import TaxonomyActivity, CalculationRun
 from ..services.boundary import boundary_completeness
 from ..services.calc import scope_declaration_completeness
 from ..services.comparability import period_scope_gate
+from ..services.ets_operator import operator_basis_gate
 from ..services.run_integrity import boundary_gate, stale_run_blocker
 from .summary import summary
 from .secr import _energy_kwh
@@ -86,6 +87,10 @@ def ets_mrv_report(db: Session, organisation_id: int, scheme: str,
     if (_edited := boundary_gate(db, run, label="reporting",
                                  quantity="the direct emissions of the period")):
         blockers.append(_edited)
+    # Consolidated is not what an operator reports either: a plant it operates and owns 40%
+    # of is reported whole, and one its partner operates not at all.
+    if (_basis := operator_basis_gate(db, run, scheme=scheme)):
+        blockers.append(_basis)
     if not verified:
         blockers.append("ETS requires accredited third-party verification — set "
                         "verified=true once an accredited verifier has issued an opinion")
