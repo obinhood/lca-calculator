@@ -43,6 +43,8 @@ Three properties are load-bearing:
    A company bought or sold between the years is none of these. No computation clears it, and
    the prior year's figures are due all the same: both years are stated, and every change is
    withheld with that reason (`ownership_changed`), which blocks nothing.
+   So is every change while the reporting run is itself behind its data or its boundary
+   (`reporting_run_not_current`): the report already refuses that run for it.
    Collapsing these into one "unavailable" would hide the only one that is a filer error.
 """
 from typing import Callable, Optional
@@ -53,17 +55,13 @@ from ..models import CalculationRun
 from ..services import boundary_days
 from ..services.boundary import (boundary_comparable, boundary_completeness,
                                  boundary_difference)
-from ..services.calc import _parse_iso_date
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
-from ..services.prior_period import intervening_period_problem
+from ..services.prior_period import intervening_period_problem, not_earlier
 from ..services.run_integrity import (FINISHED_STATUSES, boundary_gate, completeness_gate,
                                       empty_run_gate, of_this_boundary,
                                       run_integrity_gate, sound_and_current)
-
-# How a comparative reports a figure it cannot compute. Mirrors the engine's convention
-# that a missing input yields a cannot-determine and never a silent zero.
-CANNOT_DETERMINE = "cannot_determine"
+from ..services.run_change import CANNOT_DETERMINE, reporting_run_behind
 
 
 # Whether a run's total covers its own period — its status, its exclusion buckets, its
@@ -169,48 +167,19 @@ def _pairing_problem(db: Session, prior: CalculationRun,
                      run: CalculationRun) -> Optional[str]:
     """A reason this pair is not a (current, prior) pair at all, or None.
 
-    NOT a re-derivation of any gate in `cross_run_gates`, and deliberately kept here
-    rather than pushed into it: that function answers "can these two totals be
-    subtracted?", which is SYMMETRIC — swap the arguments and every one of its five
-    answers is unchanged. A prior-period comparative is DIRECTIONAL, because it
-    publishes `current - prior` and calls the result a year-on-year change. Four things
-    can therefore be wrong about a pair that every symmetric gate accepts (the fourth,
-    an earlier period that is not the IMMEDIATELY preceding one, `services.prior_period`):
-
-    * The two runs are the same run. The delta is zero, and a zero delta is not "no
-      comparative available" — it is a published claim that emissions did not change.
-    * The two runs share one reporting period. Same zero, same false claim; their
-      difference measures recomputation, not a year.
-    * The "comparative" is the LATER period. Both totals are right, both windows are
-      the same length, every gate passes — and the sign is backwards, so a rise is
-      published as a fall. This is the one that survives every other check.
+    Two questions of `services.prior_period`: whether the comparative lies before the
+    reporting period at all, which GRI 305-5 and EcoVadis ask of a base run too, and whether
+    it is the period IMMEDIATELY before, which only a comparative has to be.
     """
-    if prior.id == run.id:
-        return ("the comparative run and the reporting run are the same run "
-                f"(#{run.id}) — subtracting a run from itself yields a zero that would "
-                f"be published as 'no change year on year'")
-    if (prior.reporting_period_id is not None
-            and prior.reporting_period_id == run.reporting_period_id):
-        return (f"the comparative run (#{prior.id}) and the reporting run (#{run.id}) are "
-                f"scoped to the SAME reporting period "
-                f"(id {run.reporting_period_id}) — the two cover one window, not a "
-                f"current and a prior one, so their difference measures recomputation "
-                f"rather than a year-on-year change")
+    why = not_earlier(db, prior, run, label_a="comparative", label_b="reporting",
+                      measures="a year-on-year change",
+                      published="current minus comparative",
+                      unchanged="no change year on year")
+    if why:
+        return why
     p_prior, p_run = run_period(db, prior), run_period(db, run)
     if p_prior is None or p_run is None:
         return None            # an unscoped run is `period_comparable`'s answer to give
-    a_end = _parse_iso_date(p_prior.end_date or "")
-    b_start = _parse_iso_date(p_run.start_date or "")
-    if a_end is None or b_start is None:
-        return None            # non-ISO dates are `period_comparable`'s answer to give
-    if a_end >= b_start:
-        return (f"the comparative period {p_prior.label!r} "
-                f"({p_prior.start_date}..{p_prior.end_date}) does not end before the "
-                f"reporting period {p_run.label!r} "
-                f"({p_run.start_date}..{p_run.end_date}) begins — it is not a PRIOR "
-                f"period. The change is published as current minus comparative, so a "
-                f"later or overlapping period reports a rise as a fall, with both "
-                f"totals correct and every comparability gate passed")
     return intervening_period_problem(db, run.organisation_id, p_prior, p_run)
 
 
@@ -392,6 +361,9 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                if not any(b in r for r in gate_reasons)] if ownership else []
     gate_reasons += refused
 
+    behind = [f"{prefix}{clause}: {r}" for r in reporting_run_behind(
+        db, run, label="reporting", quantity=quantity)]
+
     # The period block is published whether or not the gates passed: a reader of a
     # COMPARABLE delta needs both windows just as much as a reader of a refused one.
     periods = period_payload(
@@ -453,7 +425,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
         return out
 
     def _figure(name: str) -> dict:
-        why = ownership + (market_only if name in market_figures else [])
+        why = ownership + behind + (market_only if name in market_figures else [])
         if not why:
             return _delta(cur_figs[name], prior_figs[name])
         return {"current": cur_figs[name], "prior": prior_figs[name], "change": None,
@@ -461,8 +433,9 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
 
     figures = {name: _figure(name) for name in sorted(cur_figs)}
     scoped = {
-        "reason_code": "ownership_changed", "reason": "; ".join(ownership + market_only),
-    } if ownership else {
+        "reason_code": "ownership_changed" if ownership else "reporting_run_not_current",
+        "reason": "; ".join(ownership + behind + market_only),
+    } if ownership or behind else {
         "reason_code": "market_based_not_comparable",
         "reason": (f"the market-based figures ({', '.join(sorted(market_figures))}) are "
                    f"NOT differenced — {len(market_only)} comparability gate(s) refused "

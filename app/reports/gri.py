@@ -37,6 +37,7 @@ from ..services.comparability import (
     PERIOD_TOLERANCE_PCT, period_comparable, period_payload, period_info,
     denominator_period_comparable, cross_run_gates,
 )
+from ..services.run_change import change_between, reporting_run_behind, base_not_earlier
 from .secr import _energy_kwh
 from ..services.energy_carriers import COUNTED_CARRIERS
 
@@ -107,8 +108,9 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     # in the abatement. Four dimensions can move the delta on their own — GWP vintage,
     # residual-mix methodology, organisational boundary, and elapsed time — and each is
     # gated below. A delta that spans any of them is not a smaller reduction, it is not a
-    # reduction at all, so each is a blocker — except residual mix, which moves only the
-    # market-based reduction and so withholds that figure alone.
+    # reduction at all, so each is a blocker and the delta is withheld (services/run_change)
+    # — except residual mix, which moves only the market-based reduction and so withholds
+    # that figure alone.
     reductions = None
     period_comparability = None
     if base_run_id is not None:
@@ -124,6 +126,29 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                      "length of time; a 12-month base minus a 3-month reporting run "
                      "reports the missing nine months as a 75% reduction. Both periods "
                      "are stated so the comparison can be checked, not assumed.")
+            # Every reason the two runs cannot be subtracted, asked once with the
+            # market-based total and once without. What only the first returns bears on
+            # the market-based reduction alone — no residual mix moves the location-based
+            # one — so it withholds that figure and does not refuse the disclosure.
+            _ask = dict(label_a="base", label_b="reporting", measures="abatement",
+                        prefix="305-5: ", select_a="base_run_id")
+            _gates = dict(_ask, quantity="the 305-5 reduction")
+            # A base that is not earlier is refused for that alone, as the comparatives refuse
+            # it: another run is to take its place, whatever else is wrong with this one.
+            _not_earlier = base_not_earlier(db, base, run, **_ask,
+                                            published="base minus reporting")
+            _refused = _not_earlier or cross_run_gates(db, base, run, market_based=False,
+                                                       **_gates)
+            blockers.extend(_refused)
+            change = change_between(
+                db, base, run, _refused, out_of_order=bool(_not_earlier),
+                market_only=[] if _not_earlier else [
+                    r for r in cross_run_gates(db, base, run, **_gates) if r not in _refused],
+                behind=reporting_run_behind(db, run, label="reporting",
+                                            quantity="the 305-5 reduction"))
+
+            def _t(kg):
+                return round(kg / 1000.0, 6)
             reductions = {
                 "base_run_id": base.id,
                 "base_run_created_at": base.created_at,
@@ -132,34 +157,28 @@ def gri_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
                 "reporting_consolidation_approach": run.consolidation_approach,
                 "base_reporting_period": period_info(db, base),
                 "reporting_period": period_info(db, run),
-                "reduction_location_based_tco2e":
-                    round((base.total_co2e - run.total_co2e) / 1000.0, 6),
-                "reduction_market_based_tco2e":
-                    round((base.total_co2e_market - run.total_co2e_market) / 1000.0, 6),
-                "market_based_status": "computed",
+                "base_total_location_based_tco2e": _t(base.total_co2e),
+                "reporting_total_location_based_tco2e": _t(run.total_co2e),
+                "base_total_market_based_tco2e": _t(base.total_co2e_market),
+                "reporting_total_market_based_tco2e": _t(run.total_co2e_market),
+                **change.said(),
+                "reduction_location_based_tco2e": (
+                    None if change.withheld else _t(base.total_co2e - run.total_co2e)),
+                "reduction_market_based_tco2e": (
+                    None if change.market_withheld
+                    else _t(base.total_co2e_market - run.total_co2e_market)),
+                **change.said_of_market(),
                 "note": "Exact difference between two immutable calculation runs; "
-                        "positive = reduction. Valid only where the two runs are each "
+                        "positive = reduction. Stated only where the base run's period ends "
+                        "before the reporting one begins, and the two runs are each "
                         "sound and current, and share a GWP set, a consolidation "
-                        "approach and entity population, and a comparable period length "
-                        "— each gated as a blocker above, so read `blockers` before "
-                        "quoting this. A change in how uncovered Scope 2 load was priced "
-                        "(residual mix) moves the market-based reduction alone, which is "
-                        "then withheld with the reason rather than blocking the rest.",
+                        "approach and entity population, and a comparable period length. "
+                        "Where one of these fails the difference is not a reduction, and "
+                        "both figures are null with the reason. A change in how uncovered "
+                        "Scope 2 load was priced (residual mix) moves the market-based "
+                        "reduction alone, which is then withheld without blocking the "
+                        "rest. Each run's own totals are stated either way.",
             }
-            # Every reason the two runs cannot be subtracted, asked once with the
-            # market-based total and once without. What only the first returns bears on
-            # the market-based reduction alone — no residual mix moves the location-based
-            # one — so it withholds that figure and does not refuse the disclosure.
-            _ask = dict(label_a="base", label_b="reporting", quantity="the 305-5 reduction",
-                        measures="abatement", prefix="305-5: ", select_a="base_run_id")
-            _location = cross_run_gates(db, base, run, market_based=False, **_ask)
-            _market_only = [r for r in cross_run_gates(db, base, run, **_ask)
-                            if r not in _location]
-            blockers.extend(_location)
-            if _market_only:
-                reductions["reduction_market_based_tco2e"] = None
-                reductions["market_based_status"] = "cannot_determine"
-                reductions["market_based_reason"] = "; ".join(_market_only)
     energy = _energy_kwh(db, run, scopes=("1", "2"), consolidated=True)
     # 302-1/302-3 are a separate disclosure from 305-1/2/3, so the kWh figure's own
     # refusal is wired here rather than inferred from the emissions-split gate above.
