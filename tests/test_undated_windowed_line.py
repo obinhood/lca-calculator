@@ -11,12 +11,14 @@ The note is derived where the line is read, from the date stored and the basis t
 pack prints it in section 4, which describes the records as they stand and is outside
 content_hash.
 """
+import json
 import re
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app import main as main_mod
-from app.models import ActivityRecord
+from app.models import ActivityRecord, EmissionLineItem
 from app.services import dates
 from tests.spa_source_util import flat, source
 from tests.test_window_decides_pricing_date import _tenant, env  # noqa: F401  (fixture)
@@ -114,6 +116,41 @@ def test_the_note_moves_no_figure_and_no_content_hash(env, monkeypatch):
     assert noted["pack"]["current_state_hash"] != bare["pack"]["current_state_hash"]
     assert ("It also moves when a later version of this platform describes the same records "
             "differently") in noted["pack"]["hash_note"]
+
+
+def test_a_prorated_bill_across_the_periods_edge_is_noted_at_the_start_of_its_share(env):
+    """17 December 2024 to 15 January 2025 is 30 days, 15 of them in the period: 100 kWh x
+    15/30 x 0.17 = 8.50 kg. Its share is priced at its first day in the period, 1 January,
+    under a basis of its own (`consumption_window_overlap_start`)."""
+    hdr, s, lines = _tenant(env, UNREAD.replace("2025-06-01", "2024-12-17").replace(
+        "2025-06-30", "2025-01-15"))
+    assert s["total_co2e"] == pytest.approx(8.5)
+    assert {li["detail"]["pricing_date"]["basis"] for li in lines} == {
+        "consumption_window_overlap_start"}
+    assert [li["activity"].get("date_note") for li in lines] == [
+        NOTE.replace("2025-06-01", "2025-01-01")] * 2
+    said = env.get("/results/summary", headers=hdr,
+                   params={"run_id": s["run"]["id"]}).json()["coverage"]["warning"]
+    assert said.startswith("1 activity has a missing or unreadable date"), said
+
+
+@pytest.mark.parametrize("stored", ["2025-06-01", ["2025-06-01"], None, {}, {"basis": None}])
+def test_a_line_that_does_not_say_what_priced_it_gets_no_note_and_is_still_read(env, stored):
+    """Details from before the basis was frozen, or edited by hand: what priced the line is not
+    known, so nothing is said of it, and the lineage, the summary and the pack answer."""
+    hdr, s, lines = _tenant(env, UNREAD)
+    run = s["run"]["id"]
+    db = next(main_mod.app.dependency_overrides[main_mod.get_db]())
+    for li in lines:
+        db.query(EmissionLineItem).filter(EmissionLineItem.id == li["id"]).update(
+            {"details": json.dumps({**li["detail"], "pricing_date": stored})})
+    db.commit()
+    quiet = TestClient(main_mod.app, raise_server_exceptions=False)
+    for path in (f"/runs/{run}/lineage", "/results/summary", "/assurance/evidence_pack"):
+        r = quiet.get(path, headers=hdr, params={"run_id": run})
+        assert r.status_code == 200, (path, r.text)
+        assert "the activity's own date is missing" not in r.text, path
+        assert "missing or unreadable date" not in r.text, path
 
 
 def test_a_stored_date_that_is_not_a_date_is_noted_and_a_priced_by_date_line_is_not(env):
