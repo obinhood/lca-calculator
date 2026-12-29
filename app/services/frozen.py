@@ -37,6 +37,13 @@ def parse_detail(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def part(detail: dict, key: str) -> dict:
+    """The object under `key` of a frozen detail; anything else there is as if it were absent.
+    `(d.get(key) or {}).get(...)` raised over a string or a list, and took the report down."""
+    value = detail.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def parse_list(raw) -> list:
     """A frozen list blob (``run.notes``) as a list; anything unusable becomes []."""
     if not raw:
