@@ -54,7 +54,7 @@ def test_a_voided_or_moved_row_is_said_where_the_focus_is():
       await press("Dismiss");
       const dismissed = focus();
       await press("Tick activity #3"); await type("ticked row to", "8");
-      await press("Move 1 ticked row");
+      await press("Move them");
       await wrote("/activities/entity", { updated: 1, note: "" });
       return { sending, first, kept, second, dismissed, moved: focus() };""")
     assert out["sending"] == "the page"                 # what the defect left it at

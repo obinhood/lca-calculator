@@ -42,11 +42,12 @@ export function entityText({ list }: Entities, id: number): string {
   return e ? `${e.name} (entity #${id})` : `entity #${id}`;
 }
 
-// Choosing where a record goes: the organisation itself, or an entity still in the boundary
-// other than the one it is being taken from (`except`).
-export default function TargetSelect({ label, entities, except, value, busy, onChange, children }:
-    { label: string; entities: Entities; except: number | null; value: Target | null;
-      busy: boolean; onChange: (to: Target | null) => void; children?: ReactNode }) {
+type Choice = { entities: Entities; except: number | null; value: Target | null; busy: boolean;
+                onChange: (to: Target | null) => void };
+
+/** Where a record can go: the organisation itself, or an entity still in the boundary other
+ *  than the one it is being taken from (`except`). */
+export function TargetChoice({ entities, except, value, busy, onChange }: Choice) {
   const targets = (entities.list?.items ?? []).filter((e) => !e.withdrawn_at && e.id !== except);
   const choose = (v: string) => {
     const e = targets.find((x) => String(x.id) === v);
@@ -54,15 +55,23 @@ export default function TargetSelect({ label, entities, except, value, busy, onC
       : e ? { id: e.id, name: e.name } : null);
   };
   return (
+    <select disabled={busy} onChange={(ev) => choose(ev.target.value)}
+            value={value === null ? "" : value.id === null ? "org" : String(value.id)}>
+      <option value="">Choose…</option>
+      <option value="org">The organisation itself</option>
+      {targets.map((e) => <option key={e.id} value={e.id}>{e.name} (#{e.id})</option>)}
+    </select>
+  );
+}
+
+// Choosing where a record goes, with its label and what to know about it (`children`).
+export default function TargetSelect({ label, children, ...choice }:
+    Choice & { label: string; children?: ReactNode }) {
+  return (
     <label className="field" style={{ maxWidth: 460 }}>
       {label}
-      <select disabled={busy} onChange={(ev) => choose(ev.target.value)}
-              value={value === null ? "" : value.id === null ? "org" : String(value.id)}>
-        <option value="">Choose…</option>
-        <option value="org">The organisation itself</option>
-        {targets.map((e) => <option key={e.id} value={e.id}>{e.name} (#{e.id})</option>)}
-      </select>
-      <span className="hint">{children}<EntitiesNote entities={entities} /></span>
+      <TargetChoice {...choice} />
+      <span className="hint">{children}<EntitiesNote entities={choice.entities} /></span>
     </label>
   );
 }

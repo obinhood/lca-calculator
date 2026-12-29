@@ -1,10 +1,12 @@
 import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 
 /** Moves the keyboard, and a screen reader with it, to `el`, and the window to it where it is
- *  out of sight, clear of the header that stays at the top. */
+ *  out of sight, clear of the header that stays at the top. What is in the bar that stays at
+ *  the bottom is in sight already: the window is left alone, and no row in it moves. */
 export function pointAt(el: HTMLElement | null) {
   if (!el) return;
   el.focus({ preventScroll: true });
+  if (el.closest(".move-bar")) return;
   const header = document.querySelector<HTMLElement>(".topbar")?.offsetHeight ?? 0;
   el.style.scrollMarginTop = `${header + 12}px`;
   el.scrollIntoView({ block: "nearest" });

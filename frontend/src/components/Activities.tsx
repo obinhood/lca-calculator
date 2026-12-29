@@ -39,6 +39,7 @@ export default function Activities({ settings, version, access, meError, onReche
   const [voidError, setVoidError] = useState<any>(null);
   const [outcome, setOutcome] = useState<VoidActivityResult | null>(null);
   const [ticked, setTicked] = useState<number[]>([]);
+  const [to, setTo] = useState<Target | null>(null);             // where the ticked rows go
   const [moveError, setMoveError] = useState<any>(null);
   const [moved, setMoved] = useState<{ text: string } | null>(null);
   const { sending, alone } = useOneAtATime(setRefused);
@@ -90,7 +91,7 @@ export default function Activities({ settings, version, access, meError, onReche
   const move = (to: Target) => alone("move", async () => {
     setMoveError(null);
     const r = await api.moveTheseActivities(settings, chosen, to.id);
-    setMoved({ text: movedText(r.updated, to) }); setOutcome(null); setTicked([]);
+    setMoved({ text: movedText(r.updated, to) }); setOutcome(null); setTicked([]); setTo(null);
     wrote(chosen, { entity_id: to.id });
   }, setMoveError);
 
@@ -142,12 +143,7 @@ export default function Activities({ settings, version, access, meError, onReche
             <Pager view={view} what={filtered ? "Matching rows" : "Rows"} size={PAGE}
                    asked={offset} disabled={busy}
                    onOffset={(o) => { leave(); setOffset(o); }} />
-            {canWrite && chosen.length > 0 && (
-              <ActivityMove entities={entities} count={chosen.length} busy={busy}
-                            sending={sending === "move"} error={moveError} onMove={move}
-                            onClear={() => tick([])} />
-            )}
-            <table>
+            <div className="rows"><table>
               <thead>
                 <tr>
                   {canWrite && (
@@ -198,6 +194,11 @@ export default function Activities({ settings, version, access, meError, onReche
                 ))}
               </tbody>
             </table>
+            {canWrite && (
+              <ActivityMove entities={entities} count={chosen.length} to={to} busy={busy}
+                            sending={sending === "move"} error={moveError} onTo={setTo}
+                            onMove={move} onClear={() => tick([])} />
+            )}</div>
           </>
         )}
       </div>

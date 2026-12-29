@@ -12,8 +12,9 @@ import re
 import pytest
 
 from app.services.activity_filters import MAPPING_STATUSES
-from tests.spa_source_util import definition, flat, source
+from tests.spa_source_util import SRC, definition, flat, source
 from tests.test_spa_activities import READER, S, WRITER, reader_of, sent_by_the_page, text
+from tests.test_spa_said import ACTIVITIES, drive
 from tests.test_spa_unknown_is_not_no import _call, _render, env  # noqa: F401
 
 BLANK = {"whose": "", "category": "", "source_file": "", "date_from": "", "date_to": "",
@@ -122,13 +123,18 @@ def test_the_form_names_the_entities_and_says_when_they_were_not_read():
 
 
 def test_a_move_is_offered_once_a_place_is_chosen_and_an_unknown_is_not_a_refusal():
-    base = {"entities": {"list": None, "failed": None}, "count": 3, "busy": False,
-            "sending": False, "onMove": "<fn>", "onClear": "<fn>", "error": None}
-    plain, silent, refused = _render("components/ActivityMove", [
+    base = {"entities": {"list": None, "failed": None}, "count": 3, "to": None, "busy": False,
+            "sending": False, "onTo": "<fn>", "onMove": "<fn>", "onClear": "<fn>", "error": None}
+    org = {"id": None, "name": "the organisation itself"}
+    plain, silent, refused, ready, none = _render("components/ActivityMove", [
         base, {**base, "error": {"message": "Failed to fetch"}},
-        {**base, "error": {"status": 409, "message": "activities already voided"}}])
+        {**base, "error": {"status": 409, "message": "activities already voided"}},
+        {**base, "to": org}, {**base, "to": org, "count": 0}])
     assert "Move 3 ticked rows to" in text(plain), text(plain)
-    assert re.search(r"<button[^>]* disabled=\"\"[^>]*>Move 3 ticked rows", plain), plain
+    # Nothing to press without a place, nor without a row; there all the same (below).
+    held = r"<button[^>]* disabled=\"\"[^>]*>Move them"
+    assert [bool(re.search(held, h)) for h in (plain, ready, none)] == [True, False, True]
+    assert "Move 0 ticked rows to" in text(none) and "Tick the rows to move." in text(none), none
     assert "it is not known whether they were moved" in text(silent), text(silent)
     assert "Not moved. activities already voided" in text(refused), text(refused)
     said = flat(definition(source("components/EntityMove.tsx"), "movedText"))
@@ -141,15 +147,56 @@ def test_only_live_rows_on_screen_are_ticked_and_only_by_a_writer():
     assert ("const live = (view?.items ?? []).filter((a) => !a.voided_at).map((a) => a.id); "
             "const chosen = live.filter((id) => ticked.includes(id));") in page, page
     assert "{canWrite && ( <td>{!a.voided_at && ( <input type=\"checkbox\"" in page, page
-    assert "{canWrite && chosen.length > 0 && ( <ActivityMove " in page, page
     move = flat(definition(source("components/Activities.tsx"), "move"))
     assert "api.moveTheseActivities(settings, chosen, to.id);" in move, move
-    assert "setTicked([]); wrote(chosen, { entity_id: to.id }); }, setMoveError);" in move, move
+    # The place goes with the move it was chosen for: the bar stays, and would keep it.
+    assert ("setTicked([]); setTo(null); wrote(chosen, { entity_id: to.id }); }, setMoveError);"
+            ) in move, move
     # The rows on screen go with the page and the filter they were ticked under.
     assert "const leave = () => { show(null); tick([]); };" in page, page
     assert "onOffset={(o) => { leave(); setOffset(o); }}" in page, page
     assert ("const filterBy = (f: FilterForm) => { leave(); setView(null); setOffset(0); "
             "setFilter({ ...f }); };") in page, page
+
+
+def test_ticking_choosing_and_a_refusal_move_no_row():
+    """The panel opened above the table on the first tick: every row dropped 183 px, and a
+    second click made at once where row 3 had been unticked row 1. The browser's side of it is
+    looked at in a browser; this pins what keeps the rows where they are."""
+    page = flat(source("components/Activities.tsx"))
+    # Below the rows, and there before anything is ticked: opening it could not move a row,
+    # but closing it could, by making a page that is scrolled to its end shorter.
+    assert "</tbody> </table> {canWrite && ( <ActivityMove " in page, page
+    assert page.count("<ActivityMove ") == 1 and page.count("chosen.length > 0") == 0, page
+    css = " ".join((SRC / "styles.css").read_text().split())
+    bar = re.search(r"\.move-bar \{([^}]*)\}", css)[1]
+    # As high whatever it says, in both layouts, and what does not fit scrolls inside it.
+    assert "position: sticky; bottom: 0;" in bar and " height: var(--move-bar);" in bar, bar
+    assert re.findall(r"--move-bar: (\d+)px", css) == ["106", "172"], css
+    says = re.search(r"\.move-bar \.says \{([^}]*)\}", css)[1]
+    assert "min-height: 0; overflow-y: auto;" in says, says
+    # What the keyboard reaches in a row is not left under it.
+    assert ("scroll-margin-bottom: calc(var(--move-bar) + 12px);" in re.search(
+        r"\.rows table :is\(input, button, textarea, \[tabindex\]\) \{([^}]*)\}", css)[1]), css
+
+
+def test_what_the_bar_says_takes_the_focus_and_moves_no_row():
+    """The bar is in sight where it is: a scroll to what it says would move every row."""
+    out = drive(ACTIVITIES + """
+      const bar = () => root.all((e) => e.className === "move-bar")[0];
+      const at = { before: text(bar()), offered: offered("Move them") };
+      did.scrolled.length = 0;
+      await press("Tick activity #3"); await press("Tick activity #1"); at.ticked = text(bar());
+      await type("ticked rows to", "8"); await press("Move them");
+      await wrote("/activities/entity", { detail: "entity 8 was withdrawn" }, 409); at.refused = focus();
+      await press("Untick them"); at.unticked = [focus(), offered("Move them")];
+      at.scrolled = did.scrolled;
+      return at;""")
+    # There before a row is ticked, and there when none is ticked any more.
+    assert "Move 0 ticked rows to" in out["before"] and out["offered"] is False, out
+    assert "Move 2 ticked rows to" in out["ticked"], out
+    assert out["refused"].startswith("Not moved. entity 8 was withdrawn"), out
+    assert out["unticked"] == ["Tick the rows to move.", False] and out["scrolled"] == [], out
 
 
 def test_no_match_is_not_no_activities_and_neither_is_said_before_a_read():

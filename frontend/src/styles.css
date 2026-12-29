@@ -110,6 +110,24 @@ th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: u
   letter-spacing: .05em; }
 tbody tr:last-child td { border-bottom: none; }
 
+/* The activity rows, and the bar below them that moves the ticked ones. The bar stays at the
+   bottom of the window while the rows are on screen. It is always there and always as high,
+   whatever it says, so nothing it does moves a row; what does not fit in it scrolls in it.
+   Its own place is below the last row, which it never covers once the page is scrolled down
+   to it, and a control reached with the keyboard is scrolled clear of it. */
+.rows { --move-bar: 106px; }
+.move-bar { position: sticky; bottom: 0; z-index: 4; height: var(--move-bar); margin-top: 10px;
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border-strong); background: var(--surface-2); }
+.move-bar .controls { display: flex; gap: 10px; align-items: center; }
+.move-bar label { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center;
+  white-space: nowrap; }
+.move-bar select { flex: 1; width: 100%; min-width: 0; }
+.move-bar .says { flex: 1; min-height: 0; overflow-y: auto; font-size: 12.5px; line-height: 1.4; }
+.move-bar .callout.refusal { font-size: inherit; margin: 0; padding: 0; background: none; border: none; }
+.rows table :is(input, button, textarea, [tabindex]) {
+  scroll-margin-bottom: calc(var(--move-bar) + 12px); }
+
 /* The review queue. A select is as wide as its longest option, and a factor's name is long:
    in a `minmax(0, 1fr)` track it takes the width of its cell instead, so the decision never
    pushes the table out of its card. The names in the other cells break where they must. A
@@ -208,4 +226,9 @@ details > summary { cursor: pointer; font-size: 12.5px; color: var(--muted); pad
     align-items: center; border-right: none; border-bottom: 1px solid var(--border); }
   .nav-label, .sidebar-foot { display: none; }
   .content { padding: 16px; }
+}
+@media (max-width: 600px) {
+  .rows { --move-bar: 172px; }
+  .move-bar .controls { flex-wrap: wrap; }
+  .move-bar label { flex-basis: 100%; }
 }
