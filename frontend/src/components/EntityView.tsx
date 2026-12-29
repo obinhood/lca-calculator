@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { api, Entity, EntityCorrection, EntityHistory, EntityWriteResult, Settings } from "../api";
 import type { Page } from "../App";
 import { FACTS, factLabel, factText } from "../entityFacts";
 import { Actor, When } from "./CrosswalkTable";
 import EntityCorrect from "./EntityCorrect";
-import type { Target } from "./EntityMove";
-import EntityWithdraw from "./EntityWithdraw";
+import EntityInTheWay from "./EntityInTheWay";
+import EntityWithdraw, { heldBy } from "./EntityWithdraw";
+import { useOneAtATime } from "./useOneAtATime";
 import { useScrollUp } from "./useScrollUp";
 
 /** When, by whom and why an entity was withdrawn; nothing for a live one. */
@@ -23,7 +24,7 @@ type Action = "correct" | "withdraw";
 
 // One reporting entity: what it states now and as first declared, every correction between,
 // and, for a credential that may write and an entity not withdrawn, correcting it and
-// withdrawing it.
+// withdrawing it, with a way out of what a refused withdrawal says is in the way.
 export default function EntityView({ settings, id, canWrite, onBack, onReadOnly, go }:
     { settings: Settings; id: number; canWrite: boolean; onBack: () => void;
       onReadOnly: (why: string) => void; go: (p: Page) => void }) {
@@ -32,12 +33,9 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
   const [reload, setReload] = useState(0);
   const [done, setDone] = useState<{ action: Action; r: EntityWriteResult } | null>(null);
   const [failed, setFailed] = useState<{ action: Action; error: any } | null>(null);
-  // One action at a time: a correction and a withdrawal out together could answer in either
-  // order, and the page would show the older one's outcome.
-  const acting = useRef(false);
-  const [sending, setSending] = useState<Action | "move" | null>(null);
-  const [moved, setMoved] = useState<string | null>(null);
-  const [moveError, setMoveError] = useState<any>(null);
+  // How many withdrawals were refused over what still belongs to the entity.
+  const [refusals, setRefusals] = useState(0);
+  const { sending, alone } = useOneAtATime(onReadOnly);
   const scrollUp = useScrollUp();
 
   // A write reads the entity again while this is mounted: only the newest answer may set it.
@@ -52,42 +50,17 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
 
   const again = () => { setFailed(null); setReload((n) => n + 1); };
 
-  const act = async (action: Action, send: () => Promise<EntityWriteResult>) => {
-    if (acting.current) return;
-    acting.current = true; setSending(action); setFailed(null); setMoveError(null);
-    try {
-      setDone({ action, r: await send() });
-      // What was on screen is no longer what is stored: nothing may be corrected from it.
-      setView(null);
-      again();
-      scrollUp();
-    } catch (e: any) {
-      // A 401 is App's (api.ts hands it over before this runs): it signs out.
-      if (e?.status === 403) onReadOnly(e.message);
-      else setFailed({ action, error: e });
-    } finally {
-      acting.current = false; setSending(null);
-    }
-  };
-
-  // What a refused withdrawal says is in the way. The entity itself is unchanged, so it stays
-  // on screen with the reason already typed, and can be withdrawn once they are moved.
-  const move = async (to: Target) => {
-    if (acting.current) return;
-    acting.current = true; setSending("move"); setMoveError(null);
-    try {
-      const r = await api.moveActivities(settings, id, to.id);
-      setFailed(null);
-      setMoved(`Moved ${r.updated.toLocaleString()} ${r.updated === 1 ? "activity" : "activities"
-        } to ${to.name}. ` +
-        "A footprint already calculated stays as it is: calculate again to count them there.");
-    } catch (e: any) {
-      if (e?.status === 403) onReadOnly(e.message);
-      else setMoveError(e);
-    } finally {
-      acting.current = false; setSending(null);
-    }
-  };
+  const act = (action: Action, send: () => Promise<EntityWriteResult>) => alone(action, async () => {
+    setFailed(null);
+    setDone({ action, r: await send() });
+    // What was on screen is no longer what is stored: nothing may be corrected from it.
+    setView(null);
+    again();
+    scrollUp();
+  }, (error) => {
+    setFailed({ action, error });
+    if (action === "withdraw" && heldBy(error).length > 0) setRefusals((n) => n + 1);
+  });
 
   const e = view?.entity;
   const errorOf = (a: Action) => (failed?.action === a ? failed.error : null);
@@ -145,12 +118,19 @@ export default function EntityView({ settings, id, canWrite, onBack, onReadOnly,
                              error={errorOf("correct")}
                              onReload={again} onCorrect={(fields, reason) => act("correct",
                                () => api.correctEntity(settings, id, fields, reason))} />
-              <EntityWithdraw settings={settings} entity={e} busy={sending !== null}
+              {/* What is in the way can be taken out of it here: the entity itself is
+                  unchanged, so the reason already typed stays. */}
+              <EntityWithdraw entity={e} busy={sending !== null}
                               sending={sending === "withdraw"} error={errorOf("withdraw")}
-                              onReload={again} moving={sending === "move"}
-                              moveError={moveError} moved={moved} onMove={move}
+                              onReload={again}
                               onWithdraw={(reason) => act("withdraw",
-                                () => api.withdrawEntity(settings, id, reason))} />
+                                () => api.withdrawEntity(settings, id, reason))}>
+                {refusals > 0 && (
+                  <EntityInTheWay settings={settings} entity={e} refusals={refusals}
+                                  busy={sending !== null} sending={sending} alone={alone}
+                                  onCleared={() => setFailed(null)} go={go} />
+                )}
+              </EntityWithdraw>
             </>
           )}
         </>

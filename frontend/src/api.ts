@@ -148,18 +148,28 @@ export type MappingDecision = {
 };
 
 /** One row of GET /activities. A VOIDED row (`voided_at` set) stays listed, and no run
- *  counts it. `null_reasons` says why a stored value is served as null. */
+ *  counts it. `entity_id` null: it belongs to the organisation itself. `coverage_start` and
+ *  `coverage_end`: the days it declares it covers. `null_reasons` says why a stored value is
+ *  served as null. */
 export type Activity = {
   id: number; date: string | null; category: string | null; subcategory: string | null;
   description: string | null; quantity: number | null; unit: string | null;
-  geo: string | null; source_file: string | null;
+  geo: string | null; source_file: string | null; entity_id: number | null;
+  mapping_status: string | null; coverage_start: string | null; coverage_end: string | null;
   voided_at: string | null; void_reason: string | null; voided_actor: string | null;
   null_reasons?: Record<string, string>;
+};
+/** The part of the activity list to read; what is left out narrows nothing. The API refuses
+ *  a value it cannot read. `to_organisation`: the organisation's own, of no entity. */
+export type ActivityFilter = {
+  entity_id?: number; to_organisation?: boolean; category?: string; source_file?: string;
+  date_from?: string; date_to?: string; mapping_status?: string;
 };
 /** POST /activities/{id}/void. `runs_that_froze_it` keep their figures and are out of date
  *  until computed again; a run that only counted the row as unmatched is not among them. */
 export type VoidActivityResult = {
-  voided: boolean; activity: Activity;
+  voided: boolean;
+  activity: Omit<Activity, "entity_id" | "mapping_status" | "coverage_start" | "coverage_end">;
   runs_that_froze_it: number[]; findings_superseded: number[]; note: string;
 };
 
@@ -188,12 +198,35 @@ export type EntityCorrection = {
   id: number; at: string; actor: string | null; reason: string;
   changes: Record<string, { before: unknown; after: unknown }>;
 };
+/** A live removal record in the way of a withdrawal. One that a live record reverses cannot
+ *  be voided before that one, which may belong to another entity (`entity_id`). */
+export type HeldRemoval = {
+  id: number; entity_id: number | null; record_kind: string; reverses_record_id: number | null;
+  removal_category: string; method: string; quantity_tco2e: number | null;
+  as_of_date: string | null; null_reasons?: Record<string, string>;
+};
+export type HeldMeter = {
+  id: number; metering_point: string; entity_id: number | null; label: string | null;
+  active_from: string | null; active_to: string | null;
+};
+/** What refuses an entity's withdrawal now: how many of each, and the first records, the
+ *  removals in the order they can be voided (another entity's too, if it must go first). */
+export type StillAttributed = {
+  activities: number; removals: number; meters: number;
+  removal_records: HeldRemoval[]; meter_records: HeldMeter[];
+};
 /** GET /entities/{id}/history: corrections oldest first. */
 export type EntityHistory = {
   entity: Entity; as_declared: Entity; corrections: EntityCorrection[];
+  still_attributed: StillAttributed;
 };
 /** POST /entities/{id}/correct and /withdraw. */
 export type EntityWriteResult = { entity: Entity; boundary_changed: boolean; note: string };
+
+/** POST /activities/entity. It says how many it moved, and not which runs counted them. */
+export type MoveResult = { updated: number; note: string };
+// Where to, as that call takes it: the organisation itself is said, never an entity left out.
+const towards = (to: number | null) => (to === null ? { to_organisation: true } : { entity_id: to });
 
 /** A 401 says the credential a request carried is no longer accepted: unknown, rotated,
  *  revoked, expired, or its user suspended. ONE place decides what that means for the
@@ -221,7 +254,7 @@ export const KEY_NOT_ACCEPTED = "invalid or revoked API key";
 export const ORG_REVOKED = "the organisation this token belongs to is revoked";
 
 async function request<T = any>(s: Settings, method: string, path: string,
-                       opts: { params?: Record<string, string | number | undefined>,
+                       opts: { params?: Record<string, string | number | boolean | undefined>,
                                body?: FormData, json?: unknown,
                                ownAuth?: boolean, keepEmpty?: boolean } = {}): Promise<T> {
   const url = new URL(s.baseUrl + path);
@@ -326,9 +359,10 @@ export const api = {
   // How many activity records this organisation holds: one row's page, for its count.
   activityCount: (s: Settings): Promise<number> =>
     request<ItemsPage>(s, "GET", "/activities", { params: { limit: 1 } }).then((p) => p.total_matched),
-  // Newest first by id, voided rows included. The API has no filter on this list.
-  activities: (s: Settings, limit = 100, offset = 0) =>
-    request<ItemsPage<Activity>>(s, "GET", "/activities", { params: { limit, offset } }),
+  // Newest first by id, voided rows included: all of them, or those every part of `only`
+  // picks, which `total_matched` then counts.
+  activities: (s: Settings, limit = 100, offset = 0, only: ActivityFilter = {}) =>
+    request<ItemsPage<Activity>>(s, "GET", "/activities", { params: { limit, offset, ...only } }),
   // Final. `reason` is required, and goes in the JSON body: the API refuses it in the URL.
   voidActivity: (s: Settings, id: number, reason: string) =>
     request<VoidActivityResult>(s, "POST", `/activities/${id}/void`, { json: { reason } }),
@@ -418,8 +452,24 @@ export const api = {
   // Every live activity attributed to `from` now, moved to another entity, or to the
   // organisation itself (null).
   moveActivities: (s: Settings, from: number, to: number | null) =>
-    request<{ updated: number; note: string }>(s, "POST", "/activities/entity", { params: {
-      from_entity_id: from, ...(to === null ? { to_organisation: "true" } : { entity_id: to }) } }),
+    request<MoveResult>(s, "POST", "/activities/entity",
+                        { params: { from_entity_id: from, ...towards(to) } }),
+  // These and no other, wherever each is now. All or nothing: one voided refuses them all.
+  moveTheseActivities: (s: Settings, ids: number[], to: number | null) =>
+    request<MoveResult>(s, "POST", "/activities/entity",
+                        { params: { activity_ids: ids.join(","), ...towards(to) } }),
+  // Final. Refused (409) while a live record reverses it; `error.context.reversed_by`.
+  voidRemoval: (s: Settings, id: number, reason: string) =>
+    request<{ removal: { id: number }; runs_that_froze_it: number[]; note: string }>(
+      s, "POST", `/removals/${id}/void`, { json: { reason } }),
+  // The entity a meter is registered for, null for none. Its other facts are untouched.
+  moveMeter: (s: Settings, id: number, to: number | null, reason: string) =>
+    request<HeldMeter>(s, "POST", `/hourly/meters/${id}/correct`,
+                       { json: { entity_id: to, reason } }),
+  // Final. For a meter registered in error.
+  withdrawMeter: (s: Settings, id: number, reason: string) =>
+    request<HeldMeter & { note: string }>(s, "POST", `/hourly/meters/${id}/withdraw`,
+                                          { json: { reason } }),
   // Who this credential is and whether it may write: a READ, callable by any credential.
   me: (s: Settings): Promise<Me> => request<Me>(s, "GET", "/me"),
   // Server-rendered CSV/PDF download. Returns a Blob (not JSON), so it bypasses `request`.
