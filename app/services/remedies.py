@@ -192,6 +192,14 @@ def _whose(records: Iterable, entity_ids: Iterable) -> str:
         f"entity_id= that of the entity it is of ({named(ids)})")
 
 
+def correct_days(entity_ids: Iterable) -> str:
+    """The calls that change the days stated for them."""
+    ids = list(entity_ids)
+    calls = "; ".join(f"POST /entities/{i}/correct" for i in ids[:_CORRECTED])
+    return (f"({calls}{_rest(max(len(ids) - _CORRECTED, 0), '; ')} with effective_from or "
+            f"effective_to, in JSON with a reason; null leaves it open)")
+
+
 def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
     """For entities a run counted outside their days: which of their activities and removals
     are of other days than theirs still, of those it counted and those entered since that a
@@ -232,8 +240,6 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
     if not (emitted or removed):
         return None
     whose = sorted({r.entity_id for r in (*emitted, *removed)})
-    calls = ("; ".join(f"POST /entities/{i}/correct" for i in whose[:_CORRECTED])
-             + _rest(max(len(whose) - _CORRECTED, 0), "; "))
     what = [f"activities {named(r.id for r in emitted)}: {VOID}"] if emitted else []
     if removed:
         # A record that reverses one may be of another period or of another entity.
@@ -253,9 +259,8 @@ def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
         + [f"POST /removals with as_of_date and {_whose(removed, part)}"
            + (f" and {period_of(db, run)}" if period else "")] * bool(_whose(removed, part)))
     again = again and f", and record again the part that is, with its own days ({again})"
-    return (f"correct their days, if those are wrong ({calls} with effective_from or "
-            f"effective_to, in JSON with a reason; null leaves it open), {dated}or void what is "
-            f"counted of theirs, if it is not the organisation's to report "
+    return (f"correct their days, if those are wrong {correct_days(whose)}, {dated}or void "
+            f"what is counted of theirs, if it is not the organisation's to report "
             f"({'; '.join(what)}){again}")
 
 
