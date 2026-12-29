@@ -713,7 +713,7 @@ def coverage(db: Session, run: CalculationRun):
     # reproduces from the current catalog. Detect it rather than silently diverge.
     factor_drift = []
     frozen, frozen_prov = {}, {}
-    undated = []
+    undated = 0
     for details, aid, day in db.query(EmissionLineItem.details, ActivityRecord.id,
                                       ActivityRecord.date)\
             .outerjoin(ActivityRecord, ActivityRecord.id == EmissionLineItem.activity_id)\
@@ -721,7 +721,7 @@ def coverage(db: Session, run: CalculationRun):
                     EmissionLineItem.method == "location").all():
         d = parse_detail(details)
         if aid is not None and unread_date_note(day, d):
-            undated.append(aid)
+            undated += 1
         fid, fval = d.get("factor_id"), d.get("factor_value")
         if fid is not None and fval is not None:
             frozen[fid] = fval
@@ -778,12 +778,12 @@ def coverage(db: Session, run: CalculationRun):
         warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "
                         f"assessed. {recompute_remedy(db, run, select='run_id')}.")
     warnings.extend(factor_drift)
-    if undated:
-        n, named = len(undated), ", ".join(str(i) for i in sorted(undated)[:20])
+    if undated:         # how many, and not their ids: this is printed in published reports
+        n = undated
         warnings.append(f"{n} {'activity has' if n == 1 else 'activities have'} a missing or "
                         f"unreadable date and {'is' if n == 1 else 'are'} counted and priced by "
-                        f"{'its' if n == 1 else 'their'} consumption window: {named}"
-                        f"{f' and {n - 20} more' if n > 20 else ''}.")
+                        f"{'its' if n == 1 else 'their'} consumption window. The run's lineage "
+                        f"says which (GET /runs/{run.id}/lineage, date_note).")
 
     return {
         "activities_total": n_total,

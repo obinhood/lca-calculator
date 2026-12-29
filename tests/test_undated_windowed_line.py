@@ -11,6 +11,8 @@ The note is derived where the line is read, from the date stored and the basis t
 pack prints it in section 4, which describes the records as they stand and is outside
 content_hash.
 """
+import re
+
 import pytest
 
 from app import main as main_mod
@@ -47,10 +49,31 @@ def test_the_lineage_the_summary_and_the_pack_say_the_date_was_not_read(env, per
                       params={"run_id": s["run"]["id"]}).json()
     assert summary["coverage"]["warning"] == (
         "1 activity has a missing or unreadable date and is counted and priced by its "
-        f"consumption window: {first}.")
+        "consumption window. The run's lineage says which "
+        f"(GET /runs/{s['run']['id']}/lineage, date_note).")
     records = [li["source_record"] for li in
                _pack(env, hdr, s["run"]["id"])["sections"]["4_transaction_detail"]["lines"]]
     assert sorted(r.get("date_note") or "" for r in records) == ["", "", NOTE, NOTE]
+
+
+def test_a_filed_reports_export_says_how_many_and_the_call_it_prints_says_which(env):
+    """The warning is printed in every export built on the summary, and it listed the ids of
+    the activities there: a published SECR report read "...consumption window: 1, 3.". An id
+    is this platform's own and tells the report's reader nothing. The count stays, and the
+    call beside it, followed as printed, names the two of the three."""
+    hdr, s, lines = _tenant(env, UNREAD + READ + UNREAD.replace("June", "Later"))
+    run, ids = s["run"]["id"], sorted({li["activity"]["id"] for li in lines})
+    told = ("2 activities have a missing or unreadable date and are counted and priced by "
+            "their consumption window. The run's lineage says which "
+            f"(GET /runs/{run}/lineage, date_note).")
+    for key in ("cdp", "esrs_e1", "gri", "issb_s2", "sb253", "secr"):
+        for path, params in ((f"/reports/{key}", {}), (f"/export/{key}", {"format": "csv"})):
+            r = env.get(path, headers=hdr, params={"run_id": run, "year": 2025, **params})
+            assert r.status_code == 200 and told in r.text, (path, r.text[:400])
+    [call] = re.findall(r"GET (/runs/\d+/lineage)", told)
+    named = {li["activity"]["id"] for li in env.get(call, headers=hdr).json()["line_items"]
+             if "date_note" in li["activity"]}
+    assert named == {ids[0], ids[2]}
 
 
 def test_the_assuror_reads_it_in_the_engagements_lineage(env):
