@@ -29,7 +29,9 @@ export type Page = {
 export type ReviewPage = { activities: any[]; page: Page };
 export type RunsPage = { runs: any[]; page: Page };
 export type FactorsPage = { factors: any[]; page: Page };
-export type LineagePage = { run: any; exclusions: any[]; page: Page; line_items: any[] };
+/** `exclusions`: null, with a note why, where what the run stored cannot be read. */
+export type LineagePage = { run: any; exclusions: any[] | null; exclusions_note?: string;
+                            page: Page; line_items: any[] };
 
 /** The generic list endpoints (`/reporting_periods`, `/entities`, …) carry their own
  *  envelope: `items` plus limit/offset/has_more, not the `page` block above. */
