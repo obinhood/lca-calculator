@@ -191,7 +191,9 @@ def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str
     A frozen period takes no new run (400), and nothing unfreezes one, so naming that call
     over a filed run named one the API refuses: the way there is another period over the same
     dates, which has a Scope 3 screen of its own. Once one is open it is the one named, and
-    its screen only while a category is missing from it."""
+    its screen only while a category is missing from it. The removals the frozen period holds
+    are named while that one does not hold them (`restatement.carry_step`)."""
+    from .restatement import carry_step
     period = (db.get(ReportingPeriod, run.reporting_period_id)
               if run.reporting_period_id else None)
     gwp_set = gwp_set or run.gwp_set
@@ -203,18 +205,22 @@ def recompute_call(db: Session, run, *, what: str = "run", gwp_set: Optional[str
         else "", f"gwp_set={gwp_set}" if gwp_set else "", *also) if p]
     listed = " and ".join([", ".join(params[:-1])] * (len(params) > 1) + params[-1:])
     call = "POST /calculate/run" + (f" with {listed}" if listed else "")
+    carry = carry_step(db, period, there) if frozen else None
     if frozen and there is not None:
         declared = db.query(Scope3CategoryDeclaration.category).filter(
             Scope3CategoryDeclaration.organisation_id == run.organisation_id,
             Scope3CategoryDeclaration.reporting_period_id == there.id).count()
-        screen = ("" if declared == 15 else
-                  "declare the rest of its Scope 3 screen (POST /scope3/declarations) and ")
+        first = ", ".join(s for s in (
+            "declare the rest of its Scope 3 screen (POST /scope3/declarations)"
+            if declared != 15 else None, carry) if s)
+        first += " and " if first else ""
         return (f"in reporting period {there.id}, over the dates of period {period.id}, which "
-                f"is frozen and takes no new run, {screen}compute a run ({call})")
+                f"is frozen and takes no new run, {first}compute a run ({call})")
     if frozen:
         return (f"open another reporting period over the dates of period {period.id}, which is "
                 f"frozen and takes no new run (POST /reporting_periods), declare its Scope 3 "
-                f"screen (POST /scope3/declarations) and compute it ({call})")
+                f"screen (POST /scope3/declarations)" + (f", {carry}" if carry else "")
+                + f" and compute it ({call})")
     return f"recompute the {what} ({call})"
 
 
@@ -252,11 +258,17 @@ def recompute_remedy(db: Session, run, *, select: Optional[str] = None,
 
 def whose_dates(db: Session, run, fresh) -> str:
     """What `fresh`, the recomputation found for `run`, is a run of: a restatement of a frozen
-    period is in another, and its report is under that period's name."""
+    period is in another, and its report is under that period's name. One computed without
+    removals the frozen period holds states none of them, and nothing in its report says so."""
     if fresh.reporting_period_id == run.reporting_period_id:
         return "the same period"
-    return (f"the same dates, in reporting period {fresh.reporting_period_id} (period "
-            f"{run.reporting_period_id} is frozen)")
+    from .restatement import carry_step
+    filed, there = (db.get(ReportingPeriod, r.reporting_period_id) for r in (run, fresh))
+    carry = None if there.frozen else carry_step(db, filed, there)
+    return (f"the same dates, in reporting period {there.id} (period {filed.id} is frozen"
+            + (f"; to count its removals too, {carry} and compute period {there.id} again (POST "
+               f"/calculate/run with reporting_period_id={there.id} and gwp_set={fresh.gwp_set})"
+               if carry else "") + ")")
 
 
 def stale_run_blocker(db: Session, run, *, select: str = "run_id") -> str:

@@ -15,8 +15,9 @@ import threading
 import pytest
 
 from app.models import RemovalRecord, ReportingPeriod
+from app.services import restatement
 from tests.credit_register_util import message
-from tests.refusal_cases_util import edit, names_only_routes, pack
+from tests.refusal_cases_util import compute, edit, names_only_routes, pack
 from tests.report_gates_util import seeded  # noqa: F401
 from tests.test_a_restated_year_keeps_its_credits import claim, freeze, retired, year_of
 from tests.test_activity_void_races import _client, live  # noqa: F401  (live: both databases)
@@ -215,16 +216,6 @@ def test_two_records_alike_are_carried_as_two(live):  # noqa: F811
     assert stated(o, o.run(second))[1] == 10000.0
 
 
-CARRY = r"POST /removals/carry\?from_reporting_period_id=(\d+)&reporting_period_id=( the new|\d+)"
-
-
-def named(text):
-    """(source, target) of the call to carry removals the text names."""
-    assert "POST /removals/carry" in text, text
-    names_only_routes(text)
-    return re.search(CARRY, text).groups()
-
-
 # --- refusals ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("why, says", [
@@ -326,3 +317,105 @@ def test_one_removal_is_carried_once_whatever_is_sent_meanwhile(live, meanwhile)
         meanwhile, (200,)), answered[0].text
     assert [x["quantity_tco2e"] for x in held(o, second).values()] == [5.0, 5.0], (
         r.text, answered[0].text)
+
+
+def test_a_carry_overtaken_every_time_says_to_send_it_again(live, monkeypatch):  # noqa: F811
+    """On PostgreSQL alone: on SQLite nothing is written while the carry holds its lock."""
+    if live.engine.dialect.name != "postgresql":
+        pytest.skip("a write waits for the carry")
+    monkeypatch.setattr(restatement, "_TRIES", 1)
+    o = filed_year(live)
+    second = o.period("FY25 restated")
+    with before_first(live.engine, "INSERT INTO REMOVAL_RECORDS",
+                      lambda: removal(o, second, 5)) as typed:
+        r = carry(o, second)
+    assert r.status_code == 409 and "send the call again" in message(r), r.text
+    assert set(held(o, second)) == set(typed)
+    assert len(o.ok(carry(o, second))["carried"]) == 2 and len(held(o, second)) == 3
+
+
+# --- the texts that send a reader to the new period ------------------------------------------
+
+LATE = ("2025-11-01", "gas", "", "Boiler", 20_000, "kWh", "GB")
+CARRY = r"POST /removals/carry\?from_reporting_period_id=(\d+)&reporting_period_id=( the new|\d+)"
+
+
+def stale(o, run):
+    (text,) = [b for b in o.report("removals", run_id=run)["blockers"] if "STALE" in b]
+    return text
+
+
+def named(text):
+    """(source, target) of the call to carry removals the text names."""
+    assert "POST /removals/carry" in text, text
+    names_only_routes(text)
+    return re.search(CARRY, text).groups()
+
+
+def test_a_filed_run_overtaken_by_a_late_bill_says_to_carry_its_removals(live):  # noqa: F811
+    """A bill of 20,000 kWh comes in after the year was filed: 21.9792 t, less the 6 t net of
+    the filed year's removals, is 15.9792 t. Every id is the text's own."""
+    o = filed_year(live)
+    o.upload([LATE], "late.csv")
+    text = stale(o, o.filed)
+    assert named(text) == (str(o.p), " the new"), text
+    assert text.index("/scope3/declarations") < text.index("/removals/carry") < text.index(
+        "/calculate/run")
+    second = o.period("FY25 restated")
+    source, target = named(stale(o, o.filed))
+    assert (source, target) == (str(o.p), str(second))
+    o.screen(int(target))
+    assert "/scope3/declarations" not in stale(o, o.filed)
+    o.ok(carry(o, int(target), int(source)))
+    text = stale(o, o.filed)
+    assert "/removals/carry" not in text, text              # it holds them all
+    run = compute(o, text)
+    assert stated(o, run) == pytest.approx((21979.2, 7000, 1000, 6000, 15979.2))
+    assert claim(o, run) == pytest.approx((21.9792, 10.0, 11.9792))
+    assert f"Run #{run} is a sound, current" in stale(o, o.filed)
+    assert "/removals/carry" not in stale(o, o.filed)
+
+
+def test_a_restatement_computed_without_them_is_offered_with_the_call(live):  # noqa: F811
+    o = filed_year(live)
+    o.upload([LATE], "late.csv")
+    second = o.period("FY25 restated")
+    o.screen(second)
+    without = o.run(second)
+    text = stale(o, o.filed)
+    assert f"Run #{without} is a sound, current" in text
+    source, target = named(text)
+    o.ok(carry(o, int(target), int(source)))
+    run = compute(o, text)
+    assert stated(o, run) == pytest.approx((21979.2, 7000, 1000, 6000, 15979.2))
+    assert f"Run #{run} is a sound, current" in stale(o, o.filed)
+
+
+@pytest.mark.parametrize("why", ["no removals", "voided since", "voided there",
+                                 "restatement frozen", "no dates"])
+def test_the_call_is_named_only_where_there_is_something_to_carry(live, why):  # noqa: F811
+    o = year_of(live)
+    if why != "no removals":
+        kept = removal(o, o.p, 5)
+    run = o.run(o.p)
+    freeze(o, o.p)
+    o.upload([LATE], "late.csv")
+    void = {"reason": "Another landowner's forest."}
+    if why == "voided since":
+        o.ok(o.post(f"/removals/{kept}/void", void))
+    if why == "no dates":                   # no period can be over the same: it is refused
+        assert "/removals/carry" in stale(o, run)
+        edit(live, lambda db: db.query(ReportingPeriod).filter_by(id=o.p).update(
+            {"start_date": None}))
+    if why in ("no removals", "voided since", "no dates"):
+        assert "/removals/carry" not in stale(o, run)       # no period to restate it in yet
+    second = o.period("FY25 restated")
+    if why == "voided there":
+        assert "/removals/carry" in stale(o, run)
+        (copy,) = o.ok(carry(o, second))["carried"]
+        o.ok(o.post(f"/removals/{copy['id']}/void", void))
+    if why == "restatement frozen":                         # it takes no removal now
+        assert "/removals/carry" in stale(o, run)
+        o.run(second)
+        freeze(o, second)
+    assert "/removals/carry" not in stale(o, run)

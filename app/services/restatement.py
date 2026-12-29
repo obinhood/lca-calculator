@@ -18,7 +18,8 @@ count those twice. `carry_removals` copies the live records of a frozen period i
 over exactly the same dates, all or none, each stating what the record states. A copy is the
 same removal in another year's books: one sold as a credit is refused as sold in both, and no
 second sale. What the period holds already is left as it is and listed (`_compare`), one voided
-there included, so the call sent again changes nothing.
+there included, so the call sent again changes nothing. `carry_step` names the call to a reader
+who is sent to the new period, while there is anything to carry.
 """
 import logging
 from typing import Optional
@@ -122,9 +123,24 @@ def _compare(db: Session, source, target) -> tuple:
     return missing, there, gone
 
 
+def _days(period) -> tuple:
+    return _parse_iso_date(period.start_date or ""), _parse_iso_date(period.end_date or "")
+
+
 def _call(source_id: int, target_id: Optional[int]) -> str:
     return (f"POST /removals/carry?from_reporting_period_id={source_id}&reporting_period_id="
             + (" the new period's id" if target_id is None else str(target_id)))
+
+
+def carry_step(db: Session, source, target) -> Optional[str]:
+    """The step that carries what the frozen period `source` holds and the open period
+    `target`, None for one not opened yet, does not; None when there is nothing to carry, or
+    `source` says no dates another could be opened over (the call would be refused)."""
+    undated = target is None and None in _days(source)
+    if undated or not _compare(db, source, target)[0]:
+        return None
+    return (f"carry over the removals of period {source.id} ("
+            f"{_call(source.id, getattr(target, 'id', None))})")
 
 
 def _refuse_unless_restated(db: Session, source, target) -> None:
@@ -136,8 +152,7 @@ def _refuse_unless_restated(db: Session, source, target) -> None:
             f"reporting_period_id={source.id})"))
     same = _periods_of_its_dates(db, source)
     if target.id not in [p.id for p in same]:
-        undated = None in {_parse_iso_date(d or "") for p in (source, target)
-                           for d in (p.start_date, p.end_date)}
+        undated = None in _days(source) + _days(target)
         raise RegisterRefused(409, (
             f"reporting period {target.id} ({target.start_date} to {target.end_date}) "
             + ("cannot be told to be" if undated else "is not")
