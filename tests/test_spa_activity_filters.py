@@ -169,23 +169,85 @@ def test_ticking_choosing_and_a_refusal_move_no_row():
     # Below the rows, and there before anything is ticked: opening it could not move a row,
     # but closing it could, by making a page that is scrolled to its end shorter.
     assert "</tbody> </table></div> {canWrite && ( <ActivityMove " in page, page
-    assert page.count("<ActivityMove ") == 1 and page.count("chosen.length > 0") == 0, page
+    assert page.count("<ActivityMove ") == 1, page
     css = " ".join((SRC / "styles.css").read_text().split())
-    bar = re.search(r"\.move-bar \{([^}]*)\}", css)[1]
-    # As high whatever it says, in both layouts, and what does not fit scrolls inside it.
-    assert "position: sticky; bottom: 0;" in bar and " height: var(--move-bar);" in bar, bar
+    bar = re.search(r"\} \.move-bar \{([^}]*)\}", css)[1]
+    # As high whatever it says and wherever it is, in both layouts, and what does not fit
+    # scrolls inside it. Sticking changes where it is seen and not the room it takes.
+    assert " height: var(--move-bar); margin-top: 10px;" in f" {bar}", bar
+    assert "position" not in bar, bar
+    assert re.search(r"\.rows\.moving \.move-bar \{([^}]*)\}", css)[1].strip() == (
+        "position: sticky; bottom: 0; z-index: 4;"), css
     assert re.findall(r"--move-bar: (\d+)px", css) == ["106", "172"], css
     says = re.search(r"\.move-bar \.says \{([^}]*)\}", css)[1]
     assert "min-height: 0;" in says, says
     said = re.search(r"\.move-bar \.says > div \{([^}]*)\}", css)[1]
     assert "max-height: 100%; overflow-y: auto;" in said, said
-    # What the keyboard reaches in a row is not left under it.
+    # What the keyboard reaches in a row is not left under it, while it is there.
     assert ("scroll-margin-bottom: calc(var(--move-bar) + 12px);" in re.search(
-        r"\.rows table :is\(input, button, textarea, \[tabindex\]\) \{([^}]*)\}", css)[1]), css
+        r"\.rows\.moving table :is\(input, button, textarea, \[tabindex\]\) \{([^}]*)\}", css)[1]), css
+    assert css.count("scroll-margin-bottom") == 1, css
+
+
+BAR = """
+  const rows_ = () => root.all((e) => e.className.split(" ").includes("rows"))[0];
+  const bar = () => root.all((e) => e.className === "move-bar")[0];
+  /** Whether the bar stays at the bottom of the window. */
+  const stays = () => rows_().className === "rows moving";
+"""
+
+
+def test_the_bar_stays_in_the_window_only_while_it_has_something_to_do():
+    """With nothing ticked it covered all but one row of a window of 1024 x 768, to say
+    "Tick the rows to move"."""
+    out = drive(ACTIVITIES + BAR + """
+      const at = { opened: stays() };
+      await press("Tick activity #3"); at.ticked = stays();
+      await press("Tick activity #3"); at.cleared = stays();
+      await press("Tick activity #2"); await type("ticked row to", "8"); await press("Move them");
+      at.moving = stays();
+      // The refusal names the only ticked row: none is ticked, and the refusal is still to be read.
+      await wrote("/activities/entity", { detail: "voided activity: [2]", error: { context: {
+        message: "voided activity: [2]", activity_ids: [2], voided: 1 } } }, 409);
+      at.refused = [stays(), text(bar()).startsWith("Move 0 ticked rows to"), focus().slice(0, 10)];
+      await press("Reload the list"); at.reloaded = [stays(), focus()];
+      await read("/activities", list([row(3), row(1)]));
+      await press("Tick activity #1"); await type("ticked row to", "8"); await press("Move them");
+      await wrote("/activities/entity", { updated: 1, note: "" }); at.moved = stays();
+      return at;""")
+    assert (out["opened"], out["ticked"], out["cleared"], out["moving"]) == (
+        False, True, False, True), out
+    assert out["refused"] == [True, True, "Not moved."], out
+    # The bar is out of sight again: the focus is on the list that is being read.
+    assert out["reloaded"] == [False, "Your activities"] and out["moved"] is False, out
+
+
+def test_a_row_ticked_where_the_bar_comes_up_is_scrolled_clear_of_it():
+    """Only by what the bar hides of it, only as the bar comes up, and never under the header,
+    which is 81 px high here. The window is 768 px high, and the bar 106."""
+    out = drive(ACTIVITIES + BAR + """
+      const place = (id, top, bottom) => {
+        named(`Tick activity #${id}`).closest("tr").getBoundingClientRect = () => ({ top, bottom }); };
+      // Below the list until it stays in the window.
+      bar().getBoundingClientRect = () => (stays() ? { top: 662, bottom: 768 } : { top: 1500, bottom: 1606 });
+      const at = {}, by = async (name) => { did.scrolled.length = 0; await press(name); return [...did.scrolled]; };
+      place(3, 300, 395); place(2, 640, 735); place(1, 90, 700);
+      at.clear = await by("Tick activity #3"); at.later = await by("Tick activity #2");
+      at.gone = [await by("Tick activity #3"), await by("Tick activity #2")];
+      at.under = await by("Tick activity #2"); await by("Tick activity #2");
+      at.tall = await by("Tick activity #1"); await by("Tick activity #1");
+      place(1, 60, 700); at.cut = await by("Tick activity #1");
+      return at;""")
+    assert out["clear"] == [], out
+    # The bar was up already: the rows stay where they are for the next click.
+    assert out["later"] == [] and out["gone"] == [[], []], out
+    assert out["under"] == [["by", 73]], out
+    assert (out["tall"], out["cut"]) == ([["by", 9]], []), out
 
 
 def test_what_the_bar_says_takes_the_focus_and_moves_no_row():
-    """The bar is in sight where it is: a scroll to what it says would move every row."""
+    """The bar is in sight where it is: a scroll to what it says would move every row. Once
+    the rows are unticked it is not, so the focus goes back to the box pressed last."""
     out = drive(ACTIVITIES + """
       const bar = () => root.all((e) => e.className === "move-bar")[0];
       const at = { before: text(bar()), offered: offered("Move them") };
@@ -200,7 +262,7 @@ def test_what_the_bar_says_takes_the_focus_and_moves_no_row():
     assert "Move 0 ticked rows to" in out["before"] and out["offered"] is False, out
     assert "Move 2 ticked rows to" in out["ticked"], out
     assert out["refused"].startswith("Not moved. entity 8 was withdrawn"), out
-    assert out["unticked"] == ["Tick the rows to move.", False] and out["scrolled"] == [], out
+    assert out["unticked"] == ["Tick activity #1", False] and out["scrolled"] == [], out
 
 
 def test_a_row_somebody_else_voided_does_not_stop_the_others():

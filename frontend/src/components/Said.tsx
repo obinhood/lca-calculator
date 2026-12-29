@@ -1,15 +1,28 @@
 import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 
+/** How much of the top of the window the header that stays there takes. */
+const headerHeight = () => document.querySelector<HTMLElement>(".topbar")?.offsetHeight ?? 0;
+
 /** Moves the keyboard, and a screen reader with it, to `el`, and the window to it where it is
- *  out of sight, clear of the header that stays at the top. What is in the bar that stays at
- *  the bottom is in sight already: the window is left alone, and no row in it moves. */
+ *  out of sight, clear of the header that stays at the top. What is in the bar that moves
+ *  ticked rows is in sight already: the window is left alone, and no row in it moves. */
 export function pointAt(el: HTMLElement | null) {
   if (!el) return;
   el.focus({ preventScroll: true });
   if (el.closest(".move-bar")) return;
-  const header = document.querySelector<HTMLElement>(".topbar")?.offsetHeight ?? 0;
-  el.style.scrollMarginTop = `${header + 12}px`;
+  el.style.scrollMarginTop = `${headerHeight() + 12}px`;
   el.scrollIntoView({ block: "nearest" });
+}
+
+/** For the bar that comes up at the bottom of the window once a row is ticked: scrolls by as
+ *  much of that row as it hides, by nothing where it hides none of it, and never so far that
+ *  the row goes under the header instead. `box` is the tick box pressed. */
+export function clearOfBar(box: HTMLElement | null) {
+  const row = box?.closest("tr"), bar = row?.closest(".rows")?.querySelector(".move-bar");
+  if (!row || !bar) return;
+  const { top, bottom } = row.getBoundingClientRect();
+  const by = Math.min(bottom - bar.getBoundingClientRect().top, top - headerHeight());
+  if (by > 0) window.scrollBy(0, by);
 }
 
 /** For the message that says what an action did. The button that sent it is gone or disabled

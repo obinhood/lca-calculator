@@ -7,9 +7,10 @@ import { EntitiesNote, Entities, entityText, stillAPlace, Target, TargetChoice }
 // Moves the ticked activities to an entity, or to the organisation itself (POST
 // /activities/entity). The page sends the request.
 //
-// A bar below the rows that stays at the bottom of the window. It is there before anything is
-// ticked and never changes its height (styles.css), so ticking a row, choosing where to and a
-// refusal move no row: a second click made at once lands on the row it was aimed at.
+// A bar below the rows, which stays at the bottom of the window while a row is ticked or a
+// refusal is to be read. It is there before anything is ticked and never changes its height
+// (styles.css), so ticking a row, choosing where to and a refusal move no row: a second click
+// made at once lands on the row it was aimed at.
 //
 // A row that already belongs where the others go is not sent. The API would count it as moved,
 // and the page would call the footprints that count it out of date, which nothing made them.
@@ -45,7 +46,7 @@ export default function ActivityMove({ entities, rows, to: asked, busy, sending,
         <button className="primary" disabled={busy || ids.length === 0}
                 onClick={() => to && onMove(ids, to)}>{sending ? "Moving…" : "Move them"}</button>
         <button disabled={busy || count === 0}
-                onClick={() => { onClear(); pointAt(says.current); }}>Untick them</button>
+                onClick={onClear}>Untick them</button>
       </div>
       <div className="says">
         <div ref={says} tabIndex={-1}>
@@ -57,7 +58,8 @@ export default function ActivityMove({ entities, rows, to: asked, busy, sending,
           )}
         </div>
         {error && (
-          <button disabled={busy} onClick={() => { onReload(); pointAt(says.current); }}>
+          <button disabled={busy}
+                  onClick={() => { onReload(); if (count > 0) pointAt(says.current); }}>
             Reload the list</button>
         )}
       </div>

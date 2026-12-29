@@ -10,7 +10,7 @@ import { Actor, When } from "./CrosswalkTable";
 import Day from "./Day";
 import { movedText } from "./EntityMove";
 import Pager from "./Pager";
-import Said, { pointAt } from "./Said";
+import Said, { clearOfBar, pointAt } from "./Said";
 import { Entities, entityText, Target, useEntities } from "./TargetSelect";
 import { useOneAtATime } from "./useOneAtATime";
 import WriteAccessNote, { useWriteAccess } from "./WriteAccess";
@@ -46,6 +46,7 @@ export default function Activities({ settings, version, access, meError, onReche
   const busy = sending !== null;
   const entities = useEntities(settings, reload);
   const heading = useRef<HTMLHeadingElement>(null);
+  const pressed = useRef<HTMLInputElement | null>(null);         // the tick box pressed last
 
   // Paging, a filter, a write and a reload each ask again while this is mounted: only the
   // newest answer may set the list.
@@ -62,8 +63,6 @@ export default function Activities({ settings, version, access, meError, onReche
   const tick = (ids: number[]) => { setTicked(ids); setMoveError(null); };
   const leave = () => { show(null); tick([]); };         // the rows on screen are going
   const again = () => { leave(); setReload((n) => n + 1); };
-  // The rows that are still there stay ticked: a voided or erased one is none of `live`.
-  const readRows = () => { setMoveError(null); setReload((n) => n + 1); };
   // Rows of another filter are not left up under this one while it is asked for.
   const filterBy = (f: FilterForm) => { leave(); setView(null); setOffset(0); setFilter({ ...f }); };
   // The buttons of these three go with what they are on: the focus goes to the list instead.
@@ -76,6 +75,22 @@ export default function Activities({ settings, version, access, meError, onReche
   const live = (view?.items ?? []).filter((a) => !a.voided_at).map((a) => a.id);
   const chosen = live.filter((id) => ticked.includes(id));
   const rows = (view?.items ?? []).filter((a) => chosen.includes(a.id));
+
+  // The bar that moves them stays in the window while there is something to do in it: with
+  // nothing ticked it would cover the rows to say so. It may come up over the row just ticked.
+  const moving = chosen.length > 0 || moveError !== null;
+  useEffect(() => { if (moving) clearOfBar(pressed.current); }, [moving]);
+  // It goes back below the list with the button pressed in it: the focus stays with the rows,
+  // on the box pressed last, and none of them moves.
+  const untick = () => {
+    tick([]);
+    (pressed.current?.isConnected ? pressed.current : heading.current)?.focus({ preventScroll: true });
+  };
+  // The rows that are still there stay ticked: a voided or erased one is none of `live`.
+  const readRows = () => {
+    setMoveError(null); setReload((n) => n + 1);
+    if (chosen.length === 0) toList();
+  };
 
   // What a write did is on screen at once, so no row reads as it was if the next read fails.
   const wrote = (ids: number[], now: Partial<Activity>) => {
@@ -152,14 +167,15 @@ export default function Activities({ settings, version, access, meError, onReche
             <Pager view={view} what={filtered ? "Matching rows" : "Rows"} size={PAGE}
                    asked={offset} disabled={busy}
                    onOffset={(o) => { leave(); setOffset(o); }} />
-            <div className="rows"><div className="scrolls"><table>
+            <div className={moving ? "rows moving" : "rows"}><div className="scrolls"><table>
               <thead>
                 <tr>
                   {canWrite && (
                     <th><input type="checkbox" disabled={busy || live.length === 0}
                                aria-label="Tick every row on this page that is not voided"
                                checked={live.length > 0 && chosen.length === live.length}
-                               onChange={(e) => tick(e.target.checked ? live : [])} /></th>
+                               onChange={(e) => { pressed.current = e.target;
+                                                    tick(e.target.checked ? live : []); }} /></th>
                   )}
                   <th>Activity</th><th>Quantity</th><th>Belongs to</th><th>Source file</th>
                   {canWrite && <th></th>}</tr>
@@ -172,8 +188,9 @@ export default function Activities({ settings, version, access, meError, onReche
                         <td>{!a.voided_at && (
                           <input type="checkbox" disabled={busy} checked={chosen.includes(a.id)}
                                  aria-label={`Tick activity #${a.id}`}
-                                 onChange={(e) => tick(e.target.checked ? [...chosen, a.id]
-                                   : chosen.filter((id) => id !== a.id))} />
+                                 onChange={(e) => { pressed.current = e.target;
+                                   tick(e.target.checked ? [...chosen, a.id]
+                                     : chosen.filter((id) => id !== a.id)); }} />
                         )}</td>
                       )}
                       <td><What a={a} /></td>
@@ -206,7 +223,7 @@ export default function Activities({ settings, version, access, meError, onReche
             {canWrite && (
               <ActivityMove entities={entities} rows={rows} to={to} busy={busy}
                             sending={sending === "move"} error={moveError} onTo={setTo}
-                            onMove={move} onClear={() => tick([])}
+                            onMove={move} onClear={untick}
                             onReload={readRows} />
             )}</div>
           </>

@@ -87,6 +87,10 @@ class El extends N {
     did.focused.push([said(this), how?.preventScroll === true]);
   }
   blur() {}
+  /** Nothing has a place here: a script that needs one gives it (`el.getBoundingClientRect`). */
+  getBoundingClientRect() { return { top: 0, bottom: 0 }; }
+  get isConnected() { return document.contains(this); }
+  querySelector(sel) { return this.all((e) => e.className.split(" ").includes(sel.slice(1)))[0] ?? null; }
   scrollIntoView(how) { did.scrolled.push([said(this), how.block, this.style.scrollMarginTop ?? null]); }
 }
 const said = (el) => (el.attrs["aria-label"] ?? el.textContent).replace(/\s+/g, " ").trim();
@@ -97,7 +101,7 @@ Object.assign(document, {
   createElement: (t) => new El(t), createElementNS: (_, t) => new El(t),
   createTextNode: (v) => Object.assign(new N(3, "#text"), { nodeValue: String(v) }),
   createComment: () => new N(8, "#comment"),
-  querySelector: (sel) => document.body.all((e) => e.className.split(" ").includes(sel.slice(1)))[0] ?? null,
+  querySelector: (sel) => document.body.querySelector(sel),
   body: new El("body"), oninput: null, defaultView: globalThis,
 });
 // As in a browser: what is gone or disabled does not keep the focus, the page itself has it.
@@ -109,7 +113,7 @@ const header = document.body.appendChild(new El("header")), root = document.body
 Object.assign(header, { className: "topbar", offsetHeight: 81 });
 Object.assign(globalThis, {
   window: globalThis, document, Element: El, HTMLElement: El, HTMLIFrameElement: class {},
-  getSelection: () => null, scrollTo: () => did.scrolled.push(["to the top of the page"]),
+  getSelection: () => null, scrollBy: (_, y) => did.scrolled.push(["by", y]), scrollTo: () => did.scrolled.push(["to the top of the page"]),
   addEventListener() {}, removeEventListener() {},
   location: { hash: "", pathname: "/", search: "", origin: "http://t" } });
 
