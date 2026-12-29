@@ -49,8 +49,9 @@ def _foreign_keys_off(bind) -> None:
 def rebuild(bind, table: str, *edits) -> None:
     """Rebuild `table` as its stored CREATE TABLE reads after `edits`: pairs (old, new), each
     `old` found exactly once. Every row, column, constraint, index and trigger is kept but for
-    what an edit changes. Raises, with nothing changed, when an edit does not apply or a
-    child row would lose its parent."""
+    what an edit changes. An AUTOINCREMENT table's sequence starts again at its highest id:
+    the caller sets it where a higher one was given. Raises, with nothing changed, when an
+    edit does not apply or a child row would lose its parent."""
     _foreign_keys_off(bind)
     if not bind.connection.dbapi_connection.in_transaction:
         bind.exec_driver_sql("BEGIN IMMEDIATE")

@@ -202,6 +202,10 @@ class ApiToken(Base):
 
 class ActivityRecord(Base):
     __tablename__ = "activities"
+    # SQLite gives a new row the highest id plus one, so an upload after the highest was
+    # erased took the id that findings and screening passes name. AUTOINCREMENT never gives
+    # an id twice (migration f5c2e8a70b14); PostgreSQL's sequence never does.
+    __table_args__ = {"sqlite_autoincrement": True}
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"))
     date = Column(String)  # ISO date — the single point the record is attributed by
