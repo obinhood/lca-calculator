@@ -191,11 +191,21 @@ def a_reversal_typed_in_of_the_first_years(live):  # noqa: F811
     return o, (7000, 1000)
 
 
+def carried_after_the_run_that_was_filed(live):  # noqa: F811
+    """5 t. The second year holds it, and was filed with a run of before that."""
+    o = filed_with(live, 5)
+    o.screen(o.second)
+    o.runs.append(o.run(o.second))
+    copies(o, o.second)
+    freeze(o, o.second)
+    return o, (5000,)
+
+
 YEARS = [put_right_where_it_is_restated, put_right_and_filed, put_right_and_typed_in_once_more,
          put_right_and_its_reversal_stays, one_of_several_put_right,
          one_more_that_stands_for_none, one_voided_with_its_reversal,
          one_voided_and_one_never_there, put_right_and_then_voided,
-         a_reversal_typed_in_of_the_first_years]
+         a_reversal_typed_in_of_the_first_years, carried_after_the_run_that_was_filed]
 
 
 def asks_nothing(o, runs):

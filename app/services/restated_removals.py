@@ -19,7 +19,8 @@ it in no comparison of fields. `stands_for=5:7` says that record 7 is record 5 p
 5 t is left out, its reversal re-emits the 4 t, and no report asks again.
 
 `carry_steps` is what a reader who is sent to the new period is told, while there is anything
-to carry, and `not_carried_warning` what a report of a restated year says of what it lacks.
+to carry, and `not_carried_warning` what stands beside each removals figure that is printed of
+a restated year: what the year lacks, or holds and the run was computed without.
 """
 import logging
 import math
@@ -28,10 +29,11 @@ from typing import Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..models import RemovalRecord, ReportingPeriod
+from ..models import RemovalRecord, ReportingPeriod, RunRemovalLine
 from .calc import _parse_iso_date
 from .carbon_register import RegisterRefused
 from .credit_identity import REMOVAL_IDENTITY_FIELDS, REMOVAL_PROSE_FIELDS, removal_hash_of
+from .dates import stored_day
 from .removal_years import Years, pairs_of, say_standing
 from .restatement import filed_periods, restated_periods
 from .run_integrity import _periods_of_its_dates, recompute_call, recompute_remedy
@@ -120,9 +122,10 @@ def carry_steps(db: Session, filed, target) -> list:
 
 
 def not_carried_warning(db: Session, run) -> Optional[str]:
-    """The warning over a run of a restated year whose period does not hold live removals of the
-    frozen years it restates; None when it lacks none. A warning and no blocker: a restated
-    year may really have none, and the filed year's records then stay as they were filed.
+    """The warning over a run of a restated year whose removals figures leave out live removals
+    of the frozen years it restates: ones its period does not hold, or holds since the run was
+    computed. None when they leave out none. A warning and no blocker: a restated year may
+    really have none, and the filed year's records then stay as they were filed.
 
     Asked of the ledgers as they stand, of the run's own period: while that is open the call
     carries them into it, and once it is frozen too, into the next (`recompute_call`)."""
@@ -131,21 +134,40 @@ def not_carried_warning(db: Session, run) -> Optional[str]:
     if not filed:
         return None
     years = Years(db, [db.get(ReportingPeriod, i) for i in filed], own)
-    lacking = years.lacking()
-    if not lacking:
+    lacking, since = years.lacking(), _held_since(db, run, years)
+    if not lacking and not since:
         return None
     said = [f"period {p.id}, which is frozen and holds {_held(records)} that period {own.id} "
-            f"does not" for p, records in lacking]
-    text = (f"reporting period {own.id} restates {'; and '.join(said)}: no figure of run "
-            f"#{run.id} counts them. ")
-    if own.frozen:
+            f"does not" for p, records in lacking] or [
+                f"period {', '.join(map(str, filed))}, which is frozen,"]
+    text = (f"reporting period {own.id} restates {'; and '.join(said)}"
+            + (f"{' and' if not lacking else '; and'} period {own.id} holds {_held(since)} of "
+               f"the restated year that run #{run.id} was computed without" if since else "")
+            + f": no figure of run #{run.id} counts them. ")
+    if not lacking or own.frozen:
         then = recompute_remedy(db, run, clears=lambda r: not_carried_warning(db, r) is None)
+        if not lacking:
+            return text + then
         then = then[0].lower() + then[1:]
     else:
         steps = _steps(years, lacking, asked=True)
         then = ". ".join([steps[0], *(s[0].upper() + s[1:] for s in steps[1:]),
                           f"After that, {recompute_call(db, run)}"])
     return f"{text}If they belong in the restated year, {then}"
+
+
+def _held_since(db: Session, run, years: Years) -> list:
+    """The live records of the run's own period that are of a removal a filed year holds, and
+    that the run froze no line for: it was computed before they were there. One dated after
+    the day the run counts to is left out by any run (`removals.counted_by_as_of`)."""
+    from .removals import counted_by_as_of
+    theirs = [r for r in years.of(years.target)
+              if (last := years.latest.get(years.first[r.id])) and not last.voided_at]
+    counted = counted_by_as_of(
+        theirs, run.removals_as_of or stored_day(years.target.end_date))[0]
+    froze = {i for (i,) in db.query(RunRemovalLine.removal_record_id).filter(
+        RunRemovalLine.run_id == run.id)} if counted else ()
+    return [r for r in counted if r.id not in froze]
 
 
 def not_carried_entry(db: Session, run) -> dict:
