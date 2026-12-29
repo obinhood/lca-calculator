@@ -438,6 +438,7 @@ def _consolidation(db: Session, run: CalculationRun) -> dict:
     """
     from ..models import RunEntityBoundary
     from ..services.boundary import boundary_completeness
+    from ..services.boundary_days import outside
     if not run.boundary_version:
         return {"assessable": False,
                 "note": "This run predates the GHGP organisational-boundary dimension — "
@@ -446,6 +447,7 @@ def _consolidation(db: Session, run: CalculationRun) -> dict:
     rows = db.query(RunEntityBoundary).filter(
         RunEntityBoundary.run_id == run.id).order_by(RunEntityBoundary.id).all()
     g = boundary_completeness(db, run)
+    apart = outside(db, run, rows)          # inside the boundary on no day of the period
     # IFRS S2 29(a)(iv): Scope 1 and Scope 2 (location-based) disaggregated between the
     # consolidated accounting group and other investees — a FINANCIAL-statement split,
     # not the GHGP category. The per-scope figures are only trustworthy when the run
@@ -456,6 +458,8 @@ def _consolidation(db: Session, run: CalculationRun) -> dict:
         r.scope1_consolidated_co2e is not None for r in rows)
     disagg = {}
     for r in rows:
+        if r in apart and not r.line_count:
+            continue                        # in no accounting group over a year it was not in
         b = disagg.setdefault(r.group_class, {
             "consolidated_co2e_kg": 0.0, "scope1_co2e_kg": 0.0,
             "scope2_location_co2e_kg": 0.0, "entities": []})
@@ -491,6 +495,7 @@ def _consolidation(db: Session, run: CalculationRun) -> dict:
             "gross_co2e_kg": round(r.gross_co2e, 6),
             "consolidated_co2e_kg": round(r.consolidated_co2e, 6),
             "line_count": r.line_count,
+            **({"inside_boundary_in_period": r not in apart} if apart else {}),
         } for r in rows],
         "disaggregation_by_accounting_group": {
             k: _disagg_bucket(v) for k, v in disagg.items()},

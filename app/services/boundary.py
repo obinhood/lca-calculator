@@ -25,7 +25,7 @@ from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
 
-from . import remedies
+from . import boundary_days, remedies
 from .ghgp import is_boilerplate, MIN_JUSTIFICATION_CHARS
 
 BOUNDARY_VERSION = "ghgp-corporate-2004/ch3"
@@ -133,34 +133,15 @@ def consolidation_fingerprint(approach: Optional[str], reason: Optional[str], en
     return "cons-v1:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def run_entity_boundary_fingerprint(db: Session, run) -> str:
-    """Hash of a run's FROZEN entity DETERMINANTS — the structural shape of its
-    boundary, read from RunEntityBoundary.
-
-    Deliberately excludes 'self', the consolidation REASON, and every emission amount
-    (gross_co2e / consolidated_co2e / line_count): those reflect ORGANIC GROWTH, not a
-    structural change. It captures exactly what GHGP Ch.5 treats as a base-year
-    recalculation trigger — entities acquired/divested and ownership/control restated.
-    """
-    from ..models import RunEntityBoundary
-    rows = db.query(RunEntityBoundary).filter(
-        RunEntityBoundary.run_id == run.id,
-        RunEntityBoundary.entity_key != "self").all()
-    parts = sorted(
-        f"{r.entity_id}:{r.accounting_category}:{r.equity_share_pct}:{r.financial_control}:"
-        f"{r.joint_financial_control}:{r.operational_control}:"
-        f"{r.in_consolidated_accounting_group}:{r.effective_from}:{r.effective_to}"
-        for r in rows)
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
-
-
 def boundary_difference(db: Session, run_a, run_b) -> Optional[str]:
     """The CODE for a structural difference between two runs' organisational boundaries,
     or None if the two sit on a comparable boundary.
 
     Codes: 'legacy' (one run predates the boundary dimension, so nothing can be
-    compared), 'approach' (the consolidation approach changed), 'entities' (an entity was
-    acquired, divested, or its ownership/control restated).
+    compared), 'approach' (the consolidation approach changed), 'moved' (an entity one of
+    them counted was inside for more of its period than of the other's), 'entities' (an
+    entity declared, withdrawn, or its ownership/control restated, between the two runs).
+    Computing again clears the last and never 'moved', which is therefore said first.
 
     Organic growth — same entities, more activity — is comparable and returns None.
 
@@ -173,10 +154,13 @@ def boundary_difference(db: Session, run_a, run_b) -> Optional[str]:
         return "legacy"
     if run_a.consolidation_approach != run_b.consolidation_approach:
         return "approach"
-    if (run_entity_boundary_fingerprint(db, run_a)
-            != run_entity_boundary_fingerprint(db, run_b)):
-        return "entities"
-    return None
+    restated, moved = boundary_days.compare(db, run_a, run_b)
+    return "moved" if moved else "entities" if restated else None
+
+
+def _moved(db: Session, run_a, run_b) -> str:
+    return (f"entities {boundary_days.compare(db, run_a, run_b)[1]} joined or left the "
+            f"organisational boundary")
 
 
 def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional[str]:
@@ -209,6 +193,14 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
                     f"(base year) to {current_run.consolidation_approach} (now) — a change to the "
                     f"inventory boundary. GHG Protocol Ch.5: re-base the target; a trajectory is "
                     f"not comparable across consolidation approaches")
+        if code == "moved":
+            return (f"{_moved(db, base_run, current_run)} between the base year and now, so "
+                    f"what they emitted is in one total and not, or for less of the period, in "
+                    f"the other: the trajectory would show a change of ownership as a change in "
+                    f"emissions. GHG Protocol Ch.5 has the base year recalculated for it, which "
+                    f"computing the runs again does not do: re-base the target on the run of a "
+                    f"period with the same entities inside throughout (POST /targets with its "
+                    f"base_run_id)")
         if code == "entities":
             return ("the organisational boundary changed between the base year and now — an entity "
                     "was acquired, divested, or its ownership/control restated. GHG Protocol Ch.5: "
@@ -264,6 +256,14 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
                 f"the inventory boundary moves the totals on its own, so {quantity} would "
                 f"report a boundary change as abatement; restate the {label_a} run on one "
                 f"approach first (GHG Protocol Ch.5)")
+    if code == "moved":
+        return (f"{_moved(db, run_a, run_b)} between the {label_a} period and the {label_b} "
+                f"period, or during one of them: what they emitted is in one total and not, or "
+                f"for less of the period, in the other, so {quantity} would report a change of "
+                f"ownership as abatement (GHG Protocol Ch.5). Computing either run again does "
+                f"not change that: compare runs of two periods with the same entities inside "
+                f"throughout, and set a target on such a run (POST /targets with its "
+                f"base_run_id)")
     if code == "entities":
         return (f"the entity population changed between the {label_a} run and the "
                 f"{label_b} run — an entity was acquired, divested, or its "
@@ -295,13 +295,21 @@ def live_boundary_fingerprint(db: Session, organisation_id: int) -> str:
 
 
 def boundary_matches(db: Session, run, *, live: Optional[str] = None) -> Optional[bool]:
-    """Whether the boundary declared now is the one `run` froze; None for a run that predates
-    the fingerprint, which cannot be compared. `live`: `live_boundary_fingerprint`, for a
-    caller asking it of many runs."""
+    """Whether the boundary declared now is, over the run's period, the one `run` froze; None
+    for a run that predates the fingerprint, which cannot be compared. `live`:
+    `live_boundary_fingerprint`, for a caller asking it of many runs.
+
+    The fingerprint hashes every entity and its days, so it also differs when a company is
+    bought after the period, or sold: no edit of the boundary this run states."""
     if not run.consolidation_fingerprint:
         return None
-    return (live or live_boundary_fingerprint(db, run.organisation_id)
-            ) == run.consolidation_fingerprint
+    if (live or live_boundary_fingerprint(db, run.organisation_id)
+            ) == run.consolidation_fingerprint:
+        return True
+    approach, reason = remedies.approach_now(db, run)
+    return (run.consolidation_approach == approach
+            and (run.consolidation_reason or "").strip() == (reason or "").strip()
+            and boundary_days.as_declared(db, run, live_entities(db, run.organisation_id)))
 
 
 def boundary_edited_since_run(db: Session, run) -> Optional[str]:
@@ -347,6 +355,12 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
         return {"assessable": False, "blockers": blockers, "warnings": warnings}
 
     rows = db.query(RunEntityBoundary).filter(RunEntityBoundary.run_id == run.id).all()
+    declared = len([r for r in rows if r.entity_key != "self"])
+    # Nothing below is asked of an entity inside the boundary on no day of the period, unless
+    # the run counted lines of it all the same.
+    apart = boundary_days.outside(db, run, rows)
+    counted = [r for r in apart if r.line_count]
+    rows = [r for r in rows if r not in apart or r in counted]
 
     # B2 — unknown approach.
     if run.consolidation_approach not in APPROACHES:
@@ -452,20 +466,14 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
                 + (f"; category {unquantified} is declared included but this run holds "
                    f"nothing in it" if unquantified else ""))
 
-    # B9 — an entity inside the boundary for only part of the period.
-    if run.reporting_period_id is not None:
-        from ..models import ReportingPeriod
-        from .calc import _parse_iso_date
-        p = db.get(ReportingPeriod, run.reporting_period_id)
-        if p is not None:
-            ps, pe = _parse_iso_date(p.start_date), _parse_iso_date(p.end_date)
-            for r in rows:
-                ef, et = _parse_iso_date(r.effective_from), _parse_iso_date(r.effective_to)
-                if (ef and ps and ef > ps) or (et and pe and et < pe):
-                    blockers.append(
-                        f"entity {r.entity_name} was inside the boundary for only part of the "
-                        f"reporting period — the engine does not time-slice a share within a "
-                        f"period; split the reporting period")
+    # B9 — an entity counted though inside the boundary on no day of the period, or inside
+    # for only part of it.
+    if counted:
+        blockers.refuse(
+            "outside", boundary_days.counted_outside(counted),
+            lambda: again("outside", remedies.place_in_time(
+                db, run, [r.entity_id for r in counted])))
+    blockers.extend(boundary_days.for_part_of(db, run, [r for r in rows if r not in counted]))
 
     # --- warnings ---
     for r in rows:
@@ -486,5 +494,5 @@ def _boundary_gate(db: Session, run, *, as_computed: bool = False) -> dict:
 
     return {"assessable": True, "blockers": blockers, "warnings": warnings,
             "approach": run.consolidation_approach,
-            "entities": len([r for r in rows if r.entity_key != "self"]),
+            "entities": declared,
             "non_consolidated_kg": residual}

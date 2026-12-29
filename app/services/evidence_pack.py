@@ -114,16 +114,23 @@ METHOD_REREAD_PACK_VERSION = "evp-v15"
 # More than one of evp-v14, v15 and v16 can hold of one run. The stamp is the latest that
 # does, since each assembler does all that the earlier ones did; which others hold is read
 # from the keys they added (coverage_pct_reason or share_pct_reason, method_types_reread).
-# The next change to every pack is evp-v17.
 BOUNDARY_FACTS_PACK_VERSION = "evp-v16"
+# evp-v17, for runs that froze an entity inside the boundary on NO day of their period only:
+# section 9 refused such a run as holding it "for only part of the reporting period", and
+# asked for facts and activities of it, over a year it was no part of. Section 3 now says of
+# each entity of such a run whether it was inside (inside_boundary_in_period).
+# The next change to every pack is evp-v18.
+OUT_OF_PERIOD_PACK_VERSION = "evp-v17"
 
 
 def _pack_version(sections: dict) -> str:
     """The stamp these sections are filed under, the latest whose condition holds, read from
     the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
     that is not finite, which evp-v13 did too."""
-    if any("joint_financial_control" in e
-           for e in sections.get("3_organisational_boundary", {}).get("entities", ())):
+    entities = sections.get("3_organisational_boundary", {}).get("entities", ())
+    if any("inside_boundary_in_period" in e for e in entities):
+        return OUT_OF_PERIOD_PACK_VERSION
+    if any("joint_financial_control" in e for e in entities):
         return BOUNDARY_FACTS_PACK_VERSION
     if "method_types_reread" in sections.get("8_data_quality_and_uncertainty", {}):
         return METHOD_REREAD_PACK_VERSION
@@ -191,13 +198,16 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
 
     Joint control decides a joint venture's share under financial control, and the basis
     justifies the percentage. Both are printed for every entity once one states either, and
-    for none otherwise: a key added to every pack would move every filed content_hash.
+    for none otherwise: a key added to every pack would move every filed content_hash. So is
+    whether each was inside the boundary in the period, once one was on no day of it.
     """
+    from .boundary_days import outside
     rows = (db.query(RunEntityBoundary)
             .filter(RunEntityBoundary.run_id == run.id)
             .order_by(RunEntityBoundary.id).all())
     stated = any(r.joint_financial_control is not None or (r.equity_share_basis or "").strip()
                  for r in rows)
+    apart = outside(db, run, rows)
     return {
         "entity_count": len(rows),
         "consolidation_approach": rows[0].approach if rows else None,
@@ -223,6 +233,7 @@ def _s3_organisational_boundary(db: Session, run: CalculationRun) -> dict:
             "effective_to": r.effective_to,
             **({"joint_financial_control": r.joint_financial_control,
                 "equity_share_basis": r.equity_share_basis} if stated else {}),
+            **({"inside_boundary_in_period": r not in apart} if apart else {}),
         } for r in rows],
         "note": "Rows weighted 0.0 or carrying no activity are retained deliberately: "
                 "they are the excluded-entity population, not padding.",

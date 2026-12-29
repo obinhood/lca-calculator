@@ -160,6 +160,26 @@ def state_group(db: Session, run, entity_ids: Iterable) -> Optional[str]:
                      if group_class(e) == "unclassified"])
 
 
+def place_in_time(db: Session, run, entity_ids: Iterable) -> Optional[str]:
+    """For entities a run counted outside their days: those that still are, and which of the
+    run's activities are still theirs."""
+    from ..models import ActivityRecord, EmissionLineItem
+    from .activity_void import live
+    from .boundary_days import days_inside, period_days
+    still = [e.id for e in _entities(db, run, entity_ids)
+             if days_inside(e, *period_days(db, run)) is None]
+    ids = [i for (i,) in db.query(ActivityRecord.id).join(
+        EmissionLineItem, EmissionLineItem.activity_id == ActivityRecord.id).filter(
+        EmissionLineItem.run_id == run.id, ActivityRecord.entity_id.in_(still), live())]
+    if not ids:
+        return None
+    calls = "; ".join(f"POST /entities/{i}/correct" for i in still[:_NAMED])
+    return (f"correct their days, if those are wrong ({calls} with effective_from or "
+            f"effective_to, in JSON with a reason; null leaves it open), or void what they "
+            f"emitted then, if it is not the organisation's to report (activities "
+            f"{named(ids)}: {VOID})")
+
+
 def attribute(db: Session, run) -> Optional[str]:
     """The counted activities that name no entity of this organisation."""
     from ..models import ActivityRecord, ReportingEntity
