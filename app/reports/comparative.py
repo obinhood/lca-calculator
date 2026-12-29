@@ -57,10 +57,11 @@ from ..services.boundary import (boundary_comparable, boundary_completeness,
                                  boundary_difference)
 from ..services.comparability import (cross_run_gates, period_days, period_info,
                                       period_payload, run_period)
-from ..services.prior_period import intervening_period_problem, not_earlier
-from ..services.run_integrity import (FINISHED_STATUSES, boundary_gate, completeness_gate,
-                                      empty_run_gate, of_this_boundary,
-                                      run_integrity_gate, sound_and_current)
+from ..services.prior_period import (intervening_period_problem, latest_of_each,
+                                     nearest_sharing_days, not_earlier, runs_of_other_periods,
+                                     why_not_taken)
+from ..services.run_integrity import (boundary_gate, completeness_gate, empty_run_gate,
+                                      of_this_boundary, run_integrity_gate, sound_and_current)
 from ..services.run_change import CANNOT_DETERMINE, reporting_run_behind
 
 
@@ -117,18 +118,6 @@ def prior_period_candidates(db: Session, organisation_id: int,
 
 def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -> list:
     """Every finished run of a PRIOR reporting period, newest first, sound or not."""
-    if run is None or not run.reporting_period_id:
-        # Nothing can be "prior" to a run that covers no stated window. The absence of
-        # candidates here is a consequence of the current run being unscoped, which is
-        # itself gated; it is not a claim that the organisation has no history.
-        return []
-    rows = db.query(CalculationRun).filter(
-        CalculationRun.organisation_id == organisation_id,
-        CalculationRun.id != run.id,
-        CalculationRun.status.in_(FINISHED_STATUSES),
-        CalculationRun.reporting_period_id.isnot(None),
-        CalculationRun.reporting_period_id != run.reporting_period_id,
-    ).order_by(CalculationRun.id.desc()).all()
     # The date check is explicit rather than inherited from `_pairing_problem`, which
     # returns None — "no problem" — when it cannot PARSE the two periods, because
     # ordering is then `period_comparable`'s answer to give. That is correct inside the
@@ -136,8 +125,29 @@ def _prior_period_runs(db: Session, organisation_id: int, run: CalculationRun) -
     # there is no afterwards: a run whose period dates are not ISO would be published as
     # an available comparative on the strength of a check that could not read it, which
     # is the same thing as a figure's absence passing a gate.
-    return [r for r in rows if _pairing_problem(db, r, run) is None
+    return [r for r in runs_of_other_periods(db, organisation_id, run)
+            if _pairing_problem(db, r, run) is None
             and period_days(run_period(db, r)) is not None]
+
+
+def _why_unsound(db: Session, r: CalculationRun, quantity: str) -> list:
+    """Why a run cannot be the comparative; [] for one that is EMPTY and nothing else."""
+    reasons = run_integrity_gate(db, r, label="comparative", quantity=quantity,
+                                 select="comparative_run_id")
+    empty = empty_run_gate(r, label="comparative", quantity=quantity)
+    edited = boundary_gate(db, r, label="comparative", quantity=quantity)
+    reasons += [edited] if edited else []
+    return reasons if [x for x in reasons if x != empty] else []
+
+
+def _shares_days(db: Session, organisation_id: int, run: CalculationRun,
+                 quantity: str) -> Optional[str]:
+    """Why the period before is not taken where one is on file and has days of this one: what
+    its run is refused for when it is named, with the same way out. None where none is."""
+    for r in nearest_sharing_days(db, organisation_id, run):
+        if r.total_activities or _why_unsound(db, r, quantity):
+            return why_not_taken(db, r, run)
+    return None
 
 
 def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRun, *,
@@ -148,39 +158,29 @@ def _unsound_prior_periods(db: Session, organisation_id: int, run: CalculationRu
     A latest run that is EMPTY and nothing else is not listed (a period with no activity
     data is the first-year case); empty AND stale (data uploaded since) is listed.
     """
-    latest = {}
-    for r in _prior_period_runs(db, organisation_id, run):
-        latest.setdefault(r.reporting_period_id, r)
-    out = []
-    for r in latest.values():
-        reasons = run_integrity_gate(db, r, label="comparative", quantity=quantity,
-                                     select="comparative_run_id")
-        empty = empty_run_gate(r, label="comparative", quantity=quantity)
-        edited = boundary_gate(db, r, label="comparative", quantity=quantity)
-        reasons += [edited] if edited else []
-        if [x for x in reasons if x != empty]:
-            out.append(((period_info(db, r) or {}).get("label"), r, reasons))
-    return out
+    return [((period_info(db, r) or {}).get("label"), r, why)
+            for r in latest_of_each(_prior_period_runs(db, organisation_id, run))
+            if (why := _why_unsound(db, r, quantity))]
 
 
-def _pairing_problem(db: Session, prior: CalculationRun,
-                     run: CalculationRun) -> Optional[str]:
+def _pairing_problem(db: Session, prior: CalculationRun, run: CalculationRun,
+                     on_file: list = ()) -> Optional[str]:
     """A reason this pair is not a (current, prior) pair at all, or None.
 
-    Two questions of `services.prior_period`: whether the comparative lies before the
-    reporting period at all, which GRI 305-5 and EcoVadis ask of a base run too, and whether
-    it is the period IMMEDIATELY before, which only a comparative has to be.
+    Two questions of `services.prior_period`: whether the comparative ends before the
+    reporting period begins (a base run of GRI 305-5 or EcoVadis has only to begin and end
+    earlier than it does), and whether it is the period IMMEDIATELY before.
     """
     why = not_earlier(db, prior, run, label_a="comparative", label_b="reporting",
                       measures="a year-on-year change",
                       published="current minus comparative",
-                      unchanged="no change year on year")
+                      unchanged="no change year on year", comparative="comparative_run_id",
+                      on_file=on_file)
     if why:
         return why
-    p_prior, p_run = run_period(db, prior), run_period(db, run)
-    if p_prior is None or p_run is None:
+    if run_period(db, prior) is None or run_period(db, run) is None:
         return None            # an unscoped run is `period_comparable`'s answer to give
-    return intervening_period_problem(db, run.organisation_id, p_prior, p_run)
+    return intervening_period_problem(db, prior, run, on_file)
 
 
 def _delta(current: Optional[float], prior: Optional[float]) -> dict:
@@ -236,14 +236,14 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
     naming a figure the extractor does not return), the whole comparative is refused as
     before — the scoping is opt-in and fails closed.
 
-    Returns ``{"comparative": <block>, "blockers": [...]}``. The block is ALWAYS present
-    and always says what it knows; `blockers` is what the renderer must fold into its own
-    fail-closed gate list.
+    Returns ``{"comparative": <block>, "blockers": [...], "warnings": [...]}``. The block is
+    ALWAYS present and always says what it knows; `blockers` is what the renderer must fold
+    into its own fail-closed gate list, `warnings` what it prints and is ready with.
     """
     candidates = prior_period_candidates(db, organisation_id, run)
 
     def _cannot(reason_code: str, reason: str, *, blockers: list,
-                prior: Optional[dict] = None) -> dict:
+                prior: Optional[dict] = None, warnings: list = ()) -> dict:
         return {
             "comparative": {
                 "clause": clause,
@@ -266,6 +266,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                         "changed.",
             },
             "blockers": blockers,
+            "warnings": list(warnings),
         }
 
     if comparative_run_id is None:
@@ -298,6 +299,13 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                 blockers=[f"{prefix}{clause}: a prior reporting period is on file "
                           f"({lbl!r}) but its latest run #{r.id} cannot be the "
                           f"comparative — {'; '.join(why)}" for lbl, r, why in unsound])
+        # The first year on file ends on the day this one begins, and the filer was told that
+        # there is none. The figures are right and the report as ready as it was, so: said.
+        if shares := _shares_days(db, organisation_id, run, quantity):
+            said = (f"no comparative_run_id was supplied, and the period before this one is on "
+                    f"file but not taken as the comparative: {shares}")
+            return _cannot("prior_period_shares_days", said, blockers=[],
+                           warnings=[f"{prefix}{clause}: {said}"])
         return _cannot(
             "no_prior_period_on_file",
             f"no comparative_run_id was supplied and no inventory of the period "
@@ -335,7 +343,7 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                       f"inventory — {_incomplete}"],
             prior=_run_descriptor(db, prior))
 
-    _pairing = _pairing_problem(db, prior, run)
+    _pairing = _pairing_problem(db, prior, run, candidates)
     if _pairing:
         return _cannot("not_a_prior_period", _pairing,
                        blockers=[f"{prefix}{clause}: {_pairing}"],
@@ -465,4 +473,5 @@ def prior_period_comparative(db: Session, organisation_id: int, run: Calculation
                     "`period_comparability` to see the two windows the difference spans.",
         },
         "blockers": list(market_only),
+        "warnings": [],
     }

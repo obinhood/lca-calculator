@@ -87,13 +87,15 @@ def iso_14064_2_report(db: Session, organisation_id: int,
         }
 
     # A project cannot be its own baseline: the delta would be a trivial zero and read as a
-    # (nonsensical) fully-substantiated no-op reduction.
-    no_effect = []          # why the pair's difference is no project effect at all
-    if baseline_run_id == project_run_id:
-        no_effect.append(
-            "baseline_run_id and project_run_id are the same run — a project scenario "
-            "cannot be its own baseline (the reduction would be a trivial zero)")
-    blockers.extend(no_effect)
+    # (nonsensical) fully-substantiated no-op reduction. Refused for that alone: another run is
+    # to take one of the places, and the faults of the one given were printed twice, as the
+    # baseline's and as the project's.
+    same_run = [
+        "baseline_run_id and project_run_id are the same run — a project scenario "
+        "cannot be its own baseline (the reduction would be a trivial zero). Pass the run of "
+        "the scenario without the project as baseline_run_id, and the run of the one with it "
+        "as project_run_id"] if baseline_run_id == project_run_id else []
+    blockers.extend(same_run)
 
     # Both runs must exist AND belong to this organisation (id filter closes IDOR: another
     # tenant's run resolves to None, reported as 'not found').
@@ -128,6 +130,7 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # two scenarios froze ONE boundary is a different question, and `cross_run_gates` below
     # refuses a pair that did not.
     scenario_notes = {}
+    unsound = {"baseline": [], "project": []}   # what each scenario counted that it cannot
     for label, run in (("baseline", base), ("project", proj)):
         s = summary(db, organisation_id=organisation_id, run_id=run.id)
         cov = s.get("coverage") or {}
@@ -142,10 +145,10 @@ def iso_14064_2_report(db: Session, organisation_id: int,
         if since:
             scenario_notes[label] = ". ".join(since)
         # What a run counted outside an entity's days was frozen with it, and is no scenario.
-        if (outside := refusal(db, run)):
-            no_effect.append(f"the {label} run #{run.id} cannot carry the project reduction: "
-                             f"{outside}")
-            blockers.append(no_effect[-1])
+        if not same_run and (outside := refusal(db, run)):
+            unsound[label] = [f"the {label} run #{run.id} cannot carry the project reduction: "
+                              f"{outside}"]
+            blockers.extend(unsound[label])
 
     # Baseline justification — the crux of 14064-2. Without a documented counterfactual the
     # reduction is unsubstantiated no matter how exact the arithmetic.
@@ -195,11 +198,14 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # which is withheld with the reason. No residual mix moves the location-based one.
     _ask = dict(label_a="baseline", label_b="project", quantity="the project reduction",
                 measures="a project effect", live=False)
-    _location = cross_run_gates(db, base, proj, market_based=False, **_ask)
-    market_only = [r for r in cross_run_gates(db, base, proj, **_ask)
-                   if r not in _location]
+    _location = [] if same_run else cross_run_gates(db, base, proj, market_based=False, **_ask)
+    market_only = [] if same_run else [r for r in cross_run_gates(db, base, proj, **_ask)
+                                       if r not in _location]
     blockers.extend(_location)
-    change = change_between(db, base, proj, no_effect + _location, market_only=market_only)
+    # The project's own fault is told from the pair's, as every other report tells the run it
+    # is over from the base: for one pair they gave `ownership_changed`, and this one another.
+    change = change_between(db, base, proj, same_run + unsound["baseline"] + _location,
+                            market_only=market_only, behind=unsound["project"])
 
     # The exact delta. Positive = the project emitted LESS than the baseline = a reduction.
     gross_loc = (None if change.withheld else (base.total_co2e - proj.total_co2e) / 1000.0)
@@ -208,8 +214,10 @@ def iso_14064_2_report(db: Session, organisation_id: int,
     # Null with why where the gross is withheld or there is no leakage to take from it.
     no_net_loc = change.withheld + no_leakage
     no_net_mkt = change.market_withheld + no_leakage
-    net_loc = None if no_net_loc else gross_loc - leakage
-    net_mkt = None if no_net_mkt else gross_mkt - leakage
+    # As published, for the flags are read off these: 0.0000001 t of leakage less than the
+    # gross left a net of 0.0 beside a flag that called it a reduction.
+    net_loc = None if no_net_loc else round(gross_loc - leakage, 6)
+    net_mkt = None if no_net_mkt else round(gross_mkt - leakage, 6)
 
     # A net INCREASE is a legitimate quantification result — the project didn't reduce. It
     # is NOT a disclosure defect (so not a blocker), but it must never be dressed up as a
@@ -256,8 +264,8 @@ def iso_14064_2_report(db: Session, organisation_id: int,
             "gross_reduction_market_based": (round(gross_mkt, 6) if gross_mkt is not None
                                              else None),
             "leakage": (round(leakage, 6) if leakage is not None else None),
-            "net_reduction_location_based": (round(net_loc, 6) if net_loc is not None else None),
-            "net_reduction_market_based": (round(net_mkt, 6) if net_mkt is not None else None),
+            "net_reduction_location_based": net_loc,
+            "net_reduction_market_based": net_mkt,
             "is_reduction_location_based": is_reduction_location_based,
             "is_reduction_market_based": is_reduction_market_based,
             **change.said_of_market(),

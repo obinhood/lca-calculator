@@ -11,11 +11,14 @@ difference is 915.8 kg = 0.9158 t, and 915.8 / 2,747.4 = 33.33%.
 """
 import csv
 import io
+import re
 
 import pytest
 
 from app.models import CalculationRun
+from app.services.boundary import base_year_recalculation
 from tests.claims_util import api, claims_template  # noqa: F401  (fixtures)
+from tests.refusal_cases_util import names_only_routes
 from tests.report_gates_util import seeded  # noqa: F401  (fixture)
 from tests.test_activity_void_races import live  # noqa: F401  (fixture, both databases)
 from tests.test_entities_outside_a_period import EDITED, MOVED, Years, found
@@ -26,6 +29,7 @@ BIG, SMALL, FALL, PCT = 2.7474, 1.8316, 0.9158, -33.33
 JUSTIFIED = {"baseline_justification": "The boilers as they ran before the project began."}
 YEAR = dict(intensity_denominator=1, intensity_denominator_period_days=365)
 STALE = "STALE"
+RIGHT = "If the days stated for them are right, computing either run again does not change that"
 ISO = ("gross_reduction_location_based", "gross_reduction_market_based",
        "net_reduction_location_based", "net_reduction_market_based",
        "is_reduction_location_based", "is_reduction_market_based")
@@ -226,6 +230,62 @@ def test_a_scenario_that_counted_a_company_outside_its_days_carries_no_reduction
     y = Years(live, plant_in=(2024,), effective_from="2026-06-01")
     withheld(iso(y.o, y.run(2024), y.run(2025)), "not_comparable",
              "cannot carry the project reduction")
+
+
+def test_a_day_typed_wrong_is_cleared_by_what_the_reason_says(live):  # noqa: F811
+    """The plant burnt 5,000 kWh in each year, and is told to have left at the end of the first.
+    "Computing either run again does not change that", said all of them, and it did once the day
+    was corrected, as the refusal of the run beside it said to do."""
+    y = Years(live, plant_in=(2024, 2025), effective_to="2024-12-31")
+    base, run = y.run(2024), y.run(2025)
+    asks = (gri, iso, ecovadis, comparative, lambda *of: comparative(*of, report="esrs_e1"))
+    said = [ask(y.o, base, run)[1]["reason"] for ask in asks]
+
+    def moved(base, run):
+        """What the SBTi report says of a target set on the one and tracked to the other."""
+        target = y.o.ok(y.o.post(
+            "/targets", name="T", target_type="near_term", base_run_id=base, base_year=2024,
+            target_year=2032, target_reduction_pct=0.42, ambition="1.5C"))["id"]
+        return [b for b in y.o.report("sbti", target_id=target, current_run_id=run,
+                                      current_year=2025)["blockers"] if MOVED in b]
+    said += moved(base, run) + [y.ask(base_year_recalculation, base, run)]
+    assert len(said) == 7
+    assert "and re-base the target on the new base run" in said[-1]
+    for text in said:
+        names_only_routes(text)
+        assert text.count(RIGHT) == 1
+        assert "either run again does not" not in text.replace(RIGHT, "")
+        found_ = re.findall(r"If they are wrong, .*?(?=;|$)", text.replace("; null", ", null"))
+        assert len(found_) == 1, text
+        wrong = found_[0]
+        assert f"POST /entities/{y.plant}/correct" in wrong
+        assert [int(i) for i in re.findall(r"reporting_period_id=(\d+)", wrong)] == [
+            y.p[2024], y.p[2025]]
+    y.correct(effective_to=None)
+    again = [y.o.ok(y.o.post("/calculate/run", **dict(re.findall(r"(\w+)=([\w.-]+)", call))))[
+        "run"]["id"] for call in re.findall(r"POST /calculate/run with ([^)]*)\)", wrong)]
+    for ask in asks:
+        _, block, change = ask(y.o, *again)
+        assert block["reason_code"] is None and change[0] == 0.0, block
+    assert moved(*again) == []
+
+
+@pytest.mark.parametrize("facts, code", [
+    (dict(effective_to="2024-12-31"), "ownership_changed"),       # 2025 counted it, outside
+    (dict(effective_to="2025-01-31"), "ownership_changed"),       # or on days not its own
+    (dict(effective_from="2025-01-01"), "not_comparable"),        # 2024 did, the base
+    (dict(effective_from="2024-12-01", effective_to="2025-01-31"), "not_comparable")])
+def test_the_four_reports_give_one_code_for_one_pair(live, facts, code):  # noqa: F811
+    """A base that counted a company outside its days is refused for that; the year reported
+    on is refused by its own report. ISO 14064-2 gave the first code for both."""
+    y = Years(live, plant_in=(2024, 2025), **facts)
+    base, run = y.run(2024), y.run(2025)
+    codes = {k: ask(y.o, base, run)[1]["reason_code"]
+             for k, ask in (("gri", gri), ("iso", iso), ("ecovadis", ecovadis))}
+    for k in ("secr", "esrs_e1"):
+        codes[k] = found(y.o.report(k, run_id=run, comparative_run_id=base),
+                         "comparative_run")["reason_code"]
+    assert codes == dict.fromkeys(codes, code)
 
 
 # --- what is made of the reports ------------------------------------------------------------
