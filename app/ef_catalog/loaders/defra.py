@@ -85,6 +85,9 @@ DEFRA_GWP_SET = "AR5"
 # the same bare "CH4" key it was recovered with.
 _GAS_LINE_KEYS = {"co2": "CO2", "ch4": "CH4", "n2o": "N2O"}
 
+# The year a header states: four digits with no digit beside them ("2024_v1", "2024/25").
+_YEAR = re.compile(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])")
+
 # "kg CO2e of CH4 per unit" -> ch4
 _PER_GAS_RE = re.compile(r"\bof\s+([a-z0-9]+)\b")
 
@@ -335,8 +338,8 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
     if cf_col is None or ghg_col is None:
         raise ValueError("not a DEFRA flat file: missing 'GHG Conversion Factor' / 'GHG/Unit'")
     if year is None:
-        digits = "".join(ch for ch in cf_col if ch.isdigit())
-        year = int(digits) if digits else 0
+        stated = set(_YEAR.findall(cf_col))
+        year = int(stated.pop()) if len(stated) == 1 else 0      # 0: no year stated, or two
 
     # A factor is identified by its published table position + unit; the total line
     # and its per-gas lines share that identity and differ only in `GHG/Unit`. Keyed

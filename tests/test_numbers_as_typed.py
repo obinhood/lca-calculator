@@ -287,6 +287,17 @@ def test_a_cell_that_starts_as_a_number_and_is_not_one_refuses_the_file(parse, f
         _refused(parse, file, figure)
 
 
+@pytest.mark.parametrize("header,year", [
+    ("2024", 2024), ("2024_v1", 2024), ("2024 v1.1", 2024), ("(2024)", 2024), ("v2_2024", 2024),
+    ("2024/25", 2024), ("", 0), ("2_024", 0), ("20 24", 0), ("20241", 0), ("12024", 0), ("v1", 0),
+    ("2024 corrected 2025", 0)])
+def test_the_year_of_a_defra_file_is_the_four_digits_its_header_states(header, year):
+    """Every digit of the header was joined into one number, so "2024_v1" dated the file's
+    factors 20241 and "2_024" 2024. 0 is a year not stated, as in a header with none."""
+    text = _defra("0.048").decode().replace("Factor 2024", f"Factor {header}")
+    assert [r.year for r in parse_defra_flat_csv(text.encode())] == [year]
+
+
 def _refused(parse, file, figure):
     with pytest.raises(ValueError, match=r"^line 2, .*not one number") as e:
         pytest.fail(f"{figure!r} was read as {[r.value for r in parse(file(figure))]}")
