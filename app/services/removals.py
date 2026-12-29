@@ -13,9 +13,10 @@ edited after filing all BLOCK the disclosure. Permanence is disclosed as recorde
 NEVER used to discount or credit — the engine refuses to overclaim durability.
 """
 import json
+from typing import Optional
 
 from sqlalchemy.orm import Session
-from . import remedies
+from . import remedies, run_integrity
 from .frozen import parse_detail
 
 
@@ -88,8 +89,36 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
                               quantity="the removals statement")
     return {**g, "blockers": integrity + ([zero] if zero else [])
             + list(g.get("blockers", [])),
-            "warnings": g["warnings"] + list(filter(None, [not_carried_warning(db, run)])),
+            "warnings": g["warnings"] + list(filter(None, [
+                not_carried_warning(db, run), _left_out_warning(db, run)])),
             "run_integrity_blockers": integrity}
+
+
+def _left_out_warning(db: Session, run) -> Optional[str]:
+    """The statement's warning that its figures leave out removals recorded in the run's own
+    period and dated after its last day. They were in no figure and in no text once one other
+    removal was counted. The gate the evidence pack stamps does not have it: a run filed over
+    such a record keeps its hash."""
+    from ..models import ReportingPeriod
+    from .calc import _parse_iso_date
+    from .remedy_steps import out_of_reach, removals_in_reach
+    if run.total_removals_co2e is None or run.reporting_period_id is None:
+        return None                     # nothing was counted, and that is refused
+
+    def left(r) -> tuple:
+        return out_of_reach(db, db.get(ReportingPeriod, r.reporting_period_id))
+    late, end = left(run)
+    # One on no day that can be read is refused by name.
+    ids = [r.id for r in late if _parse_iso_date(r.as_of_date)]
+    if not ids:
+        return None
+    again = run_integrity.recompute_remedy(
+        db, run, select="run_id", clears=lambda r: not left(r)[0],
+        first=removals_in_reach(db, run))
+    s, are, them = ("", "is", "it") if len(ids) == 1 else ("s", "are", "them")
+    return (f"removal record{s} {remedies.named(ids)} {are} of this reporting period and dated "
+            f"after its last day, {end}, so no run of it counts {them} and this statement leaves "
+            f"{them} out. {again}")
 
 
 def _removal_gates(db: Session, run) -> dict:

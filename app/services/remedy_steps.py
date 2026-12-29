@@ -195,23 +195,36 @@ def zeros(db: Session, run) -> Optional[str]:
 
 # --- the removals statement --------------------------------------------------------------
 
-def removals_in_reach(db: Session, run) -> Optional[str]:
-    """For a run whose cut-off, its period's end, left out every removal: a day in the period
-    for one at least. No call takes another cut-off, so the days are what is wrong, or the
-    period they were recorded in. What a period opened in place of a frozen one still lacks of
-    its removals is asked for with the computation (`restated_removals.carry_steps`)."""
+def out_of_reach(db: Session, period) -> tuple:
+    """(the live removals recorded in `period` that no run of it counts, that period's last day):
+    each is dated after it, or on no day that can be read."""
     from ..models import RemovalRecord
+    from .calc import _parse_iso_date
     from .dates import stored_day
-    from .entity_withdrawal import void_order
     from .removals import counted_by_as_of
-    there = next_period(db, run) if run.reporting_period_id is not None else None
-    next_ = [] if there is None else db.query(RemovalRecord).filter(
-        RemovalRecord.reporting_period_id == there.id,
+    end = stored_day(period.end_date) if period is not None else None
+    if _parse_iso_date(end) is None:
+        return [], end
+    records = db.query(RemovalRecord).filter(
+        RemovalRecord.reporting_period_id == period.id,
         RemovalRecord.voided_at.is_(None)).order_by(RemovalRecord.id).all()
-    end = there and stored_day(there.end_date)
-    if not next_ or counted_by_as_of(next_, end)[0]:
+    counted = {r.id for r in counted_by_as_of(records, end)[0]}
+    return [r for r in records if r.id not in counted], end
+
+
+def removals_in_reach(db: Session, run) -> Optional[str]:
+    """The removals of the period the run's next computation goes to that it will not count
+    (`out_of_reach`). No call takes another cut-off, so the days are what is
+    wrong, or the period they were recorded in. Each is named until it is put right: with 5 t
+    and 7 t dated after the period, and the 7 t recorded again, nothing was said of the 5 t, and
+    a statement of 7,000 kg was ready. What a period opened in place of a frozen one still lacks
+    is asked for with the computation (`restated_removals.carry_steps`)."""
+    from .entity_withdrawal import void_order
+    there = next_period(db, run) if run.reporting_period_id is not None else None
+    late, end = out_of_reach(db, there)
+    if not late:
         return None
-    ids, order = void_order(db, run.organisation_id, [r.id for r in next_],
+    ids, order = void_order(db, run.organisation_id, [r.id for r in late],
                             others_are="not of this period")
     shown, left = _first(ids)
     return (f"void removals {', '.join(shown)}{_rest(left)} ({VOID_REMOVAL}{order or ''}) and "
