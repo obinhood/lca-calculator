@@ -260,11 +260,34 @@ def _useeio(figure):
 @pytest.mark.parametrize("parse,file", [(parse_defra_flat_csv, _defra),
                                         (parse_useeio_csv, _useeio)])
 def test_a_published_figure_is_read_as_printed_or_the_file_is_refused(parse, file):
-    """Only a comma that groups thousands is dropped; "n/a" is still no figure."""
-    for figure, value in (("1,234.5", 1234.5), ("1,234,567", 1234567.0), ("0.048", 0.048)):
+    """Only a comma that groups thousands is dropped. With no decimal point it must group
+    threes, since "0,048" may be 0.048; before a point that is there it can be nothing else,
+    whatever the first groups are, and those figures loaded until every comma was held to
+    threes. A cell of words is still no figure."""
+    for figure, value in (("1,234.5", 1234.5), ("1,234,567", 1234567.0), ("0.048", 0.048),
+                          ("-1,234.5", -1234.5), ("+1,234", 1234.0), ("1,234.", 1234.0),
+                          ("0,012.50", 12.5), ("0,000.00", 0.0), ("1,234.5E+00", 1234.5),
+                          ("1,234.5e-03", 1.2345), ("12,34,567.8", 1234567.8),
+                          (" 1,234.50 ", 1234.5), ("1.2E-05", 0.000012)):
         assert [r.value for r in parse(file(figure))] == [value], figure
-    assert parse(file("n/a")) == []
-    for figure in ("1_0", "1,5", "0,048", "12,34", "0,123"):
-        with pytest.raises(ValueError, match=r"^line 2, .*not one number") as e:
-            parse(file(figure))
-        assert re.search(repr(figure), str(e.value)), e.value
+    for words in ("n/a", "-", "\u2013", "See note 3", "#N/A", "n_a", "(a)"):
+        assert parse(file(words)) == [], words
+    for figure in ("1_0", "1,5", "0,048", "12,34", "0,123", "0.000,123", "1,234.567,8",
+                   "1,2345.6", "1,,234.5", "0,048.", "1,234E3"):
+        _refused(parse, file, figure)
+
+
+@pytest.mark.parametrize("parse,file", [(parse_defra_flat_csv, _defra),
+                                        (parse_useeio_csv, _useeio)])
+def test_a_cell_that_starts_as_a_number_and_is_not_one_refuses_the_file(parse, file):
+    """float() was asked before the commas were, and its refusal read as "no figure here", so
+    each of these rows was left out of the catalogue without a word."""
+    for figure in ("1.234.567,8", "0,048*", "(0,048)", "1,5 kg", "0.048*", "(1,234.5)",
+                   "1 234.5", "1\u202f234.5", "1'234.5", "\u22121,234.5", "$1,234.5", "12%"):
+        _refused(parse, file, figure)
+
+
+def _refused(parse, file, figure):
+    with pytest.raises(ValueError, match=r"^line 2, .*not one number") as e:
+        pytest.fail(f"{figure!r} was read as {[r.value for r in parse(file(figure))]}")
+    assert repr(figure) in str(e.value), e.value

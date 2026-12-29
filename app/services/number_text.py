@@ -38,8 +38,11 @@ from pydantic import BeforeValidator
 from pydantic_core import PydanticCustomError
 
 _SHOWN = 40                           # characters of the text a refusal quotes back
-# Digits grouped in threes by commas, as DESNZ and the EPA print 1,234.5.
-_GROUPED = re.compile(r"[+-]?[1-9][0-9]{0,2}(?:,[0-9]{3})+(?:\.[0-9]*)?")
+# Commas that can only group thousands: in threes, as DESNZ and the EPA print 1,234; or, of
+# any width before the last three digits, ahead of a decimal point that is there (0,012.50).
+_GROUPED = re.compile(r"[+-]?(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+\.?"
+                      r"|[0-9]+(?:,[0-9]+)*,[0-9]{3}\.[0-9]+(?:[eE][+-]?[0-9]+)?)")
+_STARTS_AS_A_NUMBER = re.compile(r"[\W_]*\d")    # no letter stands before the first digit
 
 
 def _quoted(text: str) -> str:
@@ -85,19 +88,24 @@ class AmbiguousFigure(ValueError):
 
 
 def published_float(text: str) -> float:
-    """`text` as DESNZ and the EPA print a figure: a number, which may be grouped in threes
-    by commas.
+    """`text` as DESNZ and the EPA print a figure: a number, whose thousands commas may
+    group.
 
     Every comma used to be dropped, whatever it separated, so a decimal comma moved the
-    point: "1,5" loaded as 15 and "0,048" as 48. One that does not group threes is refused
-    (AmbiguousFigure), and so is an underscore; text that is no number is float()'s own
-    ValueError."""
+    point: "1,5" loaded as 15 and "0,048" as 48. A cell that starts as a number and is not
+    one as it stands ("0,048", "1.234.567,8", "0,048*", "(0,048)", "1_0") is refused
+    (AmbiguousFigure), so that no figure is left out unsaid. Any other text ("n/a", "-",
+    "See note 3") is a plain ValueError: the cell holds no figure."""
     text = text.strip()
-    value = float(text.replace(",", "").replace("_", ""))
-    if "_" in text or ("," in text and not _GROUPED.fullmatch(text)):
-        raise AmbiguousFigure(f"{_quoted(text)} is not one number: write it with a decimal "
-                              f"point, no underscore, and commas only to group thousands")
-    return value
+    if "_" not in text and ("," not in text or _GROUPED.fullmatch(text)):
+        try:
+            return float(text.replace(",", ""))
+        except ValueError:
+            pass                                # words, or a figure with something beside it
+    if _STARTS_AS_A_NUMBER.match(text):
+        raise AmbiguousFigure(f"{_quoted(text)} is not one number: write digits and a decimal "
+                              f"point, commas only to group thousands, and nothing else")
+    raise ValueError(f"{_quoted(text)} is no figure")
 
 
 # --- the fields of a request --------------------------------------------------------------
