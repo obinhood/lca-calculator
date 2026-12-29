@@ -8,6 +8,7 @@ import Homepage from "./components/Homepage";
 import { Route as SiteRoute, scrollToId } from "./components/SiteChrome";
 import Home from "./components/Home";
 import Upload from "./components/Upload";
+import Activities from "./components/Activities";
 import Review from "./components/Review";
 import Dashboard from "./components/Dashboard";
 import Lineage from "./components/Lineage";
@@ -15,18 +16,21 @@ import Reports from "./components/Reports";
 import Obligations from "./components/Obligations";
 import SettingsPage from "./components/SettingsPage";
 import Crosswalks from "./components/Crosswalks";
+import Entities from "./components/Entities";
 
 export type Page =
-  | "home" | "data" | "review" | "crosswalks" | "footprint" | "audit" | "reports"
-  | "obligations" | "settings";
+  | "home" | "data" | "activities" | "review" | "crosswalks" | "entities" | "footprint"
+  | "audit" | "reports" | "obligations" | "settings";
 
 const NAV: { group: string; items: { key: Page; label: string; ico: string }[] }[] = [
   { group: "Overview", items: [
       { key: "home", label: "Get started", ico: "🏠" } ] },
   { group: "Your data", items: [
       { key: "data", label: "Activity data", ico: "📥" },
+      { key: "activities", label: "Activities", ico: "📋" },
       { key: "review", label: "Review queue", ico: "🔍" },
-      { key: "crosswalks", label: "Account crosswalks", ico: "🔀" } ] },
+      { key: "crosswalks", label: "Account crosswalks", ico: "🔀" },
+      { key: "entities", label: "Reporting entities", ico: "🏢" } ] },
   { group: "Carbon footprint", items: [
       { key: "footprint", label: "Footprint", ico: "📊" },
       { key: "audit", label: "Audit trail", ico: "🧾" } ] },
@@ -42,10 +46,13 @@ const TITLES: Record<Page, { title: string; sub: string; roSub?: string }> = {
           roSub: "Where this workspace's setup stands" },
   data: { title: "Activity data", sub: "Upload the energy, travel and waste data behind your footprint",
           roSub: "The energy, travel and waste data behind this footprint" },
+  activities: { title: "Activities", sub: "Every row in your inventory, and where to void a wrong one",
+                roSub: "Every row in this inventory, voided ones included" },
   review: { title: "Review queue", sub: "Approve factor matches that need a human decision",
             roSub: "Factor matches that await a human decision" },
   crosswalks: { title: "Chart-of-accounts crosswalks", sub: "Map your own ledger codes to UNSPSC, CPC, NAICS and other schemes",
                 roSub: "This organisation's ledger codes mapped to UNSPSC, CPC, NAICS and other schemes" },
+  entities: { title: "Reporting entities", sub: "The operations you report for: your share of each, and who controls it" },
   footprint: { title: "Carbon footprint", sub: "Your emissions inventory by scope, with coverage and data quality" },
   audit: { title: "Audit trail", sub: "Trace every number back to its source record and emission factor" },
   obligations: { title: "What applies to you", sub: "Which disclosure regimes compel a filing from your entity, and which merely apply" },
@@ -376,12 +383,20 @@ export default function App() {
             <Upload settings={settings} go={go} access={access}
                     onChanged={scoped(() => { setHasData(true); bump(); })} />
           )}
+          {page === "activities" && (
+            <Activities key={mine} settings={settings} version={version} access={access}
+                        meError={meError} onRecheck={checkAgain} onChanged={changed} go={go} />
+          )}
           {page === "review" && (
             <Review settings={settings} version={version} onChanged={changed} access={access} />
           )}
           {page === "crosswalks" && (
             <Crosswalks settings={settings} version={version} access={access} meError={meError}
                         onRecheck={checkAgain} />
+          )}
+          {page === "entities" && (
+            <Entities key={mine} settings={settings} version={version} access={access}
+                      meError={meError} onRecheck={checkAgain} go={go} />
           )}
           {page === "footprint" && (
             <Dashboard settings={settings} runId={runId} onSelectRun={selectRun}

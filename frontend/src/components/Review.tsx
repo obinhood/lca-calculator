@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Access, api, Page, readOnly, Settings } from "../api";
+import { Access, api, MappingDecision, Page, readOnly, Settings } from "../api";
+import { activityLine } from "../activityText";
 import { ReadOnlyNote } from "./RefusalNotice";
+import { useScrollUp } from "./useScrollUp";
 
 // The review gate's human half: approve the resolver's suggestion or override
 // with an explicitly chosen factor. Unreviewed rows stay OUT of totals.
@@ -18,6 +20,11 @@ export default function Review({ settings, version, onChanged, access }:
   const [factorQuery, setFactorQuery] = useState("");
   const [overrideSel, setOverrideSel] = useState<Record<number, number>>({});
   const [error, setError] = useState<string | null>(null);
+  // What the server warned of in the last decision, with the activity it was made on: the
+  // row leaves the queue with the decision. Kept until the next one is made, or dismissed.
+  // A refused decision is not one, so it leaves the last one's warnings up.
+  const [warned, setWarned] = useState<{ activity: any; warnings: string[] } | null>(null);
+  const scrollUp = useScrollUp();
   // Only the newest ask may answer: a refetch after an approval, or the factor search as
   // the user types, can be overtaken by the next one.
   const queueAsk = useRef(0);
@@ -53,10 +60,15 @@ export default function Review({ settings, version, onChanged, access }:
     return () => { queueAsk.current++; factorAsk.current++; };
   }, [settings.apiKey, settings.baseUrl, version, factorQuery]);
 
-  const act = async (fn: () => Promise<any>) => {
+  const act = async (activity: any, fn: () => Promise<MappingDecision>) => {
     if (acting.current) return;
     acting.current = true; setActing(true); setError(null);
-    try { await fn(); refresh(); onChanged(); } catch (e: any) { setError(e.message); }
+    try {
+      const { warnings } = await fn();
+      setWarned(warnings.length > 0 ? { activity, warnings } : null);
+      if (warnings.length > 0) scrollUp();
+      refresh(); onChanged();
+    } catch (e: any) { setError(`Activity #${activity.activity_id}: ${e.message}`); }
     finally { acting.current = false; setActing(false); }
   };
 
@@ -66,6 +78,19 @@ export default function Review({ settings, version, onChanged, access }:
       {ro && loaded && queue.length > 0 && (
         <ReadOnlyNote access={ro} cannot={"You can see what awaits review, but approving or " +
           "overriding a match needs a credential with write access."} />
+      )}
+      {warned && (
+        <div className="callout warn" role="status" style={{ margin: "12px 0" }}>
+          <b>Activity #{warned.activity.activity_id} ({activityLine(warned.activity)}) was
+            matched, with {warned.warnings.length === 1 ? "a warning" : "warnings"}.</b>
+          {warned.activity.description && <div>{warned.activity.description}</div>}
+          <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+            {warned.warnings.map((w) => <li key={w}>{w}</li>)}
+          </ul>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button onClick={() => setWarned(null)}>Dismiss</button>
+          </div>
+        </div>
       )}
       {error && <p className="bad">{error}</p>}
       {loaded && page && page.has_more && (
@@ -116,7 +141,7 @@ export default function Review({ settings, version, onChanged, access }:
                   {!ro && <td>
                     <div className="row">
                       <button className="primary" disabled={isActing || !sf}
-                              onClick={() => act(() => api.approve(settings, q.activity_id))}>
+                              onClick={() => act(q, () => api.approve(settings, q.activity_id))}>
                         Approve
                       </button>
                       <input className="factor-search" value={factorQuery}
@@ -132,7 +157,7 @@ export default function Review({ settings, version, onChanged, access }:
                         ))}
                       </select>
                       <button disabled={isActing || !overrideSel[q.activity_id]}
-                              onClick={() => act(() => api.override(settings, q.activity_id, overrideSel[q.activity_id]))}>
+                              onClick={() => act(q, () => api.override(settings, q.activity_id, overrideSel[q.activity_id]))}>
                         Override
                       </button>
                     </div>

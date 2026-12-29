@@ -3,7 +3,8 @@
 // read what a page SAYS for a given state rather than its source.
 //
 //   node tests/spa_render.mjs '<plan>'
-//   plan = { component: "components/Home", renders: [props, ...] }
+//   plan = { component: "components/Home", export?: "Named", renders: [props, ...] }
+// `export` names a component other than the module's default one.
 // A prop given as the string "<fn>" is a function that does nothing. The render is the
 // first one only: effects do not run, so nothing is fetched and no state moves. It suits a
 // page whose words are a function of its props.
@@ -23,7 +24,8 @@ try {
     stdin: {
       contents: `import { createElement } from "react";
         import { renderToStaticMarkup } from "react-dom/server";
-        import Page from ${JSON.stringify(join(frontend, "src", plan.component))};
+        import * as page from ${JSON.stringify(join(frontend, "src", plan.component))};
+        const Page = page[${JSON.stringify(plan.export ?? "default")}];
         export const render = (props) => renderToStaticMarkup(createElement(Page, props));`,
       resolveDir: frontend, loader: "js",
     },
