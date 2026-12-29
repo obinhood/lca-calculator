@@ -61,6 +61,7 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, CalculationRun, ReportingPeriod
 from .activity_void import live
+from .finite import share_pct
 
 # ser-v2 (December 2026): a row is attributed to a period as the run attributes it, by its
 # consumption window and prorated (_series_quantities), so the same data can give other
@@ -179,7 +180,7 @@ def enrolment(db: Session, organisation_id: int) -> dict:
         "activities_total": total,
         "activities_enrolled": enrolled,
         "activities_not_enrolled": total - enrolled,
-        "enrolled_pct": round(100.0 * enrolled / total, 2) if total else None,
+        "enrolled_pct": share_pct(enrolled, total) if total else None,
         "distinct_series": len({a.series_key for a in rows if a.series_key}),
         "note": "A row with no declared series_key is NOT screened for "
                 "period-over-period change — it is not looked at. The series key is "
