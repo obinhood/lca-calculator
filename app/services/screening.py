@@ -59,6 +59,7 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityFinding, ActivityRecord, EmissionFactor
 from .activity_void import live as not_voided
+from .finite import said_apart
 
 # The version of the screening STATEMENT a run freezes, and of the ledger it carries. scr-v2
 # (December 2026): duplicate groups cost every copy but one, one set of rows is accumulated
@@ -659,13 +660,15 @@ def _gate(db: Session, run) -> dict:
                 lambda f: f.severity == "blocking" and f.status == "open", dispose=True)))
     if st.exceeds_materiality:
         blockers.refuse(
-            "exceeds_materiality",
-            f"accumulated UNCORRECTED misstatement of "
-            f"{st.accumulated_uncorrected_effect_kg:.1f} kgCO2e exceeds the "
-            f"{st.materiality_pct}% materiality threshold "
-            f"({st.materiality_kg:.1f} kgCO2e) — ISAE 3410 para 51(b) has the "
-            f"practitioner revise the plan at this point",
-            lambda: again("exceeds_materiality", register.fix_rows(
+            "exceeds_materiality", **said_apart(
+                lambda accumulated, threshold:
+                f"accumulated UNCORRECTED misstatement of "
+                f"{accumulated} kgCO2e exceeds the "
+                f"{st.materiality_pct}% materiality threshold "
+                f"({threshold} kgCO2e) — ISAE 3410 para 51(b) has the "
+                f"practitioner revise the plan at this point",
+                st.accumulated_uncorrected_effect_kg, st.materiality_kg, 1),
+            remedy=lambda: again("exceeds_materiality", register.fix_rows(
                 lambda now: now["exceeds_materiality"], lambda f: f.estimated_effect_kg)))
     if st.uncorrected_unquantifiable > 0 and st.screening_version == "scr-v1":
         warnings.append(

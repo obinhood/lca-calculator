@@ -29,12 +29,14 @@ from ..models import CalculationRun, EmissionsTarget, MarketInstrument, Assuranc
 from ..services.boundary import boundary_completeness, boundary_comparable
 from ..services.run_coverage import coverage_blocker, coverage_reason
 from ..services.calc import scope_declaration_completeness
-from ..services.finite import ratio as _ratio, shown as _shown
+from ..services.finite import percent, ratio as _ratio, shown as _shown
 from ..services.residual_mix import residual_mix_comparable
 from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import (period_comparable, period_payload, period_scope_gate,
                                       cross_run_gates,
                                       denominator_period_comparable)
+from ..services.run_change import (base_not_earlier, change_between, counted_twice,
+                                   reporting_run_behind)
 from .summary import summary
 from .secr import _energy_kwh
 
@@ -192,50 +194,78 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # comparability gates: a "reduction" that spans a GWP vintage, a boundary change, a
     # stale baseline or a shorter reporting period is an artefact of the method, and
     # submitting it as evidence of action is a misrepresentation, not a weak KPI. Each is
-    # a blocker on the pack, not a gap in a pillar. The trend is built from the
+    # a blocker on the pack, and the change is withheld with it (services/run_change): it
+    # stood among the evidence beside the blocker. The trend is built from the
     # LOCATION-based totals alone (`total_co2e`), which no residual mix moves, so the
     # residual-mix gate is not asked: it refused a trend it could not change.
     trend = None
     trend_comparability = None
+    warnings = []
     if baseline_run_id is not None:
         base = _own_run(db, organisation_id, baseline_run_id)
+        _ask = dict(label_a="baseline", label_b="current", measures="a measured reduction",
+                    prefix="trend_vs_baseline: ", select_a="baseline_run_id")
+        # Whether it is a baseline is asked before what its total is. A run that left out every
+        # activity it had, one over none, and one computed before its year's bills came each
+        # hold 0, and each was passed over as a year without emissions, the assessment ready.
+        not_earlier = base_not_earlier(
+            db, base, run, **_ask, published="current minus baseline") if base else []
+        refused = not_earlier or (cross_run_gates(
+            db, base, run, quantity="the trend", market_based=False, **_ask) if base else [])
+        blockers.extend(refused)
         if base is None:
             blockers.append("baseline_run_id not found for this organisation")
-        elif (base.total_co2e or 0.0) <= 0:
+        elif not refused and (base.total_co2e or 0.0) <= 0:
             actions_gaps.append("baseline run has no emissions to compare against")
         else:
-            blockers.extend(cross_run_gates(
-                db, base, run, label_a="baseline", label_b="current",
-                quantity="the trend", measures="a measured reduction",
-                prefix="trend_vs_baseline: ", market_based=False,
-                select_a="baseline_run_id"))
+            if not not_earlier:
+                warnings = counted_twice(db, base, run, label_a="baseline", label_b="current",
+                                         prefix="trend_vs_baseline: ")
+            change = change_between(
+                db, base, run, refused, out_of_order=bool(not_earlier),
+                behind=reporting_run_behind(
+                    db, run, label="current", quantity="the trend"))
             trend_comparability = period_payload(
                 db, base, run, key_a="baseline", key_b="current",
                 note="A trend is only evidence of action if the two runs cover the same "
                      "length of time; a 12-month baseline against a 3-month current run "
                      "shows a 75% 'reduction' that is entirely elapsed time.")
-            delta = (run.total_co2e or 0.0) - base.total_co2e
-            pct = 100.0 * delta / base.total_co2e
+            base_kg = base.total_co2e or 0.0
+            delta = (run.total_co2e or 0.0) - base_kg
+            # Read off the figure as it is published: 0.0000002 t less was a "reduction" of
+            # 0.0, and evidence of one.
+            delta_t = round(delta / 1000.0, 6) or 0.0
+            pct = None if change.withheld else 100.0 * delta / base_kg if delta_t else 0.0
             trend = {
                 "baseline_run_id": base.id,
-                "baseline_tco2e": round(base.total_co2e / 1000.0, 6),
+                "baseline_tco2e": round(base_kg / 1000.0, 6),
                 "current_tco2e": round((run.total_co2e or 0.0) / 1000.0, 6),
-                "change_tco2e": round(delta / 1000.0, 6),
-                "change_pct": round(pct, 2),
-                "direction": "reduction" if delta < 0 else ("increase" if delta > 0 else "flat"),
+                **change.said(),
+                "change_tco2e": None if change.withheld else delta_t,
+                "change_pct": None if change.withheld else round(pct, 2),
+                "direction": (None if change.withheld else "reduction" if delta_t < 0
+                              else "increase" if delta_t > 0 else "flat"),
                 "baseline_gwp_set": base.gwp_set,
                 "current_gwp_set": run.gwp_set,
-                "comparability_note": "Valid only where the two runs are each sound "
-                                      "and current, and share a GWP set, an "
+                "comparability_note": "Stated only where the baseline run's period begins "
+                                      "and ends before the current one does (days in both "
+                                      "are named in `warnings`), and the two runs "
+                                      "are each sound and current, and share a GWP set, an "
                                       "organisational boundary and a comparable period "
-                                      "length — each gated as a blocker; read "
-                                      "`blockers` before quoting this as evidence. "
+                                      "length; where one of these fails the change is "
+                                      "null with the reason, and is no evidence. "
                                       "Location-based totals: no residual-mix pricing "
                                       "change moves them.",
             }
-            if delta < 0:
+            if change.withheld:
+                # Neither evidence nor "no reduction demonstrated": it is not known.
+                actions_gaps.append(
+                    f"the change in emissions vs baseline run #{base.id} cannot be "
+                    f"determined, so no measured reduction is evidenced — "
+                    f"trend_vs_baseline gives the reason")
+            elif delta_t < 0:
                 actions_evidence.append(
-                    f"Measured reduction of {abs(pct):.1f}% vs baseline run #{base.id}")
+                    f"Measured reduction of {percent(abs(pct))} vs baseline run #{base.id}")
             else:
                 actions_gaps.append(
                     f"emissions are {pct:.1f}% vs baseline run #{base.id} (no reduction "
@@ -253,7 +283,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
     # VALIDATED", it stated a third-party validation as fact and dropped the gap below.
     for t in targets:
         policies_evidence.append(
-            f"{t.target_type} target '{t.name}': {round(t.target_reduction_pct * 100, 1)}% "
+            f"{t.target_type} target '{t.name}': {percent(100 * t.target_reduction_pct)} "
             f"reduction on scopes {t.scope_coverage} by {t.target_year} vs {t.base_year}"
             + (f" (ambition {t.ambition})" if t.ambition else "")
             + (" — SBTi validation SELF-ATTESTED (no validation evidence is recorded on "
@@ -314,6 +344,7 @@ def ecovadis_readiness(db: Session, organisation_id: int, run_id: Optional[int] 
         "framework": "EcoVadis (Environment theme — carbon & energy readiness)",
         "assessment_ready": not blockers,
         "blockers": blockers,
+        "warnings": warnings,
         # The KPIs below are reported per scope; an assumed scope is a caveat on the
         # evidence, and evidence submitted without it overstates what was verified.
         # None when nothing was assumed.

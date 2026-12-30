@@ -16,7 +16,7 @@ Three gates over one rule (`math.isfinite`):
 """
 import json
 import math
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from fastapi.responses import JSONResponse as _StarletteJSON
 from sqlalchemy import Float, Text, event, inspect
@@ -181,6 +181,42 @@ def shown(value, unit: str, spec: str = "") -> str:
     return "not a finite number"
 
 
+def apart(a: float, b: float, places: int = 1, kind: str = "f") -> tuple:
+    """Two figures for a sentence that says which of them is more, to `places`, or to as many
+    as it takes for them to read apart: a target of 89.6% was refused as "90% is below 90%"."""
+    while True:
+        said = f"{a:.{places}{kind}}", f"{b:.{places}{kind}}"
+        if said[0] != said[1] or a == b or places >= 17:
+            return said
+        places += 1
+
+
+def share_pct(part: float, whole: float) -> float:
+    """`part` of `whole` in percent, to two decimals, or to as many as it takes to be less than
+    100 where some is left out: 19,999 of 20,000 was published, and judged, as 100.0%. A sum of
+    kWh that misses its total by the last bits of a float is all of it."""
+    pct = 100.0 * part / whole
+    if part < whole and not math.isclose(part, whole, rel_tol=1e-12):
+        return float(apart(pct, 100.0, 2)[0])
+    return round(pct, 2)
+
+
+def said_apart(text: Callable[[str, str], str], a: float, b: float, places: int,
+               kind: str = "f") -> dict:
+    """`text(a, b)` with the two printed apart, and as runs were filed under it, to `places`:
+    what `remedies.GateTexts.refuse` takes as `says` and `was`."""
+    return {"says": text(*apart(a, b, places, kind)),
+            "was": text(f"{a:.{places}{kind}}", f"{b:.{places}{kind}}")}
+
+
+def percent(value: float, places: int = 1, *, beside: Optional[float] = None) -> str:
+    """A percentage in a sentence, "33.3%", or "under 0.1%" where it is more than none and
+    would be printed as none: a fall of 0.04% was evidence of "a reduction of 0.0%". `beside`
+    is the percentage the sentence says it is over or under (`apart`)."""
+    said = f"{value:.{places}f}" if beside is None else apart(value, beside, places)[0]
+    return f"{said if float(said) or not value else f'under {10 ** -places:.{places}f}'}%"
+
+
 def kg(value) -> str:
     """A figure for plain text, in kgCO2e, or that it is not stated: None, inf or nan."""
     if isinstance(value, (int, float)) and math.isfinite(value):
@@ -241,13 +277,16 @@ def remedies(db, found: List[dict], reporting_period_id=None) -> List[str]:
 
 def _remedy(db, kind: str, ident, period_id) -> str:
     if kind == "activity":
+        from .erasure_record import held_by, may_have_left_out
         from .lifecycle import runs_freezing_activity
-        froze = [str(b["run_id"]) for b in runs_freezing_activity(db, ident)]
-        if not froze:
+        froze, may_have = held_by(runs_freezing_activity(db, ident))
+        if not froze and not may_have:
             return (f"activity {ident}: remove it with DELETE /activities/{ident}?reason="
                     f"correction, then upload the row again with a quantity its factor can "
                     f"multiply")
-        return (f"activity {ident}: run(s) {', '.join(froze)} froze it, so DELETE "
+        why = f"run(s) {', '.join(map(str, froze))} froze it, so" if froze else \
+            f"{may_have_left_out(may_have, 'it')}, and"
+        return (f"activity {ident}: {why} DELETE "
                 f"/activities/{ident} keeps it (mode=hard is refused with 409, mode=auto "
                 f"redacts its text only): void it with POST /activities/{ident}/void, whose "
                 f"JSON body says why as `reason`, then upload the row again with a quantity "

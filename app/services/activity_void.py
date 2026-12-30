@@ -72,7 +72,8 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
     reason, 409 for one voided already."""
     from ..database import lock_organisation
     from .calc import _utcnow_iso
-    from .carbon_register import RegisterRefused, _final, _stamp, _view, valid_reason
+    from .carbon_register import RegisterRefused, _final, _view, valid_reason, void_stamp
+    from .erasure_record import held_by, may_have_left_out
     from .lifecycle import runs_freezing_activity
     from .tenant_ids import own_row
 
@@ -90,16 +91,17 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
     # Stamped under the lock: a run whose line on this row the lock waited for was computed
     # before this moment, which is how `voided_since` tells the two apart.
     took = row.filter(live()).update(
-        _stamp(ActivityRecord, {}, why, actor, actor_user_id, _utcnow_iso()),
+        void_stamp(ActivityRecord, {}, why, actor, actor_user_id, _utcnow_iso()),
         synchronize_session=False)
     if took != 1:
         db.rollback()
         raise _final("activity", db.get(ActivityRecord, activity_id))
     settled = _settle_findings(db, organisation_id, activity_id)
     db.commit()
-    froze = runs_freezing_activity(db, activity_id)
+    froze, may_have = map(sorted, held_by(runs_freezing_activity(db, activity_id)))
+    unsure = {"runs_that_may_have_left_it_out": may_have} if may_have else {}
     return {"voided": True, "activity": _view(a, VIEW),
-            "runs_that_froze_it": sorted(r["run_id"] for r in froze),
+            "runs_that_froze_it": froze, **unsure,
             "findings_superseded": settled,
             "note": ("The row stays stored and listed, voided, and no run counts it from now "
                      "on. Each run that froze it keeps its figures and no longer matches the "
@@ -107,7 +109,9 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
                      "/calculate/run); so does a run that counted the row as unmapped, which "
                      "records no activity and is not listed here. To correct the row, upload "
                      "the right one (POST /activities/upload_csv), in a file of its own: the "
-                     "other rows of the file this one came in still count.")}
+                     "other rows of the file this one came in still count."
+                     + (f" Not listed as having frozen it: {may_have_left_out(may_have)}. "
+                        f"One that did reads as stale too." if may_have else ""))}
 
 
 def _settle_findings(db: Session, organisation_id: int, activity_id: int) -> List[int]:

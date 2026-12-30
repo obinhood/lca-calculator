@@ -35,9 +35,10 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from .biogenic import run_pool as biogenic_pool
-from .frozen import corrupt_details, parse_detail, parse_list
+from .dates import date_note
+from .frozen import corrupt_details, parse_detail, run_exclusions
 from .method_shares import share_reason
-from .run_coverage import coverage_reason
+from .run_coverage import coverage_reason, was_rounded_up
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
     Organisation, ReportingPeriod, RunEntityBoundary,
@@ -124,14 +125,27 @@ OUT_OF_PERIOD_PACK_VERSION = "evp-v17"
 # they counted of it falls on its days, only: section 9 refused every such run and asked for the
 # period to be split, which no split answers. Section 3 now prints how much does not
 # (off_days_count, null for an entity it is not asked of). A run frozen before it was asked keeps
-# the texts it was filed with. The next change to every pack is evp-v19.
+# the texts it was filed with.
 PART_OF_PERIOD_PACK_VERSION = "evp-v18"
+# evp-v19, for runs that left out so few of their activity records (1 in 20,000 or fewer) that
+# section 7 stated a coverage of 100.0, only. It states the share to as many decimals as it takes
+# to be less.
+COVERAGE_SHORT_PACK_VERSION = "evp-v19"
+# evp-v20, for runs whose list of the activities they left out cannot be read, only, while
+# their counters say that there were some: section 7 stated an empty list and a count of 0
+# beside them. It states neither now, and why (exclusions_note). The next change to every pack
+# is evp-v21.
+EXCLUSIONS_LOST_PACK_VERSION = "evp-v20"
 
 
 def _pack_version(sections: dict) -> str:
     """The stamp these sections are filed under, the latest whose condition holds, read from
     the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
     that is not finite, which evp-v13 did too."""
+    if "exclusions_note" in sections.get("7_completeness_controls", {}):
+        return EXCLUSIONS_LOST_PACK_VERSION
+    if was_rounded_up(sections.get("7_completeness_controls", {}).get("coverage_pct")):
+        return COVERAGE_SHORT_PACK_VERSION
     entities = sections.get("3_organisational_boundary", {}).get("entities", ())
     if any("off_days_count" in e for e in entities):
         return PART_OF_PERIOD_PACK_VERSION
@@ -276,6 +290,7 @@ def _s4_transaction_detail(db: Session, run: CalculationRun, max_lines: int) -> 
                 "source_file": a.source_file, "upload_hash": a.upload_hash,
                 # The row is still this line's source; only a voided one says so.
                 **({"voided_at": a.voided_at} if a.voided_at is not None else {}),
+                **date_note(a.date, d),
             },
             "factor_lineage": {
                 "factor_id": d.get("factor_id"),
@@ -388,7 +403,8 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
                               scope3_gate: dict) -> dict:
     """Coverage, every excluded activity with its reason, and the Scope 3 statement."""
     cov = summary_payload.get("coverage") or {}
-    exclusions = parse_list(run.notes)
+    held = run_exclusions(run)
+    exclusions = held.pop("exclusions")
     scope3 = (summary_payload.get("scope3_ghgp") or {}).get("completeness")
     if scope3:              # what changed since is LIVE, and in the header (_scope3_since)
         scope3 = dict(scope3, **_as_filed(scope3_gate))
@@ -403,7 +419,8 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
                      "unit_errors": run.unit_errors, "data_errors": run.data_errors,
                      "gwp_mismatch": run.gwp_mismatch},
         "excluded_activities": exclusions,
-        "excluded_count": len(exclusions),
+        "excluded_count": None if exclusions is None else len(exclusions),
+        **held,                             # exclusions_note, where they cannot be read
         "partial": summary_payload.get("partial"),
         "partial_reasons": summary_payload.get("partial_reasons"),
         # Frozen blobs parse defensively so one corrupt row cannot take down every
@@ -636,9 +653,15 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
     run" for a run that had not changed. The gate `as_computed` leaves B7 out, and it is
     reported under current_state.boundary_drift, where moving is expected.
     """
+    from .residual_mix import scope2_residual_mix_completeness
+
     consolidation = summary_payload.get("consolidation")
     if isinstance(consolidation, dict) and "blockers" in consolidation:
         consolidation = dict(consolidation, **_as_filed(boundary_gate))
+    scope2 = summary_payload.get("scope2")
+    if isinstance(scope2, dict) and "residual_mix" in scope2:
+        scope2 = dict(scope2, residual_mix=dict(scope2["residual_mix"], **_as_filed(
+            scope2_residual_mix_completeness(db, run, as_computed=True))))
     return {
         "gwp_set": run.gwp_set,
         "ghgp_standard_version": run.ghgp_standard_version,
@@ -651,7 +674,7 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
                               "since this run froze it is a live question, answered in the "
                               "pack header (pack.changed_since_this_run) and under "
                               "current_state.boundary_drift.",
-        "scope2": summary_payload.get("scope2"),
+        "scope2": scope2,
         "residual_mix": summary_payload.get("residual_mix"),
         "scope_assumptions": summary_payload.get("scope_assumptions"),
         "note": "NULL version sentinels mean the run PREDATES that requirement and its "
@@ -1135,10 +1158,11 @@ def _current_state_hash(sections: dict, run_id: int,
     Expected to move: it changes when a factor is edited, an activity re-mapped or the
     journal appended to. Comparing it between two packs for one run is how an assuror
     sees that something moved underneath a filed figure — which is the reason those
-    sections are in the pack at all. It also covers `current_state`: everything the pack
-    MEASURES NOW (who made each judgement as the records stand, the journal's coverage,
-    whether the boundary has been edited since the run) — stamped, but by the stamp
-    that is supposed to move.
+    sections are in the pack at all. A release that words those sections differently moves
+    it too, over records nobody touched, and hash_note says so. It also covers
+    `current_state`: everything the pack MEASURES NOW (who made each judgement as the
+    records stand, the journal's coverage, whether the boundary has been edited since the
+    run) — stamped, but by the stamp that is supposed to move.
     """
     return _hash_over(sections, _CURRENT_STATE_SECTIONS, run_id, extra=current_state,
                       extra_key="current_state")
@@ -1293,7 +1317,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                          "it is EXPECTED to move when a factor is edited, an activity "
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "
-                         "underneath a filed figure. generated_at is excluded from both — "
+                         "underneath a filed figure. It also moves when a later version of "
+                         "this platform describes the same records differently, so a move "
+                         "alone does not say that a record changed: compare the sections it "
+                         "covers. generated_at is excluded from both — "
                          "a hash that moved on every render could verify nothing."
                          + (" This run is stale: the data under it changed after it was "
                             "computed, which is not a change to the run, so content_hash is "

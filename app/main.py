@@ -1769,9 +1769,8 @@ def freeze_reporting_period(period_id: int, org: Organisation = Depends(current_
     period = db.get(ReportingPeriod, period_id)
     if period is None or period.organisation_id != org.id:
         raise HTTPException(status_code=404, detail="reporting period not found for this organisation")
-    period.frozen = True
-    db.commit()
-    return {"id": period.id, "frozen": True}
+    from .services.restatement import freeze
+    return freeze(db, period)
 
 
 @app.post("/market_instruments")
@@ -1954,9 +1953,10 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
     and the `Link: rel="next"` header walk the rest; `run` and `exclusions` repeat on
     every page so a page is self-describing.
     """
-    import json as _json
     from .models import CalculationRun, EmissionLineItem
     from .services.biogenic import run_pool as biogenic_pool
+    from .services.dates import date_note
+    from .services.frozen import line_detail, parse_detail, run_exclusions
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
                                           CalculationRun.organisation_id == org.id).first()
     if run is None:
@@ -1976,15 +1976,16 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
                 "total_biogenic_co2e": run.total_biogenic_co2e,
                 **biogenic_pool(db, run).reason_entry("total_biogenic_co2e_reason"),
                 "reporting_period_id": run.reporting_period_id},
-        "exclusions": _json.loads(run.notes or "[]"),
+        **run_exclusions(run),
         "page": page_block(page, limit, offset),
         "line_items": [{
             "id": li.id, "scope": li.scope, "method": li.method, "co2e": li.co2e,
-            "detail": _json.loads(li.details or "{}"),
+            **line_detail(li.details),
             "activity": {"id": a.id, "date": a.date, "category": a.category,
                          "subcategory": a.subcategory, "description": a.description,
                          "quantity": a.quantity, "unit": a.unit, "geo": a.geo,
-                         "source_file": a.source_file, "voided_at": a.voided_at},
+                         "source_file": a.source_file, "voided_at": a.voided_at,
+                         **date_note(a.date, parse_detail(li.details))},
         } for li, a in rows],
     }
     return JSONResponse(body, headers=next_link_headers(request, page))
@@ -2544,6 +2545,7 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
                    credit_registry: Optional[str] = None, credit_serial_if_sold: Optional[str] = None,
                    uncertainty_pct: Optional[float] = None, buffer_pct: Optional[float] = None,
                    vintage_year: Optional[int] = None, as_of_date: Optional[str] = None,
+                   stands_for_record_id: Optional[int] = None,
                    org: Organisation = Depends(current_org), db: Session = Depends(get_db)):
     """Record an inventory carbon removal (GHG Protocol Land Sector & Removals).
 
@@ -2558,6 +2560,9 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
     `monitoring_period_years` 0 or more; `vintage_year` 1990 to this year; `as_of_date`
     one day, YYYY-MM-DD. The same removal sent again is 409, naming the record already
     there; one entered by mistake is voided (POST /removals/{id}/void).
+
+    `stands_for_record_id`, in a period that restates a filed year, is the filed year's
+    record that this one puts right: that one is then not carried (POST /removals/carry).
     """
     from .models import RemovalRecord, ReportingEntity
     from .services import carbon_register, register_numbers
@@ -2580,7 +2585,8 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         monitoring_period_years=monitoring_period_years, vintage_year=vintage_year,
         this_year=int(now[:4]))
     _own_records(db, org.id, (ReportingPeriod, reporting_period_id), (ReportingEntity, entity_id),
-                 (RemovalRecord, reverses_record_id))     # each one this org's own, or 404
+                 (RemovalRecord, reverses_record_id),
+                 (RemovalRecord, stands_for_record_id))   # each one this org's own, or 404
     r = carbon_register.add_removal(db, org.id, dict(
         entity_id=entity_id, reporting_period_id=reporting_period_id, record_kind=record_kind,
         reverses_record_id=reverses_record_id, removal_category=removal_category,
@@ -2591,10 +2597,45 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         reversal_accounting=reversal_accounting, attribute_retained=attribute_retained,
         credit_registry=credit_registry, credit_serial_if_sold=credit_serial_if_sold,
         uncertainty_pct=uncertainty_pct, buffer_pct=buffer_pct, vintage_year=vintage_year,
-        as_of_date=as_of_date), now)
+        as_of_date=as_of_date), now, stands_for=stands_for_record_id)
     return {"id": r.id, "removal_category": r.removal_category, "record_kind": r.record_kind,
             "quantity_tco2e": r.quantity_tco2e,
-            "note": "Recompute the run to freeze it into the inventory."}
+            "note": "Recompute the run to freeze it into the inventory."
+                    + carbon_register.taken_for(db, r)}
+
+
+@app.post("/removals/carry")
+def carry_removals(from_reporting_period_id: int = Query(...),
+                   reporting_period_id: int = Query(...),
+                   stands_for: list[str] = Query([]), instead: bool = False,
+                   principal: "Principal" = Depends(current_principal),
+                   db: Session = Depends(get_db)):
+    """Copy a filed year's removals into the open period that restates it: a frozen period
+    takes no new run, and a removal belongs to one period.
+
+    The live removals of `from_reporting_period_id`, frozen, are copied into
+    `reporting_period_id`, open and over exactly the same dates (409 otherwise), all or none.
+    Each copy states what the record states; the copy of a reversal reverses the copy of its
+    removal. A removal the period holds already, typed in again or voided there, is left as it
+    is and listed, so the call sent again changes nothing. Compute the period afterwards.
+
+    `stands_for`, once for each, is `<filed id>:<id>`: the second, a record of
+    `reporting_period_id` or of a year filed in between, is the first put right, so the first
+    is left out and its reversal re-emits the second. It is kept, and not asked again; a second
+    answer about a record adds to the first. `instead=true` takes back what was said of these
+    records before, with what followed from it, and names it; `<id>:<id>`, one record twice,
+    does that and says nothing new. A record taken for another by its
+    fields alone, and told not to be that one, is listed (GET /removals) as standing for itself:
+    a removal of its own, until it is said which it is."""
+    from .services.attribution import actor_fields
+    from .services.calc import _utcnow_iso
+    from .services.restated_removals import carry_removals as carry
+    _own_records(db, principal.org.id, (ReportingPeriod, from_reporting_period_id),
+                 (ReportingPeriod, reporting_period_id))
+    actor, actor_user_id = actor_fields(principal)
+    return carry(db, principal.org.id, from_reporting_period_id, reporting_period_id,
+                 stands_for=stands_for, instead=instead, actor=actor,
+                 actor_user_id=actor_user_id, now=_utcnow_iso())
 
 
 @app.get("/reports/removals")
@@ -2864,9 +2905,10 @@ def set_activity_coverage_window(
     for a in rows:
         a.coverage_start, a.coverage_end = cs.isoformat(), ce.isoformat()
         stamp_declaration(a, "coverage_window", who, now)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return {"updated": len(rows), "coverage_start": cs.isoformat(),
-            "coverage_end": ce.isoformat(), "activity_ids": [a.id for a in rows],
+            "coverage_end": ce.isoformat(), "activity_ids": declared,
             "declared_by": who[0],
             "note": "Recompute the run: the window is part of the activity fingerprint, "
                     "so existing runs are now STALE rather than silently changed."}
@@ -2955,7 +2997,8 @@ def declare_activity_scope(scope: str = Query(...),
     principal that made it (`scope_actor`, services/attribution.py).
 
     `warnings` names the first 50 lines the declaration leaves Scope 2 on a factor no run
-    will price them with, and `activities_warned` counts them. No binding is changed.
+    will price them with, or on one the automatic mapping bound and would now leave for a
+    person to review, and `activities_warned` counts them. No binding is changed.
     """
     from .services.attribution import actor_fields, stamp_declaration
     from .services.calc import _utcnow_iso
@@ -2993,10 +3036,13 @@ def declare_activity_scope(scope: str = Query(...),
     for a in rows:
         a.scope = _value
         stamp_declaration(a, "scope", who, now)
+    # Asked before anything is written: SQLite has one writer, and this takes seconds over
+    # thousands of different factors.
     warned = bulk_binding_warnings(db, rows)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return {"scope": _value, "activities_updated": len(rows),
-            "activity_ids": [a.id for a in rows], "declared_by": who[0], **warned,
+            "activity_ids": declared, "declared_by": who[0], **warned,
             "note": "Recompute the run to apply: the derived scope is frozen onto the "
                     "line items, never written back onto the activity, so the "
                     "declaration takes effect at the NEXT calculation and an existing "
@@ -3824,8 +3870,9 @@ def get_engagement_lineage(engagement_id: int, request: Request,
     The assuror reads who made each declaration a line rests on (`detail.declared_by`)
     as a role, through `_reader_response`, like every other actor it is shown.
     """
-    import json as _json
     from .models import EmissionLineItem, CalculationRun
+    from .services.dates import date_note
+    from .services.frozen import line_detail, parse_detail
     from .services.pagination import next_link_headers, page_block, page_of_query
     eng, role = _engagement_for_reader(db, engagement_id, x_api_key, x_assurance_token)
     run = db.get(CalculationRun, eng.run_id)
@@ -3840,10 +3887,11 @@ def get_engagement_lineage(engagement_id: int, request: Request,
         "page": page_block(page, limit, offset),
         "line_items": [{
             "id": li.id, "scope": li.scope, "method": li.method, "co2e": li.co2e,
-            "detail": _json.loads(li.details or "{}"),
+            **line_detail(li.details),
             "activity": {"id": a.id, "date": a.date, "category": a.category,
                          "quantity": a.quantity, "unit": a.unit, "source_file": a.source_file,
-                         "voided_at": a.voided_at},
+                         "voided_at": a.voided_at,
+                         **date_note(a.date, parse_detail(li.details))},
         } for li, a in page["rows"]],
     }
     return _reader_response(db, eng, role, body, headers=next_link_headers(request, page))
@@ -4158,10 +4206,11 @@ def declare_crosswalk_chain(activity_ids: Optional[str] = None,
     for a in rows:
         a.crosswalk_chain = _json.dumps(hops)
         stamp_declaration(a, "crosswalk_chain", who, now)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return JSONResponse({
         "activities_updated": len(rows),
-        "activity_ids": [a.id for a in rows],
+        "activity_ids": declared,
         "declared_by": who[0],
         "chain": preview,
         "note": "The chain is frozen onto each line at the NEXT calculation, so a "
@@ -4811,9 +4860,10 @@ def declare_series_key(series_key: str = Query(...),
     for a in rows:
         a.series_key = series_key.strip()
         stamp_declaration(a, "series_key", who, now)
+    declared = [a.id for a in rows]     # before the commit, after which each is read again
     db.commit()
     return {"series_key": series_key.strip(), "activities_updated": len(rows),
-            "activity_ids": [a.id for a in rows], "declared_by": who[0]}
+            "activity_ids": declared, "declared_by": who[0]}
 
 
 @app.post("/bills/validate")
@@ -4869,7 +4919,8 @@ def get_series_screen_history(period_ids: str = Query(...),
                               db: Session = Depends(get_db)):
     """Screen an ORDERED run of periods and reclassify persistent deviations.
 
-    `period_ids` is a comma-separated list in chronological order, oldest first.
+    `period_ids` is a comma-separated list in chronological order, oldest first: 400 where
+    one does not begin and end before the next, since growth read backwards is a fall.
 
     compare() screens ONE pair and cannot see a persistent shift — with two periods
     there is no way to tell a step from a spike. classify_level_shifts needs an
@@ -4877,12 +4928,17 @@ def get_series_screen_history(period_ids: str = Query(...),
     module documented was unreachable: a site being commissioned was filed as a data
     defect every period, forever.
     """
-    from .services.series_screen import compare, classify_level_shifts
+    from .services.number_text import plain_int
+    from .services.request_boundary import INT4
+    from .services.series_screen import compare, classify_level_shifts, not_oldest_first
     ids = [p.strip() for p in period_ids.split(",") if p.strip()]
     try:
-        ids = [int(p) for p in ids]
+        ids = [plain_int(p) for p in ids]
     except ValueError:
         raise HTTPException(status_code=400, detail="period_ids must be integers")
+    if any(not INT4[0] <= p <= INT4[1] for p in ids):       # no id is, and SQLite binds none
+        raise HTTPException(status_code=404, detail="no period of this organisation has an id "
+                                                    "of that size")
     if len(ids) < 3:
         raise HTTPException(
             status_code=400,
@@ -4896,6 +4952,9 @@ def get_series_screen_history(period_ids: str = Query(...),
             # As /reports/series_screen: a period that is not this tenant's is a 404, not
             # a comparison filed as unavailable inside a 200.
             raise HTTPException(status_code=404, detail=result["reason"])
+        if result.get("status") in ("baseline_not_earlier", "same_period"):
+            raise HTTPException(status_code=400, detail=not_oldest_first(
+                db, org.id, ids, baseline, current))
         payloads.append(result)
     out = classify_level_shifts(payloads)
     return {"period_ids": ids,
@@ -5958,7 +6017,7 @@ def void_credit(credit_id: int, request: Request,
 
 
 @app.post("/removals/{removal_id}/void", openapi_extra=_documented_body(RegisterVoidBody))
-def void_removal(removal_id: int, request: Request,
+def void_removal(removal_id: int, request: Request, with_reversals: bool = False,
                  principal: "Principal" = Depends(current_principal),
                  db: Session = Depends(get_db), raw: bytes = Depends(_request_body)):
     """Void a removal record entered by mistake. JSON body: a REQUIRED non-blank `reason`,
@@ -5967,8 +6026,9 @@ def void_removal(removal_id: int, request: Request,
     The record stays listed, voided, and the void is final; no run counts it from then
     on. Each run that froze it no longer matches the ledger, so its removals statement is
     blocked until it is recomputed: the response names those runs. A removal that a live
-    reversal names is 409 until the reversal is voided. Same write gate as every POST,
-    checked before the body is read."""
+    reversal names is 409: `with_reversals=true` voids those of its own period with it, and one
+    voided by itself says that it was never lost. Same write gate as every POST, checked before
+    the body is read."""
     from .services import carbon_register
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
@@ -5977,7 +6037,8 @@ def void_removal(removal_id: int, request: Request,
     actor, actor_user_id = actor_fields(principal)
     return carbon_register.void_removal(
         db, principal.org.id, removal_id, reason=body.reason if body is not None else None,
-        actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
+        actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso(),
+        with_reversals=with_reversals)
 
 
 @app.get("/reports/neutrality")
@@ -6142,8 +6203,8 @@ def get_esrs_e1_report(run_id: Optional[DbInt] = None,
     excluded.
 
     comparative_run_id names the run holding the PRIOR period's figures (ESRS 1 ¶78).
-    The payload's `e1_6_comparative` block is present either way and says which of the
-    three reasons applies when a comparative cannot be computed.
+    The payload's `e1_6_comparative` block is present either way and names the reason
+    when a comparative cannot be computed.
     """
     return JSONResponse(with_guidance(_report(
         "esrs_e1", db, org, run_id=run_id, net_revenue_millions=net_revenue_millions,
@@ -6661,6 +6722,10 @@ def delete_activity(activity_id: int,
     than redacting, and the refusal NAMES the runs that block it. `mode=redact` always
     redacts.
 
+    A run whose record of the activities it left out cannot be read may have left this one
+    out. Where it could have covered the row it blocks the delete as a run that froze it
+    does: it is in `blocking_runs` with `frozen_as` null and the reason in `frozen_as_note`.
+
     This erases; it does not correct. A redacted row still counts, at the quantity it was
     recorded with, in every later run, `reason=correction` included. To take a wrong row
     out of later runs, void it (POST /activities/{activity_id}/void) and upload the right
@@ -6858,7 +6923,9 @@ def apply_retention(confirm: bool = Query(False),
     """Apply this organisation's retention period. Requires confirm=true.
 
     Hard-deletes only activities no run froze; redacts the rest. Recomputes the candidate
-    set rather than trusting a preview the client may have taken minutes ago.
+    set rather than trusting a preview the client may have taken minutes ago. A row redacted
+    only because a run cannot say whether it left it out is named under
+    `unreadable_exclusions`, here and in the preview.
     """
     if org.retention_days is None:
         raise HTTPException(

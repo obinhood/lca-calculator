@@ -10,8 +10,10 @@ from ..models import (
 from ..services.activity_void import live
 from ..services.biogenic import run_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
-from ..services.frozen import parse_detail, parse_list
+from ..services.dates import unread_date_note
+from ..services.frozen import parse_detail, run_exclusions
 from ..services.method_shares import method_shares
+from ..services.restated_removals import not_carried_entry
 from ..services.run_coverage import coverage_share
 from ..services.run_integrity import recompute_remedy, run_staleness
 
@@ -356,6 +358,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         "net_co2e_after_removals_kg": (
             (run.total_co2e or 0.0) - (run.total_removals_co2e - (run.removals_reversed_co2e or 0.0))
             if run.total_removals_co2e is not None else None),
+        **not_carried_entry(db, run),
         "by_scope": [{"scope": s or "?", "co2e": v or 0.0} for s, v in by_scope],
         "by_category": [{"category": c or "?", "co2e": v or 0.0} for c, v in by_cat],
         # GHG Protocol Scope 2 Guidance: dual reporting, both bases side by side.
@@ -419,7 +422,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "coverage": coverage(db, run),
         # Per-activity exclusion reasons captured at compute time (assurer lineage).
-        "exclusions": parse_list(run.notes),
+        **run_exclusions(run),
         # How each headline figure was arrived at. Built LAST so it checks the payload
         # the report actually publishes, not a parallel recomputation of it.
         "derivations": _derivations(
@@ -712,10 +715,15 @@ def coverage(db: Session, run: CalculationRun):
     # reproduces from the current catalog. Detect it rather than silently diverge.
     factor_drift = []
     frozen, frozen_prov = {}, {}
-    for (details,) in db.query(EmissionLineItem.details)\
+    undated = 0
+    for details, aid, day in db.query(EmissionLineItem.details, ActivityRecord.id,
+                                      ActivityRecord.date)\
+            .outerjoin(ActivityRecord, ActivityRecord.id == EmissionLineItem.activity_id)\
             .filter(EmissionLineItem.run_id == run.id,
                     EmissionLineItem.method == "location").all():
         d = parse_detail(details)
+        if aid is not None and unread_date_note(day, d):
+            undated += 1
         fid, fval = d.get("factor_id"), d.get("factor_value")
         if fid is not None and fval is not None:
             frozen[fid] = fval
@@ -763,6 +771,8 @@ def coverage(db: Session, run: CalculationRun):
     warnings = []
     if uncovered:
         warnings.append(f"{uncovered} activities EXCLUDED from total_co2e (footprint understated).")
+    if (unread := run_exclusions(run).get("exclusions_note")):
+        warnings.append(unread)
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
                         f"(now {n_activities_now} activities vs {n_total} at run time, "
@@ -772,6 +782,12 @@ def coverage(db: Session, run: CalculationRun):
         warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "
                         f"assessed. {recompute_remedy(db, run, select='run_id')}.")
     warnings.extend(factor_drift)
+    if undated:         # how many, and not their ids: this is printed in published reports
+        n = undated
+        warnings.append(f"{n} {'activity has' if n == 1 else 'activities have'} a missing or "
+                        f"unreadable date and {'is' if n == 1 else 'are'} counted and priced by "
+                        f"{'its' if n == 1 else 'their'} consumption window. The run's lineage "
+                        f"says which (GET /runs/{run.id}/lineage, date_note).")
 
     return {
         "activities_total": n_total,
