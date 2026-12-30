@@ -125,23 +125,32 @@ def _norm_uom(uom: str) -> str:
     return _UOM.get(u.lower(), u)
 
 
-def _decimals(raw: str) -> int:
+def _decimals(raw: str) -> Optional[int]:
     """Decimal places in a published figure, used to size the rounding tolerance: 6 in
     1.2E-05. Counted as the characters after the point, "1E-05" had none, and a split missing
     a gas passed within half a kilogram.
 
     A figure rounded above its units (1.9E+03) is held to 0 places like any whole number: a
-    bound of hundreds would pass anything, and a row refused only stays aggregate."""
-    exponent = Decimal(raw.replace(",", "")).as_tuple().exponent
-    return max(0, -exponent) if isinstance(exponent, int) else 0       # not one for "nan"
+    bound of hundreds would pass anything, and a row refused only stays aggregate.
+
+    None for a zero that states no place, 0 or a spreadsheet's 0.00E+00: it is none of that
+    gas. Read as a figure rounded to whole kilograms, one such line let a missing gas pass."""
+    figure = Decimal(raw.replace(",", ""))
+    exponent = figure.as_tuple().exponent
+    if not isinstance(exponent, int):                                  # not one for "nan"
+        return 0
+    if figure == 0 and (exponent >= 0 or "e" in raw.lower()):
+        return None
+    return max(0, -exponent)
 
 
-def _rounding_tolerance(decimals: List[int], n_terms: int) -> float:
+def _rounding_tolerance(decimals: List[Optional[int]]) -> float:
     """Largest residual explicable by PUBLICATION ROUNDING alone.
 
     Each published figure (the total and each per-gas line) is rounded to its own
     last decimal place, so each contributes at most half a unit in that place. The
-    worst case is the sum of those half-units.
+    worst case is the sum of those half-units, each figure's own: held to the coarsest of
+    them, a gas published to one place fewer than the rest let a missing one pass.
 
     This is deliberately derived from the file's own precision rather than set as a
     flat percentage. A flat tolerance large enough to absorb rounding on a small
@@ -150,10 +159,8 @@ def _rounding_tolerance(decimals: List[int], n_terms: int) -> float:
     DESNZ natural-gas row the rounding bound is ~2e-5 kg CO2e/kWh while a missing
     N2O line is ~7e-5, so the bound separates them; a 1% rule would pass both.
     """
-    dp = min(decimals) if decimals else 5
-    half = 0.5 * (10.0 ** -dp)
     # A small absolute floor for binary-float noise in the division/recomposition.
-    return max(half * (n_terms + 1), 1e-12)
+    return max(sum(0.5 * 10.0 ** -dp for dp in decimals if dp is not None), 1e-12)
 
 
 def _derive_boundary(scope: str, level1: str, level2: str = "") -> Optional[str]:
@@ -257,7 +264,7 @@ def _refrigerant_gas(*labels) -> Optional[str]:
     return None
 
 
-def _refrigerant_mass(published_co2e: float, total_dp: int,
+def _refrigerant_mass(published_co2e: float, total_dp: Optional[int],
                       gas: str) -> Optional[Dict[str, float]]:
     """Unit gas mass for a refrigerant row, if its published figure reconciles.
 
@@ -272,8 +279,8 @@ def _refrigerant_mass(published_co2e: float, total_dp: int,
     assumed differs from DESNZ's, so the row stays aggregate-only rather than
     silently re-scaling a customer's refrigerant emissions.
     """
-    composed = gwp(gas, DEFRA_GWP_SET)
-    if abs(published_co2e - composed) > _rounding_tolerance([total_dp], 1):
+    composed = gwp(gas, DEFRA_GWP_SET)          # of figures rounded like the published one
+    if abs(published_co2e - composed) > _rounding_tolerance([total_dp, total_dp]):
         return None
     return {gas: 1.0}
 
@@ -297,8 +304,8 @@ def _classify_ghg_line(ghg: str) -> Optional[str]:
     return _GAS_LINE_KEYS.get(m.group(1))
 
 
-def _recover_masses(per_gas: Dict[str, Tuple[float, int]], total: float,
-                    total_dp: int) -> Tuple[Optional[Dict[str, float]], float]:
+def _recover_masses(per_gas: Dict[str, Tuple[float, Optional[int]]], total: float,
+                    total_dp: Optional[int]) -> Tuple[Optional[Dict[str, float]], float]:
     """Gas masses recovered from published per-gas CO2e lines, or None.
 
     Each published per-gas CO2e figure is divided by the GWP of that gas under the
@@ -314,8 +321,7 @@ def _recover_masses(per_gas: Dict[str, Tuple[float, int]], total: float,
     masses = {gas: co2e / gwp(gas, DEFRA_GWP_SET) for gas, (co2e, _) in per_gas.items()}
     recomposed = sum(m * gwp(gas, DEFRA_GWP_SET) for gas, m in masses.items())
     residual = abs(total - recomposed)
-    decimals = [total_dp] + [dp for _, dp in per_gas.values()]
-    if residual > _rounding_tolerance(decimals, len(per_gas)):
+    if residual > _rounding_tolerance([total_dp] + [dp for _, dp in per_gas.values()]):
         return None, residual
     return masses, residual
 

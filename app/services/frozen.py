@@ -40,26 +40,28 @@ def parse_detail(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def parse_list(raw) -> list:
-    """A frozen list blob (``run.notes``) as a list; anything unusable becomes []."""
-    parsed = _parsed(raw)
-    return parsed if isinstance(parsed, list) else []
-
-
 # Beside the list wherever it is served, and in the coverage warning every report prints.
 EXCLUSIONS_UNREADABLE = (
     "This run's record of the activities it left out, if any, cannot be read: which they are "
     "and why is not shown. How many there are is counted apart and is unaffected.")
 
 
-def run_exclusions(raw) -> dict:
-    """The `exclusions` key of a run, from `run.notes`: the activities it left out, or null
-    with `exclusions_note` beside it where something is stored that is no such list. Read as
-    [], that said "none" beside a run's own count of what it left out. Nothing stored is a
-    run not computed yet, which has none: every computation writes the list, if empty."""
-    if raw and not isinstance(_parsed(raw), list):
+def run_exclusions(run) -> dict:
+    """The `exclusions` key of a run: the activities it left out, as `run.notes` lists them, or
+    null with `exclusions_note` beside it where they cannot be told.
+
+    The run counted them too, one for each entry of the list (`calc.compute_co2e`; what has no
+    factor is in neither), and that says whether a list that names none is one that was lost: a
+    list of none beside `data_errors: 1` said that nothing was left out, whatever is stored in
+    its place, and nothing at all as well. Where the counters say there were none, there were
+    none, however the text reads. A run without counters goes by its list."""
+    listed = _parsed(run.notes)
+    if isinstance(listed, list) and listed:
+        return {"exclusions": listed}
+    counted = (run.unit_errors, run.data_errors, run.gwp_mismatch)
+    if any(counted) or (None in counted and not isinstance(listed, list)):
         return {"exclusions": None, "exclusions_note": EXCLUSIONS_UNREADABLE}
-    return {"exclusions": parse_list(raw)}
+    return {"exclusions": []}
 
 
 def parse_optional(raw) -> Optional[dict]:

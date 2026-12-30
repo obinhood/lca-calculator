@@ -1976,7 +1976,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
                 "total_biogenic_co2e": run.total_biogenic_co2e,
                 **biogenic_pool(db, run).reason_entry("total_biogenic_co2e_reason"),
                 "reporting_period_id": run.reporting_period_id},
-        **run_exclusions(run.notes),
+        **run_exclusions(run),
         "page": page_block(page, limit, offset),
         "line_items": [{
             "id": li.id, "scope": li.scope, "method": li.method, "co2e": li.co2e,

@@ -285,12 +285,14 @@ def exclusion_index(db: Session, organisation_id: int,
     from .erasure_record import FROZEN_AS_UNKNOWN
     index: Dict[int, List[dict]] = {}
     runs = db.query(CalculationRun.id, CalculationRun.created_at, CalculationRun.status,
-                    CalculationRun.reporting_period_id, CalculationRun.notes).filter(
+                    CalculationRun.reporting_period_id, CalculationRun.notes,
+                    CalculationRun.unit_errors, CalculationRun.data_errors,
+                    CalculationRun.gwp_mismatch).filter(
         CalculationRun.organisation_id == organisation_id).all()
     for run in runs:
         held = {"run_id": run.id, "created_at": run.created_at, "status": run.status,
                 "reporting_period_id": run.reporting_period_id, "frozen_lines": 0}
-        left_out = run_exclusions(run.notes)["exclusions"]
+        left_out = run_exclusions(run)["exclusions"]
         named = [e for e in left_out or []
                  if isinstance(e, dict) and isinstance(e.get("activity_id"), int)]
         for entry in named:

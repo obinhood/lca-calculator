@@ -422,7 +422,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "coverage": coverage(db, run),
         # Per-activity exclusion reasons captured at compute time (assurer lineage).
-        **run_exclusions(run.notes),
+        **run_exclusions(run),
         # How each headline figure was arrived at. Built LAST so it checks the payload
         # the report actually publishes, not a parallel recomputation of it.
         "derivations": _derivations(
@@ -771,7 +771,7 @@ def coverage(db: Session, run: CalculationRun):
     warnings = []
     if uncovered:
         warnings.append(f"{uncovered} activities EXCLUDED from total_co2e (footprint understated).")
-    if (unread := run_exclusions(run.notes).get("exclusions_note")):
+    if (unread := run_exclusions(run).get("exclusions_note")):
         warnings.append(unread)
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
