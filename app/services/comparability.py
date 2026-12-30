@@ -247,20 +247,23 @@ def denominator_period_comparable(db: Session, run, denominator_period_days,
     return None
 
 
-def gwp_comparable(run_a, run_b, *, label_a: str, label_b: str,
-                   quantity: str) -> Optional[str]:
+def gwp_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str, quantity: str,
+                   select_a: Optional[str] = None,
+                   select_b: Optional[str] = None) -> Optional[str]:
     """A reason two runs' totals cannot be subtracted because they were characterised on
     different GWP vintages, or None.
 
     Was re-typed inline in three renderers, each with its own wording. One detector, one
     sentence — the same rule `boundary_difference` states for itself.
     """
+    from .pair_remedies import one_set
     if run_a.gwp_set == run_b.gwp_set:
         return None
     return (f"the {label_a} run used {run_a.gwp_set} and the {label_b} run used "
             f"{run_b.gwp_set} — a change of GWP vintage moves the totals on its own, so "
             f"the two are not comparable and {quantity} would report a change of metric "
-            f"as a real change")
+            f"as a real change. "
+            + one_set(db, (label_a, run_a, select_a), (label_b, run_b, select_b)))
 
 
 def pedigree_comparable(run_a, run_b, *, label_a: str, label_b: str,
@@ -429,7 +432,8 @@ def cross_run_gates(db: Session, run_a, run_b, *, label_a: str, label_b: str,
         # and an acquisition as an increase, with no decarbonisation either way.
         boundary_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b,
                             quantity=quantity, select_a=select_a, select_b=select_b),
-        gwp_comparable(run_a, run_b, label_a=label_a, label_b=label_b, quantity=quantity),
+        gwp_comparable(db, run_a, run_b, label_a=label_a, label_b=label_b, quantity=quantity,
+                       select_a=select_a, select_b=select_b),
         # The same shape as the GWP gate: a methodology change that moves the
         # numbers without anything in the inventory moving.
         pedigree_comparable(run_a, run_b, label_a=label_a, label_b=label_b,

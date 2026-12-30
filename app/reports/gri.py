@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e
 from ..services.ghgp import scope3_completeness

@@ -57,12 +57,13 @@ the clock and never from dict ordering. Re-running returns identical numbers, an
 import hashlib
 import json
 import math
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from sqlalchemy.orm import Session
 
 from . import pedigree_scale as scale_of
+from .biogenic import run_pool
 from .frozen import parse_detail
 from ..models import (
     CalculationRun, EmissionLineItem, RunFinancedLine, RunRemovalLine,
@@ -414,8 +415,10 @@ def _interval(totals: np.ndarray, deterministic: float, confidence: float) -> di
     return out
 
 
-def _coverage(db: Session, run: CalculationRun, method: str, lines: list) -> dict:
-    """What the interval covers, and — by name and amount — what it does not."""
+def _coverage(db: Session, run: CalculationRun, method: str, lines: list,
+              pool_of: Callable) -> dict:
+    """What the interval covers, and — by name and amount — what it does not. `pool_of`:
+    `biogenic.run_pool`, in the words the evidence pack hashes, or `served_pool`."""
     propagated = sum(ln["median"] for ln in lines)
     headline = (run.total_co2e_market if method == "market" else run.total_co2e) or 0.0
 
@@ -429,8 +432,7 @@ def _coverage(db: Session, run: CalculationRun, method: str, lines: list) -> dic
     # run left NOT DETERMINED is still a pool this interval leaves out, so it is listed
     # with no amount and its reason, never read as 0 and dropped. A run stored before the
     # pool existed froze no reasons and is described as it always was.
-    from .biogenic import run_pool
-    pool = run_pool(db, run)
+    pool = pool_of(db, run)
 
     excluded = []
     if financed:
@@ -533,7 +535,7 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
               correlation: str = DEFAULT_CORRELATION,
               iterations: int = DEFAULT_ITERATIONS,
               confidence: float = 0.95, top_n: int = 10,
-              include_crosswalk: bool = False) -> dict:
+              include_crosswalk: bool = False, pool_of: Callable = run_pool) -> dict:
     """Propagate frozen per-line pedigree sigmas to an inventory-level interval.
 
     Returns a payload carrying the interval under the requested correlation mode,
@@ -654,7 +656,7 @@ def propagate(db: Session, run_id: int, *, method: str = "location",
                 "classification chain's measured contribution."),
             "undeclared_note": _UNDECLARED_NOTE,
         },
-        "coverage": _coverage(db, run, method, lines),
+        "coverage": _coverage(db, run, method, lines, pool_of),
         "sensitivity": _sensitivity(group_var, group_mean, lines, top_n),
         "lines": {
             "count": len(lines),

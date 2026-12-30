@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e, disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
@@ -34,6 +34,7 @@ from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
 from ..services.restated_removals import not_carried_entry
 from ..services.residual_mix import residual_mix_blockers
+from ..services.scope2_steps import priced_at_a_rate, stated_again
 from ..services.instruments import over_declaration_gate
 
 JURISDICTION_PROFILES = {
@@ -115,9 +116,12 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         blockers.append(_coverage)
     # S2 para B23: latest IPCC GWP values unless the jurisdiction requires otherwise.
     if run.gwp_set != "AR6":
+        # What is stated under the run's set alone, a run under AR6 would leave out.
+        left = stated_again(db, run, "AR6", priced_at_a_rate(db, run))
         blockers.append(f"IFRS S2 expects the latest IPCC GWP values (AR6); this run "
                         f"used {run.gwp_set}. "
-                        + recompute_remedy(db, run, select="run_id", gwp_set="AR6")
+                        + recompute_remedy(db, run, select="run_id", gwp_set="AR6",
+                                           first=left, clears=lambda r: not left)
                         + f", or document the jurisdictional requirement permitting "
                           f"{run.gwp_set}")
 

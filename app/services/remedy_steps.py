@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from .declared_again import BIND_ONE, UPLOAD, void_and_upload
 from .remedies import (_CORRECTED, BIND, VOID_REMOVAL, Recompute, _counted, _first, _rest,
                        named, period_end, period_of, steps)
-from .run_calls import next_dates, next_period, set_of
+from .run_calls import next_dates, next_period, own_cut_off, set_of
 
 # Rows a text reads: until it has this many to name, more than the ids one call carries; no
 # more than this once it has any; and in any case no more than this. A page of the app waits
@@ -217,7 +217,8 @@ def removals_in_reach(db: Session, run) -> Optional[str]:
     (`out_of_reach`). No call takes another cut-off, so the days are what is
     wrong, or the period they were recorded in. Each is named until it is put right: with 5 t
     and 7 t dated after the period, and the 7 t recorded again, nothing was said of the 5 t, and
-    a statement of 7,000 kg was ready. What a period opened in place of a frozen one still lacks
+    a statement of 7,000 kg was ready. The entity each is of is named: 10 t of a 40 % venture
+    recorded again without it are all the organisation's own. What a period opened in place of a frozen one still lacks
     is asked for with the computation (`restated_removals.carry_steps`)."""
     from .entity_withdrawal import void_order
     there = next_period(db, run) if run.reporting_period_id is not None else None
@@ -227,10 +228,15 @@ def removals_in_reach(db: Session, run) -> Optional[str]:
     ids, order = void_order(db, run.organisation_id, [r.id for r in late],
                             others_are="not of this period")
     shown, left = _first(ids)
+    entities = {}
+    for r in late:
+        if str(r.id) in shown and r.entity_id is not None:
+            entities.setdefault(r.entity_id, []).append(r.id)
+    whose = "; ".join(f"entity_id={e} for {named(of)}" for e, of in sorted(entities.items()))
     return (f"void removals {', '.join(shown)}{_rest(left)} ({VOID_REMOVAL}{order or ''}) and "
-            f"record each again with the day it was made (POST /removals with "
-            f"{period_of(db, run)} and an as_of_date up to {end}), or in the reporting period "
-            f"that day is in")
+            f"record each again with the day it was made and all else it states (POST /removals "
+            f"with {period_of(db, run)} and an as_of_date up to {end}"
+            f"{', and ' * bool(whose)}{whose}), or in the reporting period that day is in")
 
 
 # --- the market-based Scope 2 figure ------------------------------------------------------
@@ -291,10 +297,13 @@ def screen(db: Session, run) -> Optional[str]:
 
 def exposure_rates(db: Session, run, currencies, declared: str) -> Optional[str]:
     """The rates a computation today still lacks to state the exposure of the financed
-    positions in the `declared` currency. It converts at the year of the run's cutoff."""
+    positions in the `declared` currency. It converts at the year of its cut-off: the day this
+    run was asked for, where that is not its period's end. Read at the end, a year from April
+    2024 cut off in December was told to load the 2025 rate, and lacked the 2024 one again."""
     from .calc import _parse_iso_date
     from .spend import _fx_rate
-    day = _parse_iso_date(period_end(db, run) or run.financed_as_of or "")
+    day = _parse_iso_date(
+        own_cut_off(db, run) or period_end(db, run) or run.financed_as_of or "")
     calls = [f"POST /reference/fx_rates?base_currency={quote(c)}&quote_currency="
              f"{quote(declared)}&year={day.year}&rate="
              for c in sorted(set(currencies)) if day and _fx_rate(db, c, declared, day.year) is None]

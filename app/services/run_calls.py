@@ -21,19 +21,27 @@ def set_of(run) -> str:
     return run.gwp_set or DEFAULT_SET
 
 
+def own_cut_off(db: Session, run) -> Optional[str]:
+    """The day the call that made `run` counted its financed positions up to, where it is not
+    the period's end: the next computation is to be asked for it too."""
+    from .dates import stored_day
+    if run.financed_co2e is None:
+        return None
+    period = (db.get(ReportingPeriod, run.reporting_period_id)
+              if run.reporting_period_id is not None else None)
+    whole = stored_day(period.end_date) if period is not None else None
+    return run.financed_as_of if run.financed_as_of != whole else None
+
+
 def asked_with(db: Session, run) -> list:
     """What the call that made `run` said of its financed positions, where that is not what a
     call that says nothing means. A run computed as of 30 June had 1,500 kg of them, and
     computed again without the day 3,000 kg: the positions up to the period's end. Nothing of a
     run that evaluated none: what kept them out is not to be asked for again."""
-    from .dates import stored_day
     if run.financed_co2e is None:
         return []
-    period = (db.get(ReportingPeriod, run.reporting_period_id)
-              if run.reporting_period_id is not None else None)
-    whole = stored_day(period.end_date) if period is not None else None
-    return ([f"financed_as_of={run.financed_as_of}"]
-            if run.financed_as_of and run.financed_as_of != whole else []) + (
+    day = own_cut_off(db, run)
+    return ([f"financed_as_of={day}"] if day else []) + (
         ["financed_include_scope3=false"] if run.financed_include_scope3 is False else [])
 
 

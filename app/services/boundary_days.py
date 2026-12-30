@@ -264,15 +264,21 @@ def joined_or_left(db: Session, run_a, run_b, *, label_a: str, label_b: str) -> 
     """(who `compare` found to have moved, the way out where they did not, but the days stated
     for them are mistyped), each as words. A plant held throughout and told to have left at the
     end of the first year was answered "Computing either run again does not change that", beside
-    the refusal of the run itself to correct the day and compute it again, which cleared both."""
+    the refusal of the run itself to correct the day and compute it again, which cleared both.
+    Both are computed under the set of the second, the run the report is of (`pair_remedies`)."""
     from .remedies import correct_days
-    from .run_integrity import recompute_call
+    from .run_calls import recompute_call, set_of
+    from .scope2_steps import priced_at_a_rate, stated_again
+
+    def again(run, label: str) -> str:
+        first = stated_again(db, run, set_of(run_b), priced_at_a_rate(db, run))
+        return (f"{first}, then " if first else "") + recompute_call(
+            db, run, what=f"{label} run", gwp_set=set_of(run_b))
     who = compare(db, run_a, run_b)[1]
     days = correct_days(i for _, i in who if i is not None)
     return (f"entities {[name for name, _ in who]} joined or left the organisational boundary",
             f"If they are wrong, correct them {days}, "
-            f"{recompute_call(db, run_a, what=f'{label_a} run')}, and "
-            f"{recompute_call(db, run_b, what=f'{label_b} run')}")
+            f"{again(run_a, label_a)}, and {again(run_b, label_b)}")
 
 
 def compare(db: Session, run_a, run_b) -> Tuple[bool, List[tuple]]:

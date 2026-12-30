@@ -73,13 +73,14 @@ class Rates:
                     (first, last))
         return out
 
-    def own_gaps(self, market: str, year: int) -> list:
+    def own_gaps(self, market: str, year: int, *also: "Rates") -> list:
         """The days of `year` the organisation states no rate of its own for in `market`, as
-        [(first, last)]."""
-        return self._gaps(self.in_full(market), *self.days(year))
+        [(first, last)]; nor in any of `also`, whose rates are to be stated here too."""
+        return self._gaps(self.in_full(market), *self.days(year), *also)
 
-    def _gaps(self, market: Optional[str], at: int, last: int) -> list:
-        gaps, theirs = [], self._own.get(None, []) + self._own.get(market, [])
+    def _gaps(self, market: Optional[str], at: int, last: int, *also: "Rates") -> list:
+        gaps, theirs = [], [d for r in (self, *also) for m in (None, market)
+                            for d in r._own.get(m, ())]
         for start, end in sorted((s or at, min(e or last, last)) for s, e in theirs):
             if start > at:
                 gaps.append((at, min(start - 1, last)))
@@ -122,11 +123,13 @@ class Rates:
 
 # --- a rate for the load no certificate covers ---------------------------------------------
 
-def own_rate(rates: Rates, market: str, year: int) -> Optional[str]:
+def own_rate(rates: Rates, market: str, year: int, *also: Rates) -> Optional[str]:
     """The organisation's own rate for each day of `year` the run's period has and none is
     stated for, or None. The call says which days: printed without them, one rate of 0.40 for
-    the 2024 of a year from April to March priced its 2025 too, 4,000 kg for 3,400."""
-    gaps = rates.own_gaps(market, year)
+    the 2024 of a year from April to March priced its 2025 too, 4,000 kg for 3,400. Nor those
+    `also` has one for: stated again under this set, as the step before says (`stated_again`),
+    it is on file, and the second call for it was refused (409)."""
+    gaps = rates.own_gaps(market, year, *also)
     if not gaps:
         return None
     where = quote(rates.in_full(market), safe="")
@@ -145,12 +148,12 @@ def published_rate(rates: Rates, market: str, year: int, *, publisher: Optional[
             + f"&kg_co2e_per_kwh=&publisher={quote(publisher or '')})")
 
 
-def residual_rate(rates: Rates, market: str, year: int, **stated) -> Optional[str]:
+def residual_rate(rates: Rates, market: str, year: int, *also: Rates, **stated) -> Optional[str]:
     """A rate for the load of `market` in `year` no certificate covers, unless there is one
     now: published, or the organisation's own for every day of it. An attested
     `not_published` leaves the load at the grid average, and is refused beside a claim, so
     it is no way out: only the supplier's rate is then."""
-    found, own = rates.published(market, year), own_rate(rates, market, year)
+    found, own = rates.published(market, year), own_rate(rates, market, year, *also)
     if found["rate"] is not None or own is None:
         return None
     if found["status"] == "not_published" or rates.in_full(market) != market:
@@ -173,6 +176,14 @@ def priced_pairs(rows: Iterable, period) -> list:
             if day and market_key(a.geo):
                 pairs.add((market_key(a.geo), day.year))
     return sorted(pairs)
+
+
+def priced_at_a_rate(db: Session, run) -> list:
+    """[(market, year)] of the load the run priced at a residual mix or a rate of its own."""
+    from ..models import RunResidualMixStatement as Statement
+    return [(s.market_key, s.year_key) for s in db.query(Statement).filter(
+        Statement.run_id == run.id).order_by(Statement.market_key, Statement.year_key)
+        if s.kwh_priced_at_residual]
 
 
 def stated_again(db: Session, run, gwp_set: str, pairs: Iterable) -> Optional[str]:
@@ -203,7 +214,7 @@ def stated_again(db: Session, run, gwp_set: str, pairs: Iterable) -> Optional[st
     for market, year in pairs:
         now = held.published(market, year)
         if now["rate"] is not None and held.own_gaps(market, year):
-            rates.append(residual_rate(then, market, year, publisher=now["publisher"],
+            rates.append(residual_rate(then, market, year, held, publisher=now["publisher"],
                                        gas_basis=now["gas_basis"]))
     rates = [r for r in rates if r]
     said = steps(

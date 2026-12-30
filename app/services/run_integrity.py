@@ -38,8 +38,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import CalculationRun, EmissionLineItem, ReportingPeriod
-from .run_calls import (_periods_of_its_dates, lacks_removals, next_period,  # noqa: F401
-                        period_call, recompute_call, run_call, set_of, whose_dates)
+from .run_calls import (_periods_of_its_dates, asked_with, lacks_removals,  # noqa: F401
+                        next_period, period_call, recompute_call, run_call, set_of, whose_dates)
 
 # The four buckets `compute_co2e` drops an activity into when it could not be computed.
 EXCLUSION_BUCKETS = ("unmapped", "unit_errors", "data_errors", "gwp_mismatch")
@@ -353,9 +353,12 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
 
     A run that froze another organisational boundary than is declared now is passed over:
     offered in place of a run refused for exactly that, it was refused for it in turn.
-    `gwp_set` asks for another vintage than the base run's (a report that needs AR6), and
-    `clears` whether that run answers what the base run is refused for. Asked of the latest
-    only: it is what the data says now, and asking reads every line of the run it is asked of.
+    So is one asked for its financed positions up to another day, or without their Scope 3
+    (`run_calls.asked_with`): 1,500 kg held on 30 June were to be replaced by the 3,000 of the
+    year's end. `gwp_set` asks for another vintage than the base run's (a report that needs
+    AR6), and `clears` whether that run answers what the base run is refused for. Asked of the
+    latest only: it is what the data says now, and asking reads every line of the run it is
+    asked of.
 
     Sound and current by the gates above, so a recomputation that is itself partial or
     stale is never offered as the corrected base year. The same vintage, so the change it
@@ -376,9 +379,10 @@ def base_period_recomputation(db: Session, base_run, *, gwp_set: Optional[str] =
                      CalculationRun.gwp_set == (gwp_set or base_run.gwp_set),
                      CalculationRun.id > base_run.id)
              .order_by(CalculationRun.id.desc()).all())
-    memo = {} if memo is None else memo
+    memo, asked = {} if memo is None else memo, asked_with(db, base_run)
     for r in later:
-        if sound_and_current(db, r, memo=memo) and of_this_boundary(db, r, memo=memo):
+        if (asked_with(db, r) == asked and sound_and_current(db, r, memo=memo)
+                and of_this_boundary(db, r, memo=memo)):
             return r if clears is None or clears(r) else None
     return None
 

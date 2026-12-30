@@ -34,7 +34,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from .biogenic import run_pool as biogenic_pool
+from .biogenic import pool_remedy, run_pool as biogenic_pool
 from .dates import date_note
 from .frozen import corrupt_details, parse_detail, run_exclusions
 from .method_shares import share_reason
@@ -1297,6 +1297,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                           *(("9_methodology", g) for g in s9_gates.values()),
                           ("11_screening_register", screening_gate)]
                          ) + gap_remedies(db, run, gaps, statement, _evidence_gaps)
+    pool = biogenic_pool(db, run)
+    if pool.undetermined_lines:
+        remedies.append({"section": "1_inventory_statement", "says": pool.reason,
+                         "remedy": pool_remedy(db, run)})
     if remedies:
         current_state["remedies"] = remedies
     stale = sections["7_completeness_controls"]["stale"] is True

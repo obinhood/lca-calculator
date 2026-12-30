@@ -8,7 +8,7 @@ from ..models import (
     ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
 from ..services.activity_void import live
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
 from ..services.dates import unread_date_note
 from ..services.frozen import parse_detail, run_exclusions

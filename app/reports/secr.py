@@ -35,7 +35,7 @@ from ..services.remedy_steps import scope_again
 from ..services.run_electricity import ELECTRICITY, ElectricityRead, scope2_lines
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from ..services.frozen import parse_detail
 from ..services.finite import ratio as _ratio
 

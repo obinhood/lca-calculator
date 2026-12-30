@@ -29,7 +29,7 @@ from ..models import CalculationRun
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from .secr import _energy_kwh

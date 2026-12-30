@@ -18,7 +18,8 @@ from sqlalchemy.orm import Session
 from .remedies import _CORRECTED, _rest, steps
 from .run_calls import set_of
 from .run_integrity import recompute_remedy
-from .scope2_steps import Rates, market_or_day, own_rate, published_rate, stated_again
+from .scope2_steps import (Rates, market_or_day, own_rate, priced_at_a_rate, published_rate,
+                           stated_again)
 
 
 def _each(db: Session, runs, gwp_set: str, clears: Callable, first: Callable) -> str:
@@ -44,7 +45,14 @@ def one_boundary(db: Session, *runs) -> str:
     def of_it(run) -> bool:
         return boundary_matches(db, run) is True
     return _each(db, [r for r in runs if not of_it(r[1])] or runs, gwp_set, of_it,
-                 lambda run: stated_again(db, run, gwp_set, _priced_at_a_rate(db, run)))
+                 lambda run: stated_again(db, run, gwp_set, priced_at_a_rate(db, run)))
+
+
+def one_set(db: Session, *runs) -> str:
+    """For two runs under different GWP sets: the one that is not under the second's."""
+    gwp_set = set_of(runs[-1][1])
+    return _each(db, [r for r in runs if r[1].gwp_set != gwp_set], gwp_set, lambda run: True,
+                 lambda run: stated_again(db, run, gwp_set, priced_at_a_rate(db, run)))
 
 
 # --- two ways of pricing the load no instrument covers ------------------------------------
@@ -54,10 +62,6 @@ def _statements(db: Session, run) -> list:
     from .residual_mix import uncovered_methods
     return [s for s in db.query(Statement).filter(Statement.run_id == run.id).order_by(
         Statement.market_key, Statement.year_key) if uncovered_methods(s)]
-
-
-def _priced_at_a_rate(db: Session, run) -> list:
-    return [(s.market_key, s.year_key) for s in _statements(db, run) if s.kwh_priced_at_residual]
 
 
 def _one_method(statements: list, found: dict) -> dict:
@@ -132,7 +136,9 @@ def _priced_otherwise(run, rates: Rates, statements: list, wanted: dict) -> tupl
         if s.year_key == YEAR_UNKNOWN:
             todo.append(lambda: unplaced(False))
         elif method == OWN_RATE:
-            todo.append(lambda s=s: own_rate(rates, s.market_key, s.year_key))
+            # What it states under its own set is among the instruments to state again.
+            todo.append(lambda s=s: own_rate(rates, s.market_key, s.year_key,
+                                             *[Rates(rates.db, run)] * another))
         elif (now["publisher"], now["gas_basis"]) != method[2:]:
             todo.append(lambda s=s, m=method: published_rate(
                 rates, s.market_key, s.year_key, publisher=m[2], gas_basis=m[3]))

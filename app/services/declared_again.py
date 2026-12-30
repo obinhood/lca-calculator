@@ -15,6 +15,10 @@ only where it has one.
 from typing import Iterable, Optional
 from urllib.parse import quote
 
+from sqlalchemy.orm import object_session
+
+from ..models import ReportingEntity
+
 VOID = "POST /activities/{activity_id}/void, with a reason"
 UPLOAD = "POST /activities/upload_csv"
 BIND_ONE = "POST /mappings/{activity_id}/override?factor_id="
@@ -59,6 +63,9 @@ def is_declared(activity, what: str) -> bool:
 def _of(activity, skip: Iterable) -> list:
     """[(what it is called, the call that states it of another row)]"""
     from .attribution import HUMAN_BOUND_STATUSES       # it reads the remedies at load
+    if activity.entity_id is not None and object_session(activity).get(
+            ReportingEntity, activity.entity_id) is None:
+        skip = {*skip, "entity"}            # an older row can name one there is not (404)
     out = [(DECLARED[what][0], declare(what, activity)) for what in DECLARED
            if what not in skip and is_declared(activity, what)]
     if ("factor" not in skip and activity.factor_id is not None

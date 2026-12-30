@@ -53,6 +53,7 @@ from .services.carbon_register import RegisterRefused as _RegisterRefused
 from .services.register_numbers import NumberRefused as _NumberRefused
 from .services.gwp import SUPPORTED_GWP_SETS, gas_masses_for_factor
 from .services.pact_validity import LIST_FOOTPRINTS_CONTRACT
+from .services.biogenic import served_pool
 from .services.uncertainty import (
     propagate, DEFAULT_CORRELATION, DEFAULT_ITERATIONS,
 )
@@ -1959,7 +1960,6 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
     every page so a page is self-describing.
     """
     from .models import CalculationRun, EmissionLineItem
-    from .services.biogenic import run_pool as biogenic_pool
     from .services.dates import date_note
     from .services.frozen import line_detail, parse_detail, run_exclusions
     run = db.query(CalculationRun).filter(CalculationRun.id == run_id,
@@ -1979,7 +1979,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
                 "status": run.status, "total_co2e": run.total_co2e,
                 "total_co2e_market": run.total_co2e_market,
                 "total_biogenic_co2e": run.total_biogenic_co2e,
-                **biogenic_pool(db, run).reason_entry("total_biogenic_co2e_reason"),
+                **served_pool(db, run).reason_entry("total_biogenic_co2e_reason"),
                 "reporting_period_id": run.reporting_period_id},
         **run_exclusions(run),
         "page": page_block(page, limit, offset),
@@ -2029,7 +2029,7 @@ def get_run_uncertainty(run_id: int,
         raise HTTPException(status_code=404, detail="run not found for this organisation")
     result = propagate(db, run.id, method=method, correlation=correlation,
                        iterations=iterations, confidence=confidence, top_n=top_n,
-                       include_crosswalk=include_crosswalk)
+                       include_crosswalk=include_crosswalk, pool_of=served_pool)
     # A refusal caused by a bad PARAMETER is a client error; a refusal caused by the
     # run's own data (no lines, no quantified uncertainty) is a legitimate 200 answer
     # that says so — the caller asked a valid question and this is the true reply.
@@ -5899,7 +5899,7 @@ def get_uncertainty_report(run_id: Optional[int] = None,
         raise HTTPException(status_code=404, detail="run not found for this organisation")
     result = propagate(db, run.id, method=method, correlation=correlation,
                        iterations=iterations, confidence=confidence, top_n=top_n,
-                       include_crosswalk=include_crosswalk)
+                       include_crosswalk=include_crosswalk, pool_of=served_pool)
     if not result.get("available") and "run_id" not in result:
         raise HTTPException(status_code=400, detail=result.get("reason", "invalid request"))
     return JSONResponse(result)
