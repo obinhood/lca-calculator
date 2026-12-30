@@ -2,7 +2,7 @@
 exactly as it answers an id that exists nowhere.
 
 `POST /calculate/run` answered another tenant's `reporting_period_id` with 400, where a
-read of the same id is 404. `POST /removals` checked none of the three ids it stores:
+read of the same id is 404. `POST /removals` checked none of the ids it stored then:
 another tenant's `reporting_period_id` or `reverses_record_id` was a 200 that wrote a row
 naming it, while an id that exists nowhere was a 500 from the foreign key, so the answer
 told the caller which ids exist for someone else; and any `entity_id` at all was stored.
@@ -61,6 +61,7 @@ CSV = (b"date,category,subcategory,description,quantity,unit,geo\n"
 LOADS = b"hour_start,kwh,grid_region,metering_point\n2025-01-01T00:00:00,1.5,GB,M1\n"
 REMOVAL = {"removal_category": "technological", "method": "dac", "scope": "1",
            "quantity_tco2e": 1.0, "quantification_method": "metered"}
+FY25 = {"start_date": "2025-01-01", "end_date": "2025-12-31"}
 NOTE = "Investigated against the supplier invoice and confirmed."
 
 
@@ -73,19 +74,19 @@ ROUTES = {
                                                      "status": "suspended"}, None),
     ("POST", "/tokens"): lambda t: ({"user_id": t.user, "scopes": "read"}, {"label": "ci"}),
     ("POST", "/tokens/{token_id}/revoke"): lambda t: ({"token_id": t.token}, None),
-    ("POST", "/mappings/{activity_id}/approve"): lambda t: ({"activity_id": t.activity},
-                                                            None),
+    ("POST", "/mappings/{activity_id}/approve"): lambda t: ({"activity_id": t.activity}, None),
     ("POST", "/mappings/{activity_id}/override"): lambda t: (
         {"activity_id": t.activity, "factor_id": t.factor}, None),
-    ("POST", "/reporting_periods/{period_id}/freeze"): lambda t: ({"period_id": t.period},
-                                                                  None),
+    ("POST", "/reporting_periods/{period_id}/freeze"): lambda t: ({"period_id": t.period}, None),
     ("POST", "/calculate/run"): lambda t: ({"reporting_period_id": t.period}, None),
     ("POST", "/lca/assessments/{assessment_id}/items"): lambda t: (
         {"assessment_id": t.assessment, "factor_id": t.factor, "stage": "cradle-to-gate",
          "quantity": 1, "unit": "kg"}, {"description": "Resin"}),
     ("POST", "/removals"): lambda t: (
-        {**REMOVAL, "record_kind": "reversal", "reporting_period_id": t.period,
-         "entity_id": t.entity, "reverses_record_id": t.removal}, None),
+        {**REMOVAL, "record_kind": "reversal", "reporting_period_id": t.period, "entity_id":
+         t.entity, "reverses_record_id": t.removal, "stands_for_record_id": t.filed_loss}, None),
+    ("POST", "/removals/carry"): lambda t: (
+        {"from_reporting_period_id": t.filed_period, "reporting_period_id": t.period}, None),
     ("POST", "/activities/coverage_window"): lambda t: (
         {"activity_ids": str(t.activity), "coverage_start": "2025-01-01",
          "coverage_end": "2025-01-31"}, None),
@@ -127,8 +128,7 @@ ROUTES = {
         {"events_url": "https://partner.example/3/events",
          "token_url": "https://partner.example/auth/token",
          "recipient_client_id": "issued-to-us", "recipient_client_secret": "s3cret"}),
-    ("POST", "/pact/outbox/{outbound_id}/requeue"): lambda t: ({"outbound_id": t.outbound},
-                                                               None),
+    ("POST", "/pact/outbox/{outbound_id}/requeue"): lambda t: ({"outbound_id": t.outbound}, None),
     ("POST", "/activities/series_key"): lambda t: ({"activity_ids": str(t.activity),
                                                     "series_key": "head-office"}, None),
     ("POST", "/activities/findings/{finding_id}/dispose"): lambda t: (
@@ -142,8 +142,7 @@ ROUTES = {
         {"certificate_id": t.certificate, "reporting_period_id": t.period}, None),
     ("POST", "/hourly/certificates/{certificate_id}/withdraw"): lambda t: (
         {"certificate_id": t.certificate}, {"reason": "Registered with the wrong window."}),
-    ("POST", "/hourly/meters"): lambda t: ({"metering_point": "M2", "entity_id": t.entity},
-                                           None),
+    ("POST", "/hourly/meters"): lambda t: ({"metering_point": "M2", "entity_id": t.entity}, None),
     ("POST", "/hourly/meters/{meter_id}/retire"): lambda t: (
         {"meter_id": t.meter, "active_to": "2025-12-31"}, None),
     ("POST", "/hourly/meters/{meter_id}/correct"): lambda t: (
@@ -275,11 +274,15 @@ def _seed(c, Session, name):
     t.holder = post("/entities", params={"name": "Holder", "operational_control": True,
                                          "accounting_category": "subsidiary"})["id"]
     post("/activities/entity", params={"entity_id": t.holder, "category": "electricity"})
-    t.period = post("/reporting_periods", params={"label": "FY2025", "start_date": "2025-01-01",
-                                                  "end_date": "2025-12-31"})["id"]
+    t.period = post("/reporting_periods", params={"label": "FY2025", **FY25})["id"]
+    # A filed year that t.period restates, holding a removal and a reversal of it.
+    t.filed_period = post("/reporting_periods", params={"label": "As filed", **FY25})["id"]
+    filed = {**REMOVAL, "reporting_period_id": t.filed_period}
+    filed["reverses_record_id"] = post("/removals", params=filed)["id"]
+    t.filed_loss = post("/removals", params={**filed, "record_kind": "reversal"})["id"]
+    post(f"/reporting_periods/{t.filed_period}/freeze")
     t.run = post("/calculate/run", params={"reporting_period_id": t.period})["run"]["id"]
-    t.line_item = c.get(f"/runs/{t.run}/lineage",
-                        headers=t.hdr).json()["line_items"][0]["id"]
+    t.line_item = c.get(f"/runs/{t.run}/lineage", headers=t.hdr).json()["line_items"][0]["id"]
     t.entity = post("/entities", params={"name": "Subsidiary", "operational_control": True,
                                          "accounting_category": "subsidiary"})["id"]
     t.assessment = post("/lca/assessments", params={"name": "PP", "standard": "iso_14067",
@@ -295,8 +298,7 @@ def _seed(c, Session, name):
         json={"source": "Finance team"})["id"]
     t.client = post("/pact/clients", json={"partner_name": "BuyerCo"})["client_id"]
     post("/activities/screen")
-    t.screen_finding = c.get("/activities/findings",
-                             headers=t.hdr).json()["findings"][0]["id"]
+    t.screen_finding = c.get("/activities/findings", headers=t.hdr).json()["findings"][0]["id"]
     held = post("/pact/footprints/import", json=_doc())["id"]
     t.factor = post(f"/pact/footprints/{held}/materialise")["factor_id"]
     t.footprint = post("/pact/footprints/import", json=_doc())["id"]   # not materialised
@@ -306,9 +308,8 @@ def _seed(c, Session, name):
     t.meter = post("/hourly/meters", params={"metering_point": "M1"})["id"]
     post("/hourly/loads", files={"file": ("l.csv", io.BytesIO(LOADS), "text/csv")})
     t.load = c.get("/hourly/loads", headers=t.hdr).json()["items"][0]["id"]
-    t.credit = post("/credits", params={"registry": "Verra", "quantity_tco2e": 1.0,
-                                        "credit_type": "removal",
-                                        "serial_number": f"VCS-{name}"})["id"]
+    t.credit = post("/credits", params={"registry": "Verra", "quantity_tco2e": 1.0, "credit_type":
+                                        "removal", "serial_number": f"VCS-{name}"})["id"]
     t.removal = post("/removals", params=REMOVAL)["id"]
     with Session() as s:                    # states no single request of the API produces
         a = s.get(ActivityRecord, t.activity)
@@ -435,9 +436,8 @@ def test_an_id_past_the_widest_key_is_the_same_404(env):
     failures = []
     with env.fresh() as (c, _):
         for case in (("POST", "/calculate/run", "reporting_period_id"),
-                     ("POST", "/removals", "reporting_period_id"),
-                     ("POST", "/removals", "entity_id"),
-                     ("POST", "/removals", "reverses_record_id"),
+                     *(("POST", "/removals", f"{r}_id") for r in (
+                         "reporting_period", "entity", "reverses_record", "stands_for_record")),
                      ("POST", "/removals/{removal_id}/void", "removal_id"),
                      ("POST", "/credits/{credit_id}/void", "credit_id"),
                      ("POST", "/activities/{activity_id}/void", "activity_id"),

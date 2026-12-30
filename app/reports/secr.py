@@ -25,16 +25,17 @@ from ..services.units import convert_frozen, UnitConversionError
 from ..services.boundary import boundary_completeness
 from ..services.method_shares import primary_share_shown
 from ..services.run_coverage import coverage_blocker, coverage_shown
-from ..services.residual_mix import scope2_residual_mix_completeness
+from ..services.residual_mix import residual_mix_blockers
 from ..services.instruments import over_declaration_gate
 from ..services.run_integrity import stale_run_blocker
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from ..services.calc import scope_declaration_completeness
 from ..services.energy_carriers import COUNTED_CARRIERS, carries_energy
+from ..services.remedy_steps import scope_again
 from ..services.run_electricity import ELECTRICITY, ElectricityRead, scope2_lines
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from ..services.frozen import parse_detail
 from ..services.finite import ratio as _ratio
 
@@ -96,7 +97,7 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None, consolidated: boo
         q = q.filter(EmissionLineItem.scope.in_(scopes))
     rows = q.all()
     scope2 = scope2_lines(db, run)
-    electricity = ElectricityRead() if electricity is None else electricity
+    electricity = ElectricityRead(db, run) if electricity is None else electricity
     out = {c: 0.0 for c in COUNTED_CARRIERS}
     notes = []
     weighted_any = False
@@ -233,12 +234,11 @@ def _energy_kwh(db: Session, run: CalculationRun, scopes=None, consolidated: boo
                 f"measured from this run: {'; '.join(_why)}. The kWh total is the sum of "
                 f"the line items the scope filter matched, and it matched {len(rows)} "
                 f"line item(s) — so {round(out['total_kwh'], 3)} kWh is what the filter "
-                f"happened to find, not a measurement that no such energy was "
-                f"consumed, and an "
-                f"empty omitted-carrier list means nothing was EXAMINED rather than "
+                f"happened to find, not a measurement that no such energy was consumed, "
+                f"and an empty omitted-carrier list means nothing was EXAMINED rather than "
                 f"nothing omitted. A completeness claim over it would certify a figure "
-                f"the engine never observed. Declare the scope (POST /activities/scope) "
-                f"or map the category to a scope rule, then recompute")
+                f"the engine never observed. "
+                + scope_again(db, run, "assumed" if _assumed else "unrecorded"))
             blockers.append(_msg)
             notes.append(_msg)
     out["determinable"] = determinable
@@ -262,7 +262,7 @@ def _secr_comparative_figures(db: Session, run: CalculationRun) -> dict:
     by_scope = {row["scope"]: row["co2e"] for row in s["by_scope"]}
     scope1 = by_scope.get("1", 0.0) / 1000.0
     scope2_loc = s["scope2"]["location_based"] / 1000.0
-    electricity = ElectricityRead()
+    electricity = ElectricityRead(db, run)
     energy = _energy_kwh(db, run, electricity=electricity)
     return {
         "scope1_tco2e": round(scope1, 6),
@@ -317,7 +317,7 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
     # unresolved boundary blocks. Its ENERGY figure stays gross physical energy
     # (UK energy use at operated sites), which is labelled via energy["basis"].
     blockers.extend(boundary_completeness(db, run).get("blockers", []))
-    blockers.extend(scope2_residual_mix_completeness(db, run).get("blockers", []))
+    blockers.extend(residual_mix_blockers(db, run))
     # Declared contractual VOLUME, beside the residual-mix treatment: one gate
     # answers how uncovered load was priced, the other whether the covered load
     # was ever consumed. A market-based figure needs both to be publishable.
@@ -465,16 +465,16 @@ def secr_report(db: Session, organisation_id: int, run_id: Optional[int] = None,
         "derivations": D.summarise(derivations),
         "disclosure_ready": not blockers,
         "blockers": blockers,
+        "warnings": _comp["warnings"],
         # SECR's mandatory headline is Scope 1 + 2; Scope 3 is voluntary. An activity
         # ASSUMED into Scope 3 is therefore assumed OUT of the mandatory figure, which is
         # exactly the caveat a reader needs beside it. None when nothing was assumed.
         "scope_assumptions": s.get("scope_assumptions"),
         "run": run_info,
         "reporting_period_id": run.reporting_period_id,
-        # SECR requires the previous year's figures beside the current ones. ALWAYS
-        # present: `status` is "computed" or "cannot_determine", and in the latter case
-        # `reason_code` distinguishes a legitimate first-year filing from a prior period
-        # that is on file but was not compared, from a pair the gates refused.
+        # SECR requires the previous year's figures beside the current ones. ALWAYS present:
+        # where `status` is "cannot_determine", `reason_code` tells apart a first-year filing,
+        # a prior period on file that was not compared, and a pair the gates refused.
         "prior_year_comparative": comparative,
         "emissions_tco2e": {
             "scope1": round(scope1_kg / 1000.0, 6),

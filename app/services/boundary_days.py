@@ -220,15 +220,22 @@ def on_part(db: Session, run, rows: Iterable) -> List[str]:
             for r in held if r.line_count or r.entity_id in removals]
 
 
-def readiness_check(db: Session, run) -> tuple:
-    """`refusal` as a check of the readiness list: (name, passed, criterion, detail). The
-    detail is what the run froze, since the evidence pack stamps it; a run that was not asked
-    is failed for that, which its stamp leaves out (evidence_pack._as_computed)."""
+_ON_THEIR_DAYS = ("GHG Protocol Ch. 3 — nothing is counted of an entity in a period it was no "
+                  "part of")
+
+
+def readiness_check(db: Session, run, *, as_computed: bool = False) -> tuple:
+    """`refusal` as a check of the readiness list: (name, passed, criterion, detail).
+    `as_computed`: the detail in the words the evidence pack stamps, over what the run froze,
+    which name no call; a run that was not asked is failed for that, which its stamp leaves out
+    (evidence_pack._as_computed)."""
     found = unplaced(db, run)
+    if found and not as_computed:
+        return (DAYS_CHECK, False, _ON_THEIR_DAYS, refusal(db, run))
     asked = [text for key, text, _, rows in found
              if key != "part" or rows[0].off_days_count is not None]
     return (DAYS_CHECK, not found,
-            "GHG Protocol Ch. 3 — nothing is counted of an entity in a period it was no part of",
+            _ON_THEIR_DAYS,
             (f"{'; '.join(asked)}: correct their days (POST /entities/{{entity_id}}/correct) "
              f"or void what was counted (POST /activities/{{activity_id}}/void, POST "
              f"/removals/{{removal_id}}/void), and compute the run again"
@@ -253,9 +260,30 @@ def _counts(row) -> bool:
     return row is not None and row.line_count > 0 and row.share_factor > 0
 
 
-def compare(db: Session, run_a, run_b) -> Tuple[bool, List[str]]:
+def joined_or_left(db: Session, run_a, run_b, *, label_a: str, label_b: str) -> Tuple[str, str]:
+    """(who `compare` found to have moved, the way out where they did not, but the days stated
+    for them are mistyped), each as words. A plant held throughout and told to have left at the
+    end of the first year was answered "Computing either run again does not change that", beside
+    the refusal of the run itself to correct the day and compute it again, which cleared both.
+    Both are computed under the set of the second, the run the report is of (`pair_remedies`)."""
+    from .remedies import correct_days
+    from .run_calls import recompute_call, set_of
+    from .scope2_steps import priced_at_a_rate, stated_again
+
+    def again(run, label: str) -> str:
+        first = stated_again(db, run, set_of(run_b), priced_at_a_rate(db, run))
+        return (f"{first}, then " if first else "") + recompute_call(
+            db, run, what=f"{label} run", gwp_set=set_of(run_b))
+    who = compare(db, run_a, run_b)[1]
+    days = correct_days(i for _, i in who if i is not None)
+    return (f"entities {[name for name, _ in who]} joined or left the organisational boundary",
+            f"If they are wrong, correct them {days}, "
+            f"{again(run_a, label_a)}, and {again(run_b, label_b)}")
+
+
+def compare(db: Session, run_a, run_b) -> Tuple[bool, List[tuple]]:
     """How the entities of two runs differ: (one was restated, or is missing from a run that
-    computing again would put it in; the names of those that JOINED OR LEFT between the two).
+    computing again would put it in; (name, id) of those that JOINED OR LEFT between the two).
 
     The second is what computing again cannot clear: on the days the LATER run froze, the
     entity was still inside for more of one period than of the other, and one of the runs
@@ -286,9 +314,9 @@ def compare(db: Session, run_a, run_b) -> Tuple[bool, List[str]]:
             if last is None or span_a == span_b or held(last, last)[2]:
                 restated = True
             else:
-                moved.add((x or y).entity_name)
+                moved.add(((x or y).entity_name, (x or y).entity_id))
         # Moved or not, a run is behind that holds it otherwise than the later one states it.
         restated = restated or any(
             days is not None and (row is None or last is None or facts(row) != facts(last))
             for row, days in ((x, in_a), (y, in_b)))
-    return restated, sorted(moved)
+    return restated, sorted(moved, key=lambda who: (who[0], who[1] or 0))

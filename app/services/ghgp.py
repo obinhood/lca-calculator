@@ -23,6 +23,7 @@ import math
 from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
+from .finite import said_apart
 from .frozen import parse_detail
 
 # The taxonomy version frozen onto every run and every Scope 3 line.
@@ -763,6 +764,7 @@ def scope3_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
 def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
     from ..models import RunScope3Declaration, EmissionLineItem, Scope3CategoryDeclaration
     from . import remedies, sectors
+    from .run_integrity import period_call
 
     blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
     again = remedies.Recompute(db, run, _scope3_gate)
@@ -784,9 +786,7 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
         blockers.refuse(
             "unscoped", "run is not scoped to a reporting period — a Scope 3 completeness "
                         "statement is period-bound",
-            lambda: ("Compute a run of a period (POST /calculate/run with its "
-                     f"reporting_period_id and gwp_set={run.gwp_set}; POST /reporting_periods "
-                     "opens one)"),
+            lambda: period_call(run),
             filed="; recompute against a reporting period")
 
     decls = {d.category: d for d in db.query(RunScope3Declaration)
@@ -844,7 +844,7 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             "uncategorised",
             f"Scope 3 lines carry no GHGP category ({unassigned_sources}) — they ARE included in "
             f"total_co2e but cannot be attributed to a category",
-            lambda: again("uncategorised", remedies.categorise(db, unassigned)),
+            lambda: again("uncategorised", remedies.categorise(db, run, unassigned)),
             filed="; set activities.ghgp_category")
 
     if not sectors.is_valid(sector) or sector == "other":
@@ -928,15 +928,16 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             else:
                 _allow = _mat_den["tco2e"] * d.materiality_threshold_pct / 100.0
                 if d.screening_estimate_tco2e > _allow:
-                    blockers.append(
+                    blockers.refuse("over_its_threshold", **said_apart(
+                        lambda estimate, allowance:
                         f"category {c} ({category_name(c)}) is excluded as NOT MATERIAL on a "
-                        f"screening estimate of {d.screening_estimate_tco2e:g} tCO2e, which "
+                        f"screening estimate of {estimate} tCO2e, which "
                         f"EXCEEDS its own stated threshold of {d.materiality_threshold_pct:g}% "
-                        f"= {_allow:g} tCO2e of the {_mat_den['tco2e']:g} tCO2e "
+                        f"= {allowance} tCO2e of the {_mat_den['tco2e']:g} tCO2e "
                         f"{MATERIALITY_DENOMINATOR} — by the preparer's own test the category "
                         f"is MATERIAL and cannot be excluded; quantify it (status `included`), "
                         f"or disclose the gap as `not_measured`, or state the threshold "
-                        f"actually applied")
+                        f"actually applied", d.screening_estimate_tco2e, _allow, 6, "g"))
         # B21 — sector guidance is the Scope 3 Standard's SIXTH relevance criterion, and
         # the one a company cannot answer from its own books. Excluding a category that
         # dominates in this entity's sector is the most common way an inventory
@@ -1117,11 +1118,13 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
                                     f"by about {declared:g}x. Cat {c} is the FULL expected "
                                     f"lifetime of products sold in the period")
                             else:
-                                blockers.append(
+                                blockers.refuse("understated_lifetime", **said_apart(
+                                    lambda years, half:
                                     f"category {c}: the filed figure implies a lifetime of "
-                                    f"{implied:.2f} years against the {declared:g} years "
+                                    f"{years} years against the {declared:g} years "
                                     f"declared — an UNDERSTATEMENT of more than 2x. Either the "
-                                    f"figure is not on the declared basis or the basis is wrong")
+                                    f"figure is not on the declared basis or the basis is wrong",
+                                    implied, UNDERSTATEMENT_BLOCK_RATIO * declared, 2))
                         elif implied > OVERSTATEMENT_WARN_RATIO * declared:
                             warnings.append(
                                 f"category {c}: the filed figure implies a lifetime of "
@@ -1205,7 +1208,7 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             "cat15_twice",
             "Cat 15 has BOTH activity-derived lines and PCAF financed lines — "
             "the platform will not sum them",
-            lambda: again("cat15_twice", remedies.one_cat15(db, cat15_activities)),
+            lambda: again("cat15_twice", remedies.one_cat15(db, run, cat15_activities)),
             filed="; move investments to FinancedPosition "
                   "or remove the activity-derived Cat 15 lines")
     positions = db.query(FinancedPosition).filter(
@@ -1218,8 +1221,8 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             blockers.append("category 15 (investments) declared NOT APPLICABLE while the org "
                             "holds financed positions — financed emissions necessarily occur")
         def evaluate():         # a run evaluates the positions held unless told not to
-            first, also = remedies.positions_in_reach(positions, remedies.period_end(db, run))
-            return again("not_financed", first, also=also)
+            return again("not_financed", remedies.positions_in_reach(
+                positions, remedies.period_end(db, run)))
         # B14a — positions exist but financed emissions are not in the run's figure.
         if run.financed_co2e is None:
             if run.financed_as_of:

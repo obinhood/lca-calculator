@@ -278,7 +278,9 @@ def test_a_later_copy_s_retirement_is_its_organisation_s_claim_and_is_kept(datab
         in said, said
 
     # The carried claim holds: id 1 is retired against period 1, so FY2027 may not take it.
-    # The control, id 5, holds no claim of its own, and FY2027 takes it.
+    # The control, id 5, holds no claim of its own, and FY2027 takes it. Asked of today's
+    # register, which reads today's schema.
+    _alembic(database_url, "upgrade", "head")
     from sqlalchemy.orm import Session
     from app.services import hourly_certificate_register as register
     engine = _make_engine(database_url)

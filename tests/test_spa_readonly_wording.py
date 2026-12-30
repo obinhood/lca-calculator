@@ -208,8 +208,11 @@ def test_the_sector_card_is_disabled_for_a_reader_and_says_so_first():
 def test_footprint_lists_the_reporting_periods_to_a_reader():
     dash = flat(source("components/Dashboard.tsx"))
     line = _joined(definition(source("components/Dashboard.tsx"), "periodLine"))
-    for part in ("p.label", "p.start_date", "p.end_date", "(p.frozen ? \"frozen\" : \"open\")"):
+    for part in ("p.label", "p.start_date", "p.end_date", "(p.frozen ? frozenOn(p) : \"open\")"):
         assert part in line, (part, line)
+    # "frozen", and the day where the API recorded one: never "frozen null".
+    assert ("`frozen${p.frozen_at ? ` ${p.frozen_at.slice(0, 10)}` : \"\"}`"
+            in _joined(definition(source("components/Dashboard.tsx"), "frozenOn")))
     m = re.search(r"\{ro && periodsRead && \( <div className=\"muted\" style=\{\{ marginTop: 10 \}\}> "
                   r"\{periods\.length === 0 \? \"No reporting periods have been recorded\.\" : "
                   r"\(<> Reporting periods: <ul[^>]*> "

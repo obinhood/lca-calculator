@@ -65,7 +65,9 @@ def compute(o, text, **known):
 
 def numbered(text, before):
     """The ids listed after `before`."""
-    return [int(i) for i in re.search(before + r" ([\d, ]+)", text)[1].replace(",", " ").split()]
+    listed = re.search(before + r" ([\d, ]+)", text)
+    assert listed, (before, text)
+    return [int(i) for i in listed[1].replace(",", " ").split()]
 
 
 def edit(api, change):
@@ -198,6 +200,15 @@ def twice(api):
 def void_named(o, text):
     for aid in numbered(text, "activities"):
         o.ok(o.post(f"/activities/{aid}/void", {"reason": WHY}))
+
+
+def held_at_the_end(o, text):
+    """What was held in February 2026 is no figure of 2025: "financed_as_of=2026-02-28 or
+    later" put it there, and cleared the refusal."""
+    assert "financed_as_of" not in text, text
+    day = re.search(r"POST /finance/positions with as_of_date=([\d-]+)\)", text)[1]
+    assert day == "2025-12-31"
+    o.ok(o.post("/finance/positions", as_of_date=day, **{**POSITION, "outstanding_amount": 80}))
 
 
 def holding(as_of=None, **params):
@@ -362,7 +373,7 @@ CASES = {
         "recompute with a valid as_of (check the positions' as_of dates)", nothing),
     "every position after the period": (
         holding("2026-02-28"), "excluded every financed position",
-        "recompute with a valid as_of (check the positions' as_of dates)", nothing),
+        "recompute with a valid as_of (check the positions' as_of dates)", held_at_the_end),
     "a position with no date": (
         holding(), "excluded every financed position",
         "recompute with a valid as_of (check the positions' as_of dates)", dated),

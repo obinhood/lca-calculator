@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun
 from .summary import summary, run_factor_sources
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import category_tco2e, disclosed_totals_incl_financed
 from ..services.ghgp import scope3_completeness
@@ -32,7 +32,9 @@ from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.run_integrity import recompute_remedy, stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
-from ..services.residual_mix import scope2_residual_mix_completeness
+from ..services.restated_removals import not_carried_entry
+from ..services.residual_mix import residual_mix_blockers
+from ..services.scope2_steps import priced_at_a_rate, stated_again
 from ..services.instruments import over_declaration_gate
 
 JURISDICTION_PROFILES = {
@@ -114,16 +116,19 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
         blockers.append(_coverage)
     # S2 para B23: latest IPCC GWP values unless the jurisdiction requires otherwise.
     if run.gwp_set != "AR6":
+        # What is stated under the run's set alone, a run under AR6 would leave out.
+        left = stated_again(db, run, "AR6", priced_at_a_rate(db, run))
         blockers.append(f"IFRS S2 expects the latest IPCC GWP values (AR6); this run "
                         f"used {run.gwp_set}. "
-                        + recompute_remedy(db, run, select="run_id", gwp_set="AR6")
+                        + recompute_remedy(db, run, select="run_id", gwp_set="AR6",
+                                           first=left, clears=lambda r: not left)
                         + f", or document the jurisdictional requirement permitting "
                           f"{run.gwp_set}")
 
     # IFRS S2 ¶29(a)(vi): disclose the Scope 3 categories included. Screen all 15.
     s3gate = scope3_completeness(db, run)
     blockers.extend(s3gate.get("blockers", []))
-    blockers.extend(scope2_residual_mix_completeness(db, run).get("blockers", []))
+    blockers.extend(residual_mix_blockers(db, run))
     # Declared contractual VOLUME, beside the residual-mix treatment: one gate
     # answers how uncovered load was priced, the other whether the covered load
     # was ever consumed. A market-based figure needs both to be publishable.
@@ -241,6 +246,7 @@ def issb_s2_report(db: Session, organisation_id: int, run_id: Optional[int] = No
                 "note": "Own removals within the boundary (GHGP LSRG); never netted into "
                         "the gross totals above. ¶36 target-reliance disclosure pending.",
             } if run.total_removals_co2e is not None else None),
+            **not_carried_entry(db, run),
             "gwp_source": f"IPCC {run.gwp_set} GWP-100",
         },
         # IFRS S2 ¶29(a)(iv): Scope 1 and Scope 2 disaggregated between the consolidated

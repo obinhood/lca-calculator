@@ -61,6 +61,7 @@ from sqlalchemy.orm import Session
 
 from ..models import ActivityRecord, CalculationRun, ReportingPeriod
 from .activity_void import live
+from .finite import share_pct
 
 # ser-v2 (December 2026): a row is attributed to a period as the run attributes it, by its
 # consumption window and prorated (_series_quantities), so the same data can give other
@@ -179,7 +180,7 @@ def enrolment(db: Session, organisation_id: int) -> dict:
         "activities_total": total,
         "activities_enrolled": enrolled,
         "activities_not_enrolled": total - enrolled,
-        "enrolled_pct": round(100.0 * enrolled / total, 2) if total else None,
+        "enrolled_pct": share_pct(enrolled, total) if total else None,
         "distinct_series": len({a.series_key for a in rows if a.series_key}),
         "note": "A row with no declared series_key is NOT screened for "
                 "period-over-period change — it is not looked at. The series key is "
@@ -216,6 +217,10 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
         return {"available": False, "status": "period_not_dated",
                 "reason": "both periods need a start and end date that can be read as "
                           "dates; a comparison cannot be scoped without one"}
+    from .prior_period import not_a_baseline
+    why = not_a_baseline(base, cur)
+    if why:
+        return {"available": False, "status": "baseline_not_earlier", "reason": why}
 
     # Period LENGTH comparability is a prior question, and the platform already has
     # exactly one detector for it. Do not write a second — services/comparability.py
@@ -325,6 +330,25 @@ def compare(db: Session, organisation_id: int, current_period_id: int,
         } for k, u in appeared],
         "enrolment": enrolment(db, organisation_id),
     }
+
+
+def not_oldest_first(db: Session, organisation_id: int, ids: list, baseline: int,
+                     current: int) -> str:
+    """The refusal of a history whose periods do not follow in time, as `baseline` and the
+    `current` named after it do not, with the same periods in order where they have one."""
+    from .calc import _parse_iso_date
+    from .prior_period import not_a_baseline
+    said = (f"period_ids names periods in the order of time, the oldest first, each beginning "
+            f"and ending before the next: period {current} does not follow period {baseline}")
+    named = {p.id: p for p in db.query(ReportingPeriod).filter(
+        ReportingPeriod.organisation_id == organisation_id, ReportingPeriod.id.in_(ids))}
+    if len(named) < 3 or None in [_parse_iso_date(d or "") for p in named.values()
+                                  for d in (p.start_date, p.end_date)]:
+        return said
+    order = sorted(named.values(), key=lambda p: _parse_iso_date(p.start_date))
+    if any(not_a_baseline(a, b) for a, b in zip(order, order[1:])):
+        return said
+    return f"{said}. Send period_ids={','.join(str(p.id) for p in order)}"
 
 
 def _days(start: Optional[str], end: Optional[str]) -> Optional[int]:

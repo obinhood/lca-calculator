@@ -82,6 +82,28 @@ def stored_day(value):
     return d.isoformat() if d is not None else value
 
 
+def unread_date_note(stored, line: dict) -> Optional[str]:
+    """What a reader of a line is told when its activity's own date cannot be read and its
+    consumption window counted and priced it instead; None for every other line. Only the
+    answer to the upload used to say so, and the run, its lineage and its pack showed an
+    empty date without a word. Read from the date stored and the basis the run froze on the
+    line (`calc.pricing_date`), so a run already filed says it and nothing frozen is
+    written."""
+    from .calc import _parse_iso_date
+    priced = line.get("pricing_date")
+    if not isinstance(priced, dict) or _parse_iso_date(stored) is not None \
+            or not str(priced.get("basis")).startswith("consumption_window"):
+        return None
+    return (f"the activity's own date is missing or cannot be read: it is counted and priced "
+            f"by its consumption window, at {priced.get('date')}")
+
+
+def date_note(stored, line: dict) -> dict:
+    """`unread_date_note` as the key a line's activity carries, absent where there is none."""
+    note = unread_date_note(stored, line)
+    return {} if note is None else {"date_note": note}
+
+
 def reporting_period_bounds(start, end) -> tuple:
     """(start_date, end_date) of a reporting period as stored, each canonical or None
     (an open bound). DateRefused when a bound is not a date written YYYY-MM-DD, when the

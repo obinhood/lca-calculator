@@ -174,7 +174,8 @@ def test_an_instrument_left_unused_by_an_unidentified_carrier_blocks_the_market_
     assert len(blockers) == 1, blockers
     blocker = blockers[0]
     assert f"instrument(s) [{rec}]" in blocker and f"line(s) [{bill}]" in blocker, blocker
-    assert f"/mappings/{bill}/override" in blocker, blocker
+    assert f"ind each of activities {bill} to a factor that names its carrier" in blocker, blocker
+    assert "POST /mappings/{activity_id}/override?factor_id=" in blocker, blocker
     # Assurance readiness is not looser than the renderers' gate.
     check = _coverage_check(live, hdr, first)
     assert (check["pass"], check["detail"]) == (False, blocker), check
@@ -236,9 +237,9 @@ def test_an_unidentified_carrier_beside_a_residual_mix_blocks_the_market_figure(
     blocker = blockers[0]
     named = sorted(ids[d] for d in ("energy bill", "chp bill", "undated bill"))
     assert f"line(s) {named}" in blocker and "residual mix" in blocker, blocker
-    for d in ("energy bill", "chp bill", "undated bill"):
-        assert f"/mappings/{ids[d]}/override" in blocker, (d, blocker)
-    assert f"/mappings/{ids['french bill']}/override" not in blocker, blocker
+    # Those three and not the French bill, which is in a market of its own.
+    assert f"ind each of activities {', '.join(map(str, named))} to a factor" in blocker, blocker
+    assert "POST /mappings/{activity_id}/override?factor_id=" in blocker, blocker
     assert "instrument(s)" not in blocker, blocker       # none is held
     check = _coverage_check(live, hdr, first)
     assert (check["pass"], check["detail"]) == (False, blocker), check

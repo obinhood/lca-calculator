@@ -111,6 +111,26 @@ def carry(payload: dict, key: str) -> dict:
     return {key: payload[key]} if payload.get(key) else {}
 
 
+def _bound_again(db, run) -> Optional[str]:
+    """What must be done before a computation states the pool: for the lines whose activity is
+    still bound to a factor that does not. None once each has one that does."""
+    from .declared_again import BIND_ONE
+    from .remedy_steps import _holds, _lines, _named
+    left = _named(db, run, _lines(db, run, "location", _holds("biogenic_co2e_reason")),
+                  lambda a: a.factor is not None and factor_biogenic(a.factor)[1])
+    return left and (f"{_LOAD_STEP}. A line keeps the factor it is bound to, so bind each of "
+                     f"activities {left} to the new factor ({BIND_ONE}<new factor id>)")
+
+
+def pool_remedy(db, run) -> str:
+    """What gives a run that states the pool, as the calls to make now. `REMEDY`, which the
+    evidence pack hashes, named the computation of no period under the API's own GWP set:
+    followed over a 2025 run under AR5, it added 2024 to the Scope 2 figure."""
+    from .run_integrity import recompute_remedy
+    return recompute_remedy(db, run, select="run_id", first=lambda: _bound_again(db, run),
+                            clears=lambda r: r.total_biogenic_co2e is not None)
+
+
 class BiogenicPool(NamedTuple):
     kg: Optional[float]
     reason: Optional[str]
@@ -146,3 +166,12 @@ def run_pool(db, run) -> BiogenicPool:
     if not reasons:
         return BiogenicPool(None, "not determined: this run stored no biogenic CO2 pool", 0)
     return BiogenicPool(None, pool_reason(reasons), len(reasons))
+
+
+def served_pool(db, run) -> BiogenicPool:
+    """`run_pool` as a report prints it: the reason ends with the calls to make now, and not
+    with the words the evidence pack hashes (it has the calls under current_state.remedies)."""
+    pool = run_pool(db, run)
+    if not pool.undetermined_lines:
+        return pool
+    return pool._replace(reason=f"{pool.reason.removesuffix(REMEDY)}{pool_remedy(db, run)}.")
