@@ -228,7 +228,10 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
 
     A certificate retired against a DIFFERENT period is excluded — that exclusion is
     the double-counting guard, and the count of excluded certificates is returned so
-    it can be disclosed rather than inferred from a gap in the totals. The third value
+    it can be disclosed rather than inferred from a gap in the totals. One retired against
+    a frozen period that this one restates is not of a different one
+    (`restatement.restated_periods`): the same claim, for the same hours. Those placed are
+    returned, each with its kWh here (`from_restated`). The third value
     holds the kWh of each exclusion, the part of a certificate whose window straddles
     the period's edge that falls outside it, and how many certificates were placed: with
     the matcher's figures they account for every certificate held (hourly_certificates).
@@ -241,9 +244,11 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     certificate not retired elsewhere and with a readable window is counted as
     `period_cannot_be_scoped`, in place of `outside_period`: unknown, not outside.
     """
+    from .restatement import restated_periods
     rows = db.query(GranularCertificate).filter(
         GranularCertificate.organisation_id == organisation_id).all()
-    by_hour = defaultdict(list)
+    claimed_here = {None, period_id, *restated_periods(db, period_id)}
+    from_restated, by_hour = [], defaultdict(list)
     retired_elsewhere, unparseable, outside = 0, 0, 0
     apportioned, retired = [], []
     unplaced = defaultdict(list)
@@ -254,7 +259,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
             retired.append((c, count))
 
     for c in rows:
-        if c.retired_for_period_id is not None and c.retired_for_period_id != period_id:
+        if c.retired_for_period_id not in claimed_here:
             retired_elsewhere += 1
             excluded_as(c, "retired_for_another_period")
             unplaced["retired_for_another_period_kwh"].append(c.kwh or 0.0)
@@ -315,6 +320,8 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
                 "apportioned": n_full > 1,
             })
             h0 += _HOUR
+        if c.retired_for_period_id not in (None, period_id):
+            from_restated.append((c, fsum(in_period)))
         if n_inside < n_full:
             # Produced before or after the period: in none of its hours, so in no figure
             # of this report, and counted as outside it. Its kWh is computed, not walked.
@@ -336,6 +343,7 @@ def _certificates_by_hour(db: Session, organisation_id: int, period_id: Optional
     return (dict(by_hour), {"retired_for_another_period": retired_elsewhere,
                             "unparseable_window": unparseable, **where},
             {**sums, "placed": placed, "straddling": straddling, "retired_not_placed": retired,
+             "from_restated": from_restated,
              "period_cannot_be_scoped_refs": sorted(
                  unplaced["period_cannot_be_scoped_refs"]),
              "apportioned": None if start is None else apportioned})

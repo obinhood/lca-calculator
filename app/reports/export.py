@@ -25,6 +25,7 @@ from ..services.csv_cells import cell as _cell
 from ..services.finite import sanitise as _sanitise
 from ..services.report_inputs import (ReportInputError, owned, read_inputs,
                                       require_finite_positive, require_one_of)
+from ..services.run_change import CANNOT_DETERMINE
 
 # ---------------------------------------------------------------------------------------
 # Builders: framework key -> callable(db, organisation_id, inputs) -> report payload, where
@@ -403,7 +404,8 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     # A report whose verdict is not a disclosure verdict says it in its own words, and
     # every blocker and warning it gives, at any depth, is printed: a blocker anywhere
     # is a document that cannot be filed as it stands (app/services/filed_document.py).
-    from ..services.filed_document import OWN_VERDICTS, check_rows, notes, reasons
+    from ..services.filed_document import (OWN_VERDICTS, check_rows, holds_reasons, notes,
+                                           reasons)
     blockers, warnings = reasons(payload)
     on_blockers, on_warnings = notes(payload)
     own = OWN_VERDICTS.get(framework_key or "")
@@ -465,8 +467,18 @@ def to_pdf(payload: dict, *, framework_label: str, organisation: str,
     for key, title in _FIGURE_BLOCKS:
         block = payload.get(key)
         if isinstance(block, dict):
-            rows = [[_p(k.replace("_", " ")), _p(_fmt(v))]
-                    for k, v in block.items() if not isinstance(v, (dict, list))]
+            # A warning on the block is printed above, under Warnings, and not here again.
+            # A figure the block withholds, with its `reason`: an empty cell reads as one
+            # the document forgot.
+            # Any status of the block counts: ISO 14064-2 gives one for each basis and each
+            # net, and a reason that is empty has nothing to state.
+            withheld = any(v == CANNOT_DETERMINE for k, v in block.items()
+                           if k.endswith("status"))
+            rows = [[_p(k.replace("_", " ")),
+                     _p("not stated" if v is None and withheld
+                        and not k.endswith(("reason", "reason_code")) else _fmt(v))]
+                    for k, v in block.items()
+                    if not isinstance(v, (dict, list)) and not holds_reasons(k)]
             if rows:
                 _table(rows, title)
                 shown = True
