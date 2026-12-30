@@ -13,8 +13,10 @@ edited after filing all BLOCK the disclosure. Permanence is disclosed as recorde
 NEVER used to discount or credit — the engine refuses to overclaim durability.
 """
 import json
+from typing import Optional
 
 from sqlalchemy.orm import Session
+from . import remedies, run_integrity
 from .frozen import parse_detail
 
 
@@ -72,8 +74,11 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
     over nothing measured (`run_integrity.zero_quantity_gate`).
     """
     g = _removal_gates(db, run)
+    # Sorted as served: the texts of one kind are listed together.
+    g = {**remedies.served(g), "warnings": sorted(set(g["warnings"].served()))}
     if not statement:
         return g
+    from .restated_removals import not_carried_warning
     from .run_integrity import boundary_gate, run_integrity_gate, zero_quantity_gate
     integrity = run_integrity_gate(db, run, label="reporting",
                                    quantity="the removals statement", select="run_id")
@@ -84,12 +89,42 @@ def removals_completeness(db: Session, run, *, statement: bool = False) -> dict:
                               quantity="the removals statement")
     return {**g, "blockers": integrity + ([zero] if zero else [])
             + list(g.get("blockers", [])),
+            "warnings": g["warnings"] + list(filter(None, [
+                not_carried_warning(db, run), _left_out_warning(db, run)])),
             "run_integrity_blockers": integrity}
+
+
+def _left_out_warning(db: Session, run) -> Optional[str]:
+    """The statement's warning that its figures leave out removals recorded in the run's own
+    period and dated after its last day. They were in no figure and in no text once one other
+    removal was counted. The gate the evidence pack stamps does not have it: a run filed over
+    such a record keeps its hash."""
+    from ..models import ReportingPeriod
+    from .calc import _parse_iso_date
+    from .remedy_steps import out_of_reach, removals_in_reach
+    if run.total_removals_co2e is None or run.reporting_period_id is None:
+        return None                     # nothing was counted, and that is refused
+
+    def left(r) -> tuple:
+        return out_of_reach(db, db.get(ReportingPeriod, r.reporting_period_id))
+    late, end = left(run)
+    # One on no day that can be read is refused by name.
+    ids = [r.id for r in late if _parse_iso_date(r.as_of_date)]
+    if not ids:
+        return None
+    again = run_integrity.recompute_remedy(
+        db, run, select="run_id", clears=lambda r: not left(r)[0],
+        first=removals_in_reach(db, run))
+    s, are, them = ("", "is", "it") if len(ids) == 1 else ("s", "are", "them")
+    return (f"removal record{s} {remedies.named(ids)} {are} of this reporting period and dated "
+            f"after its last day, {end}, so no run of it counts {them} and this statement leaves "
+            f"{them} out. {again}")
 
 
 def _removal_gates(db: Session, run) -> dict:
     from ..models import RemovalRecord, RunRemovalLine, CarbonCredit
     from ..services.calc import _removals_fingerprint
+    from .remedy_steps import removals_in_reach
     from .credit_identity import held_credit, recorded_as_sold, removal_hash_of
 
     # Scope to the run's period EXACTLY as compute_co2e's auto-detect does (calc.py),
@@ -104,17 +139,24 @@ def _removal_gates(db: Session, run) -> dict:
         rq = rq.filter(RemovalRecord.reporting_period_id == run.reporting_period_id)
     org_records = rq.all()
 
+    blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
+    again = remedies.Recompute(db, run, _removal_gates)
+
+    def recompute(key, first=None):
+        return again(key, first, select="run_id")
+
     # R1 — legacy: a run computed before the dimension existed, for a period that DOES
     # hold removal records. (No version + no in-period records = nothing to assess.)
     if not run.removals_lsrg_version:
         if org_records:
-            return {"assessable": False,
-                    "blockers": ["run predates the GHGP Land Sector & Removals dimension — "
-                                 "recompute to produce a removals statement"],
-                    "warnings": []}
-        return {"assessable": True, "blockers": [], "warnings": [], "has_removals": False}
+            blockers.refuse(
+                "legacy", "run predates the GHGP Land Sector & Removals dimension, so it has no "
+                          "removals statement",
+                lambda: recompute("legacy"))
+            return {"assessable": False, "blockers": blockers, "warnings": warnings}
+        return {"assessable": True, "blockers": blockers, "warnings": warnings,
+                "has_removals": False}
 
-    blockers, warnings = [], []
     for r in counted_by_as_of(org_records, run.removals_as_of)[1]:
         blockers.append(f"removal record {r.id} is not counted: its as_of_date "
                         f"{r.as_of_date!r} is not a readable day, so whether it falls on or "
@@ -124,9 +166,10 @@ def _removal_gates(db: Session, run) -> dict:
 
     # R2 — false zero: the dimension was evaluated but an as_of excluded every record.
     if run.total_removals_co2e is None:
-        blockers.append(f"the removals as_of {run.removals_as_of} excluded every removal record "
-                        "although the org holds some — recompute with a valid as_of; a false zero "
-                        "cannot be filed")
+        blockers.refuse(
+            "none counted", f"the removals as_of {run.removals_as_of} excluded every removal "
+                            f"record although the org holds some — a false zero cannot be filed",
+            lambda: recompute("none counted", removals_in_reach(db, run)))
         return {"assessable": True, "blockers": blockers, "warnings": warnings}
 
     lines = db.query(RunRemovalLine).filter(RunRemovalLine.run_id == run.id).all()
@@ -176,8 +219,10 @@ def _removal_gates(db: Session, run) -> dict:
     if run.removals_fingerprint:
         included = counted_by_as_of(org_records, run.removals_as_of)[0]
         if _removals_fingerprint(included) != run.removals_fingerprint:
-            blockers.append("the removals ledger changed since this run froze it — the run's "
-                            "removals figure no longer matches; recompute")
+            blockers.refuse(
+                "ledger", "the removals ledger changed since this run froze it — the run's "
+                          "removals figure no longer matches",
+                lambda: recompute("ledger"))
 
     # R6 — flux is period-bound.
     if run.reporting_period_id is None:
@@ -205,11 +250,15 @@ def _removal_gates(db: Session, run) -> dict:
         if r.id in counted:
             repeats.setdefault(removal_hash_of(r), []).append(r.id)
     for ids in (sorted(v) for v in repeats.values() if len(v) > 1):
-        warnings.append(f"removal records {', '.join(map(str, ids))} repeat one submission "
-                        f"field for field and each is counted: if a copy was entered by "
-                        f"mistake, void it (POST /removals/{ids[-1]}/void) and recompute")
+        key = f"copies {ids}"
+        warnings.refuse(
+            key, f"removal records {', '.join(map(str, ids))} repeat one submission field for "
+                 f"field and each is counted",
+            lambda key=key, ids=ids: recompute(key, (
+                f"if a copy was entered by mistake, void it (POST /removals/{ids[-1]}/void, "
+                f"with a reason)")))
 
-    return {"assessable": True, "blockers": blockers, "warnings": sorted(set(warnings)),
+    return {"assessable": True, "blockers": blockers, "warnings": warnings,
             "has_removals": True,
             "gross_removals_kg": run.total_removals_co2e,
             "reversed_kg": run.removals_reversed_co2e or 0.0,

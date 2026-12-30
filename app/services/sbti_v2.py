@@ -45,6 +45,8 @@ Demanding a reason for every excluded category inverts the rule.
 import math
 from typing import Optional
 
+from .finite import percent
+
 SBTI_V2_VERSION = "cnzs-v2.0"
 SBTI_V2_APPROVED = "2026-06-11"
 SBTI_V2_EFFECTIVE = "2027-02-01"
@@ -234,9 +236,7 @@ def _unplaced_reason(unplaced: dict) -> str:
             f"({dict(unplaced.get('by_activity_category') or {})}), so it is in the "
             f"inventory and in none of categories 1-14. Left out of the denominator it "
             f"would inflate every share it was not counted in, and it may itself belong "
-            f"to a significant category ({where}). Give each line its category (POST "
-            f"/activities/ghgp-categories?ghgp_category=&activity_ids=, the ids as the "
-            f"blockers of GET /reports/scope3_inventory name them) and recompute.")
+            f"to a significant category ({where}).")
 
 
 def significance(category_emissions_tco2e: dict, *,
@@ -298,9 +298,7 @@ def significance(category_emissions_tco2e: dict, *,
                 f"scope 3 categories {not_inventoried} have not been inventoried, "
                 f"so the categories-1-14 denominator is incomplete. Every share "
                 f"computed against it would be overstated, and a category that was "
-                f"never measured cannot be shown to sit below 5%. Screen them "
-                f"(quantified, or declared not-applicable with a justification) "
-                f"and recompute.")
+                f"never measured cannot be shown to sit below 5%.")
         out = {
             "determinable": False,
             "categories_not_inventoried": not_inventoried,
@@ -636,7 +634,8 @@ def scope2_target_conformance(target_types: list, *,
     if forced and not absolute:
         problems.append(
             f"C12.4 — Category A with projected average annual electricity growth "
-            f"of {growth:.0%} (above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
+            f"of {percent(100 * growth, 0, beside=100 * SCOPE2_HIGH_GROWTH_THRESHOLD)} "
+            f"(above {SCOPE2_HIGH_GROWTH_THRESHOLD:.0%}) must use "
             f"ABSOLUTE_EMISSIONS_REDUCTION; an LCE alignment target may only be "
             f"additional")
     elif forced is None and not absolute:

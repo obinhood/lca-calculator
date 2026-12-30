@@ -14,7 +14,7 @@ from ..services.calc import scope_declaration_completeness
 from ..services.comparability import (
     cross_run_gates, period_payload, period_info, year_within_period,
 )
-from ..services.run_integrity import boundary_gate, run_integrity_gate
+from ..services.run_integrity import TARGET, boundary_gate, run_integrity_gate
 
 
 def _trajectory_gates(db: Session, target, base_run, current, current_year: int,
@@ -47,7 +47,8 @@ def _trajectory_gates(db: Session, target, base_run, current, current_year: int,
     gates += cross_run_gates(db, base_run, current, label_a="base", label_b="current",
                              quantity="the trajectory",
                              measures="progress against the target", market_based=False,
-                             uncertainty=False, live=False)
+                             uncertainty=False, live=False, select_a=TARGET,
+                             select_b="current_run_id")
     gates.append(financed_comparable(db, base_run.id, current.id, target.scope_coverage))
     # current_year decides WHERE on the pathway the run is judged. Free-floating, it could
     # place a 2024 run at 2030 and manufacture "on track" out of six years of allowance
@@ -111,7 +112,7 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
     # current run when it IS the base run, which is a legitimate configuration and would
     # otherwise report the same blocker twice under two labels.
     blockers.extend(f"base run: {b}" for b in
-                    scope_declaration_completeness(db, base_run).get("blockers", []))
+                    scope_declaration_completeness(db, base_run, select=TARGET)["blockers"])
     # The base year anchors the whole pathway: `base_t` is the base RUN's total, and every
     # allowance is interpolated from (base_year, base_t) to (target_year, target_t). A
     # base_year that does not match the base run silently shifts the entire line — a 2020
@@ -131,7 +132,7 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
     # target's own anchor, so they are asked whether or not a current run is supplied.
     base_edited = boundary_gate(db, base_run, label="base", quantity="the trajectory")
     base_gates = [*run_integrity_gate(db, base_run, label="base", quantity="the trajectory",
-                                      live=False),
+                                      live=False, select=TARGET),
                   base_year_recalculation(db, base_run),
                   # A target keeps the base run it was set on, so a new run alone changes
                   # nothing here: the target is set on it.
@@ -165,7 +166,8 @@ def sbti_report(db: Session, organisation_id: int, target_id: int,
             # Named for the run it is about, ahead of the trajectory's own gates, so a
             # guessed scope in the current run reads as that run's fault first.
             blockers.extend(f"current run: {b}" for b in
-                            scope_declaration_completeness(db, current).get("blockers", []))
+                            scope_declaration_completeness(
+                                db, current, select="current_run_id")["blockers"])
         if current is None:
             blockers.append("current run not found for this organisation")
         elif current_year is None:

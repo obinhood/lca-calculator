@@ -13,10 +13,9 @@ import re
 
 import pytest
 
-from app.models import ActivityRecord, CalculationRun
-from app.reports.sbti_v2 import _scope3_by_category
+from app.models import ActivityRecord
 from app.services import remedies
-from app.services.sbti_v2 import _unplaced_reason
+from tests.recompute_cases_util import strings
 from tests.refusal_cases_util import (FACTS, POWER, WASTE, WHY, compute, edit,
                                        names_only_routes, org, refusal)
 from tests.report_gates_util import seeded  # noqa: F401
@@ -100,16 +99,14 @@ def test_lines_of_two_activities_are_two_calls(live):  # noqa: F811
                      for d, c in (("Trips", "car"), ("Skip", "waste"))], text
 
 
-def test_the_sbti_refusal_over_the_same_lines_sends_its_reader_to_their_ids(live):  # noqa: F811
+def test_the_sbti_refusal_over_the_same_lines_names_them_too(live):  # noqa: F811
     o = org(live, POWER, WASTE)
     run = o.run(o.p)
-    with live.Session() as db:
-        said = _unplaced_reason(_scope3_by_category(db, db.get(CalculationRun, run))[1])
-    names_only_routes(said)
-    assert "activity_ids=" in said and "GET /reports/scope3_inventory" in said
-    (named,) = [b for b in o.report("scope3_inventory", run_id=run)["blockers"]
-                if NO_CATEGORY in b]
-    assert f"activity_ids={by_description(o)['Skip']['id']}" in named
+    said = {t for t in strings(o.report("sbti_v2", run_id=run))
+            if "to a significant category" in t}
+    assert len(said) == 1, said
+    names_only_routes(*said)
+    assert f"{CATEGORIES}?ghgp_category=&activity_ids={by_description(o)['Skip']['id']}" in said.pop()
 
 
 # --- every one of them -------------------------------------------------------------------
@@ -204,7 +201,9 @@ def test_the_route_takes_ids_alone_or_with_a_category(live):  # noqa: F811
     def give(**params):
         r = o.post(CATEGORIES, ghgp_category=5, **params)
         return r.status_code, r.json()
-    said = {"ghgp_category": 5, "declared_by": "org_key", "note": "Recompute the run to apply."}
+    said = {"ghgp_category": 5, "declared_by": "org_key", "note": (
+        "To apply it, compute the run again (POST /calculate/run with its "
+        "reporting_period_id and gwp_set).")}
     assert give(activity_ids=f"{skip},{skip}") == (200, {
         "updated": 1, "category": None, "activity_ids": [skip], **said})
     assert give(activity_ids=skip, category="waste") == (200, {

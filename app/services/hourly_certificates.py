@@ -299,12 +299,13 @@ def unavailable(db: Session, organisation_id: int, period_id: int,
     """
     # Imported here: both publish kWh with this module's _kwh.
     from .hourly_apportionment import block as apportioned_block
-    from .hourly_retirements import block as retired_for_no_period
+    from .hourly_retirements import block as retired_for_no_period, for_restated
     certs, excluded, unplaced = _certificates_by_hour(
         db, organisation_id, period_id, start, end)
     block = {"excluded": excluded,
              "retired_for_no_period": retired_for_no_period(
                  db, organisation_id, excluded, unplaced["retired_not_placed"], start, end),
+             "retired_for_restated_periods": for_restated(unplaced["from_restated"]),
              # Placed by spreading a multi-hour window, not excluded; nothing is matched here.
              "apportioned": apportioned_block(unplaced["apportioned"])}
     windowed = start is not None

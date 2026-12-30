@@ -35,6 +35,7 @@ import csv
 import io
 from typing import Dict, List
 
+from ...services.number_text import plain_float, plain_int
 from .base import FactorRow
 
 # Column prefix declaring a per-gas mass for a gas without a dedicated column.
@@ -42,11 +43,11 @@ _GAS_COL_PREFIX = "gas:"
 
 
 def _f(v):
-    return float(v) if v not in (None, "") else None
+    return plain_float(v) if v not in (None, "") else None
 
 
 def _i(v):
-    return int(v) if v not in (None, "") else 0
+    return plain_int(v) if v not in (None, "") else 0
 
 
 def _gas_masses(r: dict) -> Dict[str, float]:
@@ -64,7 +65,7 @@ def _gas_masses(r: dict) -> Dict[str, float]:
         if not gas or val in (None, ""):
             continue
         try:
-            out[gas] = float(val)
+            out[gas] = plain_float(val)
         except (TypeError, ValueError):
             out[gas] = float("nan")   # rejected by load_factors' fail-closed check
     return out
@@ -130,7 +131,7 @@ def parse_generic_csv(data: bytes) -> List[FactorRow]:
             category=(r.get("category") or "").strip(),
             subcategory=(r.get("subcategory") or "").strip(),
             unit=(r.get("unit") or "").strip(),
-            value=float(r["value"]),
+            value=plain_float(r["value"]),
             geography=(r.get("geography") or "Global").strip(),
             year=_i(r.get("year")),
             gwp_set=(r.get("gwp_set") or "AR6").strip(),

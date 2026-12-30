@@ -80,9 +80,11 @@ export default function Lineage({ settings, runId, version }:
                     <td>
                       #{li.activity.id} {li.activity.category}
                       {li.activity.subcategory ? `/${li.activity.subcategory}` : ""} ·{" "}
-                      {li.activity.quantity} {li.activity.unit} ({li.activity.date})
+                      {li.activity.quantity} {li.activity.unit} ({li.activity.date || "no readable date"})
                       {li.activity.voided_at && <span className="warn"> · voided since: no later run counts it</span>}
                       <div className="muted">{li.activity.source_file}</div>
+                      {li.activity.date_note && <div className="warn">{li.activity.date_note}</div>}
+                      {li.detail_note && <div className="warn">{li.detail_note}</div>}
                     </td>
                     <td>{li.scope}</td>
                     <td>{li.method}</td>
@@ -108,7 +110,8 @@ export default function Lineage({ settings, runId, version }:
               ))}
             </tbody>
           </table>
-          {data.exclusions.length > 0 && (
+          {data.exclusions_note && <p className="warn">{data.exclusions_note}</p>}
+          {data.exclusions?.length > 0 && (
             <>
               <h2 style={{ marginTop: 14 }} className="warn">Excluded from this run</h2>
               <table>

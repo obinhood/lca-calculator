@@ -16,7 +16,7 @@ Three gates over one rule (`math.isfinite`):
 """
 import json
 import math
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from fastapi.responses import JSONResponse as _StarletteJSON
 from sqlalchemy import Float, Text, event, inspect
@@ -181,6 +181,42 @@ def shown(value, unit: str, spec: str = "") -> str:
     return "not a finite number"
 
 
+def apart(a: float, b: float, places: int = 1, kind: str = "f") -> tuple:
+    """Two figures for a sentence that says which of them is more, to `places`, or to as many
+    as it takes for them to read apart: a target of 89.6% was refused as "90% is below 90%"."""
+    while True:
+        said = f"{a:.{places}{kind}}", f"{b:.{places}{kind}}"
+        if said[0] != said[1] or a == b or places >= 17:
+            return said
+        places += 1
+
+
+def share_pct(part: float, whole: float) -> float:
+    """`part` of `whole` in percent, to two decimals, or to as many as it takes to be less than
+    100 where some is left out: 19,999 of 20,000 was published, and judged, as 100.0%. A sum of
+    kWh that misses its total by the last bits of a float is all of it."""
+    pct = 100.0 * part / whole
+    if part < whole and not math.isclose(part, whole, rel_tol=1e-12):
+        return float(apart(pct, 100.0, 2)[0])
+    return round(pct, 2)
+
+
+def said_apart(text: Callable[[str, str], str], a: float, b: float, places: int,
+               kind: str = "f") -> dict:
+    """`text(a, b)` with the two printed apart, and as runs were filed under it, to `places`:
+    what `remedies.GateTexts.refuse` takes as `says` and `was`."""
+    return {"says": text(*apart(a, b, places, kind)),
+            "was": text(f"{a:.{places}{kind}}", f"{b:.{places}{kind}}")}
+
+
+def percent(value: float, places: int = 1, *, beside: Optional[float] = None) -> str:
+    """A percentage in a sentence, "33.3%", or "under 0.1%" where it is more than none and
+    would be printed as none: a fall of 0.04% was evidence of "a reduction of 0.0%". `beside`
+    is the percentage the sentence says it is over or under (`apart`)."""
+    said = f"{value:.{places}f}" if beside is None else apart(value, beside, places)[0]
+    return f"{said if float(said) or not value else f'under {10 ** -places:.{places}f}'}%"
+
+
 def kg(value) -> str:
     """A figure for plain text, in kgCO2e, or that it is not stated: None, inf or nan."""
     if isinstance(value, (int, float)) and math.isfinite(value):
@@ -227,36 +263,56 @@ _SOURCES = ("activity", "financed position", "removal record", "Scope 3 category
 _POOLS = ("entity", "residual mix market")
 
 
-def remedies(db, found: List[dict], reporting_period_id=None) -> List[str]:
+def remedies(db, found: List[dict], reporting_period_id=None, gwp_set=None, *,
+             include_financed: Optional[bool] = None, financed_as_of: Optional[str] = None,
+             financed_include_scope3: bool = True) -> List[str]:
     """For each source a refused run names, once and in order, the remedy the API takes:
-    a remedy the product prints must be one it accepts, so where none exists it says so."""
+    a remedy the product prints must be one it accepts, so where none exists it says so.
+    The run is asked for with all it was asked with: a bare call computes every activity the
+    organisation has, under AR6, and one that left out the day its financed positions were to
+    be of counted 3,000 kg of them for 1,500."""
+    of = [p for p in (
+        f"reporting_period_id={reporting_period_id}" if reporting_period_id is not None else "",
+        f"gwp_set={gwp_set}" if gwp_set else "",
+        *(("include_financed=false",) if include_financed is False else (
+            "include_financed=true" if include_financed else "",
+            f"financed_as_of={financed_as_of}" if financed_as_of else "",
+            "financed_include_scope3=false" if not financed_include_scope3 else ""))) if p]
     seen, out = set(), []
     for f in found:
         for kind, ident in ([f["source"]] if f.get("source") else f.get("lines") or []):
             if (kind, ident) not in seen:
                 seen.add((kind, ident))
-                out.append(_remedy(db, kind, ident, reporting_period_id))
+                out.append(_remedy(db, kind, ident, reporting_period_id, of))
     return out
 
 
-def _remedy(db, kind: str, ident, period_id) -> str:
+def _remedy(db, kind: str, ident, period_id, of: list) -> str:
+    from .run_calls import run_call
     if kind == "activity":
+        from ..models import ActivityRecord
+        from .declared_again import declared_again
+        from .erasure_record import held_by, may_have_left_out
         from .lifecycle import runs_freezing_activity
-        froze = [str(b["run_id"]) for b in runs_freezing_activity(db, ident)]
-        if not froze:
+        froze, may_have = held_by(runs_freezing_activity(db, ident))
+        row = db.get(ActivityRecord, ident)
+        again = declared_again([row]) if row is not None else None
+        again = f", {again}," if again else ""
+        if not froze and not may_have:
             return (f"activity {ident}: remove it with DELETE /activities/{ident}?reason="
                     f"correction, then upload the row again with a quantity its factor can "
-                    f"multiply")
-        return (f"activity {ident}: run(s) {', '.join(froze)} froze it, so DELETE "
+                    f"multiply{again.rstrip(',')}")
+        why = f"run(s) {', '.join(map(str, froze))} froze it, so" if froze else \
+            f"{may_have_left_out(may_have, 'it')}, and"
+        return (f"activity {ident}: {why} DELETE "
                 f"/activities/{ident} keeps it (mode=hard is refused with 409, mode=auto "
                 f"redacts its text only): void it with POST /activities/{ident}/void, whose "
                 f"JSON body says why as `reason`, then upload the row again with a quantity "
-                f"its factor can multiply and compute the run again")
+                f"its factor can multiply{again} and compute the run again ({run_call(of)})")
     if kind == "financed position":
-        of = f"reporting_period_id={period_id}&" if period_id is not None else ""
         return (f"financed position {ident}: no route corrects or removes a financed "
-                f"position, so compute the run without financed emissions: POST "
-                f"/calculate/run?{of}include_financed=false")
+                f"position, so compute the run without financed emissions: "
+                f"{run_call([*(p for p in of if 'financed' not in p), 'include_financed=false'])}")
     if kind == "removal record":
         return (f"removal record {ident}: void it with POST /removals/{ident}/void, whose "
                 f"JSON body says why as `reason`, then record the right one (POST /removals)")

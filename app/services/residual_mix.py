@@ -20,13 +20,14 @@ DOCTRINE
     What BLOCKS is org-fixable or provably wrong.
 """
 import hashlib
-from typing import Optional
+from typing import Optional, Sequence
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..models import ResidualMixRate, RunResidualMixStatement, CalculationRun
+from . import remedies, scope2_steps
 from .crosswalk_chain import MAX_INDEXED_CHARS
+from .finite import said_apart
 
 RESIDUAL_MIX_VERSION = "s2rm-v1"
 
@@ -90,32 +91,31 @@ def resolve_reference_rate(db: Session, mkey: Optional[str], year: Optional[int]
 
     Returns a snapshot dict; `status` is a STATEMENT_STATUSES value.
     """
-    blank = {"status": "unresolved_no_reference_data", "rate": None,
-             "reference_rate_id": None, "reference_rate_kg_per_kwh": None,
-             "gwp_match": None, "gas_basis": None, "publisher": None,
-             "publication": None, "gwp_vintage_mismatch": False}
-    if not mkey or not year:
-        return blank
+    return rate_among([] if not mkey or not year else db.query(ResidualMixRate).filter(
+        ResidualMixRate.market == mkey, ResidualMixRate.year == year).order_by(
+        ResidualMixRate.id.desc()).all(), run_gwp_set)
 
-    base = db.query(ResidualMixRate).filter(
-        ResidualMixRate.market == mkey, ResidualMixRate.year == year)
 
+def rate_among(rows: Sequence, run_gwp_set: Optional[str]) -> dict:
+    """`resolve_reference_rate` over `rows`, the rates on file for one (market, year), newest
+    first."""
     row, gwp_match = None, None
     if run_gwp_set:
-        row = base.filter(func.upper(ResidualMixRate.gwp_set) == run_gwp_set.upper())\
-            .order_by(ResidualMixRate.id.desc()).first()
+        row = next((r for r in rows if (r.gwp_set or "").upper() == run_gwp_set.upper()), None)
         if row is not None:
             gwp_match = "matched"
     if row is None:
         # The source states no vintage (AIB publishes a CO2-focused mix with none).
-        row = base.filter(ResidualMixRate.gwp_set.is_(None))\
-            .order_by(ResidualMixRate.id.desc()).first()
+        row = next((r for r in rows if r.gwp_set is None), None)
         if row is not None:
             gwp_match = "matched_gwp_unstated"
     if row is None:
         # Rows exist for this market/year but only under another GWP vintage. Applying one
         # would silently mix vintages, so it prices at grid and warns instead.
-        return {**blank, "gwp_vintage_mismatch": base.first() is not None}
+        return {"status": "unresolved_no_reference_data", "rate": None,
+                "reference_rate_id": None, "reference_rate_kg_per_kwh": None,
+                "gwp_match": None, "gas_basis": None, "publisher": None,
+                "publication": None, "gwp_vintage_mismatch": bool(rows)}
 
     if row.status == "not_published":
         # A first-class ATTESTED absence — a fact an assurer needs, not an empty result.
@@ -136,12 +136,42 @@ def _pct(part: float, whole: float) -> Optional[float]:
     return round(100.0 * part / whole, 2) if whole > 0 else None
 
 
-def scope2_residual_mix_completeness(db: Session, run) -> dict:
+def scope2_residual_mix_completeness(db: Session, run, *, as_computed: bool = False) -> dict:
     """Blockers + warnings for one run's Scope 2 residual-mix treatment.
 
     Reads ONLY frozen state (RunResidualMixStatement), except RM-B5, which deliberately
     re-reads the reference table to detect an in-place edit of append-only data.
+
+    `as_computed`: in the words the run was filed in, which the evidence pack's content_hash
+    covers (`remedies.GateTexts`). Without it each text names the call that clears it.
     """
+    gate = _residual_gate(db, run)
+    return gate if as_computed else remedies.served(gate)
+
+
+def residual_mix_blockers(db: Session, run) -> list:
+    """The blockers alone, for a report that prints no other text of this: what clears each of
+    3,000 warnings nobody was shown was worked out as well."""
+    return _residual_gate(db, run)["blockers"].served()
+
+
+def _residual_gate(db: Session, run) -> dict:
+    blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
+    again, rates = remedies.Recompute(db, run, _residual_gate), scope2_steps.Rates(db, run)
+    read, told = {}, {}
+
+    def recompute(key, step=None, *args, **kw):
+        """`step`: what is put right first, asked for only when the text is served, and once
+        for a gate that says the same of every market or every year. `key`: the kind of text,
+        and the market and year it is about."""
+        def text() -> str:
+            def first() -> Optional[str]:
+                asked = (step, args, *kw.items())
+                if asked not in read:
+                    read[asked] = step(rates, *args, **kw)
+                return scope2_steps.spelled_out(told, key, read[asked])
+            return again(key, step and first, select="run_id")
+        return text
     version = getattr(run, "scope2_residual_mix_version", None)
     rows = db.query(RunResidualMixStatement).filter(
         RunResidualMixStatement.run_id == run.id).order_by(
@@ -152,16 +182,15 @@ def scope2_residual_mix_completeness(db: Session, run) -> dict:
     # completeness is re-evaluated at RENDER time on already-filed runs, so without this
     # the change would retroactively block history — the cliff a previous phase rejected.
     if version is None:
-        return {
-            "assessable": True, "legacy": True, "blockers": [], "warnings": [
-                "this run predates the Scope 2 residual-mix requirement: uncovered "
-                "market-based load was priced at the LOCATION grid average, which double "
-                "counts attributes other purchasers claimed and UNDERSTATES the "
-                "market-based figure — recompute to price it at the residual mix"],
-            "statements": [],
-        }
+        warnings.refuse(
+            "legacy", "this run predates the Scope 2 residual-mix requirement: uncovered "
+                      "market-based load was priced at the LOCATION grid average, which double "
+                      "counts attributes other purchasers claimed and UNDERSTATES the "
+                      "market-based figure",
+            recompute("legacy"), filed=" — recompute to price it at the residual mix")
+        return {"assessable": True, "legacy": True, "blockers": blockers,
+                "warnings": warnings, "statements": []}
 
-    blockers, warnings = [], []
     total_kwh = sum((r.kwh_contractual + r.kwh_priced_at_residual + r.kwh_priced_at_grid)
                     for r in rows)
     gap_total = sum(r.gap_consolidated_co2e_kg for r in rows)
@@ -178,46 +207,56 @@ def scope2_residual_mix_completeness(db: Session, run) -> dict:
         if (r.kwh_priced_at_grid > _EPS_KWH
                 and (m == MARKET_UNKNOWN or y == YEAR_UNKNOWN)):
             # RM-B1 — org-fixable: the platform cannot look up a market it was not told.
-            blockers.append(
-                f"Scope 2: {r.kwh_priced_at_grid:.0f} kWh of uncovered electricity has no "
-                f"{'market (set activities.geo)' if m == MARKET_UNKNOWN else 'parseable date'} "
-                f"— the residual mix cannot be resolved, so it was priced at the grid "
-                f"average and the market-based figure is UNDERSTATED")
+            key, no_market = f"unknown {where}", m == MARKET_UNKNOWN
+
+            def lacks(what: str) -> str:
+                return (f"Scope 2: {r.kwh_priced_at_grid:.0f} kWh of uncovered electricity has "
+                        f"no {what} — the residual mix cannot be resolved, so it was priced at "
+                        f"the grid average and the market-based figure is UNDERSTATED")
+            blockers.refuse(key, lacks("market" if no_market else "parseable date"),
+                            recompute(key, scope2_steps.market_or_day, market=no_market),
+                            was=lacks("market (set activities.geo)") if no_market else None)
         if (r.kwh_priced_at_grid > _EPS_KWH and m != MARKET_UNKNOWN
                 and y != YEAR_UNKNOWN and (m, y) in claimed_markets):
             # RM-B2 — the org claims attributes in this market for part of its load while
             # pricing the rest as if the grid still held average attributes. That is the
             # double count, and here it is the org's own claim that creates it.
-            blockers.append(
-                f"Scope 2 ({where}): you claim contractual instruments in this market but "
+            key = f"claimed {where}"
+            blockers.refuse(
+                key, f"Scope 2 ({where}): you claim contractual instruments in this market but "
                 f"{r.kwh_priced_at_grid:.0f} kWh of uncovered load was priced at the GRID "
                 f"AVERAGE because no residual mix is on file — that double counts the "
-                f"attributes others claimed. Load the published residual mix, record an "
-                f"attested not_published row, or supply your supplier's residual rate")
+                f"attributes others claimed", recompute(key, scope2_steps.residual_rate, m, y),
+                filed=". Load the published residual mix, record an attested not_published "
+                      "row, or supply your supplier's residual rate")
         if (r.rate_kg_co2e_per_kwh is not None and r.grid_rate_avg_kg_per_kwh
                 and r.gwp_match != "unverified"
                 and r.rate_kg_co2e_per_kwh
                 < r.grid_rate_avg_kg_per_kwh * (1 - RESIDUAL_INVERSION_TOLERANCE)):
             # RM-B3 — arithmetically impossible for a correct residual mix. The rate is
             # still applied AS GIVEN; max()-ing it up to the grid rate would invent a number.
-            blockers.append(
+            blockers.refuse("below_grid", **said_apart(
+                lambda rate, grid:
                 f"Scope 2 ({where}): the applied residual mix "
-                f"{r.rate_kg_co2e_per_kwh:.5f} is BELOW the grid average "
-                f"{r.grid_rate_avg_kg_per_kwh:.5f} kgCO2e/kWh — impossible for a residual "
+                f"{rate} is BELOW the grid average "
+                f"{grid} kgCO2e/kWh — impossible for a residual "
                 f"mix, which has other purchasers' clean attributes removed. Check the "
                 f"market key, year, unit and source "
-                f"({'org instrument' if r.status == 'org_instrument' else 'reference table'})")
+                f"({'org instrument' if r.status == 'org_instrument' else 'reference table'})",
+                r.rate_kg_co2e_per_kwh, r.grid_rate_avg_kg_per_kwh, 5))
         _org_rate = r.org_rate_kg_co2e_per_kwh
         if (r.instrument_id is not None and r.reference_rate_kg_co2e_per_kwh is not None
                 and _org_rate is not None
                 and _org_rate
                 < r.reference_rate_kg_co2e_per_kwh * (1 - RESIDUAL_INVERSION_TOLERANCE)):
             # RM-B4 — frozen-vs-frozen: an org rate that undercuts the published one.
-            blockers.append(
-                f"Scope 2 ({where}): your own residual rate {_org_rate:.5f} is "
+            blockers.refuse("below_published", **said_apart(
+                lambda own, published:
+                f"Scope 2 ({where}): your own residual rate {own} is "
                 f"BELOW the published residual mix "
-                f"{r.reference_rate_kg_co2e_per_kwh:.5f} kgCO2e/kWh — substantiate the "
-                f"lower rate or price at the published mix")
+                f"{published} kgCO2e/kWh — substantiate the "
+                f"lower rate or price at the published mix",
+                _org_rate, r.reference_rate_kg_co2e_per_kwh, 5))
         # Scoped to buckets whose UNCOVERED load actually depended on this row — either
         # priced against it, or relying on its attested absence. A fully-contractual
         # bucket had no uncovered load at all, so an edit to a row it never consulted must
@@ -250,39 +289,47 @@ def scope2_residual_mix_completeness(db: Session, run) -> dict:
         if (r.kwh_contractual > _EPS_KWH and r.kwh_priced_at_grid > _EPS_KWH
                 and _lo is not None and _hi is not None and _hi > _lo):
             _swing = r.kwh_contractual * (_hi - _lo)
-            warnings.append(
-                f"Scope 2 ({where}): the market total is ORDER-SENSITIVE. A contractual "
+            key = f"order {where}"
+            warnings.refuse(
+                key, f"Scope 2 ({where}): the market total is ORDER-SENSITIVE. A contractual "
                 f"instrument covers {r.kwh_contractual:.0f} kWh of this market while "
                 f"{r.kwh_priced_at_grid:.0f} kWh falls back to per-line grid rates spanning "
                 f"{_lo:.5f}-{_hi:.5f} kgCO2e/kWh, so WHICH load the instrument covered "
                 f"moves the figure by up to {_swing:.2f} kgCO2e and that choice is "
-                f"currently made by row order. Load the published residual mix: it prices "
-                f"all uncovered load in the market at one rate and the sensitivity vanishes")
+                f"currently made by row order", recompute(key, scope2_steps.residual_rate, m, y),
+                filed=". Load the published residual mix: it prices all uncovered load in the "
+                      "market at one rate and the sensitivity vanishes")
 
         if r.unpriceable_lines:
-            warnings.append(
-                f"Scope 2 ({where}): {r.unpriceable_lines} electricity line(s) could not be "
-                f"converted to kWh, so their market-based figure fell back to the location "
-                f"factor and no residual mix could be applied — fix the unit")
+            key = f"unit {where}"
+            warnings.refuse(
+                key, f"Scope 2 ({where}): {r.unpriceable_lines} electricity line(s) could not "
+                f"be converted to kWh, so their market-based figure fell back to the location "
+                f"factor and no residual mix could be applied",
+                recompute(key, scope2_steps.priced_per_line), filed=" — fix the unit")
 
         # --- warnings ---
         if (r.kwh_priced_at_grid > _EPS_KWH and (m, y) not in claimed_markets
                 and m != MARKET_UNKNOWN and y != YEAR_UNKNOWN):
-            warnings.append(
-                f"Scope 2 ({where}): no residual mix "
+            key = f"unpublished {where}"
+            warnings.refuse(
+                key, f"Scope 2 ({where}): no residual mix "
                 f"{'is published' if r.publisher else 'is on file'} — "
                 f"{r.kwh_priced_at_grid:.0f} kWh "
                 f"({_pct(r.kwh_priced_at_grid, total_kwh)}% of electricity) priced at the "
                 f"grid average. The market-based figure is UNDERSTATED by an amount that "
                 f"cannot be quantified without a published rate: the residual mix is "
                 f"always >= the grid average, so the shortfall is >= 0 with no computable "
-                f"upper bound. Load the rate to price and size it")
+                f"upper bound", recompute(key, scope2_steps.residual_rate, m, y),
+                filed=". Load the rate to price and size it")
         if r.gwp_vintage_mismatch:
-            warnings.append(
-                f"Scope 2 ({where}): a residual mix IS on file for this market and year "
+            key = f"vintage {where}"
+            warnings.refuse(
+                key, f"Scope 2 ({where}): a residual mix IS on file for this market and year "
                 f"but only under a different GWP vintage than this run's {run.gwp_set} — "
                 f"it was NOT applied (mixing vintages would be silent), so the load "
-                f"priced at the grid average. Load the rate for {run.gwp_set}")
+                f"priced at the grid average", recompute(key, scope2_steps.residual_rate, m, y),
+                filed=f". Load the rate for {run.gwp_set}")
         if r.gwp_match == "matched_gwp_unstated":
             warnings.append(
                 f"Scope 2 ({where}): the residual mix states no GWP vintage, so it could "
@@ -336,6 +383,24 @@ def scope2_residual_mix_completeness(db: Session, run) -> dict:
     }
 
 
+OWN_RATE = ("residual mix", "org_instrument")
+
+
+def uncovered_methods(statement) -> set:
+    """How a run priced the load of one (market, year) no contractual instrument covered.
+
+    The publisher and gas basis a statement freezes are the reference rate's, stated beside
+    the organisation's own where both were on file. They say nothing of the own rate, so two
+    years at it were refused as two methods when a mix was published for one of them."""
+    x, out = statement, set()
+    if x.kwh_priced_at_grid > _EPS_KWH:
+        out.add(("grid average",))
+    if x.kwh_priced_at_residual > _EPS_KWH:
+        out.add(OWN_RATE if x.status == OWN_RATE[1]
+                else ("residual mix", x.status, x.publisher, x.gas_basis))
+    return out
+
+
 def _uncovered_pricing(db: Session, run) -> tuple:
     """How a run priced its UNCOVERED Scope 2 load: ({market: {method}}, {(market, year):
     rate} for residual-priced buckets). Contractual kWh is left out on purpose — buying
@@ -343,23 +408,23 @@ def _uncovered_pricing(db: Session, run) -> tuple:
     methods, rates = {}, {}
     for x in db.query(RunResidualMixStatement).filter(
             RunResidualMixStatement.run_id == run.id).all():
-        if x.kwh_priced_at_grid > _EPS_KWH:
-            methods.setdefault(x.market_key, set()).add(("grid average",))
+        if uncovered_methods(x):
+            methods.setdefault(x.market_key, set()).update(uncovered_methods(x))
         if x.kwh_priced_at_residual > _EPS_KWH:
-            methods.setdefault(x.market_key, set()).add(
-                ("residual mix", x.status, x.publisher, x.gas_basis))
             rates[(x.market_key, x.year_key)] = x.rate_kg_co2e_per_kwh
     return methods, rates
 
 
 def _describe(methods: set) -> str:
     return " + ".join(sorted(
-        m[0] if len(m) == 1 else f"{m[0]} ({m[1]}, {m[2] or 'publisher unstated'}, "
-                                 f"{m[3] or 'gas basis unstated'})" for m in methods))
+        m[0] if len(m) == 1 else f"{m[0]} ({m[1]})" if m == OWN_RATE
+        else f"{m[0]} ({m[1]}, {m[2] or 'publisher unstated'}, "
+             f"{m[3] or 'gas basis unstated'})" for m in methods))
 
 
 def residual_mix_comparable(db: Session, base_run, run, *, label_a: str = "base",
-                            label_b: str = "current") -> Optional[str]:
+                            label_b: str = "current", select_a: Optional[str] = None,
+                            select_b: Optional[str] = None) -> Optional[str]:
     """Why two runs' MARKET-based totals cannot be compared, or None if they can.
 
     A year-on-year 'reduction' spanning a residual-mix methodology change is an artefact,
@@ -417,8 +482,9 @@ def residual_mix_comparable(db: Session, base_run, run, *, label_a: str = "base"
                    "priced at a residual mix")
     if not why:
         return None
+    from .pair_remedies import one_price        # it reads this module
     return (f"market-based totals are not comparable: uncovered Scope 2 load was priced by "
             f"a different method in the two runs — {'; '.join(why)} — so the difference "
             f"includes a methodology change, not only abatement. Scope 1 and location-"
-            f"based figures are unaffected. Recompute the {label_a} run (its year's "
-            f"published residual mix, if one is now on file) to compare like with like")
+            f"based figures are unaffected. "
+            + one_price(db, (label_a, base_run, select_a), (label_b, run, select_b)))

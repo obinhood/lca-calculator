@@ -148,6 +148,14 @@ def amounts_by_currency(items) -> dict:
     return out
 
 
+_LOAD_ONE = " (POST /reference/fx_rates)"
+
+
+def without_the_call(reason: str) -> str:
+    """A frozen refusal of `fx_lineage`, for a reader that names every rate now missing."""
+    return reason.removesuffix(_LOAD_ONE)
+
+
 def fx_lineage(db: Session, have: Optional[str], want: Optional[str],
                year: Optional[int]) -> dict:
     """The FX lineage for converting `have`->`want` in `year`, or a refusal reason.
@@ -176,8 +184,7 @@ def fx_lineage(db: Session, have: Optional[str], want: Optional[str],
     hit = _fx_rate(db, have, want, year)
     if hit is None:
         return {"reason": f"no {have}->{want} FX rate is loaded for {year} — the figure "
-                          f"is refused rather than converted at a guessed rate "
-                          f"(POST /reference/fx_rates)"}
+                          f"is refused rather than converted at a guessed rate{_LOAD_ONE}"}
     rate, fx_id, inverted = hit
     return {"rate": rate, "fx_rate_id": fx_id, "fx_rate_inverted": inverted,
             "fx_year": year}

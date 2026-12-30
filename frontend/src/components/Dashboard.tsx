@@ -12,15 +12,20 @@ const fmt = (v: number | null | undefined, d = 1) =>
 // The two cases are now both reachable and neither is implicit.
 const WHOLE_HISTORY = "whole";
 
+// "frozen", and on what day: of two frozen periods over the same dates the later restates the
+// earlier. No day where the period was frozen before the API recorded it.
+const frozenOn = (p: ReportingPeriod) =>
+  `frozen${p.frozen_at ? ` ${p.frozen_at.slice(0, 10)}` : ""}`;
+
 const periodLabel = (p: ReportingPeriod) =>
   `${p.label}${p.start_date ? ` · ${p.start_date} → ${p.end_date ?? "?"}` : ""}` +
-  (p.frozen ? " · frozen" : "");
+  (p.frozen ? ` · ${frozenOn(p)}` : "");
 
 // For a reader who cannot pick a period: every period, with its dates and whether it is
 // frozen or still open, which the picker's labels say only for a writer.
 const periodLine = (p: ReportingPeriod) =>
   `${p.label} · ${p.start_date ?? "no start date"} → ${p.end_date ?? "no end date"} · `
-  + (p.frozen ? "frozen" : "open");
+  + (p.frozen ? frozenOn(p) : "open");
 
 // A 401 anywhere on this page is App's (it signs out, with the server's reason).
 export default function Dashboard({ settings, runId, onSelectRun, claimRun, version,

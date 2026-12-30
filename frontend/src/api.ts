@@ -41,6 +41,7 @@ export type ItemsPage<T = any> = {
 export type ReportingPeriod = {
   id: number; label: string;
   start_date: string | null; end_date: string | null; frozen: boolean;
+  frozen_at?: string | null;     // null on one frozen before the time was recorded
 };
 
 /** The reporting period a run covers, in words, from the periods the caller has READ.

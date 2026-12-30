@@ -47,6 +47,11 @@ def _kind(key: Any) -> Optional[str]:
     return next((t for t in _KINDS if last in (t, f"{t}s")), None)
 
 
+def holds_reasons(key: Any) -> bool:
+    """Whether `reasons` prints what stands under `key`."""
+    return _kind(key) is not None
+
+
 def _where(path: Tuple[str, ...]) -> str:
     keys = list(path)
     if keys and keys[-1] in ("blockers", "warnings"):

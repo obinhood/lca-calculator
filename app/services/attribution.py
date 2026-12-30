@@ -389,28 +389,26 @@ def _run_declaration_rows(db: Session, run) -> dict:
     with no frozen decider, as NO_ACTOR: a line that lost `declared_by` must not close its gap.
     """
     from ..models import EmissionLineItem
-    from .frozen import parse_detail
+    from .frozen import parse_detail, part
     out = {d: {} for d in ACTIVITY_RECORDS.values()}
     for aid, details in db.query(EmissionLineItem.activity_id, EmissionLineItem.details)\
             .filter(EmissionLineItem.run_id == run.id):
         if aid is None:
             continue
         d = parse_detail(details)
-        frozen = d.get("declared_by")
-        frozen = frozen if isinstance(frozen, dict) else {}
+        frozen = part(d, "declared_by")
         used = {
             "scope": d.get("scope_source") == "explicit",
             "ghgp_category": d.get("ghgp_category_source") in _DECLARED_GHGP_SOURCES,
-            "entity": (d.get("consolidation") or {}).get("entity_id") is not None,
+            "entity": part(d, "consolidation").get("entity_id") is not None,
             "coverage_window": (d.get("temporal_proration") is not None or str(
-                (d.get("pricing_date") or {}).get("basis")).startswith("consumption_window")),
+                part(d, "pricing_date").get("basis")).startswith("consumption_window")),
             "crosswalk_chain": d.get("crosswalk") is not None,
         }
         for decl in used:
             if not (used[decl] or decl in frozen):
                 continue
-            who = frozen.get(decl)
-            who = who if isinstance(who, dict) else {}
+            who = part(frozen, decl)
             out[decl][aid] = (who.get("actor"), who.get("at"), who.get("actor_user_id"))
     return out
 

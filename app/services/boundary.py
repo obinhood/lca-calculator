@@ -159,9 +159,14 @@ def boundary_difference(db: Session, run_a, run_b) -> Optional[str]:
     return "moved" if moved else "entities" if restated else None
 
 
-def _moved(db: Session, run_a, run_b) -> str:
-    return (f"entities {boundary_days.compare(db, run_a, run_b)[1]} joined or left the "
-            f"organisational boundary")
+_DAYS_ARE_RIGHT = ("If the days stated for them are right, computing either run again does not "
+                   "change that")
+
+
+def _again(db: Session, code: Optional[str], *runs) -> str:
+    """Which of two runs to compute again, where that clears their difference `code`."""
+    from .pair_remedies import one_boundary
+    return "" if code in (None, "moved") else one_boundary(db, *runs)
 
 
 def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional[str]:
@@ -184,31 +189,34 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
 
     Detection only: a filed run is never restated.
     """
+    # Lazy: run_integrity reads calc, and calc imports this module at load time.
+    from .run_integrity import TARGET, recompute_remedy, run_staleness, set_of
     if current_run is not None:
         code = boundary_difference(db, base_run, current_run)
+        again = _again(db, code, ("base", base_run, TARGET),
+                       ("current", current_run, "current_run_id"))
         if code == "legacy":
             return ("the base run or the current run predates the GHGP organisational-boundary "
-                    "dimension — recompute both so the trajectory is measured on the same boundary")
+                    f"dimension, so the trajectory is not measured on one boundary. {again}")
         if code == "approach":
             return (f"the consolidation approach changed from {base_run.consolidation_approach} "
                     f"(base year) to {current_run.consolidation_approach} (now) — a change to the "
-                    f"inventory boundary. GHG Protocol Ch.5: re-base the target; a trajectory is "
-                    f"not comparable across consolidation approaches")
+                    f"inventory boundary, across which no trajectory is comparable (GHG Protocol "
+                    f"Ch.5). {again}")
         if code == "moved":
-            return (f"{_moved(db, base_run, current_run)} between the base year and now, so "
-                    f"what they emitted is in one total and not, or for less of the period, in "
-                    f"the other: the trajectory would show a change of ownership as a change in "
-                    f"emissions. GHG Protocol Ch.5 has the base year recalculated for it, which "
-                    f"computing the runs again does not do: re-base the target on the run of a "
-                    f"period with the same entities inside throughout (POST /targets with its "
-                    f"base_run_id)")
+            who, mistyped = boundary_days.joined_or_left(
+                db, base_run, current_run, label_a="base", label_b="current")
+            return (f"{who} between the base year and now, so what they emitted is in one total "
+                    f"and not, or for less of the period, in the other: the trajectory would show "
+                    f"a change of ownership as a change in emissions. {_DAYS_ARE_RIGHT}: re-base "
+                    f"the target on the run of a period with the same entities inside throughout "
+                    f"(POST /targets with its base_run_id), as GHG Protocol Ch.5 asks. {mistyped}, "
+                    f"and re-base the target on the new base run (the same call)")
         if code == "entities":
             return ("the organisational boundary changed between the base year and now — an entity "
                     "was acquired, divested, or its ownership/control restated. GHG Protocol Ch.5: "
-                    "this structural change triggers a base-year recalculation; re-base the target "
-                    "rather than comparing a trajectory across boundaries (organic growth would not)")
-    # Lazy: run_integrity reads calc, and calc imports this module at load time.
-    from .run_integrity import base_period_recomputation, recompute_call, run_staleness, whose_dates
+                    "this triggers a base-year recalculation (organic growth would not); re-base "
+                    f"the target rather than compare a trajectory across boundaries. {again}")
     st = run_staleness(db, base_run)
     if st["assessable"] and not st["stale"]:
         return None
@@ -217,28 +225,20 @@ def base_year_recalculation(db: Session, base_run, current_run=None) -> Optional
             if st["assessable"] else
             "predates the current activity-fingerprint scheme, so whether the base year "
             "still matches its own data cannot be determined")
-    fresh = base_period_recomputation(db, base_run)
-    if fresh is not None:
-        remedy = (f"run #{fresh.id} is a sound, current recomputation of "
-                  f"{whose_dates(db, base_run, fresh)} — re-base the target on it (POST "
-                  f"/targets with base_run_id={fresh.id})")
-    elif base_run.reporting_period_id:
-        # The period AND the GWP set: the recomputation is found by both, so a call
-        # naming only the period computes an AR6 run that never becomes the recomputation
-        # of an AR5 base, and this refusal would repeat after the remedy was followed.
-        remedy = (f"{recompute_call(db, base_run, what='base period')} and re-base the "
-                  f"target on the new run (POST /targets with its base_run_id)")
+    if base_run.reporting_period_id:
+        remedy = recompute_remedy(db, base_run, select=TARGET)
     else:
-        remedy = (f"scope the base year to a reporting period, compute it (POST "
+        remedy = (f"Scope the base year to a reporting period, compute it (POST "
                   f"/calculate/run with that reporting_period_id and "
-                  f"gwp_set={base_run.gwp_set}) and re-base the target on that run (POST "
+                  f"gwp_set={set_of(base_run)}) and re-base the target on that run (POST "
                   f"/targets with its base_run_id)")
     return (f"the base run #{base_run.id} {what}. GHG Protocol Ch.5 and SBTi C8.3 treat a "
-            f"corrected base year as a recalculation trigger: {remedy}")
+            f"corrected base year as a recalculation trigger. {remedy}")
 
 
-def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str,
-                        quantity: str) -> Optional[str]:
+def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str, quantity: str,
+                        select_a: Optional[str] = None,
+                        select_b: Optional[str] = None) -> Optional[str]:
     """A reason a difference between two runs' totals is not attributable to abatement
     because their organisational boundaries differ, or None.
 
@@ -248,30 +248,30 @@ def boundary_comparable(db: Session, run_a, run_b, *, label_a: str, label_b: str
     decarbonisation caused. `quantity` names the figure at risk ("the 305-5 reduction").
     """
     code = boundary_difference(db, run_a, run_b)
+    again = _again(db, code, (label_a, run_a, select_a), (label_b, run_b, select_b))
     if code == "legacy":
-        return (f"the {label_a} run or the {label_b} run predates the GHGP "
-                f"organisational-boundary dimension, so their boundaries cannot be shown "
-                f"to match — recompute both before publishing {quantity}")
+        return (f"the {label_a} run or the {label_b} run predates the GHGP organisational-"
+                f"boundary dimension, so their boundaries cannot be shown to match, nor "
+                f"{quantity} to be a change in emissions. {again}")
     if code == "approach":
         return (f"the consolidation approach changed from {run_a.consolidation_approach!r} "
                 f"({label_a}) to {run_b.consolidation_approach!r} ({label_b}) — a change to "
                 f"the inventory boundary moves the totals on its own, so {quantity} would "
-                f"report a boundary change as abatement; restate the {label_a} run on one "
-                f"approach first (GHG Protocol Ch.5)")
+                f"report a boundary change as abatement (GHG Protocol Ch.5). {again}")
     if code == "moved":
-        return (f"{_moved(db, run_a, run_b)} between the {label_a} period and the {label_b} "
-                f"period, or during one of them: what they emitted is in one total and not, or "
-                f"for less of the period, in the other, so {quantity} would report a change of "
-                f"ownership as abatement (GHG Protocol Ch.5). Computing either run again does "
-                f"not change that: compare runs of two periods with the same entities inside "
-                f"throughout, and set a target on such a run (POST /targets with its "
-                f"base_run_id)")
+        who, mistyped = boundary_days.joined_or_left(db, run_a, run_b, label_a=label_a,
+                                                     label_b=label_b)
+        return (f"{who} between the {label_a} period and the {label_b} period, or during one of "
+                f"them: what they emitted is in one total and not, or for less of the period, in "
+                f"the other, so {quantity} would report a change of ownership as abatement (GHG "
+                f"Protocol Ch.5). {_DAYS_ARE_RIGHT}: compare runs of two periods with the same "
+                f"entities inside throughout, and set a target on such a run (POST /targets with "
+                f"its base_run_id). {mistyped}")
     if code == "entities":
         return (f"the entity population changed between the {label_a} run and the "
                 f"{label_b} run — an entity was acquired, divested, or its "
                 f"ownership/control restated. {quantity} would report that structural "
-                f"change as abatement (organic growth would not); restate the {label_a} "
-                f"run on the current boundary first (GHG Protocol Ch.5)")
+                f"change as abatement (organic growth would not; GHG Protocol Ch.5). {again}")
     return None
 
 

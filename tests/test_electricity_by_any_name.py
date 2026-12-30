@@ -300,7 +300,8 @@ def test_a_scope2_line_nothing_identifies_withholds_the_share_until_it_is_bound(
     aid = _aid(api, org, "line 1")
     why = e["electricity_renewable_share_reason"]
     assert "nothing identifies the energy site 4 (1 line) carries" in why
-    assert f"POST /mappings/{aid}/override?factor_id=" in why
+    assert f"ind each of activities {aid} to a factor that names its carrier" in why
+    assert "POST /mappings/{activity_id}/override?factor_id=" in why
     org.ok(org.post(f"/mappings/{aid}/override", factor_id=_factor(api, "grid")))
     assert _e1(org, org.run(period))["electricity_renewable_share_pct"] == pytest.approx(80.0)
 

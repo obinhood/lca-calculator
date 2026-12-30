@@ -29,7 +29,7 @@ from ..models import CalculationRun
 from ..services.comparability import denominator_period_comparable, period_scope_gate
 from .comparative import prior_period_comparative
 from .summary import summary, run_factor_sources
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from .dq_crosswalk import methodology_sentence
 from .scope3 import disclosed_totals_incl_financed
 from .secr import _energy_kwh
@@ -41,7 +41,8 @@ from ..services.method_shares import primary_share_shown
 from ..services.run_coverage import coverage_blocker, coverage_shown
 from ..services.calc import scope_declaration_completeness
 from ..services.removals import removals_completeness
-from ..services.residual_mix import scope2_residual_mix_completeness
+from ..services.residual_mix import residual_mix_blockers
+from ..services.restated_removals import not_carried_entry
 from ..services.instruments import over_declaration_gate
 from ..services.run_integrity import recompute_remedy, stale_run_blocker
 from ..services.finite import ratio as _ratio
@@ -56,7 +57,7 @@ NOT_COVERED = [
 ]
 
 
-def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict:
+def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str], uncarried: dict) -> dict:
     """E1-7 removals & carbon credits, from the retired-credit register: the credits the
     ISO 14068 claim over this run counts (`neutrality.claim_credits`), so the two never
     disagree over one ledger (was hardcoded 'none' before the credits module existed).
@@ -72,6 +73,7 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     """
     from ..services.dates import require_instant
     from ..services.neutrality import claim_credits
+    from ..services.restatement import credits_from_restated_periods
     if as_of is not None:
         as_of = require_instant(as_of, "credits_as_of").isoformat()
     unplaced = []
@@ -104,7 +106,7 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
     } if run.total_removals_co2e is not None else {"evaluated": False})
     return {
         # NEW: inventory removals — the org's own sequestration, distinct from credits.
-        "inventory_removals": inventory_removals,
+        "inventory_removals": {**inventory_removals, **uncarried},
         # Purchased/retired carbon credits (market instruments), distinct from the above.
         "purchased_credits": {
             "removals_retired_tco2e": round(removals, 6),
@@ -112,10 +114,12 @@ def _e1_7(db: Session, run: CalculationRun, as_of: Optional[str] = None) -> dict
             "credit_count": len(applied),
             "as_of": as_of,
             "retirement_date_unreadable_credit_ids": unplaced,
+            "credits_from_restated_periods": credits_from_restated_periods(db, run, applied),
             "note": "PURCHASED credits retired for this run's claim period (ISO 14068): "
-                    "against any run of the same reporting period, or this run if it is "
-                    "unscoped. A removal-type credit is a market instrument, distinct from "
-                    "an inventory removal above.",
+                    "against any run of the same reporting period, or of a frozen one over "
+                    "the same dates that it restates, or this run if it is unscoped. A "
+                    "removal-type credit is a market instrument, distinct from an "
+                    "inventory removal above.",
         },
         # Back-compat keys (purchased credits), retained so existing consumers don't break.
         "removals_retired_tco2e": round(removals, 6),
@@ -208,7 +212,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     # what stops "3 of 15 categories" reading as a complete inventory.
     s3gate = scope3_completeness(db, run)
     blockers.extend(s3gate.get("blockers", []))
-    blockers.extend(scope2_residual_mix_completeness(db, run).get("blockers", []))
+    blockers.extend(residual_mix_blockers(db, run))
     # Declared contractual VOLUME, beside the residual-mix treatment: one gate
     # answers how uncovered load was priced, the other whether the covered load
     # was ever consumed. A market-based figure needs both to be publishable.
@@ -250,7 +254,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     # ESRS E1-5's scope follows the consolidation scope, so energy must be on the
     # SAME basis as the E1-6 emissions beside it — otherwise the payload implies
     # a wrong intensity (gross kWh over consolidated tCO2e).
-    electricity = ElectricityRead()
+    electricity = ElectricityRead(db, run)
     energy_kwh = _energy_kwh(db, run, scopes=("1", "2"), consolidated=True,
                              electricity=electricity)
     # E1-5 is its own datapoint, so it carries its own refusal: the MWh figure is the sum
@@ -363,10 +367,14 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
     ) + methodology_sentence(dq)
 
     _biogenic = biogenic_pool(db, run)   # None + reason if not determined
+    # Beside each removals figure there is: E1-6 and E1-7 give one each, and the warning was in
+    # E1-7 alone, so the PDF, which prints the E1-6 figures, printed 5 t removed without it.
+    uncarried = not_carried_entry(db, run)
     return {
         "framework": "CSRD ESRS E1",
         "disclosure_ready": not blockers,
         "blockers": blockers,
+        "warnings": _comp["warnings"],
         # E1-6 mandates gross emissions BY SCOPE, so an assumed scope is a caveat on a
         # DISCLOSED figure, not an internal detail. None when nothing was assumed.
         "scope_assumptions": s.get("scope_assumptions"),
@@ -401,6 +409,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
             "net_of_removals_tco2e": (
                 round((run.total_co2e - (run.total_removals_co2e - (run.removals_reversed_co2e or 0.0)))
                       / 1000.0, 6) if run.total_removals_co2e is not None else None),
+            **uncarried,
             "financed_emissions": ({
                 # False when the Cat-15 double-count refusal fired: the disclosed
                 # totals above are then None, so claiming inclusion would be false.
@@ -431,7 +440,7 @@ def esrs_e1_report(db: Session, organisation_id: int, run_id: Optional[int] = No
             "note": "run predates the 15-category dimension. " + recompute_remedy(
                 db, run, select="run_id", clears=lambda r: r.ghgp_standard_version)}),
         "e1_5_energy_consumption": energy,
-        "e1_7_removals_and_credits": _e1_7(db, run, as_of=credits_as_of),
+        "e1_7_removals_and_credits": _e1_7(db, run, credits_as_of, uncarried),
         "not_covered": NOT_COVERED,
         "method_split": s["method_split"],
         "data_quality": dq,

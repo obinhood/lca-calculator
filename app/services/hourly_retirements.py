@@ -2,7 +2,8 @@
 count in none.
 
 A certificate is retired against the one period it is claimed in. The report counts it
-only there, and only in the hours it was produced in, so a retirement against a period its
+only there, or in a period that restates that one once it is frozen (`for_restated`:
+exactly the same dates), and only in the hours it was produced in, so a retirement against a period its
 production falls outside is no claim in any report. POST /hourly/certificates/{id}/retire
 refuses one now; those stored before it did stay stored. `counts_nowhere` is the one rule:
 retire, withdraw, a duplicate's 409 and the report all apply it.
@@ -116,6 +117,29 @@ _NOTE = (
     f"period come first, then the lowest certificate id, and at most {_LISTED} are listed. "
     "produced_in_this_period is null when the period has no hours or the certificate's "
     "window cannot be read.")
+
+
+def for_restated(from_restated: list) -> dict:
+    """certificates.retired_for_restated_periods, for the available and the unavailable
+    report: `from_restated` is hourly_inputs' list of (certificate, its kWh in the period)."""
+    by_period = {}
+    for c, kwh in from_restated:
+        by_period.setdefault(c.retired_for_period_id, []).append((c.id, kwh))
+    return {
+        "certificates": len(from_restated),
+        "kwh_in_period": _kwh(fsum(kwh for _, kwh in from_restated)),
+        "by_period": [{
+            "reporting_period_id": p, "certificates": len(held),
+            "kwh_in_period": _kwh(fsum(kwh for _, kwh in held)),
+            "certificate_ids": sorted(i for i, _ in held)[:_LISTED],
+        } for p, held in sorted(by_period.items())],
+        "note": "Certificates retired for a frozen period over exactly the same dates that "
+                "this one restates. A frozen period takes no new run and a certificate is "
+                "retired once, so they count here too: the same claim for the same hours, "
+                "restated. They are part of this report's figures, not in addition to them, "
+                "and a certificate retired for this period is not in the frozen period's "
+                f"report. At most {_LISTED} ids are listed for each period.",
+    }
 
 
 def block(db: Session, organisation_id: int, excluded: dict, retired_not_placed: list,

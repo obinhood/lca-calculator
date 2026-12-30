@@ -44,7 +44,8 @@ def test_following_the_printed_remedy_determines_the_pool(env):
     reason = s["biogenic_co2e_separate_reason"]
     assert "as a new version of it" in reason
     assert "POST /mappings/{activity_id}/override?factor_id=<new factor id>" in reason
-    assert reason.endswith("then recompute (POST /calculate/run).")
+    assert f"bind each of activities {aid} to the new factor" in reason
+    assert reason.endswith("then pass the new run as run_id.")
 
     # 1. Load the figure as a new version, which supersedes the old factor.
     assert _load(env, "generic", GENERIC + "biomass,wood pellets,tonne,50,GB,2024,AR6,1500\n",
@@ -143,10 +144,13 @@ def test_the_uncertainty_statement_lists_a_pool_it_cannot_state(env):
     assert "factor" in s1["biogenic_co2e_reason"]
     for reader, cov in coverages.items():
         # 10 t x 1,700 = 17,000 kg is known, the chips' share is not, so neither is the
-        # pool: it is listed with no amount, beside the reason section 1 gives.
-        assert [p for p in cov["excluded_pools"] if p["pool"] == "biogenic_co2"] == [
-            {"pool": "biogenic_co2", "co2e_kg": None,
-             "co2e_kg_reason": s1["biogenic_co2e_reason"], "reason": ISO}], reader
+        # pool: it is listed with no amount, beside the reason section 1 gives. A report ends
+        # that with the calls to make now.
+        [pool] = [p for p in cov["excluded_pools"] if p["pool"] == "biogenic_co2"]
+        why = pool.pop("co2e_kg_reason")
+        assert pool == {"pool": "biogenic_co2", "co2e_kg": None, "reason": ISO}, reader
+        assert (why == s1["biogenic_co2e_reason"]) == ("pack" in reader), reader
+        assert why.split(", so bind")[0] == s1["biogenic_co2e_reason"].split(", so bind")[0]
         assert cov["covers_full_inventory"] is False, reader
         assert cov["note"] == "The interval describes ONLY the propagated amount above.", reader
 
