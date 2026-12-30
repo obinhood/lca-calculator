@@ -23,6 +23,7 @@ import math
 from typing import Optional, Tuple
 
 from sqlalchemy.orm import Session
+from .finite import said_apart
 from .frozen import parse_detail
 
 # The taxonomy version frozen onto every run and every Scope 3 line.
@@ -928,15 +929,16 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
             else:
                 _allow = _mat_den["tco2e"] * d.materiality_threshold_pct / 100.0
                 if d.screening_estimate_tco2e > _allow:
-                    blockers.append(
+                    blockers.refuse("over_its_threshold", **said_apart(
+                        lambda estimate, allowance:
                         f"category {c} ({category_name(c)}) is excluded as NOT MATERIAL on a "
-                        f"screening estimate of {d.screening_estimate_tco2e:g} tCO2e, which "
+                        f"screening estimate of {estimate} tCO2e, which "
                         f"EXCEEDS its own stated threshold of {d.materiality_threshold_pct:g}% "
-                        f"= {_allow:g} tCO2e of the {_mat_den['tco2e']:g} tCO2e "
+                        f"= {allowance} tCO2e of the {_mat_den['tco2e']:g} tCO2e "
                         f"{MATERIALITY_DENOMINATOR} — by the preparer's own test the category "
                         f"is MATERIAL and cannot be excluded; quantify it (status `included`), "
                         f"or disclose the gap as `not_measured`, or state the threshold "
-                        f"actually applied")
+                        f"actually applied", d.screening_estimate_tco2e, _allow, 6, "g"))
         # B21 — sector guidance is the Scope 3 Standard's SIXTH relevance criterion, and
         # the one a company cannot answer from its own books. Excluding a category that
         # dominates in this entity's sector is the most common way an inventory
@@ -1117,11 +1119,13 @@ def _scope3_gate(db: Session, run, *, as_computed: bool = False) -> dict:
                                     f"by about {declared:g}x. Cat {c} is the FULL expected "
                                     f"lifetime of products sold in the period")
                             else:
-                                blockers.append(
+                                blockers.refuse("understated_lifetime", **said_apart(
+                                    lambda years, half:
                                     f"category {c}: the filed figure implies a lifetime of "
-                                    f"{implied:.2f} years against the {declared:g} years "
+                                    f"{years} years against the {declared:g} years "
                                     f"declared — an UNDERSTATEMENT of more than 2x. Either the "
-                                    f"figure is not on the declared basis or the basis is wrong")
+                                    f"figure is not on the declared basis or the basis is wrong",
+                                    implied, UNDERSTATEMENT_BLOCK_RATIO * declared, 2))
                         elif implied > OVERSTATEMENT_WARN_RATIO * declared:
                             warnings.append(
                                 f"category {c}: the filed figure implies a lifetime of "

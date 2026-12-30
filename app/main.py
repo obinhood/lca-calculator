@@ -4869,7 +4869,8 @@ def get_series_screen_history(period_ids: str = Query(...),
                               db: Session = Depends(get_db)):
     """Screen an ORDERED run of periods and reclassify persistent deviations.
 
-    `period_ids` is a comma-separated list in chronological order, oldest first.
+    `period_ids` is a comma-separated list in chronological order, oldest first: 400 where
+    one does not begin and end before the next, since growth read backwards is a fall.
 
     compare() screens ONE pair and cannot see a persistent shift — with two periods
     there is no way to tell a step from a spike. classify_level_shifts needs an
@@ -4877,12 +4878,16 @@ def get_series_screen_history(period_ids: str = Query(...),
     module documented was unreachable: a site being commissioned was filed as a data
     defect every period, forever.
     """
-    from .services.series_screen import compare, classify_level_shifts
+    from .services.request_boundary import INT4
+    from .services.series_screen import compare, classify_level_shifts, not_oldest_first
     ids = [p.strip() for p in period_ids.split(",") if p.strip()]
     try:
         ids = [int(p) for p in ids]
     except ValueError:
         raise HTTPException(status_code=400, detail="period_ids must be integers")
+    if any(not INT4[0] <= p <= INT4[1] for p in ids):       # no id is, and SQLite binds none
+        raise HTTPException(status_code=404, detail="no period of this organisation has an id "
+                                                    "of that size")
     if len(ids) < 3:
         raise HTTPException(
             status_code=400,
@@ -4896,6 +4901,9 @@ def get_series_screen_history(period_ids: str = Query(...),
             # As /reports/series_screen: a period that is not this tenant's is a 404, not
             # a comparison filed as unavailable inside a 200.
             raise HTTPException(status_code=404, detail=result["reason"])
+        if result.get("status") in ("baseline_not_earlier", "same_period"):
+            raise HTTPException(status_code=400, detail=not_oldest_first(
+                db, org.id, ids, baseline, current))
         payloads.append(result)
     out = classify_level_shifts(payloads)
     return {"period_ids": ids,
@@ -6142,8 +6150,8 @@ def get_esrs_e1_report(run_id: Optional[DbInt] = None,
     excluded.
 
     comparative_run_id names the run holding the PRIOR period's figures (ESRS 1 ¶78).
-    The payload's `e1_6_comparative` block is present either way and says which of the
-    three reasons applies when a comparative cannot be computed.
+    The payload's `e1_6_comparative` block is present either way and names the reason
+    when a comparative cannot be computed.
     """
     return JSONResponse(with_guidance(_report(
         "esrs_e1", db, org, run_id=run_id, net_revenue_millions=net_revenue_millions,
