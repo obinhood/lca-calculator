@@ -11,7 +11,7 @@ import json
 
 import pytest
 
-from app.models import CalculationRun, MarketInstrument
+from app.models import ActivityRecord, CalculationRun, MarketInstrument
 from app.reports.summary import summary
 from app.services import finite
 from app.services.calc import compute_co2e
@@ -23,6 +23,7 @@ from app.services.run_coverage import coverage_blocker, coverage_share
 from app.services.run_electricity import ElectricityRead
 from app.services.sbti import assess_ambition
 from app.services.sbti_v2 import scope2_target_conformance
+from app.services.series_screen import enrolment
 from tests.report_gates_util import IMMATERIAL, api, seeded  # noqa: F401  (fixtures)
 from tests.screening_env import (  # noqa: F401  (fixtures)
     client, migrated, org, run as run_of, screen, statement, upload)
@@ -226,6 +227,27 @@ def test_a_run_that_left_a_row_out_does_not_cover_all_of_them(counted, of, pct):
     blocked = coverage_blocker(cov)
     assert (blocked is None) is (counted == of)
     assert blocked is None or blocked.startswith(f"coverage is {pct}% (count-based)")
+
+
+@pytest.mark.parametrize("part, whole, pct", [
+    (999_980.0, 1_000_000.0, 99.998), (1.0, 3.0, 33.33), (0.0, 5.0, 0.0), (5.0, 5.0, 100.0),
+    # 0.1 + 0.2 kWh of 0.3, and 0.3 of 0.1 + 0.2: all of it, to the last bits of a float.
+    (0.1 + 0.2, 0.3, 100.0), (0.3, 0.1 + 0.2, 100.0)])
+def test_a_share_is_a_hundred_of_all_of_it_only(part, whole, pct):
+    assert finite.share_pct(part, whole) == pct
+
+
+def test_certificates_for_all_but_a_little_are_not_the_whole(api):  # noqa: F811
+    """20 kWh of 1,000,000 under no certificate: ESRS E1-5 stated a renewable share of 100.0%,
+    and the screening of 19,999 of 20,000 rows an enrolment of 100.0%."""
+    assert ElectricityRead(None, None, renewable_kwh=999_980.0).share_pct(1_000_000.0) == (99.998, None)
+    org = api.org("Enrolled")
+    with api.Session() as db:
+        db.add_all(ActivityRecord(organisation_id=org.id, date="2025-06-15", quantity=1.0,
+                                  category="gas", unit="kWh", series_key="m" if n else None)
+                   for n in range(20_000))
+        db.commit()
+        assert enrolment(db, org.id)["enrolled_pct"] == 99.995
 
 
 def test_no_report_checklist_or_pack_says_all_of_the_rows_are_in(api):  # noqa: F811

@@ -135,7 +135,7 @@ def test_a_copy_states_what_the_record_does(live):  # noqa: F811
             row = db.get(RemovalRecord, i)
             return {c.key: getattr(row, c.key) for c in RemovalRecord.__table__.columns
                     if c.key not in ("id", "reporting_period_id", "created_at",
-                                     "submission_hash", "stands_for_record_id")}
+                                     "submission_hash", "stands_for_record_id", "carried")}
         assert stands(copy["id"]) == stands(sold)
         assert stands(sold)["credit_serial_if_sold"] == "VCS-77"
     for run, record in ((filed, sold), (o.run(second), copy["id"])):

@@ -16,6 +16,10 @@ known from its definition alone.
 It LIES BETWEEN two others by most of its days (`_lies_between`). Asked for all of them, FY2023
 did not lie between FY2022 and FY2024 of a filer whose years run from 31 March to 31 March, and
 the two-year change was published as one year's again.
+
+One of comparable length that ends the day before the later begins IS the one before it, however
+many of its days the older one holds (`_nearer`): beside the year from July 2023, 2022 was taken
+with the year from July 2022 on file.
 """
 from datetime import timedelta
 from typing import Optional
@@ -79,12 +83,27 @@ def _lies_between(p: ReportingPeriod, earlier: Optional[ReportingPeriod],
     return 2 * (last - first + 1) > (end - start).days + 1
 
 
+def _alike(p: ReportingPeriod, later: ReportingPeriod) -> bool:
+    """Whether `p` is of comparable length to `later`; True where the last day of that is not
+    known, which `period_comparable` refuses whatever is beside it."""
+    (start, end), (b_start, b_end) = _window(p), _window(later)
+    return b_end is None or comparable_lengths((end - start).days + 1, (b_end - b_start).days + 1)
+
+
+def _nearer(p: ReportingPeriod, earlier: ReportingPeriod, later: ReportingPeriod) -> bool:
+    """Whether `p` is nearer to the year before `later` than `earlier`, which begins before it."""
+    if _lies_between(p, earlier, later):
+        return True
+    (start, end), (a_start, a_end), (b_start, _) = map(_window, (p, earlier, later))
+    if None in (start, end, a_start, a_end, b_start):
+        return False
+    return a_start < start and a_end < end == b_start - timedelta(days=1) and _alike(p, later)
+
+
 def _nearness(p: ReportingPeriod, later: ReportingPeriod) -> tuple:
     """Sorts periods with days of `later` in them by how near each is to the one before it: of
     comparable length first, then by the fewest days in both."""
-    (start, end), (b_start, b_end) = _window(p), _window(later)
-    alike = comparable_lengths((end - start).days + 1, (b_end - b_start).days + 1)
-    return not alike, _in_both(p, later)[2]
+    return not _alike(p, later), _in_both(p, later)[2]
 
 
 def shared_days(db: Session, earlier: CalculationRun, run: CalculationRun, *, label_a: str,
@@ -151,6 +170,20 @@ def the_period_before(supplied, start, end) -> tuple:
     return first, start - timedelta(days=1)
 
 
+def _open_the_year_before(run: CalculationRun, supplied, start, end, comparative: str,
+                          on_file: list, one_that: str = "does") -> str:
+    """The way out where no period on file can be stated beside start..end: the run of `one_that`
+    was opened as this says, or the calls that open and compute it."""
+    first, last = map(str, the_period_before(supplied, start, end))
+    there = [r["run_id"] for r in on_file if r["gwp_set"] == run.gwp_set and first == (
+        r["reporting_period"]["start_date"]) and last == r["reporting_period"]["end_date"]]
+    return (f"Run #{there[0]} is of one that {one_that}: supply it as {comparative}" if there else
+            f"Open one that {one_that} (POST /reporting_periods with a label, start_date={first} "
+            f"and end_date={last}; no call changes the days of one that exists), compute it "
+            f"(POST /calculate/run with its reporting_period_id and gwp_set={set_of(run)}) "
+            f"and supply the new run as {comparative}")
+
+
 def not_earlier(db: Session, earlier: CalculationRun, run: CalculationRun, *, label_a: str,
                 label_b: str, measures: str, published: str, unchanged: str = "no change",
                 comparative: Optional[str] = None, on_file: list = ()) -> Optional[str]:
@@ -213,16 +246,9 @@ def not_earlier(db: Session, earlier: CalculationRun, run: CalculationRun, *, la
                 f"would be stated as a fall")
     if comparative is None or a_end < b_start:
         return None
-    first, last = map(str, the_period_before(a_start, b_start, b_end))
-    there = [r["run_id"] for r in on_file if r["gwp_set"] == run.gwp_set and first == (
-        r["reporting_period"]["start_date"]) and last == r["reporting_period"]["end_date"]]
-    way_out = (f"Run #{there[0]} is of one that does: supply it as {comparative}" if there else
-               f"Open one that does (POST /reporting_periods with a label, start_date={first} "
-               f"and end_date={last}; no call changes the days of one that exists), compute it "
-               f"(POST /calculate/run with its reporting_period_id and gwp_set={set_of(run)}) "
-               f"and supply the new run as {comparative}")
     return (f"{shared_days(db, earlier, run, label_a=label_a, label_b=label_b)}. The first is "
-            f"not a PRIOR period, which ends before the other begins. {way_out}")
+            f"not a PRIOR period, which ends before the other begins. "
+            f"{_open_the_year_before(run, a_start, b_start, b_end, comparative, on_file)}")
 
 
 def why_not_taken(db: Session, r: CalculationRun, run: CalculationRun,
@@ -236,9 +262,8 @@ def why_not_taken(db: Session, r: CalculationRun, run: CalculationRun,
 
 def periods_between(db: Session, organisation_id: int, earlier: ReportingPeriod,
                     later: ReportingPeriod) -> list:
-    """The organisation's periods on file that lie between the two (`_lies_between`), earliest
-    first. [] when either window cannot be read: their order is then `period_comparable`'s
-    answer to give."""
+    """The organisation's periods on file that lie between the two (`_nearer`), earliest first. []
+    when either window cannot be read: their order is then `period_comparable`'s answer."""
     rows = (db.query(ReportingPeriod)
             .join(CalculationRun, CalculationRun.reporting_period_id == ReportingPeriod.id)
             .filter(ReportingPeriod.organisation_id == organisation_id,
@@ -246,7 +271,7 @@ def periods_between(db: Session, organisation_id: int, earlier: ReportingPeriod,
                     CalculationRun.status.in_(FINISHED_STATUSES),
                     ReportingPeriod.id.notin_((earlier.id, later.id)))
             .distinct().all())
-    return sorted((p for p in rows if _lies_between(p, earlier, later)),
+    return sorted((p for p in rows if _nearer(p, earlier, later)),
                   key=lambda p: (_window(p)[0], p.id))
 
 
@@ -254,9 +279,10 @@ def intervening_period_problem(db: Session, prior: CalculationRun, run: Calculat
                                on_file: list = ()) -> Optional[str]:
     """Why the period of `prior` is not the one immediately preceding that of `run`, or None.
 
-    It names a run to supply only where that one is taken: of a period that ends before the
-    reporting period begins, with none between the two. Where the nearest has days of the
-    reporting period, it says so with the way out of that."""
+    It names a run to supply only where that one is taken: of a period of comparable length
+    that ends before the reporting period begins, with none between the two. A quarter that
+    ends the day before was named, and then refused for its 92 days. Where the nearest is not
+    taken, it says why with the way out of that."""
     a, b = run_period(db, prior), run_period(db, run)
     between = periods_between(db, run.organisation_id, a, b)
     if not between:
@@ -265,20 +291,37 @@ def intervening_period_problem(db: Session, prior: CalculationRun, run: Calculat
     for p in between:                   # a year entered again, to restate it, is one year
         if _lies_between(p, reached, b):
             spans, reached = spans + 1, p
-    taken = [p for p in between if _in_both(p, b) is None
-             and not any(_lies_between(q, p, b) for q in between)]
-    last = taken[-1] if taken else min(
-        (p for p in between if _in_both(p, b)), key=lambda p: (*_nearness(p, b), -p.id))
+    taken = [p for p in between if _in_both(p, b) is None and _alike(p, b)
+             and not any(_nearer(q, p, b) for q in between)]
+    sharing = [p for p in between if _in_both(p, b)]
+    last = taken[-1] if taken else between[-1] if not sharing else min(
+        sharing, key=lambda p: (*_nearness(p, b), -p.id))
     latest = (db.query(CalculationRun)
               .filter(CalculationRun.organisation_id == run.organisation_id,
                       CalculationRun.reporting_period_id == last.id,
                       CalculationRun.status.in_(FINISHED_STATUSES))
               .order_by(CalculationRun.id.desc()).first())
     names = ", ".join(f"{p.label!r} ({p.start_date}..{p.end_date})" for p in between)
-    way_out = (f"Supply a run of {last.label!r} as comparative_run_id (its latest completed run "
-               f"is #{latest.id})" if taken else
-               f"Nor is {last.label!r} taken: {why_not_taken(db, latest, run, on_file)}")
+    if taken:
+        way_out = (f"Supply a run of {last.label!r} as comparative_run_id (its latest completed "
+                   f"run is #{latest.id})")
+    elif sharing:
+        way_out = f"Nor is {last.label!r} taken: {why_not_taken(db, latest, run, on_file)}"
+    else:
+        (start, end), of = _window(last), _window(b)
+        way_out = (f"Nor is {last.label!r} taken: its {(end - start).days + 1} days are not of "
+                   f"comparable length to the {(of[1] - of[0]).days + 1} of the reporting "
+                   f"period. " + _open_the_year_before(run, start, *of, "comparative_run_id",
+                                                       on_file, "is")
+                   + ". It counts the activities on file for its days, so upload any that are "
+                     "missing first")
+    if spans > 1:
+        why = (f"lies between them with a completed run on file, so the change would be "
+               f"published as year on year while it spans {spans} periods")
+    else:
+        left_out = (_window(b)[0] - _window(a)[1]).days - 1
+        why = (f"ends the day before it begins, with a completed run on file, so the change would "
+               f"be published as year on year and pass over the {left_out} days between the two")
     return (f"the comparative period {a.label!r} ({a.start_date}..{a.end_date}) is not the "
-            f"period immediately preceding the reporting period {b.label!r}: {names} lies "
-            f"between them with a completed run on file, so the change would be published as "
-            f"year on year while it spans {spans} periods. {way_out}")
+            f"period immediately preceding the reporting period {b.label!r}: {names} {why}. "
+            f"{way_out}")

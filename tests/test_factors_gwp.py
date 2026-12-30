@@ -191,7 +191,7 @@ def test_a_missing_gas_is_caught_in_scientific_notation_too():
     """The natural-gas row with its CH4 line (3E-04) dropped. "7E-05" has no point, so it
     counted as a whole number and the bound became half a kilogram a figure, 0.5 x 3 = 1.5:
     the split was stored without its methane, 0.18263 for a published 0.18293. To five places
-    the bound is 0.5e-5 x 3 = 1.5e-5 and the residual is 3e-4."""
+    the bound is 0.5e-5 a figure, at most 1.5e-5, and the residual is 3e-4."""
     row = _published("1.8293E-01", ("CO2", "1.8256E-01"), ("N2O", "7E-05"))
     assert row.gas_masses == {} and row.kg_co2 is None, (row.kg_co2, row.kg_n2o)
     assert row.value == pytest.approx(0.18293)
@@ -201,11 +201,30 @@ def test_a_complete_split_in_scientific_notation_is_kept():
     """The other direction: the exponent's own characters counted as places, "1.8293E-01" as
     eight, so the bound was 0.5e-6 x 4 = 2e-6 and a complete split whose rounding is 4.4e-6
     (0.18256 + 0.000304 + 0.0000704 = 0.1829344) was refused, and its row left out of every
-    AR6 run. The total has five places: 0.5e-5 x 4 = 2e-5."""
+    AR6 run. By the places each states, 5, 5, 6 and 7, it is 1.06e-5."""
     row = _published("1.8293E-01", ("CO2", "1.8256E-01"), ("CH4", "3.04E-04"),
                      ("N2O", "7.04E-05"))
     assert row.kg_co2 == pytest.approx(0.18256)
     assert row.kg_ch4 == pytest.approx(0.000304 / gwp("CH4", DEFRA_GWP_SET))
+
+
+@pytest.mark.parametrize("ch4", ["0", "0E+00", "0.00E+00", "0E-05"])
+def test_a_gas_published_as_none_hides_no_other(ch4):
+    """The row's N2O line (7E-05) is lost, and its CH4 is a zero, as a spreadsheet writes one.
+    Read as rounded to whole kilograms, or to 0.01, the zero made the bound half of that and
+    the split was stored without its N2O."""
+    row = _published("1.8263E-01", ("CO2", "1.8256E-01"), ("CH4", ch4))
+    assert row.gas_masses == {} and row.kg_co2 is None, (row.kg_co2, row.value)
+    whole = _published("1.8263E-01", ("CO2", "1.8256E-01"), ("CH4", ch4), ("N2O", "7E-05"))
+    assert whole.kg_co2 == pytest.approx(0.18256) and not whole.kg_ch4
+
+
+def test_one_coarser_line_excuses_only_its_own_rounding():
+    """CO2 to three places and the rest to five: 0.5e-3 + 3 x 0.5e-5 = 5.15e-4. Held four times
+    to the coarsest, 2e-3, the 6e-4 of a lost CH4 line passed for rounding."""
+    lines = ("CO2", "0.183"), ("N2O", "0.00010")
+    assert _published("0.18370", *lines).kg_co2 is None
+    assert _published("0.18370", ("CH4", "0.00060"), *lines).kg_co2 == pytest.approx(0.183)
 
 
 @pytest.mark.parametrize("figure,kept", [("1924", True), ("1.924E+03", True), ("1,924", True),
@@ -218,10 +237,18 @@ def test_a_figure_rounded_above_its_units_is_held_to_whole_units(figure, kept):
     assert (row.gas_masses == {"R-410A": 1.0}) == kept, (row.gas_masses, row.value)
 
 
+@pytest.mark.parametrize("figure,kept", [("3943", True), ("3942", True), ("3941", False)])
+def test_a_refrigerant_may_differ_by_the_rounding_of_both_figures(figure, kept):
+    """R-404A is 3942.8 under AR5, of GWPs that are rounded to whole numbers themselves."""
+    row = _published(figure, level=("Refrigerants", "R404A", "kg"))
+    assert (row.gas_masses == {"R-404A": 1.0}) == kept, (row.gas_masses, row.value)
+
+
 @pytest.mark.parametrize("raw,places", [
     ("0.18293", 5), ("1924", 0), ("1.2E-05", 6), ("1E-05", 5), ("1.8293e-01", 5),
     ("1,234.50", 2), ("1,234.5E+00", 1), ("1,234.", 0), ("-0.5", 1), ("1.924E+03", 0),
-    ("1.9E+03", 0), ("1E+10", 0), ("nan", 0)])
+    ("1.9E+03", 0), ("1E+10", 0), ("nan", 0), ("0.000", 3), ("0", None), ("0E+00", None),
+    ("0.00E+00", None), ("0e-05", None)])
 def test_the_places_of_a_figure_are_those_of_its_own_notation(raw, places):
     assert _decimals(raw) == places
 
@@ -230,7 +257,7 @@ def test_rounding_tolerance_separates_rounding_from_a_missing_gas():
     """The gate's precision, stated as arithmetic: on the real natural-gas row the
     rounding bound must sit BELOW a missing N2O line, or the gate cannot tell them
     apart. A flat percentage rule cannot do this."""
-    tol = _rounding_tolerance([5, 5, 5, 5], 3)      # total + three gas lines at 5 d.p.
+    tol = _rounding_tolerance([5, 5, 5, 5])         # total + three gas lines at 5 d.p.
     assert tol == pytest.approx(0.5 * 1e-5 * 4)
     assert tol < 0.00007, "a missing N2O line would be absorbed as rounding"
     assert tol > 1.5e-5, "pure publication rounding would be rejected"

@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from ..models import CalculationRun, EmissionLineItem
 from .energy_carrier import ELECTRICITY, OTHER, carrier
-from .finite import apart
+from .finite import apart, share_pct
 from .frozen import parse_detail
 
 # The contractual instruments that carry a renewable attribute claim.
@@ -152,7 +152,7 @@ class ElectricityRead:
                           f"electricity consumed: {'; '.join(why)}. {again}")
         if electricity_kwh <= 0:
             return None, "no electricity consumption is in the total, so it has no share"
-        pct = round(100.0 * self.renewable_kwh / electricity_kwh, 2)
+        pct = share_pct(self.renewable_kwh, electricity_kwh)
         if pct > 100.0:
             covered, total = apart(self.renewable_kwh, electricity_kwh, 3)
             return None, (f"the run's certificates cover {covered} kWh of an "

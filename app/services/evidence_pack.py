@@ -129,14 +129,21 @@ OUT_OF_PERIOD_PACK_VERSION = "evp-v17"
 PART_OF_PERIOD_PACK_VERSION = "evp-v18"
 # evp-v19, for runs that left out so few of their activity records (1 in 20,000 or fewer) that
 # section 7 stated a coverage of 100.0, only. It states the share to as many decimals as it takes
-# to be less. The next change to every pack is evp-v20.
+# to be less.
 COVERAGE_SHORT_PACK_VERSION = "evp-v19"
+# evp-v20, for runs whose list of the activities they left out cannot be read, only, while
+# their counters say that there were some: section 7 stated an empty list and a count of 0
+# beside them. It states neither now, and why (exclusions_note). The next change to every pack
+# is evp-v21.
+EXCLUSIONS_LOST_PACK_VERSION = "evp-v20"
 
 
 def _pack_version(sections: dict) -> str:
     """The stamp these sections are filed under, the latest whose condition holds, read from
     the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
     that is not finite, which evp-v13 did too."""
+    if "exclusions_note" in sections.get("7_completeness_controls", {}):
+        return EXCLUSIONS_LOST_PACK_VERSION
     if was_rounded_up(sections.get("7_completeness_controls", {}).get("coverage_pct")):
         return COVERAGE_SHORT_PACK_VERSION
     entities = sections.get("3_organisational_boundary", {}).get("entities", ())
@@ -396,7 +403,7 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
                               scope3_gate: dict) -> dict:
     """Coverage, every excluded activity with its reason, and the Scope 3 statement."""
     cov = summary_payload.get("coverage") or {}
-    held = run_exclusions(run.notes)
+    held = run_exclusions(run)
     exclusions = held.pop("exclusions")
     scope3 = (summary_payload.get("scope3_ghgp") or {}).get("completeness")
     if scope3:              # what changed since is LIVE, and in the header (_scope3_since)

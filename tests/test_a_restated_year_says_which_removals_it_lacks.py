@@ -72,12 +72,13 @@ def test_a_restated_year_without_them_names_the_call_that_carries_them(live):  #
 
 
 def test_it_names_what_is_missing_and_no_more(live):  # noqa: F811
-    """The 5 t typed in again and the 2 t voided there: the reversal alone is missing."""
+    """The 5 t typed in again and the 2 t, said to be the filed one, voided there: the reversal
+    alone is missing."""
     o = filed_year(live)
     second = o.period("FY25 restated")
     o.screen(second)
     removal(o, second, 5)
-    void = removal(o, second, 2, method="biochar")
+    void = removal(o, second, 2, method="biochar", stands_for_record_id=o.records[1])
     o.ok(o.post(f"/removals/{void}/void", VOID))
     run = o.run(second)
     text = warned(o, run)
@@ -95,9 +96,8 @@ def test_one_typed_in_corrected_is_named_beside_what_it_corrects(live):  # noqa:
     corrected = removal(o, second, 4)
     text = warned(o, o.run(second))
     assert f"holds {ALL_THREE} that" in text, text
-    assert (f"&stands_for=<its id>:<the other's id> for each of its records {o.records[0]}, "
-            f"{o.records[1]} that one of these puts right: record {corrected} of period {second})"
-            ) in text, text
+    assert (f"&stands_for=<its id>:{corrected} if record {corrected} of period {second} is one "
+            f"of its records {o.records[0]}, {o.records[1]} put right)") in text, text
     names_only_routes(text)
     ((source, target),) = re.findall(CARRY, text)
     assert o.ok(carry(o, int(target), int(source)))["others_there"] == [corrected]

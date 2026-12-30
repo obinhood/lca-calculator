@@ -191,6 +191,16 @@ def apart(a: float, b: float, places: int = 1, kind: str = "f") -> tuple:
         places += 1
 
 
+def share_pct(part: float, whole: float) -> float:
+    """`part` of `whole` in percent, to two decimals, or to as many as it takes to be less than
+    100 where some is left out: 19,999 of 20,000 was published, and judged, as 100.0%. A sum of
+    kWh that misses its total by the last bits of a float is all of it."""
+    pct = 100.0 * part / whole
+    if part < whole and not math.isclose(part, whole, rel_tol=1e-12):
+        return float(apart(pct, 100.0, 2)[0])
+    return round(pct, 2)
+
+
 def said_apart(text: Callable[[str, str], str], a: float, b: float, places: int,
                kind: str = "f") -> dict:
     """`text(a, b)` with the two printed apart, and as runs were filed under it, to `places`:

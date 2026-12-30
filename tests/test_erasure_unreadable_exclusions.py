@@ -21,7 +21,8 @@ from tests.resolver_util import live, live_both, migrated  # noqa: F401 (fixture
 COUNTED = "2024-03-01,electricity,,Main meter,100,kWh,GB"
 LEFT_OUT = "2024-06-01,electricity,,Meter read by Sam Okoro,-5,kWh,GB"
 UNREADABLE = ["{broken", '{"activity_id": 2}', "null", '[{"error": "negative quantity"}]',
-              '[{"activity_id": "2"}]', "[2]"]
+              '[{"activity_id": "2"}]', "[2]", "[]", "", None]
+NONE_COUNTED = dict(unit_errors=0, data_errors=0, gwp_mismatch=0)
 CANNOT_TELL = "cannot be told"
 
 
@@ -102,11 +103,11 @@ def test_a_hard_delete_is_refused_and_its_remedy_is_taken(filed):
     assert done["action"] == "redacted" and done["blocking_runs"][0]["frozen_as"] is None
 
 
-@pytest.mark.parametrize("notes", [None, "", "[]"])
+@pytest.mark.parametrize("notes", [None, "", "[]", "{broken"])
 def test_a_run_that_left_nothing_out_holds_no_row(filed, notes):
-    """Nothing stored is a run not computed yet, and [] one that left nothing out."""
+    """By its own count, whatever is stored beside that."""
     live, hdr, run, _, left_out = filed
-    _store(live, run, notes)
+    _store(live, run, notes, **NONE_COUNTED)
     out = _delete(live, hdr, left_out)
     assert out["action"] == "deleted" and "blocking_runs" not in out
     assert left_out not in _stored(live, hdr)
@@ -156,6 +157,9 @@ WINDOW_2025 = {"coverage_start": "2025-01-01", "coverage_end": "2025-01-31"}
     # No run covers a row voided before it.
     ({"date": "2024-06-01", "voided_at": BEFORE, "void_reason": "typo"}, "deleted"),
     ({"date": "2024-06-01", "voided_at": AFTER, "void_reason": "typo"}, "redacted"),
+    # At the moment of the run, either may have come first.
+    ({"date": "2024-06-01", "voided_at": RUN_AT, "void_reason": "typo"}, "redacted"),
+    ({"date": "2024-12-20", **WINDOW_2025, "coverage_window_declared_at": RUN_AT}, "redacted"),
 ])
 def test_only_a_row_the_run_could_have_covered_is_held(live_both, row, action):
     """A run of calendar 2024, computed 1 February 2026, whose notes cannot be read. No
@@ -217,6 +221,15 @@ def test_retention_redacts_such_a_row_and_says_why(filed):
         assert (why["activity_ids"], why["run_ids"]) == ([left_out], [run]), why
         assert "cannot be read" in why["reason"] and CANNOT_TELL in why["reason"]
     assert set(_stored(live, hdr)) == {counted, left_out}
+
+
+def test_a_row_another_run_is_known_to_have_left_out_is_not_among_them(filed):
+    live, hdr, run, counted, left_out = filed
+    _store(live, live.run(hdr)["run"]["id"], "{broken")
+    live.post(hdr, "/organisations/retention", retention_days=30)
+    plan = live.post(hdr, "/retention/preview", as_of="2026-01-01")
+    assert plan["would_redact"] == [counted, left_out]
+    assert "unreadable_exclusions" not in plan, plan["unreadable_exclusions"]
 
 
 def test_a_void_does_not_say_that_such_a_run_froze_the_row(filed):

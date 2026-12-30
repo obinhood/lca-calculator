@@ -17,7 +17,7 @@ from app.models import (
 )
 from app.services.calc import compute_co2e
 from app.services.frozen import (
-    corrupt_details, parse_detail, parse_list, parse_optional,
+    corrupt_details, parse_detail, parse_optional,
 )
 from tests.spa_source_util import flat, source
 from tests.test_window_decides_pricing_date import _tenant, env  # noqa: F401  (fixture)
@@ -32,15 +32,6 @@ def test_parse_detail_always_returns_a_dict(raw):
 
 def test_parse_detail_returns_a_real_object():
     assert parse_detail('{"factor_id": 7}') == {"factor_id": 7}
-
-
-@pytest.mark.parametrize("raw", [None, "", "{not json", "{}", "null", "7"])
-def test_parse_list_always_returns_a_list(raw):
-    assert parse_list(raw) == []
-
-
-def test_parse_list_returns_a_real_list():
-    assert parse_list('[{"a": 1}]') == [{"a": 1}]
 
 
 @pytest.mark.parametrize("raw", [None, "", "{not json", "[]", "null"])
@@ -123,14 +114,15 @@ SAID = ("This run's record of the activities it left out, if any, cannot be read
         "are and why is not shown.")
 
 
-def _after(env, notes):
-    """(headers, run id, an asker) of a run over 100 kWh and a negative line, which it leaves
-    out, its notes then stored as `notes` ("as computed" leaves them)."""
+def _after(env, notes, **counters):
+    """(run id, an asker) of a run over 100 kWh and a negative line, which it leaves out, its
+    notes then stored as `notes` ("as computed" leaves them) and its counters as `counters`."""
     hdr, s, _ = _tenant(env, ONE_COUNTED_ONE_LEFT_OUT)
     run = s["run"]["id"]
     if notes != "as computed":
         db = next(main_mod.app.dependency_overrides[main_mod.get_db]())
-        db.query(CalculationRun).filter(CalculationRun.id == run).update({"notes": notes})
+        db.query(CalculationRun).filter(CalculationRun.id == run).update(
+            {"notes": notes, **counters})
         db.commit()
     c = TestClient(main_mod.app, raise_server_exceptions=False)
 
@@ -141,11 +133,12 @@ def _after(env, notes):
     return run, ask
 
 
-@pytest.mark.parametrize("stored", ["{broken", '{"activity_id": 2}', "null", "7"])
+@pytest.mark.parametrize("stored", ["{broken", '{"activity_id": 2}', "null", "7", "[]", "", None])
 def test_exclusions_that_cannot_be_read_are_not_reported_as_none(env, stored):
     """One of two activities was left out. The run's lineage answered 500 for notes that are
     not JSON; the summary, six reports and the pack read them as an empty list, so the pack
-    stated `excluded_count: 0` beside `data_errors: 1`."""
+    stated `excluded_count: 0` beside `data_errors: 1`. A list of none, or nothing stored, says
+    no more than they do: the run counted one."""
     run, ask = _after(env, stored)
     for body in (ask(f"/runs/{run}/lineage").json(), ask("/results/summary").json()):
         assert body["exclusions"] is None and SAID in body.get("exclusions_note", ""), body
@@ -153,6 +146,7 @@ def test_exclusions_that_cannot_be_read_are_not_reported_as_none(env, stored):
     pack = ask("/assurance/evidence_pack").json()["sections"]["7_completeness_controls"]
     assert (pack["excluded_activities"], pack["excluded_count"]) == (None, None)
     assert SAID in pack["exclusions_note"] and pack["counters"]["data_errors"] == 1
+    assert ask("/assurance/evidence_pack").json()["pack"]["pack_version"] == "evp-v20"
     for key in ("cdp", "esrs_e1", "gri", "issb_s2", "sb253", "secr"):
         report = ask(f"/reports/{key}").json()
         assert report["exclusions"] is None and SAID in report["coverage"]["warning"], key
@@ -165,19 +159,32 @@ def _pdf(r):
     return "".join("".join(p.extract_text() for p in pages).split())
 
 
-@pytest.mark.parametrize("notes,listed", [("as computed", 1), ("[]", 0), ("", 0), (None, 0)])
-def test_exclusions_that_can_be_read_are_listed_as_before(env, notes, listed):
-    """An empty list is none, and so is a run that stored nothing: only a finished
-    computation writes the list, and it has always written one."""
-    run, ask = _after(env, notes)
+@pytest.mark.parametrize("notes,counted,listed", [
+    ("as computed", {}, 1), ("[]", 0, 0), ("", 0, 0), (None, 0, 0), ("{broken", 0, 0),
+    ("[]", None, 0)])
+def test_exclusions_that_can_be_told_are_listed_as_before(env, notes, counted, listed):
+    """A run that counted none left none out, whatever its text reads; one without counters
+    goes by its list, and that has always been written, if empty."""
+    run, ask = _after(env, notes, **(counted if counted == {} else {
+        "unit_errors": counted, "data_errors": counted, "gwp_mismatch": counted}))
     pack = ask("/assurance/evidence_pack").json()["sections"]["7_completeness_controls"]
     summary, lineage = ask("/results/summary").json(), ask(f"/runs/{run}/lineage").json()
     for held in (summary["exclusions"], lineage["exclusions"], pack["excluded_activities"]):
         assert [e["error"] for e in held] == ["negative quantity"] * listed
     assert pack["excluded_count"] == listed
     assert "exclusions_note" not in {**pack, **summary, **lineage}
-    assert SAID not in summary["coverage"]["warning"]
+    assert SAID not in (summary["coverage"]["warning"] or "")
+    assert ask("/assurance/evidence_pack").json()["pack"]["pack_version"] == "evp-v13"
     assert SAID.replace(" ", "") not in _pdf(ask("/export/secr", format="pdf"))
+
+
+@pytest.mark.parametrize("counters", [
+    dict(unit_errors=1, data_errors=0), dict(gwp_mismatch=1, data_errors=0),
+    dict(data_errors=0, unit_errors=None)])
+def test_each_counter_says_that_a_lost_list_named_some(env, counters):
+    """One that was not kept says that nobody knows, where the text cannot be read."""
+    run, ask = _after(env, "{broken", **counters)
+    assert ask(f"/runs/{run}/lineage").json()["exclusions"] is None
 
 
 def test_the_lineage_page_says_the_exclusions_cannot_be_read():

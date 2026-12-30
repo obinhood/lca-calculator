@@ -68,8 +68,8 @@ def test_every_row_is_kept_and_says_neither(url):
     before = _held(url)
     assert [len(before[t]) for t in TABLES] == [2, 3, 1]
     _alembic(url, "upgrade", MIGRATION)
-    assert _held(url) == {t: [(*r, None) if t != "run_removal_lines" else r for r in rows]
-                          for t, rows in before.items()}
+    new = {"reporting_periods": 1, "removal_records": 2, "run_removal_lines": 0}
+    assert _held(url) == {t: [(*r, *[None] * new[t]) for r in rows] for t, rows in before.items()}
 
     # One live record of a period stands for a filed one; a voided one, or another period's,
     # is in nobody's way. What it stands for is a record.
@@ -102,14 +102,15 @@ def test_sqlite_keeps_every_index_trigger_and_constraint_both_ways(tmp_path):
     before, rows = _schema(url), _everything(url)
     _alembic(url, "upgrade", MIGRATION)
     after = _schema(url)
-    column = "stands_for_record_id INTEGER REFERENCES removal_records (id), "
+    column = "stands_for_record_id INTEGER REFERENCES removal_records (id), carried BOOLEAN, "
     assert {k: v for k, v in after.items() if before.get(k) != v} == {
         ("table", "removal_records"): after[("table", "removal_records")],
         ("table", "reporting_periods"): before[("table", "reporting_periods")].replace(
             "frozen BOOLEAN,", "frozen BOOLEAN, frozen_at VARCHAR,"),
         ("index", "uq_removal_live_stands_for"): (
             "CREATE UNIQUE INDEX uq_removal_live_stands_for ON removal_records "
-            "(reporting_period_id, stands_for_record_id) WHERE voided_at IS NULL")}
+            "(reporting_period_id, stands_for_record_id) "
+            "WHERE voided_at IS NULL AND stands_for_record_id <> id")}
     assert after[("table", "removal_records")].replace(column, "") == before[
         ("table", "removal_records")]
     assert _read(url, "PRAGMA foreign_key_check") == []
@@ -137,7 +138,8 @@ def test_postgresql_keeps_every_index_and_constraint_both_ways(empty_postgres_ur
         [("removal_records", "fk_removal_stands_for_record",
           "FOREIGN KEY (stands_for_record_id) REFERENCES removal_records(id)")],
         [("CREATE UNIQUE INDEX uq_removal_live_stands_for ON public.removal_records USING btree "
-          "(reporting_period_id, stands_for_record_id) WHERE (voided_at IS NULL)",)]]
+          "(reporting_period_id, stands_for_record_id) "
+          "WHERE ((voided_at IS NULL) AND (stands_for_record_id <> id))",)]]
     _alembic(url, "downgrade", PREVIOUS)
     assert [_read(url, q) for q in questions] == before
 

@@ -1981,7 +1981,7 @@ def get_run_lineage(run_id: int, request: Request, limit: Optional[int] = None,
                 "total_biogenic_co2e": run.total_biogenic_co2e,
                 **biogenic_pool(db, run).reason_entry("total_biogenic_co2e_reason"),
                 "reporting_period_id": run.reporting_period_id},
-        **run_exclusions(run.notes),
+        **run_exclusions(run),
         "page": page_block(page, limit, offset),
         "line_items": [{
             "id": li.id, "scope": li.scope, "method": li.method, "co2e": li.co2e,
@@ -2605,13 +2605,14 @@ def create_removal(removal_category: str = Query(...), method: str = Query(...),
         as_of_date=as_of_date), now, stands_for=stands_for_record_id)
     return {"id": r.id, "removal_category": r.removal_category, "record_kind": r.record_kind,
             "quantity_tco2e": r.quantity_tco2e,
-            "note": f"To freeze it into the inventory, {_RUN_AGAIN}."}
+            "note": f"To freeze it into the inventory, {_RUN_AGAIN}."
+                    + carbon_register.taken_for(db, r)}
 
 
 @app.post("/removals/carry")
 def carry_removals(from_reporting_period_id: int = Query(...),
                    reporting_period_id: int = Query(...),
-                   stands_for: list[str] = Query([]),
+                   stands_for: list[str] = Query([]), instead: bool = False,
                    principal: "Principal" = Depends(current_principal),
                    db: Session = Depends(get_db)):
     """Copy a filed year's removals into the open period that restates it: a frozen period
@@ -2625,7 +2626,12 @@ def carry_removals(from_reporting_period_id: int = Query(...),
 
     `stands_for`, once for each, is `<filed id>:<id>`: the second, a record of
     `reporting_period_id` or of a year filed in between, is the first put right, so the first
-    is left out and its reversal re-emits the second. It is kept, and not asked again."""
+    is left out and its reversal re-emits the second. It is kept, and not asked again; a second
+    answer about a record adds to the first. `instead=true` takes back what was said of these
+    records before, with what followed from it, and names it; `<id>:<id>`, one record twice,
+    does that and says nothing new. A record taken for another by its
+    fields alone, and told not to be that one, is listed (GET /removals) as standing for itself:
+    a removal of its own, until it is said which it is."""
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.restated_removals import carry_removals as carry
@@ -2633,7 +2639,8 @@ def carry_removals(from_reporting_period_id: int = Query(...),
                  (ReportingPeriod, reporting_period_id))
     actor, actor_user_id = actor_fields(principal)
     return carry(db, principal.org.id, from_reporting_period_id, reporting_period_id,
-                 stands_for=stands_for, actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
+                 stands_for=stands_for, instead=instead, actor=actor,
+                 actor_user_id=actor_user_id, now=_utcnow_iso())
 
 
 @app.get("/reports/removals")
@@ -6017,7 +6024,7 @@ def void_credit(credit_id: int, request: Request,
 
 
 @app.post("/removals/{removal_id}/void", openapi_extra=_documented_body(RegisterVoidBody))
-def void_removal(removal_id: int, request: Request,
+def void_removal(removal_id: int, request: Request, with_reversals: bool = False,
                  principal: "Principal" = Depends(current_principal),
                  db: Session = Depends(get_db), raw: bytes = Depends(_request_body)):
     """Void a removal record entered by mistake. JSON body: a REQUIRED non-blank `reason`,
@@ -6026,8 +6033,9 @@ def void_removal(removal_id: int, request: Request,
     The record stays listed, voided, and the void is final; no run counts it from then
     on. Each run that froze it no longer matches the ledger, so its removals statement is
     blocked until it is recomputed: the response names those runs. A removal that a live
-    reversal names is 409 until the reversal is voided. Same write gate as every POST,
-    checked before the body is read."""
+    reversal names is 409: `with_reversals=true` voids those of its own period with it, and one
+    voided by itself says that it was never lost. Same write gate as every POST, checked before
+    the body is read."""
     from .services import carbon_register
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
@@ -6036,7 +6044,8 @@ def void_removal(removal_id: int, request: Request,
     actor, actor_user_id = actor_fields(principal)
     return carbon_register.void_removal(
         db, principal.org.id, removal_id, reason=body.reason if body is not None else None,
-        actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso())
+        actor=actor, actor_user_id=actor_user_id, now=_utcnow_iso(),
+        with_reversals=with_reversals)
 
 
 @app.get("/reports/neutrality")

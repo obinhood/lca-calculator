@@ -137,12 +137,70 @@ def test_the_year_before_that_shares_a_day_with_the_older_year_alone_is_the_one_
     assert (supplied, figure, r["blockers"]) == (before, (2.19792, 0.375478), [])
 
 
+def july(y):
+    return f"J{y}", f"{y}-07-01", f"{y + 1}-06-30"
+
+
+@pytest.mark.parametrize("report", REPORTS)
+def test_the_year_that_ends_the_day_before_is_the_year_before(live, report):  # noqa: F811
+    """A year end moved from December to June. 184 of the 365 days of the year from July 2022
+    are in 2022 too, so it did not lie between by most of its days: 2022 was taken as the year
+    before, ready, over a gap of 181 days, and offered beside it with none named. By hand: the
+    15th of June 2023 falls in the year from July 2022 and that of 2024 in the next, with the
+    50 kWh of January, so 2.19792 t and 2.573398 t."""
+    f = Filer(live, calendar(2022), july(2022), july(2023))
+    run, before = f.runs["J2023"], f.runs["J2022"]
+    r, c, figure = f.named(f.runs["CY2022"], run, report)
+    assert (figure, c["reason_code"], r["disclosure_ready"]) == (None, "not_a_prior_period", False)
+    assert ("'J2022' (2022-07-01..2023-06-30) ends the day before it begins, with a completed run "
+            "on file, so the change would be published as year on year and pass over the 181 days "
+            "between the two") in c["reason"], c["reason"]
+    supplied = int(re.search(r"its latest completed run is #(\d+)", c["reason"])[1])
+    r, c, figure = f.named(supplied, run, report)
+    assert (supplied, figure, r["blockers"]) == (before, (2.19792, 0.375478), [])
+    _, c = unnamed(f.o, run, report)
+    assert [x["run_id"] for x in c["prior_periods_on_file"]] == [before]
+
+
+STUB = ("Nine months", "2023-04-01", "2023-12-31")
+
+
+@pytest.mark.parametrize("report", REPORTS)
+def test_a_part_of_the_year_before_is_not_the_run_to_supply(live, report):  # noqa: F811
+    """Its 275 days end the day before too, and its run was named, to be refused for them. Of the
+    year before, computed twice, the latest run is."""
+    f = Filer(live, calendar(2022), calendar(2023), STUB, calendar(2024))
+    run, again = f.runs["CY2024"], f.run("CY2023")
+    _, c, _ = f.named(f.runs["CY2022"], run, report)
+    assert "Supply a run of 'CY2023'" in c["reason"] and "spans 2 periods" in c["reason"]
+    supplied = int(re.search(r"its latest completed run is #(\d+)", c["reason"])[1])
+    r, c, figure = f.named(supplied, run, report)
+    assert (supplied, figure, r["blockers"]) == (again, (2.19792, 0.375478), [])
+
+
+@pytest.mark.parametrize("report", REPORTS)
+def test_where_only_a_part_of_the_year_before_is_on_file_the_year_is_opened(
+        live, report):  # noqa: F811
+    f = Filer(live, calendar(2022), STUB, calendar(2024))
+    run = f.runs["CY2024"]
+    _, c, figure = f.named(f.runs["CY2022"], run, report)
+    assert figure is None
+    assert ("Nor is 'Nine months' taken: its 275 days are not of comparable length to the 366 of "
+            "the reporting period. Open one that is (POST /reporting_periods") in c["reason"]
+    r, c, figure = f.named(follow(f.o, c["reason"]), run, report)
+    assert (figure, r["blockers"]) == ((2.19792, 0.375478), []), c.get("reason")
+
+
 def test_a_year_entered_twice_is_one_year(live):  # noqa: F811
     """A filed FY2023 and the period opened over its days to restate it."""
     f = Filer(live, march(2022), march(2023), ("FY2023 restated", *march(2023)[1:]), march(2024))
     _, c, _ = f.named(f.runs["FY2022"], f.runs["FY2024"])
     assert "'FY2023' (" in c["reason"] and "'FY2023 restated' (" in c["reason"]
     assert "spans 2 periods" in c["reason"]
+    # Equally near, the later one is the one spoken of, named or not.
+    assert "Nor is 'FY2023 restated' taken" in c["reason"]
+    _, c = unnamed(f.o, f.runs["FY2024"], "secr")
+    assert "the earlier period 'FY2023 restated' (" in c["reason"], c["reason"]
 
 
 @pytest.mark.parametrize("years, base, run, figure", [
@@ -194,3 +252,24 @@ def test_a_period_lies_between_by_most_of_its_days(p, later, between):
     earlier, p, later = (SimpleNamespace(start_date=a, end_date=b) for a, b in (
         ("2022-01-01", "2022-12-31"), p, later))
     assert prior_period._lies_between(p, earlier, later) is between
+
+
+@pytest.mark.parametrize("earlier, p, later, nearer", [
+    (("2022-01-01", "2022-12-31"), ("2022-07-01", "2023-06-30"), ("2023-07-01", "2024-06-30"),
+     True),
+    # A day before the day before, and a part of a year.
+    (("2022-01-01", "2022-12-31"), ("2022-06-30", "2023-06-29"), ("2023-07-01", "2024-06-30"),
+     False),
+    (("2022-01-01", "2023-05-31"), ("2023-01-01", "2023-06-30"), ("2023-07-01", "2024-06-30"),
+     False),
+    # The other ends that day too, or begins no earlier, or its last day is not known.
+    (("2022-06-01", "2023-06-30"), ("2022-07-01", "2023-06-30"), ("2023-07-01", "2024-06-30"),
+     False),
+    (("2022-07-02", "2023-06-29"), ("2022-07-01", "2023-06-30"), ("2023-07-01", "2024-06-30"),
+     False),
+    (("2022-01-01", None), ("2022-07-01", "2023-06-30"), ("2023-07-01", "2024-06-30"), False),
+    (("2022-01-01", None), ("2023-01-01", "2023-12-31"), ("2024-01-01", "2024-12-31"), False)])
+def test_the_one_that_ends_the_day_before_is_nearer(earlier, p, later, nearer):
+    earlier, p, later = (SimpleNamespace(start_date=a, end_date=b) for a, b in (
+        earlier, p, later))
+    assert prior_period._nearer(p, earlier, later) is nearer
