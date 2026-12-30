@@ -72,7 +72,7 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
     reason, 409 for one voided already."""
     from ..database import lock_organisation
     from .calc import _utcnow_iso
-    from .carbon_register import RegisterRefused, _final, _stamp, _view, valid_reason
+    from .carbon_register import RegisterRefused, _final, _view, valid_reason, void_stamp
     from .erasure_record import held_by, may_have_left_out
     from .lifecycle import runs_freezing_activity
     from .tenant_ids import own_row
@@ -91,7 +91,7 @@ def void_activity(db: Session, organisation_id: int, activity_id: int, *,
     # Stamped under the lock: a run whose line on this row the lock waited for was computed
     # before this moment, which is how `voided_since` tells the two apart.
     took = row.filter(live()).update(
-        _stamp(ActivityRecord, {}, why, actor, actor_user_id, _utcnow_iso()),
+        void_stamp(ActivityRecord, {}, why, actor, actor_user_id, _utcnow_iso()),
         synchronize_session=False)
     if took != 1:
         db.rollback()

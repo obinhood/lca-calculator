@@ -1241,9 +1241,11 @@ class RemovalRecord(Base):
               unique=True, sqlite_where=text("voided_at IS NULL"),
               postgresql_where=text("voided_at IS NULL")),
         # One live record of a period stands for a filed record, or the tonne counts twice.
+        # One that names itself stands for none (below).
         Index("uq_removal_live_stands_for", "reporting_period_id", "stands_for_record_id",
-              unique=True, sqlite_where=text("voided_at IS NULL"),
-              postgresql_where=text("voided_at IS NULL")),
+              unique=True,
+              sqlite_where=text("voided_at IS NULL AND stands_for_record_id <> id"),
+              postgresql_where=text("voided_at IS NULL AND stands_for_record_id <> id")),
     )
     id = Column(Integer, primary_key=True)
     organisation_id = Column(Integer, ForeignKey("organisations.id"), nullable=False)
@@ -1254,9 +1256,13 @@ class RemovalRecord(Base):
     record_kind = Column(String, nullable=False, default="removal")   # removal | reversal
     reverses_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
     # The record of a filed year this one is in the year that restates it, as copied or put
-    # right (services/removal_years.py). No part of what the record states: not of its
-    # submission identity, of a run's fingerprint or of a pack.
+    # right (services/removal_years.py). A record that names itself is a removal of its own,
+    # though another year's states the same: the reader said so. No part of what the record
+    # states: not of its submission identity, of a run's fingerprint or of a pack.
     stands_for_record_id = Column(Integer, ForeignKey("removal_records.id"), nullable=True)
+    # True of the copy POST /removals/carry made of that record; NULL of one typed in, which may
+    # be as large and another removal.
+    carried = Column(Boolean, nullable=True)
     removal_category = Column(String, nullable=False)      # technological | land_based
     method = Column(String, nullable=False)                # dac | beccs | biochar | afforestation | ...
     scope = Column(String, nullable=False)                 # 1 (own ops) | 3 (value chain)

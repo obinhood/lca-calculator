@@ -30,9 +30,9 @@ def stands(o, *ids):
     return [ledger[i]["stands_for_record_id"] for i in ids]
 
 
-def answered(o, to, *pairs, source=None):
+def answered(o, to, *pairs, source=None, **instead):
     return o.post("/removals/carry", from_reporting_period_id=source or o.p,
-                  reporting_period_id=to, stands_for=[f"{a}:{b}" for a, b in pairs])
+                  reporting_period_id=to, stands_for=[f"{a}:{b}" for a, b in pairs], **instead)
 
 
 def test_a_copy_names_its_record_and_one_typed_in_the_one_it_is_said_to(live):  # noqa: F811
@@ -104,9 +104,10 @@ def test_said_in_the_third_year_it_is_known_in_the_second_too(live, of):  # noqa
 
 
 def test_what_a_later_filed_year_judged_is_listed_and_not_copied(live):  # noqa: F811
-    """10 t typed in again and voided in the second year, 5 t held there, 2 t never there."""
+    """10 t recorded again and voided in the second year, 5 t held there, 2 t never there."""
     o = filed_with(live, 10, 5, 2)
-    ten, five = (removal(o, o.second, t, **plot(n)) for n, t in enumerate((10, 5)))
+    ten, five = (removal(o, o.second, t, stands_for_record_id=o.records[n], **plot(n))
+                 for n, t in enumerate((10, 5)))
     voided(o, ten)
     filed(o, o.second)
     third = o.period("FY25 restated again")
@@ -133,7 +134,7 @@ def test_sent_without_the_answer_it_can_still_be_put_right(live):  # noqa: F811
     out = o.ok(carry(o, o.second))
     (copy,) = [c["id"] for c in out["carried"]]
     assert f"Removals {four} of the period count beside the copies" in out["note"]
-    assert "void the copy, a reversal of it first (POST /removals/{id}/void" in out["note"]
+    assert "void the copy with its reversals (POST /removals/{id}/void?with_" in out["note"]
     r = answered(o, o.second, (o.records[0], four))
     assert r.status_code == 409 and message(r).startswith(
         f"removal record {copy} of reporting period {o.second} stands for record {o.records[0]} "
@@ -160,7 +161,8 @@ def cases(o):
         "a reversal for a removal": ((lost, four), 409, "is a reversal and record"),
         "of a year not restated": ((other, four), 409, "does not restate"),
         "of its own period": ((three, four), 409, "does not restate"),
-        "both of the filed year": ((five, two), 409, "filed after period"),
+        "for itself": ((five, five), 409, "is another record of reporting period"),
+        "of the year before": ((four, five), 409, "does not restate"),
         "one of no period": ((five, loose), 409, "is of no reporting period"),
         "for one of no period": ((loose, four), 409, "is of no reporting period"),
         "a voided one": ((five, gone), 409, "it stands for nothing"),
@@ -169,7 +171,7 @@ def cases(o):
 
 
 CASES = ["a reversal for a removal", "of a year not restated", "of its own period",
-         "both of the filed year", "one of no period", "for one of no period", "a voided one",
+         "for itself", "of the year before", "one of no period", "for one of no period", "a voided one",
          "one that is nowhere", "for one that is nowhere"]
 
 
@@ -186,14 +188,12 @@ def test_what_cannot_stand_for_it_is_refused_and_nothing_is_written(live, why): 
     assert o.ok(o.get("/removals", limit=200)) == before
 
 
-def test_one_filed_record_is_stood_for_once_and_a_record_stands_for_one(live):  # noqa: F811
+def test_one_filed_record_is_stood_for_once(live):  # noqa: F811
     o = filed_with(live, 5, 2)
     four, three = (removal(o, o.second, t, **plot(0)) for t in (4, 3))
     before = o.ok(o.get("/removals", limit=200))
     r = answered(o, o.second, (o.records[0], four), (o.records[0], three))
     assert (r.status_code, message(r).startswith(f"removal record {four} of ")) == (409, True)
-    r = answered(o, o.second, (o.records[0], four), (o.records[1], four))
-    assert r.status_code == 409 and "are two removals" in message(r), r.text
     assert o.ok(o.get("/removals", limit=200)) == before
 
 
@@ -225,7 +225,7 @@ def test_a_record_that_cannot_stand_for_the_one_named_is_not_made(live):  # noqa
     for kw, status, says in (
             (dict(reporting_period_id=o.second), 409, "stands for record"),
             (dict(reporting_period_id=o.second, stands_for_record_id=o.records[1]), 409,
-             "is a reversal and record"),
+             "is a reversal and the removal sent a removal"),
             (dict(reporting_period_id=o.p), 409, "does not restate"),
             (dict(), 400, "needs the reporting_period_id")):
         r = made(**kw)
@@ -289,11 +289,10 @@ def test_voiding_a_filed_removal_says_where_it_still_counts(live):  # noqa: F811
         "still_counted"]] == [(o.second, second[five], [second[lost]]),
                               (third, there[second[five]], [there[second[lost]]])]
     names_only_routes(out["note"])
-    for p, mine, back in ((o.second, second[five], second[lost]),
-                          (third, there[second[five]], there[second[lost]])):
+    for p, mine in ((o.second, second[five]), (third, there[second[five]])):
         assert (f"Reporting period {p} restates this one and still counts it, as record {mine}: "
-                f"if it is no removal there either, void that record too (POST /removals/{back}"
-                f"/void, then POST /removals/{mine}/void).") in out["note"], out["note"]
+                f"if it is no removal there either, void that record too (POST /removals/{mine}"
+                f"/void?with_reversals=true).") in out["note"], out["note"]
     for i in (second[lost], second[five]):
         assert [c["reporting_period_id"] for c in void(o, i)["still_counted"]] == [third]
     for i in (there[second[lost]], there[second[five]]):

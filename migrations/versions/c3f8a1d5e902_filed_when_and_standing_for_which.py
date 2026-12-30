@@ -4,7 +4,7 @@ Revision ID: c3f8a1d5e902
 Revises: b6e9d4c1f728
 Create Date: 2026-12-29 19:00:00
 
-Two facts about a restated year that nothing stored, so each was guessed.
+Facts about a restated year that nothing stored, so each was guessed.
 
 reporting_periods.frozen_at
     When the period was first frozen. Of two frozen periods over the same dates, the one with
@@ -14,15 +14,20 @@ reporting_periods.frozen_at
     order of the runs goes on deciding between two such.
 removal_records.stands_for_record_id
     The record of a filed year this one is in the year that restates it. A removal of 5 t put
-    right as 4 t equals it in no comparison of fields, and both were counted. NULL on every
-    existing row: none has said so.
+    right as 4 t equals it in no comparison of fields, and both were counted. A record that
+    names itself stands for none, whatever states the same. NULL on every existing row: none
+    has said so.
+removal_records.carried
+    Whether the record is the copy the carry made of that one. One typed in with the same
+    figures may be another removal, and says so by no field. NULL on every existing row: none
+    was carried.
 uq_removal_live_stands_for (reporting_period_id, stands_for_record_id), over the records not
-    voided: one record of a period stands for a filed one.
+    voided and do not name themselves: one record of a period stands for a filed one.
 
 SQLite takes the foreign key with the column, in place, and Alembic writes it apart, so the
 column is added by hand there.
 
-DOWNGRADE drops both. The older code reads neither: how many periods lose their time and how
+DOWNGRADE drops all three. The older code reads none: how many periods lose their time and how
 many records what they stand for is logged. SQLite drops no column a foreign key is on, so
 removal_records is rebuilt (migrations/sqlite_rebuild.py); every other row, column, constraint
 and index is kept.
@@ -47,6 +52,8 @@ PERIODS, REMOVALS = "reporting_periods", "removal_records"
 WHEN, WHICH = "frozen_at", "stands_for_record_id"
 INDEX, KEY = "uq_removal_live_stands_for", "fk_removal_stands_for_record"
 WHICH_SQL = f"{WHICH} INTEGER REFERENCES {REMOVALS} (id)"
+COPY = "carried"
+LIVE = f"voided_at IS NULL AND {WHICH} <> id"
 
 
 def upgrade() -> None:
@@ -59,10 +66,10 @@ def upgrade() -> None:
     else:
         op.add_column(REMOVALS, sa.Column(WHICH, sa.Integer(), nullable=True))
         op.create_foreign_key(KEY, REMOVALS, REMOVALS, [WHICH], ["id"])
+    op.add_column(REMOVALS, sa.Column(COPY, sa.Boolean(), nullable=True))
     op.add_column(PERIODS, sa.Column(WHEN, sa.String(), nullable=True))
     op.create_index(INDEX, REMOVALS, ["reporting_period_id", WHICH], unique=True,
-                    sqlite_where=sa.text("voided_at IS NULL"),
-                    postgresql_where=sa.text("voided_at IS NULL"))
+                    sqlite_where=sa.text(LIVE), postgresql_where=sa.text(LIVE))
 
 
 def downgrade() -> None:
@@ -76,9 +83,10 @@ def downgrade() -> None:
         if n:
             log.warning("%s: %d %s", table, n, lost)
     if bind.dialect.name == "sqlite":
-        rebuild(bind, REMOVALS, (f", {WHICH_SQL}", ""), without=(INDEX,))
+        rebuild(bind, REMOVALS, (f", {WHICH_SQL}, {COPY} BOOLEAN", ""), without=(INDEX,))
     else:
         op.drop_index(INDEX, table_name=REMOVALS)
         op.drop_constraint(KEY, REMOVALS, type_="foreignkey")
         op.drop_column(REMOVALS, WHICH)
+        op.drop_column(REMOVALS, COPY)
     op.drop_column(PERIODS, WHEN)
