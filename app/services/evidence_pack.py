@@ -34,10 +34,11 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from .biogenic import run_pool as biogenic_pool
-from .frozen import corrupt_details, parse_detail, parse_list
+from .biogenic import pool_remedy, run_pool as biogenic_pool
+from .dates import date_note
+from .frozen import corrupt_details, parse_detail, run_exclusions
 from .method_shares import share_reason
-from .run_coverage import coverage_reason
+from .run_coverage import coverage_reason, was_rounded_up
 from ..models import (
     ActivityRecord, CalculationRun, EmissionFactor, EmissionLineItem,
     Organisation, ReportingPeriod, RunEntityBoundary,
@@ -124,14 +125,27 @@ OUT_OF_PERIOD_PACK_VERSION = "evp-v17"
 # they counted of it falls on its days, only: section 9 refused every such run and asked for the
 # period to be split, which no split answers. Section 3 now prints how much does not
 # (off_days_count, null for an entity it is not asked of). A run frozen before it was asked keeps
-# the texts it was filed with. The next change to every pack is evp-v19.
+# the texts it was filed with.
 PART_OF_PERIOD_PACK_VERSION = "evp-v18"
+# evp-v19, for runs that left out so few of their activity records (1 in 20,000 or fewer) that
+# section 7 stated a coverage of 100.0, only. It states the share to as many decimals as it takes
+# to be less.
+COVERAGE_SHORT_PACK_VERSION = "evp-v19"
+# evp-v20, for runs whose list of the activities they left out cannot be read, only, while
+# their counters say that there were some: section 7 stated an empty list and a count of 0
+# beside them. It states neither now, and why (exclusions_note). The next change to every pack
+# is evp-v21.
+EXCLUSIONS_LOST_PACK_VERSION = "evp-v20"
 
 
 def _pack_version(sections: dict) -> str:
     """The stamp these sections are filed under, the latest whose condition holds, read from
     the keys and reasons they state. Not from the nulls: `finite.sanitise` nulls a figure
     that is not finite, which evp-v13 did too."""
+    if "exclusions_note" in sections.get("7_completeness_controls", {}):
+        return EXCLUSIONS_LOST_PACK_VERSION
+    if was_rounded_up(sections.get("7_completeness_controls", {}).get("coverage_pct")):
+        return COVERAGE_SHORT_PACK_VERSION
     entities = sections.get("3_organisational_boundary", {}).get("entities", ())
     if any("off_days_count" in e for e in entities):
         return PART_OF_PERIOD_PACK_VERSION
@@ -276,6 +290,7 @@ def _s4_transaction_detail(db: Session, run: CalculationRun, max_lines: int) -> 
                 "source_file": a.source_file, "upload_hash": a.upload_hash,
                 # The row is still this line's source; only a voided one says so.
                 **({"voided_at": a.voided_at} if a.voided_at is not None else {}),
+                **date_note(a.date, d),
             },
             "factor_lineage": {
                 "factor_id": d.get("factor_id"),
@@ -388,7 +403,8 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
                               scope3_gate: dict) -> dict:
     """Coverage, every excluded activity with its reason, and the Scope 3 statement."""
     cov = summary_payload.get("coverage") or {}
-    exclusions = parse_list(run.notes)
+    held = run_exclusions(run)
+    exclusions = held.pop("exclusions")
     scope3 = (summary_payload.get("scope3_ghgp") or {}).get("completeness")
     if scope3:              # what changed since is LIVE, and in the header (_scope3_since)
         scope3 = dict(scope3, **_as_filed(scope3_gate))
@@ -403,7 +419,8 @@ def _s7_completeness_controls(db: Session, run: CalculationRun, summary_payload:
                      "unit_errors": run.unit_errors, "data_errors": run.data_errors,
                      "gwp_mismatch": run.gwp_mismatch},
         "excluded_activities": exclusions,
-        "excluded_count": len(exclusions),
+        "excluded_count": None if exclusions is None else len(exclusions),
+        **held,                             # exclusions_note, where they cannot be read
         "partial": summary_payload.get("partial"),
         "partial_reasons": summary_payload.get("partial_reasons"),
         # Frozen blobs parse defensively so one corrupt row cannot take down every
@@ -423,9 +440,10 @@ def _as_filed(gate: dict) -> dict:
     return {"blockers": list(gate["blockers"]), "warnings": list(gate["warnings"])}
 
 
-def _remedies(gates: dict) -> list:
-    """What clears each blocker and warning of the frozen sections, asked of the data now."""
-    return [{"section": section, **r} for section, gate in gates.items()
+def _remedies(gates: list) -> list:
+    """What clears each blocker and warning of the frozen sections, asked of the data now.
+    `gates`: (the section that states it, the gate)."""
+    return [{"section": section, **r} for section, gate in gates
             for kind in ("blockers", "warnings") for r in gate[kind].remedies()]
 
 
@@ -625,8 +643,21 @@ def _s8_data_quality_and_uncertainty(db: Session, run: CalculationRun,
     return block
 
 
-def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
-                    boundary_gate: dict) -> dict:
+def _s9_gates(db: Session, run: CalculationRun, summary_payload: dict) -> dict:
+    """What section 9 states of the run's boundary, its market-based Scope 2 figure and a
+    scope the engine assumed, each in the words the run was filed in."""
+    from ..reports.summary import assumed_scope
+    from .boundary import boundary_completeness
+    from .instruments import over_declaration_gate
+    from .residual_mix import scope2_residual_mix_completeness
+    return {"consolidation": boundary_completeness(db, run, as_computed=True),
+            "residual_mix": scope2_residual_mix_completeness(db, run, as_computed=True),
+            "declared_volume": over_declaration_gate(db, run, as_computed=True),
+            "scope_assumptions": assumed_scope(
+                db, run, bool(summary_payload.get("scope_assumptions")))}
+
+
+def _s9_methodology(run: CalculationRun, summary_payload: dict, gates: dict) -> dict:
     """The methodology the run was computed under, as frozen.
 
     The consolidation block comes from the summary every renderer reads, and that block
@@ -635,10 +666,21 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
     entity was declared after the run, so an assuror holding the stamp read "not this
     run" for a run that had not changed. The gate `as_computed` leaves B7 out, and it is
     reported under current_state.boundary_drift, where moving is expected.
+
+    The summary prints each text with the call that clears it; here each is as filed.
     """
+    from ..reports.summary import NO_BOUNDARY_FILED
     consolidation = summary_payload.get("consolidation")
-    if isinstance(consolidation, dict) and "blockers" in consolidation:
-        consolidation = dict(consolidation, **_as_filed(boundary_gate))
+    if isinstance(consolidation, dict):
+        consolidation = dict(consolidation, **(
+            _as_filed(gates["consolidation"]) if "blockers" in consolidation
+            else {"note": NO_BOUNDARY_FILED}))
+    scope2 = dict(summary_payload["scope2"])
+    for block in ("residual_mix", "declared_volume"):
+        scope2[block] = dict(scope2[block], **_as_filed(gates[block]))
+    assumed = summary_payload.get("scope_assumptions")
+    if assumed:
+        assumed = dict(assumed, note=gates["scope_assumptions"]["warnings"][0])
     return {
         "gwp_set": run.gwp_set,
         "ghgp_standard_version": run.ghgp_standard_version,
@@ -651,9 +693,9 @@ def _s9_methodology(db: Session, run: CalculationRun, summary_payload: dict,
                               "since this run froze it is a live question, answered in the "
                               "pack header (pack.changed_since_this_run) and under "
                               "current_state.boundary_drift.",
-        "scope2": summary_payload.get("scope2"),
+        "scope2": scope2,
         "residual_mix": summary_payload.get("residual_mix"),
-        "scope_assumptions": summary_payload.get("scope_assumptions"),
+        "scope_assumptions": assumed,
         "note": "NULL version sentinels mean the run PREDATES that requirement and its "
                 "gate only warned. They are never back-filled — a NULL here is evidence "
                 "about the run, not a missing value.",
@@ -668,7 +710,7 @@ def _s10_readiness_and_standard(db: Session, run: CalculationRun) -> dict:
     which is a pack of evp-v17 or v18, and stamped."""
     from .assurance import BOUNDARY_CHECK, readiness_assessment
     from .boundary_days import DAYS_CHECK
-    r = readiness_assessment(db, run)
+    r = readiness_assessment(db, run, as_computed=True)
     return {"ready": r["ready"],
             "checks": [c for c in r["checks"]
                        if c["check"] not in (BOUNDARY_CHECK, DAYS_CHECK) or not c["pass"]],
@@ -1135,10 +1177,11 @@ def _current_state_hash(sections: dict, run_id: int,
     Expected to move: it changes when a factor is edited, an activity re-mapped or the
     journal appended to. Comparing it between two packs for one run is how an assuror
     sees that something moved underneath a filed figure — which is the reason those
-    sections are in the pack at all. It also covers `current_state`: everything the pack
-    MEASURES NOW (who made each judgement as the records stand, the journal's coverage,
-    whether the boundary has been edited since the run) — stamped, but by the stamp
-    that is supposed to move.
+    sections are in the pack at all. A release that words those sections differently moves
+    it too, over records nobody touched, and hash_note says so. It also covers
+    `current_state`: everything the pack MEASURES NOW (who made each judgement as the
+    records stand, the journal's coverage, whether the boundary has been edited since the
+    run) — stamped, but by the stamp that is supposed to move.
     """
     return _hash_over(sections, _CURRENT_STATE_SECTIONS, run_id, extra=current_state,
                       extra_key="current_state")
@@ -1167,9 +1210,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     from ..reports.summary import summary
     from .calc import _utcnow_iso
 
-    from .attribution import judgement_attribution, run_statement
+    from .attribution import judgement_attribution
     from .assurance import BOUNDARY_CHECK
-    from .boundary import boundary_completeness, boundary_edited_since_run
+    from .boundary import boundary_edited_since_run
+    from .gap_remedies import gap_remedies, statement_and_gaps
     from .ghgp import scope3_completeness
     from .screening import completeness as screening_completeness
 
@@ -1179,11 +1223,9 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # current_state instead.
     boundary_drift = boundary_edited_since_run(db, run)
     # Each gate as the run was filed under it, with the call that clears each text beside it.
-    gates = {
-        "7_completeness_controls": scope3_completeness(db, run, as_computed=True),
-        "9_methodology": boundary_completeness(db, run, as_computed=True),
-        "11_screening_register": screening_completeness(db, run, as_computed=True),
-    }
+    scope3_gate = scope3_completeness(db, run, as_computed=True)
+    s9_gates = _s9_gates(db, run, summary_payload)
+    screening_gate = screening_completeness(db, run, as_computed=True)
 
     sections = {
         "1_inventory_statement": _s1_inventory_statement(db, run),
@@ -1193,12 +1235,12 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
         "5_factor_register": _s5_factor_register(db, run),
         "6_mapping_decisions": _s6_mapping_decisions(db, run, max_lines),
         "7_completeness_controls": _s7_completeness_controls(
-            db, run, summary_payload, gates["7_completeness_controls"]),
+            db, run, summary_payload, scope3_gate),
         "8_data_quality_and_uncertainty": _s8_data_quality_and_uncertainty(
             db, run, summary_payload, uncertainty_iterations),
-        "9_methodology": _s9_methodology(db, run, summary_payload, gates["9_methodology"]),
+        "9_methodology": _s9_methodology(run, summary_payload, s9_gates),
         "10_readiness_and_standard": _s10_readiness_and_standard(db, run),
-        "11_screening_register": _s11_screening_register(gates["11_screening_register"]),
+        "11_screening_register": _s11_screening_register(screening_gate),
         "12_mapping_audit": _s12_mapping_audit(db, run),
     }
     # EVERY MEASURED GAP READS WHAT THE RUN FROZE. The three gaps that are measured rather
@@ -1207,11 +1249,8 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
     # screen for another period or the opinion on this very run each moved the stamp of a
     # run that had not changed. They now read `attribution_statement`, frozen when the run
     # was computed; a run that predates it reads NOT MEASURED.
-    statement = run_statement(run)
     # Rows an attr-v3 statement cannot count, and hops no row answered: read from the lines.
-    from .attribution_crosswalk import on_lines
-    gaps = _evidence_gaps((statement or {}).get("journal_coverage"), statement,
-                          *on_lines(db, run, statement))
+    statement, gaps = statement_and_gaps(db, run, _evidence_gaps)
 
     # What the pack MEASURES NOW: the same questions, against the records as they stand.
     # Shown, because an assuror needs to see what has changed since the run — and stamped
@@ -1251,10 +1290,17 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
             f"{'was' if n == 1 else 'were'} voided after it was computed: no later run "
             f"counts {'it' if n == 1 else 'them'}, and this run's figures stay as they were "
             f"computed (GET /activities says who voided each, when and why)")
-    scope3_since = _scope3_since(gates["7_completeness_controls"], summary_payload)
+    scope3_since = _scope3_since(scope3_gate, summary_payload)
     if scope3_since:
         current_state["scope3_blockers_since"] = scope3_since
-    remedies = _remedies(gates)
+    remedies = _remedies([("7_completeness_controls", scope3_gate),
+                          *(("9_methodology", g) for g in s9_gates.values()),
+                          ("11_screening_register", screening_gate)]
+                         ) + gap_remedies(db, run, gaps, statement, _evidence_gaps)
+    pool = biogenic_pool(db, run)
+    if pool.undetermined_lines:
+        remedies.append({"section": "1_inventory_statement", "says": pool.reason,
+                         "remedy": pool_remedy(db, run)})
     if remedies:
         current_state["remedies"] = remedies
     stale = sections["7_completeness_controls"]["stale"] is True
@@ -1293,7 +1339,10 @@ def build_evidence_pack(db: Session, run: CalculationRun, *,
                          "it is EXPECTED to move when a factor is edited, an activity "
                          "re-mapped or the journal appended to, and comparing it between "
                          "two packs for one run is how you see that something moved "
-                         "underneath a filed figure. generated_at is excluded from both — "
+                         "underneath a filed figure. It also moves when a later version of "
+                         "this platform describes the same records differently, so a move "
+                         "alone does not say that a record changed: compare the sections it "
+                         "covers. generated_at is excluded from both — "
                          "a hash that moved on every render could verify nothing."
                          + (" This run is stale: the data under it changed after it was "
                             "computed, which is not a change to the run, so content_hash is "

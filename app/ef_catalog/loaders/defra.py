@@ -66,9 +66,11 @@ whose rows carry no biogenic figure leaves a run's pool NOT DETERMINED.
 import csv
 import io
 import re
+from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from ...services.gwp import GAS_BLENDS, GWP_100, gwp, is_known_gas
+from ...services.number_text import AmbiguousFigure, published_float
 from ...services.units import NET_CV_SUFFIX   # units refuses to bridge it to a plain unit
 from .base import FactorRow
 
@@ -83,6 +85,9 @@ DEFRA_GWP_SET = "AR5"
 # `ch4_origin` is deliberately left NULL on DEFRA rows, so CH4 recomposes through
 # the same bare "CH4" key it was recovered with.
 _GAS_LINE_KEYS = {"co2": "CO2", "ch4": "CH4", "n2o": "N2O"}
+
+# The year a header states: four digits with no digit beside them ("2024_v1", "2024/25").
+_YEAR = re.compile(r"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9])")
 
 # "kg CO2e of CH4 per unit" -> ch4
 _PER_GAS_RE = re.compile(r"\bof\s+([a-z0-9]+)\b")
@@ -120,19 +125,32 @@ def _norm_uom(uom: str) -> str:
     return _UOM.get(u.lower(), u)
 
 
-def _decimals(raw: str) -> int:
-    """Decimal places in a published figure, used to size the rounding tolerance."""
-    if "." not in raw:
+def _decimals(raw: str) -> Optional[int]:
+    """Decimal places in a published figure, used to size the rounding tolerance: 6 in
+    1.2E-05. Counted as the characters after the point, "1E-05" had none, and a split missing
+    a gas passed within half a kilogram.
+
+    A figure rounded above its units (1.9E+03) is held to 0 places like any whole number: a
+    bound of hundreds would pass anything, and a row refused only stays aggregate.
+
+    None for a zero that states no place, 0 or a spreadsheet's 0.00E+00: it is none of that
+    gas. Read as a figure rounded to whole kilograms, one such line let a missing gas pass."""
+    figure = Decimal(raw.replace(",", ""))
+    exponent = figure.as_tuple().exponent
+    if not isinstance(exponent, int):                                  # not one for "nan"
         return 0
-    return len(raw.split(".", 1)[1].rstrip())
+    if figure == 0 and (exponent >= 0 or "e" in raw.lower()):
+        return None
+    return max(0, -exponent)
 
 
-def _rounding_tolerance(decimals: List[int], n_terms: int) -> float:
+def _rounding_tolerance(decimals: List[Optional[int]]) -> float:
     """Largest residual explicable by PUBLICATION ROUNDING alone.
 
     Each published figure (the total and each per-gas line) is rounded to its own
     last decimal place, so each contributes at most half a unit in that place. The
-    worst case is the sum of those half-units.
+    worst case is the sum of those half-units, each figure's own: held to the coarsest of
+    them, a gas published to one place fewer than the rest let a missing one pass.
 
     This is deliberately derived from the file's own precision rather than set as a
     flat percentage. A flat tolerance large enough to absorb rounding on a small
@@ -141,10 +159,8 @@ def _rounding_tolerance(decimals: List[int], n_terms: int) -> float:
     DESNZ natural-gas row the rounding bound is ~2e-5 kg CO2e/kWh while a missing
     N2O line is ~7e-5, so the bound separates them; a 1% rule would pass both.
     """
-    dp = min(decimals) if decimals else 5
-    half = 0.5 * (10.0 ** -dp)
     # A small absolute floor for binary-float noise in the division/recomposition.
-    return max(half * (n_terms + 1), 1e-12)
+    return max(sum(0.5 * 10.0 ** -dp for dp in decimals if dp is not None), 1e-12)
 
 
 def _derive_boundary(scope: str, level1: str, level2: str = "") -> Optional[str]:
@@ -248,7 +264,7 @@ def _refrigerant_gas(*labels) -> Optional[str]:
     return None
 
 
-def _refrigerant_mass(published_co2e: float, total_dp: int,
+def _refrigerant_mass(published_co2e: float, total_dp: Optional[int],
                       gas: str) -> Optional[Dict[str, float]]:
     """Unit gas mass for a refrigerant row, if its published figure reconciles.
 
@@ -263,8 +279,8 @@ def _refrigerant_mass(published_co2e: float, total_dp: int,
     assumed differs from DESNZ's, so the row stays aggregate-only rather than
     silently re-scaling a customer's refrigerant emissions.
     """
-    composed = gwp(gas, DEFRA_GWP_SET)
-    if abs(published_co2e - composed) > _rounding_tolerance([total_dp], 1):
+    composed = gwp(gas, DEFRA_GWP_SET)          # of figures rounded like the published one
+    if abs(published_co2e - composed) > _rounding_tolerance([total_dp, total_dp]):
         return None
     return {gas: 1.0}
 
@@ -288,8 +304,8 @@ def _classify_ghg_line(ghg: str) -> Optional[str]:
     return _GAS_LINE_KEYS.get(m.group(1))
 
 
-def _recover_masses(per_gas: Dict[str, Tuple[float, int]], total: float,
-                    total_dp: int) -> Tuple[Optional[Dict[str, float]], float]:
+def _recover_masses(per_gas: Dict[str, Tuple[float, Optional[int]]], total: float,
+                    total_dp: Optional[int]) -> Tuple[Optional[Dict[str, float]], float]:
     """Gas masses recovered from published per-gas CO2e lines, or None.
 
     Each published per-gas CO2e figure is divided by the GWP of that gas under the
@@ -305,8 +321,7 @@ def _recover_masses(per_gas: Dict[str, Tuple[float, int]], total: float,
     masses = {gas: co2e / gwp(gas, DEFRA_GWP_SET) for gas, (co2e, _) in per_gas.items()}
     recomposed = sum(m * gwp(gas, DEFRA_GWP_SET) for gas, m in masses.items())
     residual = abs(total - recomposed)
-    decimals = [total_dp] + [dp for _, dp in per_gas.values()]
-    if residual > _rounding_tolerance(decimals, len(per_gas)):
+    if residual > _rounding_tolerance([total_dp] + [dp for _, dp in per_gas.values()]):
         return None, residual
     return masses, residual
 
@@ -334,8 +349,8 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
     if cf_col is None or ghg_col is None:
         raise ValueError("not a DEFRA flat file: missing 'GHG Conversion Factor' / 'GHG/Unit'")
     if year is None:
-        digits = "".join(ch for ch in cf_col if ch.isdigit())
-        year = int(digits) if digits else 0
+        stated = set(_YEAR.findall(cf_col))
+        year = int(stated.pop()) if len(stated) == 1 else 0      # 0: no year stated, or two
 
     # A factor is identified by its published table position + unit; the total line
     # and its per-gas lines share that identity and differ only in `GHG/Unit`. Keyed
@@ -345,11 +360,13 @@ def parse_defra_flat_csv(data: bytes, year: Optional[int] = None,
         kind = _classify_ghg_line(r.get(ghg_col))
         if kind is None:
             continue
-        raw = (r.get(cf_col) or "").strip().replace(",", "")
+        raw = (r.get(cf_col) or "").strip()
         if not raw:
             continue
         try:
-            value = float(raw)
+            value = published_float(raw)
+        except AmbiguousFigure as exc:
+            raise ValueError(f"line {reader.line_num}, {cf_col.strip()}: {exc}")
         except ValueError:
             continue
 

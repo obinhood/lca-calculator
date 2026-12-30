@@ -45,7 +45,7 @@ export default function EntityDeclare({ settings, onDeclared, onReadOnly }:
         {!ready && <span className="muted">Give a name and choose a category.</span>}
       </div>
       {err && (
-        <RefusalNotice error={err} lead={
+        <RefusalNotice error={err} answers lead={
           err.status && err.status < 500 ? "Not declared."
             : "No answer from the server, so it is not known whether this was declared. " +
               "Check the list first. Declaring it again is safe: a name in use is refused."} />

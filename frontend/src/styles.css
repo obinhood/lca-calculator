@@ -65,6 +65,7 @@ a { color: var(--brand); }
 .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
   padding: 18px; box-shadow: var(--shadow); margin-bottom: 16px; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.row > select, .row > .field { max-width: 100%; }
 .divider { height: 1px; background: var(--border); margin: 16px 0; }
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
 
@@ -89,6 +90,7 @@ button.link { border: none; background: none; color: var(--brand); padding: 0; f
 
 /* ---------- Typography helpers ---------- */
 .muted { color: var(--muted); font-size: 12.5px; }
+.day { white-space: nowrap; }
 .lead { color: var(--muted); font-size: 14px; max-width: 70ch; }
 .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
 code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 5px;
@@ -108,6 +110,37 @@ th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--bor
 th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase;
   letter-spacing: .05em; }
 tbody tr:last-child td { border-bottom: none; }
+/* Around a table: too wide for its card, it scrolls there and does not widen the page. */
+.review-table, .scrolls { overflow-x: auto; }
+
+/* The activity rows, and the bar below them that moves the ticked ones. Its place is under the
+   last row, always there and always as high, whatever it says, so nothing it does moves a row;
+   what does not fit in it scrolls in it. While a row is ticked, or a refusal is to be read
+   (`moving`), it stays at the bottom of the window: that changes where it is seen and not the
+   room it takes. A control reached with the keyboard is scrolled clear of it then. */
+.rows { --move-bar: 106px; }
+.rows.moving .move-bar { position: sticky; bottom: 0; z-index: 4; }
+.move-bar { height: var(--move-bar); margin-top: 10px; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border-strong); background: var(--surface-2); }
+.move-bar .controls { display: flex; gap: 10px; align-items: center; }
+.move-bar label { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: center;
+  white-space: nowrap; }
+.move-bar select { flex: 1; width: 100%; min-width: 0; }
+.move-bar .says { flex: 1; min-height: 0; display: flex; gap: 10px; align-items: flex-start; }
+.move-bar .says > div { flex: 1; min-width: 0; max-height: 100%; overflow-y: auto;
+  font-size: 12.5px; line-height: 1.4; }
+.move-bar .callout.refusal { font-size: inherit; margin: 0; padding: 0; background: none; border: none; }
+.rows.moving table :is(input, button, textarea, [tabindex]) {
+  scroll-margin-bottom: calc(var(--move-bar) + 12px); }
+
+/* The review queue. A select is as wide as its longest option, and a factor's name is long:
+   in a `minmax(0, 1fr)` track it takes the width of its cell instead, so the decision never
+   pushes the table out of its card. The names in the other cells break where they must. A
+   window too narrow even so scrolls the table inside the card. */
+.review-table .wraps { overflow-wrap: anywhere; min-width: 100px; }
+.decide { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 200px; }
+.decide input, .decide select { width: 100%; min-width: 0; }
+.decide button { justify-self: start; }
 
 /* ---------- Badges / chips ---------- */
 .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
@@ -137,6 +170,10 @@ tbody tr:last-child td { border-bottom: none; }
 
 /* ---------- Report catalogue ---------- */
 .filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 16px; }
+.activity-filters { display: grid; gap: 10px; align-items: start; margin-bottom: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.activity-filters > p, .activity-filters > .row { grid-column: 1 / -1; margin: 0; }
+.activity-filters input, .activity-filters select { width: 100%; min-width: 0; }
 .chip { padding: 6px 13px; border-radius: 999px; border: 1px solid var(--border-strong);
   background: var(--surface); font-size: 12.5px; cursor: pointer; color: var(--muted); }
 .chip:hover { border-color: var(--brand); color: var(--brand-ink); }
@@ -163,11 +200,13 @@ tbody tr:last-child td { border-bottom: none; }
 .empty { text-align: center; padding: 34px 18px; }
 .empty h3 { margin-bottom: 6px; }
 .empty p { color: var(--muted); margin: 0 auto 16px; max-width: 46ch; }
+/* What the server says to do names its call, one word longer than a phone is wide. */
 .callout { border-radius: 10px; padding: 13px 15px; font-size: 13px; border: 1px solid var(--border);
-  background: var(--surface-2); }
+  background: var(--surface-2); overflow-wrap: break-word; }
 .callout.info { background: var(--brand-soft); border-color: transparent; color: var(--brand-ink); }
 .callout.warn { background: var(--warn-soft); border-color: transparent; color: var(--warn); }
 .callout.bad { background: var(--bad-soft); border-color: transparent; color: var(--bad); }
+.refusal { margin-top: 12px; }
 .blockers { border-left: 3px solid var(--bad); padding-left: 12px; }
 pre.detail { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
   padding: 11px; font-size: 11.5px; overflow-x: auto; margin: 8px 0; max-height: 420px; }
@@ -192,4 +231,9 @@ details > summary { cursor: pointer; font-size: 12.5px; color: var(--muted); pad
     align-items: center; border-right: none; border-bottom: 1px solid var(--border); }
   .nav-label, .sidebar-foot { display: none; }
   .content { padding: 16px; }
+}
+@media (max-width: 600px) {
+  .rows { --move-bar: 172px; }
+  .move-bar .controls { flex-wrap: wrap; }
+  .move-bar label { flex-basis: 100%; }
 }

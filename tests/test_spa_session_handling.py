@@ -338,11 +338,11 @@ GUARDED = {
      "[settings.apiKey, settings.baseUrl, id, offset, reload]"),
     ("components/SignIn.tsx", "[settings.baseUrl]"),
     ("components/Activities.tsx",
-     "[settings.apiKey, settings.baseUrl, version, offset, reload]"),
+     "[settings.apiKey, settings.baseUrl, version, offset, filter, reload]"),
     ("components/Entities.tsx",
      "[settings.apiKey, settings.baseUrl, version, offset, reload]"),
     ("components/EntityView.tsx", "[settings.apiKey, settings.baseUrl, id, reload]"),
-    ("components/EntityMove.tsx", "[settings.apiKey, settings.baseUrl]"),
+    ("components/TargetSelect.tsx", "[settings.apiKey, settings.baseUrl, page, asked]"),
 }
 # Effects whose inputs cannot change while the component is mounted, and why.
 UNGUARDED = {

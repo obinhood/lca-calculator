@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
 import type { Page } from "../App";
 import { ReadOnlyNote } from "./RefusalNotice";
+import Warnings from "./Warnings";
 
 const fmt = (v: number | null | undefined, d = 1) =>
   v === null || v === undefined ? "—" : v.toLocaleString(undefined, { maximumFractionDigits: d });
@@ -12,15 +13,20 @@ const fmt = (v: number | null | undefined, d = 1) =>
 // The two cases are now both reachable and neither is implicit.
 const WHOLE_HISTORY = "whole";
 
+// "frozen", and on what day: of two frozen periods over the same dates the later restates the
+// earlier. No day where the period was frozen before the API recorded it.
+const frozenOn = (p: ReportingPeriod) =>
+  `frozen${p.frozen_at ? ` ${p.frozen_at.slice(0, 10)}` : ""}`;
+
 const periodLabel = (p: ReportingPeriod) =>
   `${p.label}${p.start_date ? ` · ${p.start_date} → ${p.end_date ?? "?"}` : ""}` +
-  (p.frozen ? " · frozen" : "");
+  (p.frozen ? ` · ${frozenOn(p)}` : "");
 
 // For a reader who cannot pick a period: every period, with its dates and whether it is
 // frozen or still open, which the picker's labels say only for a writer.
 const periodLine = (p: ReportingPeriod) =>
   `${p.label} · ${p.start_date ?? "no start date"} → ${p.end_date ?? "no end date"} · `
-  + (p.frozen ? "frozen" : "open");
+  + (p.frozen ? frozenOn(p) : "open");
 
 // A 401 anywhere on this page is App's (it signs out, with the server's reason).
 export default function Dashboard({ settings, runId, onSelectRun, claimRun, version,
@@ -299,11 +305,12 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
             {/* A null share is a run with nothing to cover, which is not 0% covered. */}
             {cov?.coverage_pct_reason && <p className="warn">⚠ Coverage not measured: {cov.coverage_pct_reason}.</p>}
             {cov?.warning && <p className="warn">⚠ {cov.warning}</p>}
+            <Warnings of={summary} shown={[cov?.warning]} />
           </div>
 
           <div className="panel">
             <h2>By scope <span className="muted">(location basis)</span></h2>
-            <table>
+            <div className="scrolls"><table>
               <thead><tr><th>Scope</th><th>kgCO₂e</th><th></th></tr></thead>
               <tbody>
                 {(summary.by_scope || []).map((r: any) => (
@@ -316,7 +323,7 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
             {s2 && (
               <p className="muted">
                 Scope 2 dual: location {fmt(s2.location_based)} / market {fmt(s2.market_based)} kg ·
@@ -352,13 +359,13 @@ export default function Dashboard({ settings, runId, onSelectRun, claimRun, vers
             {(summary.exclusions || []).length > 0 && (
               <details>
                 <summary className="warn">{summary.exclusions.length} excluded activities (click)</summary>
-                <table>
+                <div className="scrolls"><table>
                   <tbody>
                     {summary.exclusions.map((x: any, i: number) => (
                       <tr key={i}><td>#{x.activity_id}</td><td className="bad">{x.error}</td></tr>
                     ))}
                   </tbody>
-                </table>
+                </table></div>
               </details>
             )}
           </div>

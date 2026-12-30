@@ -199,8 +199,8 @@ export default function Landing({ onSignIn, onGetStarted, onNavigate }:
         </div>
         <div className="mk-facts">
           {[
-            { v: "6,000+", l: "automated tests", d: "including property-based tests and hand-computed calculation oracles" },
-            { v: "189", l: "API endpoints", d: "everything the interface does is available programmatically" },
+            { v: "8,000+", l: "automated tests", d: "including property-based tests and hand-computed calculation oracles" },
+            { v: "190", l: "API endpoints", d: "everything the interface does is available programmatically" },
             { v: "Immutable", l: "calculation runs", d: "a filed run is never restated — corrections supersede, they do not overwrite" },
             { v: "Fail-closed", l: "on every disclosure", d: "a gate that cannot fail is treated as a defect, not a feature" },
           ].map((f) => (

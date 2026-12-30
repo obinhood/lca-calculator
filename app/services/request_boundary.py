@@ -12,6 +12,9 @@ route, before:
   with any narrower range it declares itself: a 422 naming it, and the range stated in the
   OpenAPI document. An id `services.tenant_ids.own` resolves is left to it: it answers any
   id past the column as the id that exists nowhere it is (RESOLVED_AS_MISSING).
+- A NUMBER WRITTEN WITH AN UNDERSCORE. quantity_tco2e=1_0 stored 10.0, and the path id
+  1_0 froze period 10. Every integer and float in the path and the query string refuses
+  one, RESOLVED_AS_MISSING ids too: a 422 naming it (services/number_text.py).
 - TEXT THE DATABASE CANNOT STORE. A lone surrogate (JSON's '\\ud800') answered 500 from the
   routes that store or print it, and NUL failed PostgreSQL's statement. Refused wherever
   it arrives, in a query parameter's name or value, a path parameter, anywhere in a JSON
@@ -44,11 +47,8 @@ boundary's first form with 400 or 422. Its check is run before anything else her
 PACT host decodes its own body (CloudEvents, its own media type), which is checked like
 any other once its token is.
 """
-import copy
 import email.message
 import json
-import types
-import typing
 from typing import Annotated, Callable, Optional
 
 from annotated_types import Ge, Le
@@ -57,12 +57,14 @@ from fastapi._compat import ModelField
 from fastapi.dependencies.utils import get_dependant
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BeforeValidator, TypeAdapter, ValidationError
 from starlette.datastructures import FormData
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match, Mount
 
 from .crosswalk_chain import named_text, unstorable, unstorable_problem
+from .number_text import (held_to_plain_number, number_field, refuse_underscore,
+                          with_metadata)
 
 INT4 = (-(2 ** 31), 2 ** 31 - 1)      # PostgreSQL integer: every Integer column
 INT8 = (-(2 ** 63), 2 ** 63 - 1)      # bigint: SQL LIMIT and OFFSET (and SQLite's INTEGER)
@@ -75,6 +77,7 @@ RESOLVED_AS_MISSING = frozenset({("POST", "/calculate/run", "reporting_period_id
                                  ("POST", "/removals", "reporting_period_id"),
                                  ("POST", "/removals", "entity_id"),
                                  ("POST", "/removals", "reverses_record_id"),
+                                 ("POST", "/removals", "stands_for_record_id"),
                                  ("POST", "/removals/{removal_id}/void", "removal_id"),
                                  ("POST", "/credits/{credit_id}/void", "credit_id"),
                                  ("POST", "/activities/{activity_id}/void", "activity_id"),
@@ -249,7 +252,8 @@ class Answered(Exception):
         self.response = response
 
 
-_COLUMN_INT = TypeAdapter(Annotated[int, Ge(INT4[0]), Le(INT4[1])])
+_COLUMN_INT = TypeAdapter(Annotated[int, Ge(INT4[0]), Le(INT4[1]),
+                                    BeforeValidator(refuse_underscore)])
 
 
 def column_int(raw) -> Optional[int]:
@@ -273,40 +277,20 @@ def refuse_unread_body(request: Request, query_names: list) -> None:
         "remedy": "send no request body", "body_keys": [], "query_parameters": query_names})
 
 
-# --- integer parameters -------------------------------------------------------------------
-
-def _integer_metadata(annotation) -> Optional[list]:
-    """The metadata nested in `annotation` when it is int, Optional[int] or either one
-    Annotated (report_inputs.DbInt); None for any other type, bool included."""
-    found = []
-    while True:
-        origin = typing.get_origin(annotation)
-        if origin is typing.Annotated:
-            annotation, *more = typing.get_args(annotation)
-            found += more
-        elif origin in (typing.Union, types.UnionType):
-            arms = [a for a in typing.get_args(annotation) if a is not type(None)]
-            if len(arms) != 1:
-                return None
-            annotation = arms[0]
-        else:
-            return found if annotation is int else None
-
+# --- numeric parameters -------------------------------------------------------------------
 
 def held_to_column(field: ModelField, lo: int, hi: int) -> Optional[ModelField]:
     """`field` held to [lo, hi] met with every range it declares, or None if it is not an
     integer. Pydantic applies the LAST of two bounds, not the narrower, so the one added
     is the intersection: appended alone, le=2**31-1 would have let a declared le=15 take
     16."""
-    nested = _integer_metadata(field.field_info.annotation)
-    if nested is None:
+    kind, nested = number_field(field.field_info.annotation) or (None, [])
+    if kind is not int:
         return None
     declared = nested + list(field.field_info.metadata)
     ge = max([lo] + [m.ge for m in declared if getattr(m, "ge", None) is not None])
     le = min([hi] + [m.le for m in declared if getattr(m, "le", None) is not None])
-    info = copy.copy(field.field_info)
-    info.metadata = [*field.field_info.metadata, Ge(ge), Le(le)]
-    return ModelField(field_info=info, name=field.name, mode=field.mode)
+    return with_metadata(field, Ge(ge), Le(le))
 
 
 def _dependants(dependant):
@@ -317,16 +301,17 @@ def _dependants(dependant):
         stack.extend(d.dependencies)
 
 
-def _bound_integers(route: APIRoute) -> None:
+def _hold_numbers(route: APIRoute) -> None:
+    """Every number in the path and the query string held to its column's range and to
+    being written as one (`number_text`), an id RESOLVED_AS_MISSING to the second alone."""
     for d in _dependants(route.dependant):
         for fields in (d.path_params, d.query_params):
             for i, field in enumerate(fields):
-                if any((m, route.path_format, field.alias) in RESOLVED_AS_MISSING
-                       for m in route.methods):
-                    continue
-                held = held_to_column(field, *(INT8 if field.alias in WINDOW else INT4))
-                if held is not None:
-                    fields[i] = held
+                held = None
+                if not any((m, route.path_format, field.alias) in RESOLVED_AS_MISSING
+                           for m in route.methods):
+                    held = held_to_column(field, *(INT8 if field.alias in WINDOW else INT4))
+                fields[i] = held_to_plain_number(held or field)
 
 
 # --- the route class ----------------------------------------------------------------------
@@ -376,7 +361,7 @@ def boundary_route(*, raw_body: Callable, form_body: Callable, refuses_own_body:
     class BoundaryRoute(APIRoute):
         def __init__(self, path: str, endpoint: Callable, **kwargs):
             super().__init__(path, endpoint, **kwargs)
-            _bound_integers(self)
+            _hold_numbers(self)
             first = credential_first(self.methods, self.path_format)
             if first is not None:
                 self.dependant.dependencies.insert(

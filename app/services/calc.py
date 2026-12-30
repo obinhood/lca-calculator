@@ -4,7 +4,7 @@ import hashlib
 from datetime import date as date_cls, datetime, timezone
 from typing import Optional, List, Tuple
 from sqlalchemy.orm import Session
-from . import boundary_days, sectors
+from . import boundary_days, remedies, remedy_steps, sectors
 from .activity_void import live
 from ..models import (
     ActivityRecord, EmissionFactor, CalculationRun, EmissionLineItem, ReportingPeriod,
@@ -205,8 +205,8 @@ def activities_fingerprint(acts: List[ActivityRecord]) -> str:
     return f"{FINGERPRINT_VERSION}:{digest}"
 
 
-def activities_in_scope(db: Session, organisation_id: int,
-                        period: Optional[ReportingPeriod]) -> List[ActivityRecord]:
+def activities_in_scope(db: Session, organisation_id: int, period: Optional[ReportingPeriod],
+                        *, read: tuple = (ActivityRecord,), where: tuple = ()) -> List[ActivityRecord]:
     """The activity set a run covers: the org's activities that are not voided
     (services/activity_void.py), filtered to the reporting period when one is set.
 
@@ -215,12 +215,15 @@ def activities_in_scope(db: Session, organisation_id: int,
     activity set: compute_co2e and the staleness check both use it, so a
     period-scoped run can no longer be perpetually 'stale' by comparing a filtered
     fingerprint against the org's unfiltered activity list.
+
+    `read` the columns alone (the days covered_by reads among them) and `where` fewer rows,
+    for a caller that a page of the app waits for.
     """
     # Ordered by id so a run is fully DETERMINISTIC — market-instrument allocation
     # consumes a shared instrument pool cumulatively, so an unspecified row order
     # could otherwise change which consumption a REC covers and thus the market total.
-    return covered_by(db.query(ActivityRecord).filter(
-        ActivityRecord.organisation_id == organisation_id, live())
+    return covered_by(db.query(*read).filter(
+        ActivityRecord.organisation_id == organisation_id, live(), *where)
         .order_by(ActivityRecord.id).all(), period)
 
 
@@ -366,6 +369,75 @@ def compute_activity_co2e(quantity: Optional[float], unit: str, factor: Emission
         raise FactorValueError(
             f"factor {factor.id} has a missing/non-finite value ({factor.value!r})")
     return qty_in_factor_unit * factor.value
+
+
+class LineExcluded(Exception):
+    """An activity a run covers and cannot price: the run's counter it goes to (`bucket`), why
+    (`error`; None where it has no factor), and what puts it right (`fix`: another "factor",
+    the "row", its "unit", its "day", or the "reference" data it needs)."""
+
+    def __init__(self, bucket: str, error: Optional[str], fix: str):
+        super().__init__(error)
+        self.bucket, self.error, self.fix = bucket, error, fix
+
+
+def price_line(db: Session, a, qty: Optional[float], priced_on: Optional[str], gwp_set: str,
+               period: Optional[ReportingPeriod]) -> tuple:
+    """(kg CO2e before the entity's share, the spend normalisation or None) of the activity
+    `a` for its quantity `qty` in the period, priced as of `priced_on`; or LineExcluded.
+
+    THE rule for what a run leaves out: compute_co2e asks it, and so does the remedy of a
+    partial run (remedy_steps.left_out), of the activities as they are now."""
+    # In a period-scoped run a row with neither a date nor a window cannot be attributed
+    # to the period, so it is kept but counted as a data_error (never silently dropped). A
+    # window places and prices a row that has no date.
+    if period is not None and _parse_iso_date(a.date) is None and not window_declared(a):
+        raise LineExcluded("data_errors", "missing/malformed date in a period-scoped run", "day")
+    if not a.factor:
+        raise LineExcluded("unmapped", None, "factor")
+    # Aggregate factors bake a GWP vintage into `value`, so a vintage
+    # mismatch is unresolvable at calc time. Per-gas factors are vintage-
+    # free: GWP is applied below from the requested set, so no check needed.
+    if (not a.factor.has_gas_breakdown and a.factor.gwp_set and gwp_set
+            and a.factor.gwp_set.upper() != gwp_set.upper()):
+        raise LineExcluded("gwp_mismatch",
+                           f"factor GWP set {a.factor.gwp_set} != requested {gwp_set}", "factor")
+    if a.quantity is not None and a.quantity < 0:
+        raise LineExcluded("data_errors", "negative quantity", "row")
+    # Location-based Scope 2 is the grid average, however the line was bound (CC-06),
+    # and a factor whose method is unknown prices nothing.
+    refused = run_refusal(a, scope_of(a.scope, a.category)[0])
+    if refused:
+        raise LineExcluded("data_errors", refused, "factor")
+    if method_of(a.factor.method_type) != SPEND_BASED:
+        try:
+            return compute_activity_co2e(qty, a.unit, a.factor, gwp_set=gwp_set), None
+        except QuantityError as exc:          # None / non-finite / non-numeric quantity
+            raise LineExcluded("data_errors", str(exc), "row")
+        except FactorValueError as exc:       # bad factor value / per-gas mass
+            raise LineExcluded("data_errors", str(exc), "factor")
+        except UnitConversionError as exc:    # incompatible / ambiguous / malformed
+            raise LineExcluded("unit_errors", str(exc), "unit")
+    # Spend-based EEIO: normalize the amount to the factor's currency and base year
+    # (inflation + base-year FX), fail-closed on missing reference data, then apply the
+    # per-currency factor.
+    try:
+        amount = float(qty)
+        if not math.isfinite(amount):
+            raise ValueError("non-finite amount")
+    except (TypeError, ValueError):
+        raise LineExcluded("data_errors", "non-numeric/non-finite spend amount", "row")
+    day = _parse_iso_date(priced_on)
+    try:
+        spend = normalize_spend(db, amount, a.unit, day.year if day else None,
+                                a.factor.unit, a.factor.base_year)
+    except SpendNormalizationError as exc:
+        raise LineExcluded("data_errors", str(exc), "factor" if a.factor.base_year is None
+                           else "day" if day is None else "reference")
+    if a.factor.value is None or not math.isfinite(a.factor.value):
+        raise LineExcluded("data_errors",
+                           f"factor {a.factor_id} has a missing/non-finite value", "factor")
+    return spend["amount_in_factor_currency"] * a.factor.value, spend
 
 
 class _InstrumentPool:
@@ -733,12 +805,6 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 
     # The run's activity set — the SAME definition the staleness check uses.
     acts = activities_in_scope(db, organisation_id, period)
-    # In a period-scoped run a row with neither a date nor a window cannot be attributed
-    # to the period, so it is kept but bucketed as a data_error below (never silently
-    # dropped). A window places and prices a row that has no date.
-    undatable = ({a.id for a in acts
-                  if _parse_iso_date(a.date) is None and not window_declared(a)}
-                 if period is not None else set())
 
     # Hoisted once per run (was an N+1 query inside the loop).
     instruments = db.query(MarketInstrument).filter(
@@ -799,14 +865,6 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
         _p_start = _parse_iso_date(period.start_date) if period else None
         _p_end = _parse_iso_date(period.end_date) if period else None
         for a in acts:
-            if a.id in undatable:
-                run.data_errors += 1
-                errors.append({"activity_id": a.id,
-                               "error": "missing/malformed date in a period-scoped run"})
-                continue
-            if not a.factor:
-                run.unmapped += 1
-                continue
             # Temporal straddle: a declared consumption window overlapping the period
             # boundary contributes only its overlapping share. `_qty` replaces a.quantity
             # everywhere below — the emissions figure, the biogenic pool and the Scope 2
@@ -817,71 +875,15 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
             # residual-mix year, spend base year, DQ year and instrument matching alike.
             _eff_date, _eff_basis = pricing_date(a, _cov)
             _qty = (a.quantity * _frac) if a.quantity is not None else None
+            try:
+                co2e, spend_steps = price_line(db, a, _qty, _eff_date, gwp_set, period)
+            except LineExcluded as exc:
+                setattr(run, exc.bucket, getattr(run, exc.bucket) + 1)
+                if exc.error:
+                    errors.append({"activity_id": a.id, "error": exc.error})
+                continue
             per_gas = a.factor.has_gas_breakdown
-            # Aggregate factors bake a GWP vintage into `value`, so a vintage
-            # mismatch is unresolvable at calc time. Per-gas factors are vintage-
-            # free: GWP is applied below from the requested set, so no check needed.
-            if (not per_gas and a.factor.gwp_set and gwp_set
-                    and a.factor.gwp_set.upper() != gwp_set.upper()):
-                run.gwp_mismatch += 1
-                errors.append({"activity_id": a.id,
-                               "error": f"factor GWP set {a.factor.gwp_set} != requested {gwp_set}"})
-                continue
-            if a.quantity is not None and a.quantity < 0:
-                run.data_errors += 1
-                errors.append({"activity_id": a.id, "error": "negative quantity"})
-                continue
-            # Location-based Scope 2 is the grid average, however the line was bound (CC-06),
-            # and a factor whose method is unknown prices nothing.
-            _refused = run_refusal(a, scope_of(a.scope, a.category)[0])
-            if _refused:
-                run.data_errors += 1
-                errors.append({"activity_id": a.id, "error": _refused})
-                continue
-
             _pdate = _parse_iso_date(_eff_date)
-            spend_steps = None
-            if method_of(a.factor.method_type) == SPEND_BASED:
-                # Spend-based EEIO: normalize the amount to the factor's currency
-                # and base year (inflation + base-year FX), fail-closed on missing
-                # reference data, then apply the per-currency factor.
-                try:
-                    amt = float(_qty)
-                    if not math.isfinite(amt):
-                        raise ValueError("non-finite amount")
-                except (TypeError, ValueError):
-                    run.data_errors += 1
-                    errors.append({"activity_id": a.id, "error": "non-numeric/non-finite spend amount"})
-                    continue
-                try:
-                    spend_steps = normalize_spend(
-                        db, amt, a.unit, _pdate.year if _pdate else None,
-                        a.factor.unit, a.factor.base_year)
-                except SpendNormalizationError as exc:
-                    run.data_errors += 1
-                    errors.append({"activity_id": a.id, "error": str(exc)})
-                    continue
-                if a.factor.value is None or not math.isfinite(a.factor.value):
-                    run.data_errors += 1
-                    errors.append({"activity_id": a.id,
-                                   "error": f"factor {a.factor_id} has a missing/non-finite value"})
-                    continue
-                co2e = spend_steps["amount_in_factor_currency"] * a.factor.value
-            else:
-                try:
-                    co2e = compute_activity_co2e(_qty, a.unit, a.factor, gwp_set=gwp_set)
-                except QuantityError as exc:          # None / non-finite / non-numeric quantity
-                    run.data_errors += 1
-                    errors.append({"activity_id": a.id, "error": str(exc)})
-                    continue
-                except FactorValueError as exc:       # bad factor value / per-gas mass
-                    run.data_errors += 1
-                    errors.append({"activity_id": a.id, "error": str(exc)})
-                    continue
-                except UnitConversionError as exc:    # incompatible / ambiguous / malformed
-                    run.unit_errors += 1
-                    errors.append({"activity_id": a.id, "error": str(exc)})
-                    continue
 
             # --- GHG Protocol Ch.3 organisational boundary ------------------------
             # entity_id NULL = the reporting org itself => share 1.0 (every pre-boundary
@@ -1658,17 +1660,25 @@ def compute_co2e(db: Session, organisation_id: int, gwp_set: str = "AR6",
 SCOPE_GATE_VERSION = "scope-gate-v1"
 
 
-def scope_declaration_completeness(db: Session, run) -> dict:
-    """Blockers for a disclosure whose scope split rests on an ASSUMED scope.
+def scope_declaration_completeness(db: Session, run, *, select: Optional[str] = "run_id"
+                                   ) -> dict:
+    """Blockers for a disclosure whose scope split rests on an ASSUMED scope, each with the
+    call that clears it. `select` is the request parameter the run was chosen through.
 
     Read ONLY from what the run froze (``EmissionLineItem.details["scope_source"]``
     and ``["activity_category"]``) — never from the live ActivityRecord, whose
     category a preparer can edit after filing.
 
     The discharge is cheap and, unlike before, actually available: declare the
-    scope with ``POST /activities/scope``, or add the category to SCOPE_RULES,
-    then recompute. Either way the assumption disappears and the gate clears.
+    scope with ``POST /activities/scope``, then compute the run again.
     """
+    return remedies.served(scope_gate(db, run, select=select))
+
+
+def scope_gate(db: Session, run, *, select: Optional[str] = "run_id") -> dict:
+    """`scope_declaration_completeness`, its texts beside their calls."""
+    def again(key):
+        return lambda: remedy_steps.scope_again(db, run, key, select=select)
     assumed: dict = {}
     unassessable = 0
     for (details,) in db.query(EmissionLineItem.details).filter(
@@ -1690,28 +1700,26 @@ def scope_declaration_completeness(db: Session, run) -> dict:
         _key = _cat if _cat is not None else "?"
         assumed[_key] = assumed.get(_key, 0) + 1
 
-    blockers = []
+    blockers = remedies.GateTexts()
     if unassessable:
-        blockers.append(
-            f"{unassessable} line(s) predate the scope_source freeze — whether their "
+        blockers.refuse(
+            "unrecorded", f"{unassessable} line(s) predate the scope_source freeze — whether their "
             f"scope was DECLARED by the preparer or ASSUMED by the engine is not "
             f"assessable from this run, and a mandatory Scope 1 / Scope 2 figure "
-            f"cannot be certified over it; recompute to record it")
+            f"cannot be certified over it", again("unrecorded"))
     if assumed:
-        blockers.append(
-            f"scope was ASSUMED (not declared) for {sum(assumed.values())} activity "
+        blockers.refuse(
+            "assumed", f"scope was ASSUMED (not declared) for {sum(assumed.values())} activity "
             f"line(s) in categories {dict(sorted(assumed.items()))} — each is an "
             f"UNRECOGNISED category defaulted to Scope 3, so it is assumed OUT of the "
             f"mandatory Scope 1 + 2 figure and out of any intensity ratio built on it. "
             f"Purchased steam (Scope 2) and a refrigerant leak (Scope 1) are assumed "
             f"out the same way, and a zero Scope 1 / Scope 2 derived this way is a "
-            f"GUESS, not a declaration that no such activity occurred. Resolve by "
-            f"declaring the scope (POST /activities/scope) or by mapping the category "
-            f"to a scope rule, then recompute")
+            f"GUESS, not a declaration that no such activity occurred", again("assumed"))
     return {
         "assessable": not unassessable,
         "blockers": blockers,
-        "warnings": [],
+        "warnings": remedies.GateTexts(),
         "assumed_scope3_by_category": assumed,
         "lines_unassessable": unassessable,
         "version": SCOPE_GATE_VERSION,

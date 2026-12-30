@@ -101,7 +101,7 @@ export default function Upload({ settings, onChanged, go, access }:
           <div className="spacer" />
           <button onClick={downloadTemplate}>⬇ Download template</button>
         </div>
-        <table>
+        <div className="scrolls"><table>
           <thead><tr><th>Column</th><th>What it means</th><th>Example</th><th>Required</th></tr></thead>
           <tbody>
             {COLUMNS.map(([c, meaning, ex, req]) => (
@@ -114,7 +114,7 @@ export default function Upload({ settings, onChanged, go, access }:
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
         <div className="callout" style={{ marginTop: 14 }}>
           <b>Example row.</b>{" "}
           <code>2025-01-15,electricity,,HQ office electricity,1200,kWh,GB</code>

@@ -56,6 +56,7 @@ from ..models import HourlyLoad
 from .csv_identifiers import text_cell
 from .hourly_bounds import load_kwh_refusal
 from .hourly_time import _hour_key, _parse_hour, _parse_instant, hour_start_key
+from .number_text import plain_float
 
 SOURCE_FORMAT_CSV = "csv"
 MAX_POINT_CHARS = 1024
@@ -95,7 +96,7 @@ def check_load_row(hour_start: str, kwh, grid_region: str, metering_point) -> tu
     if rejection is not None:
         return None, None, rejection
     try:
-        value = float(kwh)
+        value = plain_float(kwh)
     except (TypeError, ValueError):
         return None, None, {"reason": "non-numeric kwh"}
     if not math.isfinite(value) or value < 0:

@@ -374,6 +374,28 @@ export const findFramework = (key: string) => FRAMEWORKS.find((f) => f.key === k
 
 export type Query = Record<string, string | number | undefined>;
 
+// What a report calls its verdict on itself, in the order the server reads the names
+// (READINESS_KEYS in app/reports/compliance.py), and the two whose verdict is of another kind,
+// with the words for it (OWN_VERDICTS in app/services/filed_document.py). Not every key that
+// ends in "ready": some reports publish the verdict on a part of them, which is not theirs.
+const VERDICTS = ["disclosure_ready", "filing_ready", "report_ready", "declaration_ready",
+  "assessment_ready", "submission_ready", "ok"];
+const OWN_VERDICTS: Record<string, [string, string, string]> = {
+  assurance_readiness: ["ready", "Ready for assurance", "Not ready for assurance"],
+  csddd: ["climate_transition_plan_carbon_inputs_ready",
+    "Article 22 carbon inputs ready", "Article 22 carbon inputs not ready"],
+};
+
+/** The verdict of `report`, the payload of the report `key`, and what its badge says; `ready`
+ *  is undefined where it gives none. */
+export function verdictOf(key: string, report: any): { ready?: boolean; badge?: string } {
+  const [own, yes, no] = OWN_VERDICTS[key] || [];
+  const name = (own ? [own] : VERDICTS).find((k) => typeof report?.[k] === "boolean");
+  if (!name) return {};
+  const ready: boolean = report[name];
+  return { ready, badge: ready ? `✓ ${yes || "Disclosure-ready"}` : no || "Not ready yet" };
+}
+
 /** What the report runner sends for one report, from its form's values: the query string
  *  of the report's own endpoint (`path`), of /compliance/<key> and of /export/<key>
  *  (`format` aside), and `json`, the report's NARRATIVE inputs, which go in none of them.

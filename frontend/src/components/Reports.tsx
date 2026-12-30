@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import Derivations from "./Derivations";
+import Warnings, { blockersOf } from "./Warnings";
 import { Access, api, readOnly, ReportingPeriod, runPeriodLabel, Settings } from "../api";
-import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests } from "../frameworks";
+import { CATEGORIES, FRAMEWORKS, Framework, NEEDS_LABEL, reportRequests, verdictOf } from "../frameworks";
 import type { Page } from "../App";
 
 // Two views: a BROWSABLE CATALOGUE of every framework (searchable, grouped by category), and
@@ -148,11 +149,8 @@ function Runner({ fw, settings, runId, back }:
     finally { setLoading(false); }
   };
 
-  const readyKey = report
-    ? (["disclosure_ready", "filing_ready", "ok"] as const).find((k) => typeof report[k] === "boolean")
-    : undefined;
-  const ready = readyKey ? report[readyKey] : undefined;
-  const blockers: string[] = report?.blockers || [];
+  const { ready, badge } = verdictOf(fw.key, report);
+  const blockers = blockersOf(report);
   const emissions = report && (report.emissions_tco2e || report.e1_6_gross_ghg_emissions_tco2e ||
     report.ghg_emissions_tco2e || null);
   const methodology = report?.methodology_statement || report?.methodology || null;
@@ -251,11 +249,7 @@ function Runner({ fw, settings, runId, back }:
           <div className="card-head">
             <h3>Result</h3>
             <div className="spacer" />
-            {ready !== undefined && (
-              <span className={"badge " + (ready ? "ok" : "warn")}>
-                {ready ? "✓ Disclosure-ready" : "Not ready yet"}
-              </span>
-            )}
+            {badge && <span className={"badge " + (ready ? "ok" : "warn")}>{badge}</span>}
             {fw.exportable !== false && (
               <>
                 <button onClick={() => downloadServer("pdf")} disabled={exporting !== null}>
@@ -279,6 +273,8 @@ function Runner({ fw, settings, runId, back }:
               </ul>
             </div>
           )}
+          <Warnings of={report} ready={ready} blockers={ready === true ? blockers : []}
+                    shown={[...(ready === true ? [] : blockers), report.derivations?.warning]} />
 
           {emissions && (
             <div className="kpis">
@@ -326,7 +322,7 @@ function Runner({ fw, settings, runId, back }:
           <p className="lead" style={{ marginTop: 0 }}>{check.verdict}</p>
 
           {(check.thresholds || []).length > 0 && (
-            <table style={{ marginBottom: 14 }}>
+            <div className="scrolls" style={{ marginBottom: 14 }}><table>
               <thead><tr><th>Metric</th><th>Achieved</th><th>Required</th><th>Gap</th></tr></thead>
               <tbody>
                 {check.thresholds.map((t: any, i: number) => (
@@ -344,10 +340,10 @@ function Runner({ fw, settings, runId, back }:
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           )}
 
-          <table>
+          <div className="scrolls"><table>
             <thead><tr><th>Reference</th><th>Requirement</th><th>Status</th></tr></thead>
             <tbody>
               {(check.requirements || []).map((r: any, i: number) => (
@@ -363,7 +359,7 @@ function Runner({ fw, settings, runId, back }:
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
           <p className="muted" style={{ marginTop: 12 }}>{check.scope_note}</p>
         </div>
       )}
@@ -385,7 +381,10 @@ function Comparative({ block }: { block: any }) {
   // Both years stated, and some or every change withheld with the reason: a company bought
   // or sold between them, or a Scope 2 pricing change. Not a pair to call comparable.
   const withheld = computed && !!block.reason_code;
-  const firstYear = block.reason_code === "no_prior_period_on_file";
+  // Two of the reasons are no refusal, and the report is as ready with either: there is no
+  // earlier year, or the one there is ends on a day this one holds too (31 March years).
+  const noneTaken = ({ no_prior_period_on_file: "first reporting period",
+    prior_period_shares_days: "no comparative taken" } as Record<string, string>)[block.reason_code];
   const periods = block.period_comparability;
 
   const fmtNum = (v: number | null | undefined) =>
@@ -401,13 +400,13 @@ function Comparative({ block }: { block: any }) {
           ? withheld
             ? <span className="badge warn" style={{ marginLeft: 8 }}>change not stated</span>
             : <span className="badge ok" style={{ marginLeft: 8 }}>✓ comparable</span>
-          : firstYear
-            ? <span className="badge" style={{ marginLeft: 8 }}>first reporting period</span>
+          : noneTaken
+            ? <span className="badge" style={{ marginLeft: 8 }}>{noneTaken}</span>
             : <span className="badge warn" style={{ marginLeft: 8 }}>cannot determine</span>}
       </h4>
 
       {!computed && (
-        <div className={"callout " + (firstYear ? "" : "bad")}>
+        <div className={"callout " + (noneTaken ? "" : "bad")}>
           <p style={{ margin: 0 }}>{block.reason}</p>
           {(block.blockers || []).length > 0 && (
             <>
@@ -434,7 +433,7 @@ function Comparative({ block }: { block: any }) {
       {withheld && <div className="callout"><p style={{ margin: 0 }}>{block.reason}</p></div>}
 
       {computed && (
-        <table>
+        <div className="scrolls"><table>
           <thead>
             <tr>
               <th>Figure</th>
@@ -463,7 +462,7 @@ function Comparative({ block }: { block: any }) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
 
       {/* Both windows, published whether or not the delta was. A reader of a refused

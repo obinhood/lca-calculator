@@ -141,7 +141,8 @@ def test_legacy_fingerprint_is_not_assessable_rather_than_falsely_stale(db):
     assert cov["stale"] is False                        # not falsely STALE
     assert any("fingerprint scheme" in w for w in [cov["warning"] or ""])
     # The remedy is the call that replaces this run, not "recompute" alone.
-    assert ("Recompute the run (POST /calculate/run with gwp_set=AR6), then pass the new "
+    assert ("Recompute the run (POST /calculate/run with gwp_set=AR6, and with a "
+            "reporting_period_id where the report is of one period), then pass the new "
             "run as run_id.") in cov["warning"]
 
 

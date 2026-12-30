@@ -13,9 +13,10 @@ NOTHING LIVE MAY STILL NAME IT. A run counts what is attributed to an entity it 
 find at 100%, whatever share the entity had: withdrawn with its activities, a 40% associate
 would go from 40% of them to all of them, and a removal of its likewise. So a withdrawal is
 refused (409) while a live activity, a live removal record or a registered hourly meter is
-attributed to the entity, naming each and the call that moves it. For activities that is
-POST /activities/entity (`attribute`), which could neither say "the organisation itself" nor
-pick out one entity's.
+attributed to the entity, naming each and the call that moves it. GET /entities/{id}/history
+says the same without withdrawing (`still_attributed`), for whoever moves them. For
+activities that is POST /activities/entity (`attribute`), which could neither say "the
+organisation itself" nor pick out one entity's.
 
 FILED RUNS DO NOT MOVE: each keeps the entity as it froze it, and its boundary differs from
 the declared one from then on, as after a correction.
@@ -34,6 +35,7 @@ from .activity_void import live
 from .boundary import consolidation_fingerprint, live_entities
 from .carbon_register import RegisterRefused, valid_reason
 from .entity_corrections import WITHDRAWN, attributable, refuse_withdrawn, view
+from .finite_values import listed
 from .tenant_ids import own_row
 
 log = logging.getLogger("app.entities")
@@ -64,6 +66,29 @@ def attributed_to(db: Session, organisation_id: int, entity_id: int):
 
 # --- the withdrawal -----------------------------------------------------------------------
 
+def _held(db: Session, organisation_id: int, entity_id: int, model):
+    """The live records of `model` attributed to the entity, by id: what refuses its
+    withdrawal, and what `still_attributed` says would."""
+    in_force = {ActivityRecord: live, RemovalRecord: lambda: RemovalRecord.voided_at.is_(None),
+                HourlyMeter: lambda: HourlyMeter.withdrawn_at.is_(None)}[model]()
+    return db.query(model).filter(model.organisation_id == organisation_id,
+                                  model.entity_id == entity_id, in_force).order_by(model.id)
+
+
+def _voidable(db: Session, organisation_id: int, ids: list) -> tuple:
+    """(the live removal records to void for `ids` to be, in the order they can be; whether
+    any of them must wait for another)."""
+    reverses = dict(db.query(RemovalRecord.id, RemovalRecord.reverses_record_id).filter(
+        RemovalRecord.organisation_id == organisation_id, RemovalRecord.voided_at.is_(None),
+        RemovalRecord.reverses_record_id.isnot(None)).all())
+    must = set(ids)
+    while more := {i for i, reversed_id in reverses.items() if reversed_id in must} - must:
+        must |= more
+    order = (sorted((i for i in must if i in reverses), reverse=True)
+             + sorted(i for i in must if i not in reverses))
+    return order, any(reverses.get(i) in must for i in must)
+
+
 def void_order(db: Session, organisation_id: int, ids: list, *,
                others_are: str = "not attributed to this entity") -> tuple:
     """(`ids`, live removal records, as they can be voided one after another; how the text
@@ -73,16 +98,9 @@ def void_order(db: Session, organisation_id: int, ids: list, *,
     named in the order they were made they sent a reader to that refusal first. A reversal
     names a record made before it, and may be attributed to something else: it is named here
     too, where it stands in the order."""
-    reverses = dict(db.query(RemovalRecord.id, RemovalRecord.reverses_record_id).filter(
-        RemovalRecord.organisation_id == organisation_id, RemovalRecord.voided_at.is_(None),
-        RemovalRecord.reverses_record_id.isnot(None)).all())
-    must = set(ids)
-    while more := {i for i, reversed_id in reverses.items() if reversed_id in must} - must:
-        must |= more
-    order = (sorted((i for i in must if i in reverses), reverse=True)
-             + sorted(i for i in must if i not in reverses))
+    order, ordered = _voidable(db, organisation_id, ids)
     own = [i for i in order if i in set(ids)]
-    if not any(reverses.get(i) in must for i in must):
+    if not ordered:
         return own, None
     others = ", ".join(str(i) for i in order if i not in set(ids))
     return own, (f", in the order {', '.join(map(str, order[:_LISTED]))} (a removal is not "
@@ -94,23 +112,19 @@ def _refuse_while_attributed(db: Session, e: ReportingEntity) -> None:
     """RegisterRefused (409) while a live record is attributed to the entity, naming those
     of each kind, how many there are and the call that moves them."""
     kinds = (
-        ("activity_ids", "activities", ActivityRecord, live(), "Live activities", (
+        ("activity_ids", "activities", ActivityRecord, "Live activities", (
             f"attribute them to another entity (POST /activities/entity?from_entity_id={e.id}"
             f"&entity_id={{other_id}}) or to the organisation itself (POST /activities/entity"
             f"?from_entity_id={e.id}&to_organisation=true)")),
-        ("removal_ids", "removals", RemovalRecord, RemovalRecord.voided_at.is_(None),
-         "Live removal records", (
+        ("removal_ids", "removals", RemovalRecord, "Live removal records", (
             "void each (POST /removals/{{removal_id}}/void){order} and, where the removal is "
             "real, record it again with another entity_id or none (POST /removals){also}")),
-        ("meter_ids", "meters", HourlyMeter, HourlyMeter.withdrawn_at.is_(None),
-         "Registered hourly meters", (
+        ("meter_ids", "meters", HourlyMeter, "Registered hourly meters", (
             "correct the entity_id of each, null for none (POST /hourly/meters/{meter_id}/"
             "correct), or withdraw it (POST /hourly/meters/{meter_id}/withdraw)")))
     said, context = [], {}
-    for listed, counted, model, in_force, what, remedy in kinds:
-        ids = [i for (i,) in db.query(model.id).filter(
-            model.organisation_id == e.organisation_id, model.entity_id == e.id,
-            in_force).order_by(model.id)]
+    for named_as, counted, model, what, remedy in kinds:
+        ids = [i for (i,) in _held(db, e.organisation_id, e.id, model).with_entities(model.id)]
         if ids:
             if model is RemovalRecord:
                 ids, order = void_order(db, e.organisation_id, ids)
@@ -120,12 +134,38 @@ def _refuse_while_attributed(db: Session, e: ReportingEntity) -> None:
             named = ", ".join(map(str, ids[:_LISTED]))
             more = f" and {len(ids) - _LISTED} more" if len(ids) > _LISTED else ""
             said.append(f" {what}: {len(ids)} (ids {named}{more}); {remedy}.")
-            context.update({listed: ids[:_LISTED], counted: len(ids)})
+            context.update({named_as: ids[:_LISTED], counted: len(ids)})
     if said:
         raise RegisterRefused(409, (
             f"entity {e.id} ({e.name!r}) was not withdrawn: a run counts at 100% what is "
             f"attributed to an entity it does not find, so move what is attributed to this "
             f"one first." + "".join(said)), entity_id=e.id, **context)
+
+
+_REMOVAL = ("id", "entity_id", "record_kind", "reverses_record_id", "removal_category",
+            "method", "quantity_tco2e", "as_of_date")
+_METER = ("id", "metering_point", "entity_id", "label", "active_from", "active_to")
+
+
+def still_attributed(db: Session, organisation_id: int, entity_id: int) -> dict:
+    """What a withdrawal of this entity would be refused over now, asked without making one:
+    asked again once nothing is left, the withdrawal itself withdraws, for good.
+
+    How many of each kind, and the first _LISTED removals and meters themselves. The removals
+    are in the order they can be voided, with any record that must be voided first although
+    it is another entity's (its `entity_id` says so): `removals` does not count that one."""
+    def rows(model, ids, columns):
+        found = {r.id: r for r in db.query(model).filter(
+            model.organisation_id == organisation_id, model.id.in_(ids[:_LISTED]))}
+        return [listed({k: getattr(found[i], k) for k in columns})
+                for i in ids[:_LISTED] if i in found]
+    removals, meters = ([i for (i,) in _held(db, organisation_id, entity_id, m)
+                         .with_entities(m.id)] for m in (RemovalRecord, HourlyMeter))
+    return {"activities": _held(db, organisation_id, entity_id, ActivityRecord).count(),
+            "removals": len(removals),
+            "removal_records": rows(RemovalRecord, _voidable(
+                db, organisation_id, removals)[0], _REMOVAL),
+            "meters": len(meters), "meter_records": rows(HourlyMeter, meters, _METER)}
 
 
 def withdraw(db: Session, organisation_id: int, entity_id: int, *, reason: Optional[str],

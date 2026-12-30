@@ -192,7 +192,7 @@ function OutcomeView({ outcome }: { outcome: Outcome }) {
 
 function LineTable({ items }: { items: LineProblem[] }) {
   return (
-    <table style={{ marginTop: 8, background: "var(--surface)" }}>
+    <div className="scrolls" style={{ marginTop: 8 }}><table style={{ background: "var(--surface)" }}>
       <thead><tr><th>Line</th><th>As typed</th><th>Why</th></tr></thead>
       <tbody>
         {items.map((p) => (
@@ -203,7 +203,7 @@ function LineTable({ items }: { items: LineProblem[] }) {
           </tr>
         ))}
       </tbody>
-    </table>
+    </table></div>
   );
 }
 

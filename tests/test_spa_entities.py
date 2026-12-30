@@ -131,22 +131,19 @@ def test_the_withdrawal_carries_its_reason_in_the_body_only(env, key):  # noqa: 
 
 
 def test_a_refused_withdrawal_lists_what_still_names_the_entity():
-    base = {"settings": {**S, "apiKey": "k"}, "entity": STORED, "busy": False,
-            "sending": False, "onWithdraw": "<fn>", "onReload": "<fn>", "error": None,
-            "moving": False, "moveError": None, "moved": None, "onMove": "<fn>"}
+    base = {"entity": STORED, "busy": False, "sending": False, "onWithdraw": "<fn>",
+            "onReload": "<fn>", "error": None}
     refused = {"status": 409, "message": "still in use", "context": {
         "message": "still in use", "activity_ids": [4, 9], "activities": 60,
         "meter_ids": [2], "meters": 1}}
-    plain, held, moved, meters, silent = map(text, _render("components/EntityWithdraw", [
-        base, {**base, "error": refused}, {**base, "moved": "Moved 60 activities to Plant."},
-        {**base, "error": {**refused, "context": {"meter_ids": [2]}}},
+    plain, held, silent = map(text, _render("components/EntityWithdraw", [
+        base, {**base, "error": refused, "children": "[the way out]"},
         {**base, "error": {"message": "Failed to fetch"}}]))
     assert "This is final: a withdrawn entity cannot be brought back." in plain, plain
     assert "Not withdrawn. still in use" in held and "Activities: #4, #9 and 58 more" in held, held
-    # The way out is on the refusal itself: all of them, not only the ones it lists.
-    assert "Hourly meters: #2 " in held and "Move all 60 activities to" in held, held
-    assert "Hourly meters: #2" in meters and "activities to" not in meters, meters
-    assert "Moved 60 activities to Plant." in moved and "Moved" not in plain, moved
+    # What the page puts in its way out (test_spa_entity_in_the_way.py) is beside the refusal.
+    assert "Hourly meters: #2 " in held and "[the way out]" in held, held
+    assert "[the way out]" not in plain, plain
     assert "it is not known whether this was withdrawn" in silent, silent
 
 
@@ -186,19 +183,17 @@ def test_the_activities_in_the_way_are_moved_from_the_page(env, key):  # noqa: F
 
 
 def test_moving_offers_no_target_until_one_is_chosen():
-    props = {"settings": {**S, "apiKey": "k"}, "entity": STORED, "count": 1, "busy": False,
-             "sending": False, "error": None, "onMove": "<fn>"}
+    props = {"entities": {"list": None, "failed": None}, "entity": STORED, "count": 1,
+             "busy": False, "sending": False, "error": None, "onMove": "<fn>"}
     one, silent = _render("components/EntityMove", [
         props, {**props, "error": {"message": "Failed to fetch"}}])
     assert "Move this activity to" in text(one) and "The organisation itself" in text(one), one
     assert re.search(r"<button[^>]* disabled=\"\"[^>]*>Move them", one), one
     assert "it is not known whether they were moved" in text(silent), text(silent)
-    page = flat(source("components/EntityMove.tsx"))
     # Neither the entity being emptied nor a withdrawn one is a place to move to.
-    assert "filter((e) => !e.withdrawn_at && e.id !== entity.id)" in page, page
-    move = flat(definition(source("components/EntityView.tsx"), "move"))
-    assert "if (acting.current) return; acting.current = true;" in move, move
-    assert "if (e?.status === 403) onReadOnly(e.message); else setMoveError(e);" in move, move
+    assert "except={entity.id}" in flat(source("components/EntityMove.tsx"))
+    choice = flat(source("components/TargetSelect.tsx"))
+    assert "filter((e) => !e.withdrawn_at && e.id !== except)" in choice, choice
 
 
 def test_a_withdrawn_entity_says_so_and_is_offered_nothing():
@@ -242,18 +237,20 @@ def test_a_list_not_read_is_never_an_empty_one():
     assert "Declare an entity" in writer
     assert "Declare an entity" not in reader and "This credential is read-only." in reader
     assert "Declare an entity" not in unknown and "once the server has said" in unknown
-    for component, ask in (("Entities", "api.entities("), ("EntityView", "api.entityHistory(")):
-        effect, = [flat(e) for e in calls(source(f"components/{component}.tsx"), "useEffect")
-                   if ask in e]
-        assert calls(effect, ".catch")[0] == ("((e) => { if (live) { setView(null); "
-                                              "setLoadError(e.message); } })"), effect
+    # The entity's own read is pressed through in test_spa_entity_in_the_way.py.
+    effect, = [flat(e) for e in calls(source("components/Entities.tsx"), "useEffect")
+               if "api.entities(" in e]
+    assert calls(effect, ".catch")[0] == ("((e) => { if (live) { setView(null); "
+                                          "setLoadError(e.message); } })"), effect
 
 
 def test_one_action_at_a_time_and_none_outlives_its_credential():
     assert "<Entities key={mine} settings={settings}" in flat(source("App.tsx"))
-    act = flat(definition(source("components/EntityView.tsx"), "act"))
-    assert ("{ if (acting.current) return; acting.current = true; setSending(action); "
-            "setFailed(null); setMoveError(null); try { setDone({ action, r: await send() }); setView(null); again();"
-            ) in act, act
-    assert "if (e?.status === 403) onReadOnly(e.message); else setFailed({ action, error: e });" \
-        in act, act
+    # Through the one rule of it (test_spa_activities.py), the way out of a refusal included.
+    view = source("components/EntityView.tsx")
+    assert "= useOneAtATime(onReadOnly);" in view and "alone={alone}" in view
+    act = flat(definition(view, "act"))
+    assert ("=> alone(action, async () => { setFailed(null); setDone({ action, r: await send() }); "
+            'setCleared(null); if (action === "withdraw") setInTheWay(false); '
+            "setView(null); again();") in act, act
+    assert "(error) => { setFailed({ action, error });" in act, act

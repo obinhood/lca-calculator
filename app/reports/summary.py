@@ -8,12 +8,23 @@ from ..models import (
     ActivityRecord, CalculationRun, EmissionLineItem, EmissionFactor,
 )
 from ..services.activity_void import live
-from ..services.biogenic import run_pool as biogenic_pool
+from ..services.biogenic import served_pool as biogenic_pool
 from ..services.calc_method import SPEND_BASED, method_of, reread
-from ..services.frozen import parse_detail, parse_list
+from ..services.dates import unread_date_note
+from ..services.frozen import parse_detail, run_exclusions
 from ..services.method_shares import method_shares
-from ..services.run_coverage import coverage_share
+from ..services.remedies import GateTexts, served
+from ..services.remedy_steps import scope_again
+from ..services.restated_removals import not_carried_entry
+from ..services.run_coverage import coverage_remedy, coverage_share
 from ..services.run_integrity import recompute_remedy, run_staleness
+
+
+_NO_BOUNDARY = "This run predates the GHGP organisational-boundary dimension"
+_NOT_A_CLAIM = ("It is deliberately NOT rendered as a clean 'operational_control, 100%' claim "
+                "it never made.")
+#: The note as runs were filed with it, which section 9 of the evidence pack hashes.
+NO_BOUNDARY_FILED = f"{_NO_BOUNDARY} — recompute. {_NOT_A_CLAIM}"
 
 
 class RunNotFound(LookupError):
@@ -77,6 +88,20 @@ def _declared_volume_block(db: Session, run) -> dict:
         "statement": g.get("statement"),
         "blockers": g.get("blockers", []), "warnings": g.get("warnings", []),
     }
+
+
+def assumed_scope(db: Session, run, assumed: bool) -> dict:
+    """The note on a scope split that rests on categories the engine did not recognise, as a
+    gate: section 9 of the evidence pack hashes it as filed, the summary prints its call."""
+    note = GateTexts()
+    if assumed:
+        note.refuse("assumed", "These categories were unrecognised and defaulted to Scope 3 — "
+                    "verify none are purchased energy (Scope 2) or direct/fugitive (Scope 1) "
+                    "before relying on the scope split", lambda: scope_again(db, run),
+                    filed=". Resolve by mapping the category to a scope rule and recomputing: "
+                          "the guess is re-derived on every run and is never written back onto "
+                          "the activity, so a correction always takes effect.")
+    return {"blockers": GateTexts(), "warnings": note}
 
 
 def _cat15_double_declared(db, run) -> bool:
@@ -321,12 +346,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "scope_assumptions": ({
             "assumed_scope3_by_category": scope_assumed,
-            "note": "These categories were unrecognised and defaulted to Scope 3 — "
-                    "verify none are purchased energy (Scope 2) or direct/fugitive "
-                    "(Scope 1) before relying on the scope split. Resolve by mapping the "
-                    "category to a scope rule and recomputing: the guess is re-derived on "
-                    "every run and is never written back onto the activity, so a "
-                    "correction always takes effect.",
+            "note": served(assumed_scope(db, run, True))["warnings"][0],
         } if scope_assumed else None),
         "total_co2e": run.total_co2e,                     # location-based (headline, activity-derived)
         "total_co2e_market": run.total_co2e_market,       # dual reporting counterpart
@@ -356,6 +376,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         "net_co2e_after_removals_kg": (
             (run.total_co2e or 0.0) - (run.total_removals_co2e - (run.removals_reversed_co2e or 0.0))
             if run.total_removals_co2e is not None else None),
+        **not_carried_entry(db, run),
         "by_scope": [{"scope": s or "?", "co2e": v or 0.0} for s, v in by_scope],
         "by_category": [{"category": c or "?", "co2e": v or 0.0} for c, v in by_cat],
         # GHG Protocol Scope 2 Guidance: dual reporting, both bases side by side.
@@ -419,7 +440,7 @@ def summary(db: Session, organisation_id: Optional[int] = None, run_id: Optional
         },
         "coverage": coverage(db, run),
         # Per-activity exclusion reasons captured at compute time (assurer lineage).
-        "exclusions": parse_list(run.notes),
+        **run_exclusions(run),
         # How each headline figure was arrived at. Built LAST so it checks the payload
         # the report actually publishes, not a parallel recomputation of it.
         "derivations": _derivations(
@@ -441,9 +462,9 @@ def _consolidation(db: Session, run: CalculationRun) -> dict:
     from ..services.boundary_days import outside
     if not run.boundary_version:
         return {"assessable": False,
-                "note": "This run predates the GHGP organisational-boundary dimension — "
-                        "recompute. It is deliberately NOT rendered as a clean "
-                        "'operational_control, 100%' claim it never made."}
+                "note": f"{_NO_BOUNDARY}. {_NOT_A_CLAIM} "
+                        + recompute_remedy(db, run, select="run_id",
+                                           clears=lambda r: r.boundary_version)}
     rows = db.query(RunEntityBoundary).filter(
         RunEntityBoundary.run_id == run.id).order_by(RunEntityBoundary.id).all()
     g = boundary_completeness(db, run)
@@ -521,7 +542,10 @@ def _inventory_coverage(db: Session, run: CalculationRun) -> dict:
     g = scope3_completeness(db, run, as_computed=True)      # the counts: no text is read
     if not g.get("assessable"):
         return {"basis": "ghgp_scope3_15_categories", "assessable": False,
-                "note": "Legacy run — recompute to assess value-chain completeness."}
+                "note": "The run predates the GHG Protocol category dimension, so its "
+                        "value-chain completeness was not assessed. "
+                        + recompute_remedy(db, run, select="run_id",
+                                           clears=lambda r: r.ghgp_standard_version)}
     st = g["by_status"]
     return {
         "basis": "ghgp_scope3_15_categories",
@@ -702,7 +726,8 @@ def coverage(db: Session, run: CalculationRun):
     # "not assessable" rather than falsely STALE. The ONE definition lives in
     # services.run_integrity, so the flag published here and the gate that refuses a
     # claim over a stale run can never disagree.
-    _currency = run_staleness(db, run)
+    memo = {}
+    _currency = run_staleness(db, run, memo=memo)
     n_activities_now = _currency["activities_now"]
     staleness_assessable = _currency["assessable"]
     stale = _currency["stale"]
@@ -712,10 +737,15 @@ def coverage(db: Session, run: CalculationRun):
     # reproduces from the current catalog. Detect it rather than silently diverge.
     factor_drift = []
     frozen, frozen_prov = {}, {}
-    for (details,) in db.query(EmissionLineItem.details)\
+    undated = 0
+    for details, aid, day in db.query(EmissionLineItem.details, ActivityRecord.id,
+                                      ActivityRecord.date)\
+            .outerjoin(ActivityRecord, ActivityRecord.id == EmissionLineItem.activity_id)\
             .filter(EmissionLineItem.run_id == run.id,
                     EmissionLineItem.method == "location").all():
         d = parse_detail(details)
+        if aid is not None and unread_date_note(day, d):
+            undated += 1
         fid, fval = d.get("factor_id"), d.get("factor_value")
         if fid is not None and fval is not None:
             frozen[fid] = fval
@@ -763,6 +793,8 @@ def coverage(db: Session, run: CalculationRun):
     warnings = []
     if uncovered:
         warnings.append(f"{uncovered} activities EXCLUDED from total_co2e (footprint understated).")
+    if (unread := run_exclusions(run).get("exclusions_note")):
+        warnings.append(unread)
     if stale:
         warnings.append(f"Run is STALE: the activity set changed since this run "
                         f"(now {n_activities_now} activities vs {n_total} at run time, "
@@ -772,6 +804,12 @@ def coverage(db: Session, run: CalculationRun):
         warnings.append(f"Run predates the current fingerprint scheme — staleness cannot be "
                         f"assessed. {recompute_remedy(db, run, select='run_id')}.")
     warnings.extend(factor_drift)
+    if undated:         # how many, and not their ids: this is printed in published reports
+        n = undated
+        warnings.append(f"{n} {'activity has' if n == 1 else 'activities have'} a missing or "
+                        f"unreadable date and {'is' if n == 1 else 'are'} counted and priced by "
+                        f"{'its' if n == 1 else 'their'} consumption window. The run's lineage "
+                        f"says which (GET /runs/{run.id}/lineage, date_note).")
 
     return {
         "activities_total": n_total,
@@ -786,6 +824,7 @@ def coverage(db: Session, run: CalculationRun):
         "activities_unmapped_now": n_unmapped_now,
         "stale": stale,
         **coverage_share(n_calc, n_total),
+        **coverage_remedy(db, run, memo),
         "coverage_basis": "activity_count",
         # Naming the LIMIT of this number is the point: it is coverage of the rows the
         # user uploaded, NOT coverage of the value chain. A firm uploading only

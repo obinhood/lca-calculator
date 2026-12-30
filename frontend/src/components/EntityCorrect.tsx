@@ -54,7 +54,7 @@ export default function EntityCorrect({ entity, busy, sending, error, onCorrect,
       </div>
 
       {error && (
-        <RefusalNotice error={error} lead={
+        <RefusalNotice error={error} answers lead={
           error.status && error.status < 500 ? "Not corrected."
             : "No answer from the server, so it is not known whether this was corrected. " +
               "Reload the entity to see."}>

@@ -1,4 +1,4 @@
-// How the app names one activity record: its quantity, and the record in a line.
+// How the app names records: an activity's quantity, an activity in a line, any by their ids.
 import type { Activity } from "./api";
 
 /** A quantity as recorded, every digit of it, its thousands grouped: 100,000 beside 10,000
@@ -13,3 +13,6 @@ export const activityLine = (a: Pick<Activity, "category" | "subcategory" | "dat
   [amount(a),
    a.category && a.category + (a.subcategory ? `/${a.subcategory}` : ""), a.date]
     .filter(Boolean).join(", ");
+
+/** Records by their ids: #4, #7. */
+export const ids = (list: number[]) => list.map((i) => `#${i}`).join(", ");

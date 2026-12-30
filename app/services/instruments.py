@@ -15,6 +15,8 @@ import hashlib
 import json
 from typing import Optional
 
+from . import remedies, scope2_steps
+
 #: Bumped if the identifying field set changes. Rows carry the hash their version
 #: produced, so a bump must be accompanied by a backfill, not a silent re-interpretation.
 IDENTITY_VERSION = "mi-v1"
@@ -78,9 +80,9 @@ def find_duplicate(db, model, organisation_id: int, *, instrument_type, kg_co2e_
     return q.first()
 
 
-def unidentified_carrier_blocker(cov) -> Optional[str]:
-    """The blocker a run's frozen statement calls for on Scope 2 load whose energy carrier
-    nothing identified, or None.
+def _unidentified_carrier(cov) -> Optional[tuple]:
+    """(what a run's frozen statement calls for on Scope 2 load whose energy carrier nothing
+    identified, how it ended as filed, those lines' activities), or None.
 
     Market instruments and the residual mix price electricity alone, and a line the engine
     cannot identify as electricity is priced at the grid average. That is its market figure
@@ -106,16 +108,17 @@ def unidentified_carrier_blocker(cov) -> Optional[str]:
         why.append(f"the residual mix would price uncovered electricity in Scope 2 line(s) "
                    f"{residual}, and it was not applied (or their market or date is unknown, "
                    "so it cannot be ruled out)")
-    return ("market-based Scope 2 priced load at the grid average whose energy carrier "
+    says = ("market-based Scope 2 priced load at the grid average whose energy carrier "
             "nothing identifies (neither the activity category nor the bound factor names "
             "electricity, heat, steam or cooling), and as electricity it would be priced "
-            f"otherwise: {'; '.join(why)}. Bind each line to a factor that names its carrier "
-            f"({routes}{more}): an electricity factor brings the instruments and the residual "
-            "mix to it, a heat, steam or cooling one states that they do not apply. Then "
-            "recompute.")
+            f"otherwise: {'; '.join(why)}")
+    filed = (f". Bind each line to a factor that names its carrier ({routes}{more}): an "
+             "electricity factor brings the instruments and the residual mix to it, a heat, "
+             "steam or cooling one states that they do not apply. Then recompute.")
+    return says, filed, named
 
 
-def over_declaration_gate(db, run) -> dict:
+def over_declaration_gate(db, run, *, as_computed: bool = False) -> dict:
     """Blockers + warnings for one run's DECLARED contractual volume.
 
     The shared rule, with every renderer that publishes a market-based figure as a
@@ -134,24 +137,34 @@ def over_declaration_gate(db, run) -> dict:
     not pass, because that verdict is forward-looking ("can this be assured") and a
     readiness gate that passes over an absent figure is the failure mode it exists to
     close. A disclosure gate answers a different question about an already-filed run.
-    """
-    import json
 
+    `as_computed` as for `scope2_residual_mix_completeness`: the words content_hash covers.
+    """
+    gate = _volume_gate(db, run)
+    return gate if as_computed else remedies.served(gate)
+
+
+def _volume_gate(db, run) -> dict:
+    blockers, warnings = remedies.GateTexts(), remedies.GateTexts()
+    again = remedies.Recompute(db, run, _volume_gate)
     raw = getattr(run, "scope2_coverage_statement", None)
     if not raw:
-        return {"assessable": False, "legacy": True, "blockers": [], "statement": None,
-                "warnings": ["this run predates the Scope 2 declared-volume comparison: "
-                             "whether its contractual instruments declared more "
-                             "certificate volume than the load they covered was never "
-                             "evaluated — recompute to obtain the verdict"]}
+        warnings.refuse(
+            "legacy", "this run predates the Scope 2 declared-volume comparison: whether its "
+                      "contractual instruments declared more certificate volume than the load "
+                      "they covered was never evaluated",
+            lambda: again("legacy", select="run_id"),
+            filed=" — recompute to obtain the verdict")
+        return {"assessable": False, "legacy": True, "blockers": blockers, "statement": None,
+                "warnings": warnings}
     try:
         cov = json.loads(raw)
     except (TypeError, ValueError):
-        return {"assessable": False, "legacy": False, "blockers": [], "statement": None,
-                "warnings": ["the frozen Scope 2 declared-volume statement could not be "
-                             "read; treat the market-based figure as unverified"]}
+        warnings.append("the frozen Scope 2 declared-volume statement could not be read; treat "
+                        "the market-based figure as unverified")
+        return {"assessable": False, "legacy": False, "blockers": blockers, "statement": None,
+                "warnings": warnings}
 
-    blockers, warnings = [], []
     if cov.get("over_declared") is True:
         excess = cov.get("over_declared_kwh")
         blockers.append(
@@ -173,8 +186,51 @@ def over_declaration_gate(db, run) -> dict:
     # The run's own frozen verdict, never one made at render time: a run frozen before
     # the carrier check renders as it always did, so the content_hash of its evidence
     # pack (which holds this block) cannot move under it.
-    carrier_blocker = unidentified_carrier_blocker(cov)
-    if carrier_blocker:
-        blockers.append(carrier_blocker)
+    unidentified = _unidentified_carrier(cov)
+    if unidentified:
+        says, filed, ids = unidentified
+        blockers.refuse("carrier", says, lambda: again(
+            "carrier", scope2_steps.name_the_carrier(db, run, ids), select="run_id"), filed=filed)
     return {"assessable": True, "legacy": False, "blockers": blockers,
             "warnings": warnings, "statement": cov}
+
+
+COVERAGE_CHECK = "scope2_declared_coverage_within_load"
+
+
+def readiness_check(db, run, kwh_contractual: float, *, as_computed: bool = False) -> tuple:
+    """(check, passes, criterion, detail): Scope 2 volume honesty, of assurance.readiness_assessment.
+
+    Frozen onto the run at calculation time, never re-derived from the live instrument table:
+    a filed run's verdict must not change because a certificate was added or withdrawn
+    afterwards.
+
+    An UNEVALUATED run is not a passing run. A run frozen before this statement existed that
+    nonetheless applied contractual instruments has no verdict, and letting it through is
+    precisely the failure this check closes — a readiness gate that passes over an absent
+    figure. A run that applied none has nothing to over-declare.
+    """
+    from .frozen import parse_detail
+    cov = parse_detail(run.scope2_coverage_statement) if run.scope2_coverage_statement else None
+    gate = _volume_gate(db, run)
+    if not as_computed:
+        gate = remedies.served(gate)
+    if cov:
+        # `is False` on purpose: None means "could not be decided" (an unbounded
+        # contractual instrument), and an undecided claim does not pass.
+        ok, why = cov.get("over_declared") is False, cov.get("reason", "")
+        # Nor does Scope 2 load whose carrier nothing identified, where a certificate or
+        # the residual mix would price it as electricity (CC-05): the renderers' shared
+        # gate blocks on it, and readiness is not looser than they are.
+        if _unidentified_carrier(cov):
+            ok, why = False, gate["blockers"][-1]
+    elif kwh_contractual > 0:
+        ok, why = False, ("run was frozen before the over-declaration check existed and did "
+                          "apply contractual instruments — recompute the run to obtain a "
+                          "verdict" if as_computed else gate["warnings"][0])
+    else:
+        ok, why = True, "no contractual instrument applied to this run"
+    return (COVERAGE_CHECK, ok,
+            "GHG Protocol Scope 2 Guidance Ch. 4 — a contractual instrument covers at most "
+            "the consumption matched to it; declaring more volume than was consumed "
+            "overstates the market-based figure", why)

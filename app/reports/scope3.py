@@ -11,7 +11,6 @@ with the live state, so they read it.
 
 This is the artifact behind ESRS E1 AR 46(i) and IFRS S2 ¶29(a)(vi).
 """
-import json
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -20,13 +19,14 @@ from ..models import EmissionLineItem, RunScope3Declaration, RunFinancedLine
 from ..services.boundary import boundary_completeness
 from ..services.calc_method import method_of
 from ..services.run_coverage import coverage_blocker
-from ..services.run_integrity import stale_run_blocker
+from ..services.remedy_steps import exposure_rates
+from ..services.run_integrity import period_call, recompute_remedy, stale_run_blocker
 from ..services.calc import scope_declaration_completeness
 from ..services.ghgp import (
     CATEGORIES, GHGP_TAXONOMIES, UNASSIGNED_SOURCES, scope3_completeness,
     boundary_policy_for_run, boundary_policy_drift,
 )
-from ..services.pcaf import amounts_by_currency
+from ..services.pcaf import amounts_by_currency, without_the_call
 from ..services.frozen import parse_detail
 
 
@@ -78,11 +78,11 @@ def _covered_exposure(covered: list, gross_currency) -> dict:
         if amount is None or d.get("exposure_declared_currency") != want:
             held = d.get("currency") or "no currency"
             out["exposure_covered_refused_reason"] = (
-                d.get("exposure_fx_unavailable_reason")
+                without_the_call(d.get("exposure_fx_unavailable_reason") or "")
                 or (f"position {d.get('position_id')} is in {held} and the declared gross "
                     f"exposure is in {want}, but this run froze no {want} conversion for it "
-                    f"(runs frozen before the exposure FX conversion existed carry none) — "
-                    f"recompute with the rate loaded"))
+                    f"(runs frozen before the exposure FX conversion existed carry none)"))
+            out["unconverted"] = sorted({c for c in present if c and c != want})
             return out
         total += amount
         if d.get("exposure_fx_rate") is not None and d.get("currency") != want:
@@ -99,6 +99,21 @@ def _covered_exposure(covered: list, gross_currency) -> dict:
     return out
 
 
+def _unconverted(db: Session, run) -> list:
+    """The currencies of the run's covered exposure it froze no conversion for."""
+    declared = db.query(RunScope3Declaration.gross_exposure_currency).filter(
+        RunScope3Declaration.run_id == run.id, RunScope3Declaration.category == 15).scalar()
+    rows = db.query(RunFinancedLine.details).filter(RunFinancedLine.run_id == run.id)
+    covered = [d for d in (parse_detail(r) for (r,) in rows) if _is_covered(d)]
+    return _covered_exposure(covered, declared).get("unconverted") or []
+
+
+def _is_covered(d: dict) -> bool:
+    """IFRS S2 ¶B58-B63: a position with no investee emissions adds exposure alone."""
+    return (d.get("investee_scope1_tco2e") is not None
+            or d.get("investee_scope2_tco2e") is not None)
+
+
 def _financed_block(db, run, declaration=None) -> dict:
     """Cat 15 financed emissions from the run's FROZEN RunFinancedLine rows."""
     rows = db.query(RunFinancedLine).filter(RunFinancedLine.run_id == run.id).all()
@@ -113,14 +128,15 @@ def _financed_block(db, run, declaration=None) -> dict:
         by_asset[ac] = by_asset.get(ac, 0.0) + r.co2e
         if (d.get("data_quality_score") or 5) <= 2:
             primary_kg += r.co2e
-        # IFRS S2 ¶B58-B63: exposure is "covered" when the position carries investee
-        # emissions — a position with none contributes exposure but no emissions.
-        if (d.get("investee_scope1_tco2e") is not None
-                or d.get("investee_scope2_tco2e") is not None):
+        if _is_covered(d):
             covered.append(d)
     gross_exposure = getattr(declaration, "gross_exposure_total", None) if declaration else None
     gross_currency = getattr(declaration, "gross_exposure_currency", None) if declaration else None
     exp = _covered_exposure(covered, gross_currency)
+    if exp.get("unconverted"):
+        exp["exposure_covered_refused_reason"] += ". " + recompute_remedy(
+            db, run, select="run_id", clears=lambda r: not _unconverted(db, r),
+            first=exposure_rates(db, run, exp["unconverted"], gross_currency.strip().upper()))
     covered_exposure = exp["exposure_covered"]
     # The ratio is disclosable only when numerator and denominator are ONE currency. A
     # refused numerator refuses the percentage with it — the reason travels, so a reader
@@ -175,8 +191,9 @@ def scope3_by_ghgp_category(db: Session, run) -> dict:
             "assessable": False,
             "standard_version": None,
             "note": "This run predates the GHGP 15-category dimension. It has no Scope 3 "
-                    "completeness statement — recompute to produce one. It is deliberately "
-                    "NOT rendered as a clean 15 x 0.0 table.",
+                    "completeness statement, and is deliberately NOT rendered as a clean 15 x "
+                    "0.0 table. " + (period_call(run) if run.reporting_period_id is None
+                                     else recompute_remedy(db, run, select="run_id")),
         }
 
     tax = _tax(run)

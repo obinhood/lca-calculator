@@ -107,7 +107,8 @@ def test_a_financed_line_that_overflows_refuses_the_run_naming_its_position(fenv
     _nothing_committed(e)
     # No route corrects or removes a position: the remedy it prints is the run without
     # financed emissions, and that run is the 5 L at 2.5 kg/L, 12.5 kg.
-    fix = f"POST /calculate/run?reporting_period_id={pid}&include_financed=false"
+    fix = (f"POST /calculate/run with reporting_period_id={pid}, gwp_set=AR6 and "
+           f"include_financed=false")
     assert fix in detail(r), detail(r)
     done = e.c.post("/calculate/run", headers=e.hdr,
                     params={"reporting_period_id": pid, "include_financed": "false"})

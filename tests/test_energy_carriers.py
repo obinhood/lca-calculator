@@ -143,7 +143,7 @@ def test_an_unclassified_category_in_a_mass_unit_is_neither_omitted_nor_complete
     assert not any(_PERIOD in x for x in again["blockers"]), again["blockers"]
     # The remedy it prints is one the API takes, and it clears the blocker: void the
     # activity, upload it again under a category this build classifies, compute a new run.
-    assert "void each such activity (POST /activities/{activity_id}/void" in b[0], b[0]
+    assert f"For activities {aid}, void each (POST /activities/{{activity_id}}/void" in b[0], b[0]
     assert "no route" not in b[0], b[0]
     org.ok(org.post(f"/activities/{aid}/void", {"reason": "refrigerant under a local name"}))
     org.upload([("2025-05-20", "refrigerant", "", "chiller", 12, "kg", "GB")], name="fix.csv")

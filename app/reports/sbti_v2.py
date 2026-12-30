@@ -12,9 +12,11 @@ from ..services.frozen import parse_detail
 from ..services.comparability import cross_run_gates
 from ..services.calc import scope_declaration_completeness
 from ..services.ghgp import PASSING_STATUSES, UNASSIGNED_SOURCES
+from ..services.remedies import categorise, steps
+from ..services.remedy_steps import screen
 from ..services.run_integrity import (
-    base_period_recomputation, boundary_gate, currency_gate, run_integrity_gate,
-    scope_variation, whose_dates,
+    base_period_recomputation, boundary_gate, currency_gate, period_call, recompute_remedy,
+    run_integrity_gate, scope_variation, whose_dates,
 )
 from ..services.sbti_v2 import (
     SBTI_V2_VERSION, HIGH_INCOME_SCOPE12_TCO2E,
@@ -39,14 +41,15 @@ def _scope3_by_category(db: Session, run: CalculationRun) -> tuple:
     an integer from 1 to 15 is unassigned too, never discarded.
     """
     from ..models import EmissionLineItem
-    rows = db.query(EmissionLineItem.details, EmissionLineItem.co2e).filter(
+    rows = db.query(EmissionLineItem.details, EmissionLineItem.co2e,
+                    EmissionLineItem.activity_id).filter(
         EmissionLineItem.run_id == run.id,
         EmissionLineItem.method == "location",
         EmissionLineItem.scope == "3").all()
     out = {}
     unassigned = {"tco2e": 0.0, "line_count": 0, "lines_with_tonnage": 0,
-                  "by_activity_category": {}, "by_source": {}, "candidates": {}}
-    for details, co2e in rows:
+                  "by_activity_category": {}, "by_source": {}, "candidates": {}, "lines": {}}
+    for details, co2e, activity_id in rows:
         d = parse_detail(details)
         cat = d.get("ghgp_category")
         src = d.get("ghgp_category_source") or "unassigned"
@@ -60,6 +63,7 @@ def _scope3_by_category(db: Session, run: CalculationRun) -> tuple:
             unassigned["by_activity_category"][ac] = \
                 unassigned["by_activity_category"].get(ac, 0) + 1
             unassigned["by_source"][src] = unassigned["by_source"].get(src, 0) + 1
+            unassigned["lines"].setdefault(src, []).append((activity_id, ac))
             # None, not []: no candidates recorded means any category, not none.
             cands = d.get("ghgp_category_candidates")
             if cands:
@@ -87,7 +91,29 @@ def _decided_categories(db: Session, run: CalculationRun) -> Optional[set]:
     return {c for c, s in rows if isinstance(c, int) and s in PASSING_STATUSES}
 
 
-def _run_significance(db: Session, run: CalculationRun) -> tuple:
+def _measured(db: Session, run: CalculationRun) -> tuple:
+    """(significance over the frozen lines and statuses, the decided set or None, the Scope 3
+    lines of no category)."""
+    by_cat, unassigned = _scope3_by_category(db, run)
+    decided = _decided_categories(db, run)
+    return (significance(by_cat, inventoried=decided, unassigned=unassigned), decided,
+            unassigned["lines"])
+
+
+def _left_out(sig: dict) -> bool:
+    return bool(sig.get("categories_not_inventoried") or sig.get("unassigned_scope3_lines"))
+
+
+def _measure_all(db: Session, run: CalculationRun, sig: dict, lines: dict, select: str) -> str:
+    """The run whose categories 1-14 are all decided on and all placed."""
+    if run.reporting_period_id is None:
+        return period_call(run)                 # a screen is of a period
+    return recompute_remedy(
+        db, run, select=select, clears=lambda r: not _left_out(_measured(db, r)[0]),
+        first=steps(screen(db, run), categorise(db, run, lines)))
+
+
+def _run_significance(db: Session, run: CalculationRun, *, select: str) -> tuple:
     """(significance over the run's frozen lines and screen, the decided set or None).
 
     A status is a decision only where the product's own completeness gate accepts the
@@ -98,19 +124,19 @@ def _run_significance(db: Session, run: CalculationRun) -> tuple:
     /reports/scope3_inventory refuses. A run that froze no screen keeps the legacy
     reading (the anti-cliff in sbti_v2_report)."""
     from ..services.sbti_criteria import screen_blockers
-    by_cat, unassigned = _scope3_by_category(db, run)
-    decided = _decided_categories(db, run)
-    sig = significance(by_cat, inventoried=decided, unassigned=unassigned)
-    screen = screen_blockers(db, run)[0] if decided is not None else []
-    if screen and (sig.get("determinable") or sig.get("denominator_tco2e") == 0.0):
+    sig, decided, lines = _measured(db, run)
+    if _left_out(sig):
+        sig["reason"] += f" {_measure_all(db, run, sig, lines, select)}"
+    refused = screen_blockers(db, run)[0] if decided is not None else []
+    if refused and (sig.get("determinable") or sig.get("denominator_tco2e") == 0.0):
         sig = {
             "determinable": False,
             "reason": "the run's Scope 3 screen is refused by the product's own "
                       "completeness gate (GET /reports/scope3_inventory): "
-                      + "; ".join(screen) + ". A category the screen got wrong cannot be "
+                      + "; ".join(refused) + ". A category the screen got wrong cannot be "
                       "given a share, so no 5% test stands on it",
             "denominator_tco2e": None, "significant": [], "shares": {},
-            "categories_not_inventoried": [], "scope3_screen_blockers": screen,
+            "categories_not_inventoried": [], "scope3_screen_blockers": refused,
         }
     return sig, decided
 
@@ -137,7 +163,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     # an empty set would declare all fourteen categories un-inventoried and retroactively
     # block every legacy run, so the stricter rule applies only where a screen was frozen.
     # A NULL sentinel is evidence about the run, not a missing value.
-    computed_sig, declared = _run_significance(db, run)
+    computed_sig, declared = _run_significance(db, run, select="run_id")
     # THE SCOPE SPLIT IS NOT AN INPUT TO SIGNIFICANCE — IT DEFINES THE DENOMINATOR.
     # `_scope3_by_category` buckets every line the run froze as scope "3", and an activity
     # category outside SCOPE_RULES is defaulted to Scope 3 and frozen `assumed_scope3`. So
@@ -218,7 +244,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
     # were not asked" is not "no recalculation is required".
     recalculation = None
     if base_run is not None:
-        base_sig, _ = _run_significance(db, base_run)
+        base_sig, _ = _run_significance(db, base_run, select="base_run_id")
         # The same question every other two-run comparison has to ask. C8.3 asks which
         # categories CROSSED the 5% line; across a boundary change or a GWP vintage the
         # shares moved for reasons that have nothing to do with the company's emissions,
@@ -233,7 +259,8 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         blockers = cross_run_gates(db, base_run, run, label_a="base", label_b="current",
                                    quantity="the C8.3 recalculation test",
                                    measures="a change in significance", market_based=False,
-                                   uncertainty=False, live=False)
+                                   uncertainty=False, live=False, select_a="base_run_id",
+                                   select_b="run_id")
         # The current run is judged TODAY, so it must also be current against its data.
         blockers += [b for b in run_integrity_gate(
             db, run, label="current", quantity="the C8.3 recalculation test",
@@ -267,10 +294,11 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
         # `recalculation_triggers` answers it three-valued: another trigger that fires
         # still decides, and with none firing the answer is None, not "no
         # recalculation is due".
-        for _label, _r in (("base", base_run), ("current", run)):
+        for _label, _r, _select in (("base", base_run, "base_run_id"),
+                                    ("current", run, "run_id")):
             blockers.extend(
                 f"{_label} run: {b}" for b in
-                scope_declaration_completeness(db, _r).get("blockers", []))
+                scope_declaration_completeness(db, _r, select=_select)["blockers"])
         # C8.3's per-scope trigger: a >= 5% change in any scope of the BASE YEAR. The
         # base year as the data now stands is a recomputation of its period; a base run
         # the product flags STALE (its data corrected after it was computed) with no
@@ -284,7 +312,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                 # is found by those, so a bare POST /calculate/run (unscoped, AR6) never
                 # becomes one and the refusal would only repeat.
                 blockers.append(currency_gate(
-                    db, base_run, label="base",
+                    db, base_run, label="base", select="base_run_id",
                     quantity="the C8.3 per-scope test (no recomputation of the base "
                              "period is on file to measure the change against)")
                     + " — the test then measures each scope of the base year against it")
@@ -362,7 +390,7 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
                       + ("" if high_income_country else
                          ". high_income_country was not supplied either, so neither half "
                          "of that test is known; pass False to state the group is not in "
-                         "a high-income country, or declare the scope and recompute"),
+                         "a high-income country, or take the steps above"),
             "scope_declaration_blockers": _scope_gate["blockers"],
             "run_integrity_blockers": _integrity,
         }
@@ -391,8 +419,10 @@ def sbti_v2_report(db: Session, run: CalculationRun, *,
             if declared is not None else
             "This run predates frozen Scope 3 declarations, so an un-inventoried "
             "category cannot be told from one measured at zero. The shares below may be "
-            "overstated by however much of categories 1-14 was never screened. Recompute "
-            "the run to get the stricter test."),
+            "overstated by however much of categories 1-14 was never screened. "
+            + recompute_remedy(
+                db, run, select="run_id",
+                clears=lambda r: _decided_categories(db, r) is not None)),
         "target_boundary": _boundary(sig, covered_categories, covered_basis),
         "version_applicability": version_applicability(period_start),
         # The gate's own finding, named, so a reader sees WHICH categories were assumed
