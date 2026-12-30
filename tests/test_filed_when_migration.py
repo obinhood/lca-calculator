@@ -109,7 +109,8 @@ def test_sqlite_keeps_every_index_trigger_and_constraint_both_ways(tmp_path):
             "frozen BOOLEAN,", "frozen BOOLEAN, frozen_at VARCHAR,"),
         ("index", "uq_removal_live_stands_for"): (
             "CREATE UNIQUE INDEX uq_removal_live_stands_for ON removal_records "
-            "(reporting_period_id, stands_for_record_id) WHERE voided_at IS NULL")}
+            "(reporting_period_id, stands_for_record_id) "
+            "WHERE voided_at IS NULL AND stands_for_record_id <> id")}
     assert after[("table", "removal_records")].replace(column, "") == before[
         ("table", "removal_records")]
     assert _read(url, "PRAGMA foreign_key_check") == []
@@ -137,7 +138,8 @@ def test_postgresql_keeps_every_index_and_constraint_both_ways(empty_postgres_ur
         [("removal_records", "fk_removal_stands_for_record",
           "FOREIGN KEY (stands_for_record_id) REFERENCES removal_records(id)")],
         [("CREATE UNIQUE INDEX uq_removal_live_stands_for ON public.removal_records USING btree "
-          "(reporting_period_id, stands_for_record_id) WHERE (voided_at IS NULL)",)]]
+          "(reporting_period_id, stands_for_record_id) "
+          "WHERE ((voided_at IS NULL) AND (stands_for_record_id <> id))",)]]
     _alembic(url, "downgrade", PREVIOUS)
     assert [_read(url, q) for q in questions] == before
 

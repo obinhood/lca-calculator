@@ -30,7 +30,13 @@ def as_well(here, last, *others):
             + f" as well, so {'that' if len(others) == 1 else 'those'} and record {last[0]} of "
               f"period {last[1]} are one removal from now on. If record {here} is only the last "
               f"of these, send this again with &instead=true, which takes back what was said of "
-              f"it before.")
+              f"it before; if it is only another of them, with that one's id in place of "
+              f"{last[0]} too.")
+
+
+def back(record, *was):
+    """The sentence on what is taken back: that `record` is each of `was`."""
+    return "Taken back: " + ", ".join(f"that record {record} is record {i}" for i in was)
 
 
 def test_what_followed_from_it_is_taken_back_in_every_year(live):  # noqa: F811
@@ -57,8 +63,7 @@ def test_what_followed_from_it_is_taken_back_in_every_year(live):  # noqa: F811
     assert (f"Voided, as copied of another removal's record: record {wrong}. What that was lost "
             f"of is asked for again where it is lacking.") in out["note"], out["note"]
     # The answer about the year's own record was kept on the first year's.
-    assert (f"Taken back: what record {three} stood for." in out["note"]) == (
-        out["voided_there"] == []), out
+    assert back(three, four) in out["note"], out["note"]
     new = {c["filed_id"]: c for c in out["carried"]}
     assert new[there[one]]["reverses_record_id"] == new[there[three]]["id"]
     assert stands(o, three, four, there[three], there[four], now) == [None, None, three, four,
@@ -110,8 +115,8 @@ def test_the_record_in_its_place_is_told_to_be_another(live):  # noqa: F811
     new = o.ok(o.post("/removals", **body))["id"]
     out = o.ok(answered(o, o.second, (five, new), instead=True))
     assert [c["filed_id"] for c in out["carried"]] == [two]
-    assert (f"Taken back: what record {four} stood for. Each is a removal of its own until it is "
-            f"said which it is.") in out["note"], out["note"]
+    assert (f"{back(four, five)}. Each is a removal of its own until it is said which it is."
+            ) in out["note"], out["note"]
     assert stands(o, four, new) == [None, five]
     void(o, out["carried"][0]["id"])
     assert o.ok(answered(o, o.second, (two, four)))["carried"] == []
@@ -129,7 +134,7 @@ def test_one_taken_for_it_by_its_fields_is_told_to_be_another(live):  # noqa: F8
             f"/removals/{new}/void) and send this again; if it is another removal, send this "
             f"again with &instead=true, which takes back what was said of it") in text, text
     out = o.ok(answered(o, o.second, (five, four), instead=True))
-    assert out["carried"] == [] and f"Taken back: what record {new} stood for" in out["note"], out
+    assert out["carried"] == [] and back(new, five) in out["note"], out
     says(o, o.second, 9000)
 
 
@@ -143,7 +148,7 @@ def test_the_one_said_for_it_in_the_year_filed_since_is_another(live):  # noqa: 
     note = o.ok(answered(o, third, (five, three)))["note"]
     assert as_well(three, (five, o.p), (four, o.second)) in note, note
     note = o.ok(answered(o, third, (five, three), instead=True))["note"]
-    assert f"Taken back: what record {four} stood for." in note, note
+    assert back(four, five) in note, note
     assert set(copies(o, third, o.second)) == {four, three}
     says(o, third, 7000)
 
@@ -213,7 +218,7 @@ def test_the_first_answer_can_take_the_others_place(live):  # noqa: F811
     three = removal(o, o.second, 3, **plot(1))
     third = third_of(o)
     note = o.ok(answered(o, third, (five, three), instead=True))["note"]
-    assert f"Taken back: what record {four} stood for." in note and "as well" not in note, note
+    assert back(four, five) in note and "as well" not in note, note
     assert stands(o, four, three) == [None, five]
     assert set(copies(o, third, o.second)) == {four, three}
     says(o, third, 7000)
@@ -235,7 +240,7 @@ def test_one_typed_in_now_gives_its_place_to_a_filed_one(live):  # noqa: F811
             f"{copy}/void), and send this again; if it is another removal, send this again with "
             f"&instead=true") in text, text
     out = o.ok(answered(o, third, (five, four), instead=True))
-    assert f"Taken back: what record {six} stood for." in out["note"], out["note"]
+    assert back(six, five) in out["note"], out["note"]
     assert stands(o, four, six) == [five, None] and out["carried"] == []
     says(o, third, 10000)
 

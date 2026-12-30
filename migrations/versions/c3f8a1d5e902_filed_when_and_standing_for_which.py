@@ -14,14 +14,15 @@ reporting_periods.frozen_at
     order of the runs goes on deciding between two such.
 removal_records.stands_for_record_id
     The record of a filed year this one is in the year that restates it. A removal of 5 t put
-    right as 4 t equals it in no comparison of fields, and both were counted. NULL on every
-    existing row: none has said so.
+    right as 4 t equals it in no comparison of fields, and both were counted. A record that
+    names itself stands for none, whatever states the same. NULL on every existing row: none
+    has said so.
 removal_records.carried
     Whether the record is the copy the carry made of that one. One typed in with the same
     figures may be another removal, and says so by no field. NULL on every existing row: none
     was carried.
 uq_removal_live_stands_for (reporting_period_id, stands_for_record_id), over the records not
-    voided: one record of a period stands for a filed one.
+    voided and do not name themselves: one record of a period stands for a filed one.
 
 SQLite takes the foreign key with the column, in place, and Alembic writes it apart, so the
 column is added by hand there.
@@ -52,6 +53,7 @@ WHEN, WHICH = "frozen_at", "stands_for_record_id"
 INDEX, KEY = "uq_removal_live_stands_for", "fk_removal_stands_for_record"
 WHICH_SQL = f"{WHICH} INTEGER REFERENCES {REMOVALS} (id)"
 COPY = "carried"
+LIVE = f"voided_at IS NULL AND {WHICH} <> id"
 
 
 def upgrade() -> None:
@@ -67,8 +69,7 @@ def upgrade() -> None:
     op.add_column(REMOVALS, sa.Column(COPY, sa.Boolean(), nullable=True))
     op.add_column(PERIODS, sa.Column(WHEN, sa.String(), nullable=True))
     op.create_index(INDEX, REMOVALS, ["reporting_period_id", WHICH], unique=True,
-                    sqlite_where=sa.text("voided_at IS NULL"),
-                    postgresql_where=sa.text("voided_at IS NULL"))
+                    sqlite_where=sa.text(LIVE), postgresql_where=sa.text(LIVE))
 
 
 def downgrade() -> None:

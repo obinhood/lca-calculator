@@ -10,12 +10,12 @@ found there to be none at all and voided, was asked for again in the next.
 
 THE RECORD SAYS IT: `removal_records.stands_for_record_id`, the record it stands for. The
 carry writes it on each copy (services/restated_removals.py), and the reader states it of what
-was typed in (services/removal_answers.py). What the reader says goes before what the fields
-say. A record that says nothing stands for the one that
-states the same in the last year before to record it (credit_identity), each for one, so two
-alike are two. Not for what a later year put right, nor for a typo voided where it was made: a
-new 5 t was taken for the filed 5 t that is 4 t since, and the 4 t was lost. A reversal is told
-by the removal it re-emits, by whichever year's record of it is named.
+was typed in (services/removal_answers.py), or that it is a removal of its own: that one names
+itself. What the reader says goes before what the fields say. A record that says nothing stands
+for the one that states the same in the last year before to record it (credit_identity), each
+for one, so two alike are two. Not for what a later year put right, nor for a typo voided where
+it was made: a new 5 t was taken for the filed 5 t that is 4 t since, and the 4 t was lost. A
+reversal is told by the removal it re-emits, by whichever year's record of it is named.
 
 THE LATEST YEAR JUDGES. A removal is followed from the first year that recorded it, voided
 records included, and a new period lacks it as the last of the filed years to record it left
@@ -58,6 +58,9 @@ class Years:
             RemovalRecord.reporting_period_id.in_(list(self.at))).order_by(
             RemovalRecord.id).populate_existing().all()
         self.db, self.records = db, {r.id: r for r in rows}
+        # Each call that voided a removal, by its period and moment.
+        self.voids_at = {(r.reporting_period_id, r.voided_at) for r in rows
+                         if r.voided_at and r.record_kind == "removal"}
         self.filed_at = {p.id: p.frozen_at for p in periods}
         # {a record's id: the id of the first record of the removal it is of}
         self.first = {}
@@ -111,7 +114,9 @@ class Years:
             self.first[r.id] = removal
             by.setdefault(removal, []).append(r)
         for r in records:
-            if r.stands_for_record_id in self.first and r.stands_for_record_id not in mine:
+            if r.stands_for_record_id == r.id:            # said to be a removal of its own
+                tell(r, r.id)
+            elif r.stands_for_record_id in self.first and r.stands_for_record_id not in mine:
                 tell(r, self.first[r.stands_for_record_id])
         for r in records:
             if r.id in self.first or r.stands_for_record_id in mine:
@@ -139,16 +144,15 @@ class Years:
         years, and `new` the live records of its own year that state what no year did before of
         their removals. It does not where
 
-        - it is a reversal voided with the removal it named, in one call: it had to go too;
+        - it is a reversal voided with its removal, in one call: it had to go too, whichever
+          record of that it names and whatever was said of the two since;
         - it states what an older year did, and a later one puts that right: a copy of the 5 t
           that is 4 t since;
         - it was recorded again as it was, once it was voided, as another removal: the answer
           that said which one it stands for was wrong, not the record."""
-        named = self.records.get(r.reverses_record_id)
         if before is None:
             return True
-        if (named is not None and named.voided_at == r.voided_at
-                and named.reporting_period_id == r.reporting_period_id):
+        if r.record_kind == "reversal" and (r.reporting_period_id, r.voided_at) in self.voids_at:
             return False
         mine = self._stated(r)
         return mine == self._stated(before) or (mine not in stated and not any(
@@ -207,11 +211,12 @@ class Years:
         return "lacking", last
 
     def copied_from(self, r) -> Optional[RemovalRecord]:
-        """The first filed record of its removal that `r`, one of `target`, states the same as;
-        None for one that states something of its own."""
+        """The first live filed record of its removal that `r`, one of `target`, states the same
+        as; None for one that states something of its own, or only what was voided."""
         for held in self.held[:self.at[r.reporting_period_id]]:
             was = held.get(self.first[r.id])
-            if was is not None and self._stated(was) == self._stated(r):
+            if (was is not None and not was.voided_at
+                    and self._stated(was) == self._stated(r)):
                 return was
         return None
 
@@ -302,6 +307,36 @@ def stood_for(db: Session, r, along: list, taken: dict) -> tuple:
             now,
             [(x, was) for x in along if x.id not in taken and (
                 (was := filed(x)) is None or years._stated(was) != years._stated(x))])
+
+
+def tied_to(db: Session, r, taken: Optional[RemovalRecord]) -> list:
+    """[(a live filed record, the one it was said to be)] of the removal of `r`, voided in the
+    period, open, that restates theirs, or of the record it was only `taken` for. The void
+    leaves that answer, and says of both that they are none: 2 t less 1 t went with a 4 t that
+    was once said to be it."""
+    years = _restating(db, r)
+    return [] if years is None else [
+        (x, was) for p in reversed(years.filed) for x in years.of(p)
+        if years.first[x.id] == years.first[(taken or r).id] and not x.carried
+        and (was := years.records.get(x.stands_for_record_id)) not in (None, x)]
+
+
+def lost_of(db: Session, r) -> list:
+    """The live reversals of the period of `r` that name another year's record of its removal,
+    where no other live record of that period is of it: they re-emit `r`. A loss carried before
+    its removal was names the filed year's, and stayed when that was voided with its reversals:
+    1 t was lost of nothing."""
+    period = r.reporting_period_id and db.get(ReportingPeriod, r.reporting_period_id)
+    filed = restated_periods(db, period.id) if period else []
+    if not filed:
+        return []
+    years = Years(db, [db.get(ReportingPeriod, i) for i in filed], period)
+    of, own = years.first.get(r.id), years.of(period)
+    if any(x is not r and x.record_kind == r.record_kind and years.first[x.id] == of
+           for x in own):
+        return []
+    return [x for x in own if x.record_kind == "reversal" and x.reverses_record_id != r.id
+            and years.first.get(x.reverses_record_id) == of]
 
 
 def still_counted(db: Session, r) -> list:

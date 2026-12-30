@@ -188,16 +188,12 @@ def test_what_cannot_stand_for_it_is_refused_and_nothing_is_written(live, why): 
     assert o.ok(o.get("/removals", limit=200)) == before
 
 
-def test_one_filed_record_is_stood_for_once_and_a_record_stands_for_one(live):  # noqa: F811
+def test_one_filed_record_is_stood_for_once(live):  # noqa: F811
     o = filed_with(live, 5, 2)
     four, three = (removal(o, o.second, t, **plot(0)) for t in (4, 3))
     before = o.ok(o.get("/removals", limit=200))
     r = answered(o, o.second, (o.records[0], four), (o.records[0], three))
     assert (r.status_code, message(r).startswith(f"removal record {four} of ")) == (409, True)
-    r = answered(o, o.second, (o.records[0], four), (o.records[1], four))
-    assert r.status_code == 409 and message(r) == (
-        f"removal record {four} is said to stand for record {o.records[0]} and for record "
-        f"{o.records[1]}: it stands for one. Nothing was changed"), r.text
     assert o.ok(o.get("/removals", limit=200)) == before
 
 

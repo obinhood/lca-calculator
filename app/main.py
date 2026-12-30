@@ -2621,7 +2621,10 @@ def carry_removals(from_reporting_period_id: int = Query(...),
     `reporting_period_id` or of a year filed in between, is the first put right, so the first
     is left out and its reversal re-emits the second. It is kept, and not asked again; a second
     answer about a record adds to the first. `instead=true` takes back what was said of these
-    records before, with what followed from it."""
+    records before, with what followed from it, and names it; `<id>:<id>`, one record twice,
+    does that and says nothing new. A record taken for another by its
+    fields alone, and told not to be that one, is listed (GET /removals) as standing for itself:
+    a removal of its own, until it is said which it is."""
     from .services.attribution import actor_fields
     from .services.calc import _utcnow_iso
     from .services.restated_removals import carry_removals as carry
